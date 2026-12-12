@@ -104,6 +104,13 @@ pub fn ensure_condebug(options: &str) -> String {
     }
 }
 
+/// Whether Steam's on-disk `LaunchOptions` matches Shiv's saved value, treating the
+/// `-condebug` that pre-launch sync appends (when `need_condebug`) as in sync.
+#[must_use]
+pub fn matches_saved(saved: &str, on_disk: &str, need_condebug: bool) -> bool {
+    on_disk == saved || (need_condebug && on_disk == ensure_condebug(saved))
+}
+
 /// Decide what value (if any) should be written into Steam's `localconfig.vdf`.
 ///
 /// An empty desired string only clears Steam's value when the user explicitly
@@ -931,6 +938,17 @@ mod tests {
             ensure_condebug("shiv --launch-with-command -- %command%"),
             "shiv --launch-with-command -- %command%"
         );
+    }
+
+    #[test]
+    fn matches_saved_ignores_sync_added_condebug_only_when_required() {
+        assert!(matches_saved("-high", "-high", false));
+        assert!(matches_saved("-high", "-high -condebug", true));
+        assert!(matches_saved("", "-condebug", true));
+        assert!(matches_saved("-high -condebug", "-high -condebug", true));
+        assert!(!matches_saved("-high", "-high -condebug", false));
+        assert!(!matches_saved("-high", "-low -condebug", true));
+        assert!(!matches_saved("-high", "-high -condebug -nojoy", true));
     }
 
     #[test]

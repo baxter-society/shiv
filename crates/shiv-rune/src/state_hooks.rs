@@ -100,6 +100,7 @@ pub(crate) fn config_hooks() -> config::Hooks<State> {
             s.app_settings.resolved_account_id(detected)
         },
         save_launch_options: State::set_steam_launch_options,
+        use_condebug: |s| s.app_settings.discord_rpc.enabled,
     }
 }
 

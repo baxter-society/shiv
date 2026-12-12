@@ -91,7 +91,12 @@ fn steam_sync_panel<S: 'static>(
     };
 
     let on_disk = lookup.current_value.as_deref().unwrap_or("");
-    let in_sync = lo.saved_options == on_disk && !lo.is_dirty();
+    let in_sync = !lo.is_dirty()
+        && shiv_core::launch_options::matches_saved(
+            &lo.saved_options,
+            on_disk,
+            lo.condebug_required,
+        );
 
     let account_row = row()
         .w_full()
