@@ -662,6 +662,18 @@ fn on_memory_warning(s: &mut State, tx: &mut Tx) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+fn configure_linux_app_id() {
+    let app_id = std::env::var("FLATPAK_ID")
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| "shiv".to_owned());
+    rune::set_app_id(app_id);
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn configure_linux_app_id() {}
+
 fn main() {
     tune_allocator();
     rune::task::on_idle(shiv_app::runtime::release_freed_memory);
@@ -701,6 +713,8 @@ fn main() {
             shell::view,
         )
     };
+
+    configure_linux_app_id();
 
     let init_probe = RefCell::new(Some(active_probe));
     let mut app = App::new(spec)

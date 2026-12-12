@@ -48,6 +48,14 @@ struct BootPayload {
     rpc_steam_launch_cmd: String,
 }
 
+fn raise_window(handle: &AppHandle<State>, activation_token: Option<String>) {
+    if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
+        handle.activate(token);
+    } else {
+        handle.open();
+    }
+}
+
 impl State {
     pub(crate) fn open_builder(&mut self, kind: BuilderKind) {
         let Some(handle) = self.handle.clone() else {
@@ -252,15 +260,21 @@ impl State {
                 let instance_server = ipc_enabled
                     .then(|| {
                         InstanceServer::start_with_focus(
-                            Arc::new(move |uri| {
+                            Arc::new(move |uri, activation_token| {
                                 let h = uri_handle.clone();
                                 uri_handle.update(move |s, _| {
                                     s.handle_incoming_uri(uri);
-                                    h.focus();
+                                    raise_window(&h, activation_token);
                                 });
+                                #[cfg(target_os = "linux")]
+                                let _ =
+                                    shiv_app::ipc::try_raise_compositor_window(std::process::id());
                             }),
-                            Arc::new(move || {
-                                focus_handle.focus();
+                            Arc::new(move |activation_token| {
+                                raise_window(&focus_handle, activation_token);
+                                #[cfg(target_os = "linux")]
+                                let _ =
+                                    shiv_app::ipc::try_raise_compositor_window(std::process::id());
                             }),
                         )
                         .ok()
