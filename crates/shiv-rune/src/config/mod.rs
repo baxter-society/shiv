@@ -156,6 +156,18 @@ impl LaunchOptsState {
         };
         self.draft_options = TextEdit::new(&next);
     }
+
+    pub(crate) fn has_condebug(&self) -> bool {
+        shiv_core::launch_options::provides_condebug(&self.draft_options.text)
+    }
+
+    pub(crate) fn append_condebug(&mut self) {
+        if self.has_condebug() {
+            return;
+        }
+        let next = shiv_core::launch_options::ensure_condebug(&self.draft_options.text);
+        self.draft_options = TextEdit::new(&next);
+    }
 }
 
 #[derive(Default)]

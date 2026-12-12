@@ -3750,6 +3750,7 @@ tr_fns! {
     launch_options_subtitle => "launch_options.subtitle",
     launch_options_placeholder => "launch_options.placeholder",
     launch_options_add_exec => "launch_options.add_exec_autoexec",
+    launch_options_add_condebug => "launch_options.add_condebug",
     launch_options_saved => "launch_options.saved",
     launch_options_written => "launch_options.written_to_steam",
     launch_options_steam_missing => "launch_options.steam_missing",

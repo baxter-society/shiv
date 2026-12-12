@@ -47,6 +47,63 @@ pub enum LaunchOptionsError {
     Malformed(String),
 }
 
+/// Outcome of syncing Steam `LaunchOptions` right before launching Deadlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchSyncOutcome {
+    /// Whether `localconfig.vdf` was modified on disk.
+    pub wrote: bool,
+    /// Whether `localconfig.vdf` is known to already provide `-condebug`
+    /// (either explicitly or via `shiv --launch-with-command`).
+    pub condebug_in_launch_options: bool,
+}
+
+impl LaunchSyncOutcome {
+    /// Whether the caller still needs to pass `-condebug` via the `steam://run`
+    /// URI (which triggers Steam's launch-argument confirmation popup).
+    #[must_use]
+    pub const fn needs_condebug_uri(self, need_condebug: bool) -> bool {
+        need_condebug && !self.condebug_in_launch_options
+    }
+}
+
+/// Returns `true` when `options` already contains `-condebug` as a standalone argument.
+#[must_use]
+pub fn has_condebug(options: &str) -> bool {
+    options
+        .split_ascii_whitespace()
+        .any(|tok| tok.trim_matches('"').eq_ignore_ascii_case("-condebug"))
+}
+
+/// Returns `true` when `options` configures Shiv's `--launch-with-command` wrapper,
+/// which appends `-condebug` itself when spawning Deadlock.
+#[must_use]
+pub fn has_launch_with_command(options: &str) -> bool {
+    options
+        .split_ascii_whitespace()
+        .any(|tok| tok.trim_matches('"') == "--launch-with-command")
+}
+
+/// Returns `true` when Steam's `LaunchOptions` already ensures Deadlock receives
+/// `-condebug` (either explicitly or via `shiv --launch-with-command`).
+#[must_use]
+pub fn provides_condebug(options: &str) -> bool {
+    has_condebug(options) || has_launch_with_command(options)
+}
+
+/// Returns `options` with `-condebug` appended unless [`provides_condebug`] is already true.
+#[must_use]
+pub fn ensure_condebug(options: &str) -> String {
+    if provides_condebug(options) {
+        return options.to_owned();
+    }
+    let trimmed = options.trim_end();
+    if trimmed.is_empty() {
+        "-condebug".to_owned()
+    } else {
+        format!("{trimmed} -condebug")
+    }
+}
+
 /// Decide what value (if any) should be written into Steam's `localconfig.vdf`.
 ///
 /// An empty desired string only clears Steam's value when the user explicitly
@@ -60,6 +117,32 @@ pub fn resolve_write(desired: &str, managed: bool, on_disk: Option<&str>) -> Opt
         return None;
     }
     Some(desired.to_owned())
+}
+
+/// Like [`resolve_write`], but when `need_condebug` is true ensures `-condebug`
+/// is included in the target value (preserving existing on-disk options when
+/// `desired` is unmanaged and empty).
+#[must_use]
+pub fn resolve_write_with_condebug(
+    desired: &str,
+    managed: bool,
+    on_disk: Option<&str>,
+    need_condebug: bool,
+) -> Option<String> {
+    if !need_condebug {
+        return resolve_write(desired, managed, on_disk);
+    }
+    let base = if desired.is_empty() && !managed {
+        on_disk.unwrap_or("")
+    } else {
+        desired
+    };
+    let target = ensure_condebug(base);
+    if on_disk.unwrap_or("") == target {
+        None
+    } else {
+        Some(target)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -563,6 +646,88 @@ pub fn write(
     })
 }
 
+/// Testable core of [`sync_before_launch_with_condebug`] operating on an
+/// explicit `localconfig.vdf` path and `steam_running` flag.
+///
+/// # Errors
+///
+/// Returns [`LaunchOptionsError`] when reading/writing `config_path` fails.
+pub fn sync_path_before_launch(
+    config_path: &Path,
+    desired: &str,
+    managed: bool,
+    need_condebug: bool,
+    steam_running: bool,
+) -> Result<LaunchSyncOutcome, LaunchOptionsError> {
+    if steam_running && !need_condebug {
+        return Ok(LaunchSyncOutcome {
+            wrote: false,
+            condebug_in_launch_options: false,
+        });
+    }
+    let bytes = fs_util::read_regular_bytes_limited(config_path, MAX_LOCALCONFIG_BYTES)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| LaunchOptionsError::Malformed(format!("non-UTF-8 localconfig.vdf: {e}")))?;
+    let on_disk = read_from_vdf(&text, DEADLOCK_APP_ID)?;
+
+    if steam_running {
+        return Ok(LaunchSyncOutcome {
+            wrote: false,
+            condebug_in_launch_options: on_disk.as_deref().is_some_and(provides_condebug),
+        });
+    }
+
+    if let Some(to_write) =
+        resolve_write_with_condebug(desired, managed, on_disk.as_deref(), need_condebug)
+    {
+        write_to_path(config_path, DEADLOCK_APP_ID, &to_write)?;
+        return Ok(LaunchSyncOutcome {
+            wrote: true,
+            condebug_in_launch_options: provides_condebug(&to_write),
+        });
+    }
+
+    Ok(LaunchSyncOutcome {
+        wrote: false,
+        condebug_in_launch_options: on_disk.as_deref().is_some_and(provides_condebug),
+    })
+}
+
+/// Best-effort sync of Shiv's saved launch options into Steam right before launch.
+///
+/// When `need_condebug` is true and Steam is closed, ensures `-condebug` is
+/// present in `localconfig.vdf` (unless `--launch-with-command` is already
+/// configured). When Steam is running, inspects `localconfig.vdf` read-only so
+/// callers can skip passing `-condebug` in the `steam://run` URI when Steam's
+/// `LaunchOptions` already provide it.
+///
+/// # Errors
+///
+/// Returns [`LaunchOptionsError`] when reading/writing `localconfig.vdf` fails;
+/// callers generally log and continue launching (falling back to URI `-condebug`
+/// if needed).
+pub fn sync_before_launch_with_condebug(
+    desired: &str,
+    managed: bool,
+    need_condebug: bool,
+    preferred_account_id: Option<u32>,
+) -> Result<LaunchSyncOutcome, LaunchOptionsError> {
+    let steam_running = is_steam_running();
+    if steam_running && !need_condebug {
+        return Ok(LaunchSyncOutcome {
+            wrote: false,
+            condebug_in_launch_options: false,
+        });
+    }
+    let Some((config_path, _)) = find_localconfig_path(preferred_account_id) else {
+        return Ok(LaunchSyncOutcome {
+            wrote: false,
+            condebug_in_launch_options: false,
+        });
+    };
+    sync_path_before_launch(&config_path, desired, managed, need_condebug, steam_running)
+}
+
 /// Best-effort sync of Shiv's saved launch options into Steam right before launch.
 /// Skips silently (`Ok(false)`) when Steam is already running or disk already matches.
 ///
@@ -575,21 +740,8 @@ pub fn sync_before_launch(
     managed: bool,
     preferred_account_id: Option<u32>,
 ) -> Result<bool, LaunchOptionsError> {
-    if is_steam_running() {
-        return Ok(false);
-    }
-    let Some((config_path, _)) = find_localconfig_path(preferred_account_id) else {
-        return Ok(false);
-    };
-    let bytes = fs_util::read_regular_bytes_limited(&config_path, MAX_LOCALCONFIG_BYTES)?;
-    let text = String::from_utf8(bytes)
-        .map_err(|e| LaunchOptionsError::Malformed(format!("non-UTF-8 localconfig.vdf: {e}")))?;
-    let on_disk = read_from_vdf(&text, DEADLOCK_APP_ID)?;
-    let Some(to_write) = resolve_write(desired, managed, on_disk.as_deref()) else {
-        return Ok(false);
-    };
-    write_to_path(&config_path, DEADLOCK_APP_ID, &to_write)?;
-    Ok(true)
+    sync_before_launch_with_condebug(desired, managed, false, preferred_account_id)
+        .map(|out| out.wrote)
 }
 
 #[cfg(test)]
@@ -744,5 +896,136 @@ mod tests {
             read_from_vdf(&text2, DEADLOCK_APP_ID).unwrap().as_deref(),
             Some("-nojoy")
         );
+    }
+
+    #[test]
+    fn condebug_detection_and_append_handle_tokens_and_wrapper() {
+        assert!(!has_condebug(""));
+        assert!(!has_condebug("-high -nojoy"));
+        assert!(!has_condebug("-condebug2 -nocondebug"));
+        assert!(has_condebug("-condebug"));
+        assert!(has_condebug("-high -CONDEBUG +exec autoexec"));
+        assert!(has_condebug("\"-condebug\""));
+
+        assert!(!has_launch_with_command("-high -condebug"));
+        assert!(has_launch_with_command(
+            "shiv --launch-with-command -- %command%"
+        ));
+        assert!(has_launch_with_command(
+            r#""/home/user/My Apps/shiv" --launch-with-command -- %command%"#
+        ));
+
+        assert!(provides_condebug("-condebug"));
+        assert!(provides_condebug("shiv --launch-with-command -- %command%"));
+        assert!(!provides_condebug("gamemoderun %command% -novid"));
+
+        assert_eq!(ensure_condebug(""), "-condebug");
+        assert_eq!(ensure_condebug("   "), "-condebug");
+        assert_eq!(ensure_condebug("-high -nojoy"), "-high -nojoy -condebug");
+        assert_eq!(
+            ensure_condebug("gamemoderun %command% -novid"),
+            "gamemoderun %command% -novid -condebug"
+        );
+        assert_eq!(ensure_condebug("-high -condebug"), "-high -condebug");
+        assert_eq!(
+            ensure_condebug("shiv --launch-with-command -- %command%"),
+            "shiv --launch-with-command -- %command%"
+        );
+    }
+
+    #[test]
+    fn resolve_write_with_condebug_preserves_unmanaged_and_avoids_redundant_writes() {
+        // Unmanaged empty desired preserves existing Steam options and appends -condebug.
+        assert_eq!(
+            resolve_write_with_condebug("", false, None, true),
+            Some("-condebug".into())
+        );
+        assert_eq!(
+            resolve_write_with_condebug("", false, Some("-high -nojoy"), true),
+            Some("-high -nojoy -condebug".into())
+        );
+        assert_eq!(
+            resolve_write_with_condebug("", false, Some("-high -condebug"), true),
+            None
+        );
+        assert_eq!(
+            resolve_write_with_condebug(
+                "",
+                false,
+                Some("shiv --launch-with-command -- %command%"),
+                true
+            ),
+            None
+        );
+
+        // Managed desired appends -condebug when missing, or leaves wrapper alone.
+        assert_eq!(
+            resolve_write_with_condebug("-high", true, Some("-high"), true),
+            Some("-high -condebug".into())
+        );
+        assert_eq!(
+            resolve_write_with_condebug("-high", true, Some("-high -condebug"), true),
+            None
+        );
+        assert_eq!(
+            resolve_write_with_condebug("", true, Some("-high"), true),
+            Some("-condebug".into())
+        );
+        assert_eq!(
+            resolve_write_with_condebug(
+                "shiv --launch-with-command -- %command%",
+                true,
+                None,
+                true
+            ),
+            Some("shiv --launch-with-command -- %command%".into())
+        );
+    }
+
+    #[test]
+    fn sync_path_before_launch_handles_steam_closed_and_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let vdf_path = dir.path().join("localconfig.vdf");
+        fs::write(&vdf_path, BASE_VDF).unwrap();
+
+        // Steam running, no -condebug on disk -> does not write, caller falls back to URI.
+        let out = sync_path_before_launch(&vdf_path, "", false, true, true).unwrap();
+        assert!(!out.wrote);
+        assert!(!out.condebug_in_launch_options);
+        assert!(out.needs_condebug_uri(true));
+
+        // Steam closed, need_condebug -> writes -condebug, caller uses plain steam://run/1422450//.
+        let out = sync_path_before_launch(&vdf_path, "", false, true, false).unwrap();
+        assert!(out.wrote);
+        assert!(out.condebug_in_launch_options);
+        assert!(!out.needs_condebug_uri(true));
+        let text = fs::read_to_string(&vdf_path).unwrap();
+        assert_eq!(
+            read_from_vdf(&text, DEADLOCK_APP_ID).unwrap().as_deref(),
+            Some("-condebug")
+        );
+
+        // Steam running now, but -condebug is already on disk -> no write, plain URI!
+        let out = sync_path_before_launch(&vdf_path, "", false, true, true).unwrap();
+        assert!(!out.wrote);
+        assert!(out.condebug_in_launch_options);
+        assert!(!out.needs_condebug_uri(true));
+
+        // Steam running with shiv --launch-with-command on disk -> no write, plain URI!
+        write_to_path(
+            &vdf_path,
+            DEADLOCK_APP_ID,
+            "shiv --launch-with-command -- %command%",
+        )
+        .unwrap();
+        let out = sync_path_before_launch(&vdf_path, "", false, true, true).unwrap();
+        assert!(!out.wrote);
+        assert!(out.condebug_in_launch_options);
+        assert!(!out.needs_condebug_uri(true));
+
+        // Steam running, need_condebug == false -> no-op.
+        let out = sync_path_before_launch(&vdf_path, "-high", true, false, true).unwrap();
+        assert!(!out.wrote);
+        assert!(!out.needs_condebug_uri(false));
     }
 }
