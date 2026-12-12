@@ -124,6 +124,8 @@ pub(crate) struct LaunchOptsState {
     pub(crate) loading: bool,
     pub(crate) saving: bool,
     pub(crate) syncing: bool,
+    /// Discord RPC is on, so pre-launch sync appends `-condebug` to Steam's value.
+    pub(crate) condebug_required: bool,
     pub(crate) banner: Option<(Tone, String)>,
 }
 
@@ -137,6 +139,15 @@ impl LaunchOptsState {
 
     pub(crate) fn is_dirty(&self) -> bool {
         self.draft_options.text != self.saved_options
+    }
+
+    /// Value Shiv writes to Steam: the saved options plus `-condebug` while RPC needs it.
+    pub(crate) fn steam_target(&self) -> String {
+        if self.condebug_required {
+            shiv_core::launch_options::ensure_condebug(&self.saved_options)
+        } else {
+            self.saved_options.clone()
+        }
     }
 
     pub(crate) fn has_exec_autoexec(&self) -> bool {
@@ -201,6 +212,7 @@ pub(crate) struct Hooks<S: 'static> {
     pub(crate) handle_of: fn(&S) -> Option<AppHandle<S>>,
     pub(crate) account_override: fn(&S) -> Option<u32>,
     pub(crate) save_launch_options: fn(&mut S, String, bool),
+    pub(crate) use_condebug: fn(&S) -> bool,
 }
 
 impl<S: 'static> Clone for Hooks<S> {

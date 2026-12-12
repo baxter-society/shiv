@@ -145,8 +145,10 @@ pub(crate) fn reload_launch_options<S: 'static>(s: &mut S, force: bool, hooks: H
         return;
     };
     let account_id = (hooks.account_override)(s);
+    let condebug_required = (hooks.use_condebug)(s);
     let write = hooks.write;
     let st = write(s);
+    st.launch_opts.condebug_required = condebug_required;
     if st.launch_opts.loading || (!force && st.launch_opts.loaded) {
         return;
     }
@@ -202,11 +204,15 @@ pub(crate) fn write_launch_options_now<S: 'static>(s: &mut S, hooks: Hooks<S>) {
             None
         }
     };
-    let desired = if let Some(draft) = desired {
-        (hooks.save_launch_options)(s, draft.clone(), true);
-        draft
-    } else {
-        write(s).launch_opts.saved_options.clone()
+    if let Some(draft) = desired {
+        (hooks.save_launch_options)(s, draft, true);
+    }
+    let condebug_required = (hooks.use_condebug)(s);
+    let desired = {
+        let lo = &mut write(s).launch_opts;
+        lo.condebug_required = condebug_required;
+        // Keep the RPC-required -condebug so the next launch does not re-add it.
+        lo.steam_target()
     };
     write(s).launch_opts.syncing = true;
     write(s).launch_opts.banner = None;
