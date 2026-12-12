@@ -100,7 +100,7 @@ pub(crate) fn config_hooks() -> config::Hooks<State> {
             s.app_settings.resolved_account_id(detected)
         },
         save_launch_options: State::set_steam_launch_options,
-        use_condebug: |s| s.app_settings.discord_rpc.enabled,
+        use_condebug: State::launch_needs_condebug,
     }
 }
 
@@ -176,7 +176,7 @@ pub(crate) fn launch_hooks() -> launch::Hooks<State> {
             s.sync_discord_rpc();
             launch::check_health(s, true, launch_hooks());
         },
-        use_condebug: |s| s.app_settings.discord_rpc.enabled,
+        use_condebug: State::launch_needs_condebug,
         steam_launch_options: |s| {
             let detected = s.settings_ui.steam_accounts.first().map(|a| a.account_id);
             (

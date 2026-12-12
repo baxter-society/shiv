@@ -20,8 +20,8 @@ const OP_PONG: u32 = 4;
 const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
 const IPC_SLOT_COUNT: u8 = 10;
 #[cfg(unix)]
-/// Vesktop 1.7+ validates the client ID against Discord's API before replying `READY`,
-/// which can exceed 2 s on a cold renderer.
+/// Generous because Vesktop 1.7+ validates the client ID against Discord's API before
+/// replying `READY`; only the RPC worker blocks on it.
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Structured Discord Rich Presence activity payload.
@@ -201,8 +201,8 @@ impl<S: Read + Write> DiscordIpc<S> {
         let len = u32::try_from(payload.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "Discord IPC payload too large")
         })?;
-        // arRPC (Vesktop/Equibop/Legcord) parses a frame from a single readable event and
-        // closes the socket if the body arrives in a later chunk than the header.
+        // One write keeps header and body in a single chunk, like the upstream
+        // `discord-rich-presence` crate, for IPC servers that parse per readable event.
         let mut frame = Vec::with_capacity(8 + payload.len());
         frame.extend_from_slice(&opcode.to_le_bytes());
         frame.extend_from_slice(&len.to_le_bytes());
@@ -269,7 +269,12 @@ fn open_platform_stream() -> io::Result<PlatformStream> {
             .filter_map(|var| std::env::var_os(var).map(PathBuf::from)),
     );
     let mut last_err = None;
+    let mut searched = Vec::new();
     for dir in &dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        searched.push(dir.as_path());
         for slot in 0..IPC_SLOT_COUNT {
             let path = dir.join(format!("discord-ipc-{slot}"));
             match std::os::unix::net::UnixStream::connect(&path) {
@@ -289,13 +294,13 @@ fn open_platform_stream() -> io::Result<PlatformStream> {
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| socket_not_found(&dirs)))
+    Err(last_err.unwrap_or_else(|| socket_not_found(&searched)))
 }
 
 #[cfg(unix)]
 #[cold]
 #[inline(never)]
-fn socket_not_found(dirs: &[PathBuf]) -> io::Error {
+fn socket_not_found(dirs: &[&std::path::Path]) -> io::Error {
     let searched = dirs
         .iter()
         .map(|d| d.display().to_string())

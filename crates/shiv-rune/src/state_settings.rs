@@ -401,6 +401,11 @@ impl State {
         }
     }
 
+    /// Discord RPC tails `console.log`, so launches must pass `-condebug` while it is on.
+    pub(crate) fn launch_needs_condebug(&self) -> bool {
+        self.app_settings.discord_rpc.enabled
+    }
+
     pub(crate) fn set_steam_launch_options(&mut self, options: String, managed: bool) {
         if self.app_settings.steam_launch_options != options
             || self.app_settings.steam_launch_options_managed != managed
