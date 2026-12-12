@@ -733,7 +733,7 @@ pub(crate) struct Hooks<S: 'static> {
     pub(crate) write: fn(&mut S) -> &mut ProfilesState,
     pub(crate) handle_of: fn(&S) -> Option<AppHandle<S>>,
     pub(crate) api_url: fn(&S) -> String,
-    pub(crate) catalog_snapshot: fn(&S) -> Arc<Vec<ModDto>>,
+    pub(crate) catalog_snapshot: fn(&S) -> Arc<[ModDto]>,
     pub(crate) on_switched: fn(&mut S),
     pub(crate) open_profiles_screen: fn(&mut S),
     pub(crate) open_installed_screen: fn(&mut S),

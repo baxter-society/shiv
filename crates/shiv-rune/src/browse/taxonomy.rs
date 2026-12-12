@@ -244,19 +244,80 @@ pub(crate) fn is_outdated_mod(m: &ModDto, is_native_source: bool) -> bool {
         .is_some_and(|ts| ts.trim() < OUTDATED_CUTOFF_ISO)
 }
 
-/// Formats an ISO-8601 date prefix (`YYYY-MM-DD...`) as `"Oct 17, 2026"`.
-pub(crate) fn format_short_date(iso: &str) -> Option<String> {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let date_part = iso.trim().get(..10)?;
-    let mut parts = date_part.split('-');
-    let year: u32 = parts.next()?.parse().ok()?;
-    let month: usize = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
+/// Inline formatted `"Oct 17, 2026"` label stored without a heap allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShortDate {
+    len: u8,
+    bytes: [u8; 15],
+}
+
+impl ShortDate {
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        let n = usize::from(self.len);
+        (n > 0 && n <= self.bytes.len())
+            .then(|| std::str::from_utf8(&self.bytes[..n]).ok())
+            .flatten()
     }
-    let mon = MONTHS.get(month - 1)?;
-    Some(format!("{mon} {day}, {year}"))
+}
+
+/// Formats an ISO-8601 date prefix (`YYYY-MM-DD...`) into a zero-allocation [`ShortDate`].
+pub(crate) fn format_short_date_inline(iso: &str) -> ShortDate {
+    const MONTHS: [&[u8; 3]; 12] = [
+        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
+        b"Dec",
+    ];
+    let Some(date_part) = iso.trim().get(..10) else {
+        return ShortDate::default();
+    };
+    let mut parts = date_part.split('-');
+    let (Some(year_str), Some(mon_str), Some(day_str)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return ShortDate::default();
+    };
+    let (Ok(_year), Ok(month), Ok(day)) = (
+        year_str.parse::<u32>(),
+        mon_str.parse::<usize>(),
+        day_str.parse::<u32>(),
+    ) else {
+        return ShortDate::default();
+    };
+    if parts.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || year_str.len() > 6
+        || !year_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return ShortDate::default();
+    }
+    let Some(mon) = MONTHS.get(month - 1) else {
+        return ShortDate::default();
+    };
+
+    let mut out = ShortDate::default();
+    let mut len = 0_usize;
+    out.bytes[len..len + 3].copy_from_slice(*mon);
+    len += 3;
+    out.bytes[len] = b' ';
+    len += 1;
+    if day >= 10 {
+        out.bytes[len] = b'0' + u8::try_from(day / 10).unwrap_or(0);
+        len += 1;
+    }
+    out.bytes[len] = b'0' + u8::try_from(day % 10).unwrap_or(0);
+    len += 1;
+    out.bytes[len..len + 2].copy_from_slice(b", ");
+    len += 2;
+    let yr_trim = year_str.trim_start_matches('0');
+    let yr_bytes = if yr_trim.is_empty() {
+        b"0".as_slice()
+    } else {
+        yr_trim.as_bytes()
+    };
+    if len + yr_bytes.len() > out.bytes.len() {
+        return ShortDate::default();
+    }
+    out.bytes[len..len + yr_bytes.len()].copy_from_slice(yr_bytes);
+    len += yr_bytes.len();
+    out.len = u8::try_from(len).unwrap_or(0);
+    out
 }

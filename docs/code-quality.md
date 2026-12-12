@@ -239,7 +239,11 @@ All 8 locale files under `crates/shiv-rune/locales/app/` (`en`, `de`, `nl`, `fr`
 
 ## Compact layouts & explicit UI state machines
 
-Hot error enums (`InstallError`, `ApiError`, `ProfileError`, `ModProfileError`, `InterchangeError`, `SidecarError`, `ResetError`, `RegistryError`, `PerfError`, `CrosshairError`, `LaunchError`, `AddonsError`, `MigrateError`) and dense catalog DTOs/sidecars (`ModDto`, `Sidecar`) carry compile-time 64-bit `size_of` assertions so large multi-field cold variants stay boxed and outlined with `#[cold] #[inline(never)]`. Stateful UI workflows use explicit mutually exclusive `enum` state machines (`RepairPhase`, `ProfilesAvailability`, `ShareFormat`, `CatalogPhase`, `ApplyPhase`, `ComplockDiskState`, `InstalledLoadPhase`, `BatchQueueState`, `GameActivity`, `LaunchOverlay`, `LaunchNotice`, `ThemePickerState`) rather than parallel boolean flags.
+Hot error enums (`InstallError`, `ApiError`, `ProfileError`, `ModProfileError`, `InterchangeError`, `SidecarError`, `ResetError`, `RegistryError`, `PerfError`, `CrosshairError`, `LaunchError`, `AddonsError`, `MigrateError`) and dense catalog DTOs/sidecars (`ModDto`, `Sidecar`, `RowMeta <= 40 B`) carry compile-time 64-bit `size_of` assertions so large multi-field cold variants stay boxed and outlined with `#[cold] #[inline(never)]`. Long-lived catalog containers freeze backing arrays into DSTs (`CatalogBundle::mods: Arc<[ModDto]>`, sorted `id_order: Arc<[u32]>`, inline `ShortDate` labels) and skip Unicode-lowercase corpus copies for descriptions without Unicode case folding (`DESC_UTF8_ASCII_CASE` in `shiv-api`). Stateful UI workflows use explicit mutually exclusive `enum` state machines (`RepairPhase`, `ProfilesAvailability`, `ShareFormat`, `CatalogPhase`, `ApplyPhase`, `ComplockDiskState`, `InstalledLoadPhase`, `BatchQueueState`, `GameActivity`, `LaunchOverlay`, `LaunchNotice`, `ThemePickerState`, `EyeBlink`) rather than parallel boolean flags or unbounded idle wake loops.
+
+## Windows `SegmentHeap` & multi-tier memory reclaim
+
+Windows binaries embed `packaging/windows/shiv.exe.manifest` (`<heapType>SegmentHeap</heapType>`) in `crates/shiv-rune/build.rs` and run off-UI `HeapOptimizeResources` + `HeapCompact(GetProcessHeap(), 0)` (`compact_heap_at_rest`), paired with Rune's 3-tier lifecycle (`on_active_trim`, `on_rest`, `on_memory_warning`), `rune::task::on_idle`, `drop_off_ui`, and bounded `ThumbPixels::retain_recent`.
 
 ## A second pair of eyes for every feature
 

@@ -102,7 +102,6 @@ pub(crate) fn grid_card_frame(key: String, selected: bool, p: &Palette) -> El {
         .cursor(Cursor::Pointer)
         .radius(radius::MD)
         .continuous_corners()
-        .clip_rounded(radius::MD)
         .padding(border_w)
         .fill(if selected { p.accent_soft } else { p.surface })
         .border(border_w, if selected { p.accent } else { p.border })
@@ -127,7 +126,6 @@ pub(crate) fn list_row_frame(key: String, selected: bool, p: &Palette) -> El {
         .cursor(Cursor::Pointer)
         .radius(radius::MD)
         .continuous_corners()
-        .clip_rounded(radius::MD)
         .fill(if selected { p.accent_soft } else { p.surface })
         .border(
             if selected { 1.5 } else { 1.0 },

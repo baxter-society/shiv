@@ -401,12 +401,15 @@ impl State {
     ) -> Result<CatalogLoadData, String> {
         let use_disk_cache = api_url == DEFAULT_API_URL;
         let mut cached_etag = None;
-        let mut cached_mods = None;
+        let mut cached_base = None;
         if use_disk_cache && let Some(cached) = catalog_cache::load() {
             cached_etag = cached.etag;
-            let live_mods = cached.mods.clone();
-            cached_mods = Some(cached.mods);
-            let cached_bundle = build_catalog_bundle(live_mods, Vec::new());
+            let cached_bundle = build_catalog_bundle(cached.mods, Vec::new());
+            cached_base = Some((
+                Arc::clone(&cached_bundle.mods),
+                Arc::clone(&cached_bundle.row_meta),
+                cached_bundle.catalog_len,
+            ));
             catalog_handle.update(move |s, tx| {
                 s.browse.apply_loaded_bundle(cached_bundle, Vec::new());
                 s.flush_pending_clipboard();
@@ -415,7 +418,7 @@ impl State {
                 }
             });
         }
-        let had_cache = cached_mods.is_some();
+        let had_cache = cached_base.is_some();
 
         let client = Client::new(api_url);
         let live_result = client.list_mods_conditional(cached_etag.as_deref());
@@ -436,6 +439,7 @@ impl State {
 
         let bundle = match live_result {
             Ok(Some(resp)) => {
+                drop(cached_base.take());
                 if use_disk_cache && !resp.mods.is_empty() {
                     let _ = catalog_cache::save(resp.etag.as_deref(), &resp.mods);
                 }
@@ -448,20 +452,32 @@ impl State {
                     );
                 }
                 if !loaded.is_empty()
-                    && let Some(mods) = cached_mods
+                    && let Some((base_mods, base_meta, catalog_len)) = cached_base.take()
                 {
-                    Some(build_catalog_bundle(mods, loaded))
+                    Some(CatalogBundle::with_replaced_sources(
+                        &base_mods,
+                        &base_meta,
+                        catalog_len,
+                        loaded,
+                    ))
                 } else {
+                    drop(cached_base.take());
                     None
                 }
             }
             Err(err) => {
                 if had_cache {
                     if !loaded.is_empty()
-                        && let Some(mods) = cached_mods
+                        && let Some((base_mods, base_meta, catalog_len)) = cached_base.take()
                     {
-                        Some(build_catalog_bundle(mods, loaded))
+                        Some(CatalogBundle::with_replaced_sources(
+                            &base_mods,
+                            &base_meta,
+                            catalog_len,
+                            loaded,
+                        ))
                     } else {
+                        drop(cached_base.take());
                         None
                     }
                 } else if use_disk_cache

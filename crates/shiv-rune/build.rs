@@ -18,8 +18,10 @@ fn embed_windows_resources() {
         return;
     }
     println!("cargo:rerun-if-changed=../../packaging/windows/shiv.ico");
+    println!("cargo:rerun-if-changed=../../packaging/windows/shiv.exe.manifest");
     let mut res = winresource::WindowsResource::new();
     res.set_icon("../../packaging/windows/shiv.ico")
+        .set_manifest(include_str!("../../packaging/windows/shiv.exe.manifest"))
         .set("ProductName", "Shiv")
         .set("FileDescription", "Shiv — Deadlock mod manager")
         .set("CompanyName", "baxter-society")

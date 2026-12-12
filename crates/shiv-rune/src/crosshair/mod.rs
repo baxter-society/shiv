@@ -385,9 +385,15 @@ impl CrosshairState {
     }
 
     pub(crate) fn drop_backdrop_cache(&mut self) {
-        let mut cache = self.pixels.borrow_mut();
-        cache.active_backdrop = None;
-        cache.reticle = None;
+        let dropped = {
+            let mut cache = self.pixels.borrow_mut();
+            let backdrop = cache.active_backdrop.take();
+            let reticle = cache.reticle.take();
+            (backdrop, reticle)
+        };
+        if dropped.0.is_some() || dropped.1.is_some() {
+            crate::drop_off_ui(dropped);
+        }
     }
 }
 

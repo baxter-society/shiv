@@ -23,12 +23,18 @@ const MAX_COMPLETED: usize = 64;
 /// Maximum `rune::Pixels` handles kept for Browse & Installed rows.
 pub(crate) const PIXEL_CACHE_CAP: usize = 128;
 
+/// Decoded thumbnail handed back to the UI thread in one form (raw or obscured).
+pub(crate) enum CompletedThumb {
+    Raw(RgbaImage),
+    Obscured(RgbaImage),
+}
+
 #[derive(Default)]
 struct ThumbQueue {
     pending: VecDeque<String>,
     need_blur: FxHashSet<String>,
     in_flight: Vec<String>,
-    completed: VecDeque<(String, RgbaImage, Option<RgbaImage>)>,
+    completed: VecDeque<(String, CompletedThumb)>,
     closed: bool,
     active_workers: usize,
     waker_signaled: bool,
@@ -36,7 +42,7 @@ struct ThumbQueue {
 }
 
 impl ThumbQueue {
-    fn push_completed(&mut self, item: (String, RgbaImage, Option<RgbaImage>)) {
+    fn push_completed(&mut self, item: (String, CompletedThumb)) {
         while self.completed.len() >= MAX_COMPLETED {
             self.completed.pop_front();
         }
@@ -161,7 +167,7 @@ impl ThumbPool {
         q.waker_signaled = false;
     }
 
-    pub(crate) fn drain_completed(&self) -> VecDeque<(String, RgbaImage, Option<RgbaImage>)> {
+    pub(crate) fn drain_completed(&self) -> VecDeque<(String, CompletedThumb)> {
         let mut q = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         q.waker_signaled = false;
         std::mem::take(&mut q.completed)
@@ -215,15 +221,18 @@ fn thumb_worker(cache: &Cache<RgbaImage>, shared: &(Mutex<ThumbQueue>, Condvar))
         };
 
         let decoded = cache.fetch_uncached(&url);
-        let blurred = decoded
-            .as_ref()
-            .filter(|_| want_blur)
-            .and_then(|img| obscured_rgba_any(img.width(), img.height(), img.rgba()));
+        let ready = if want_blur {
+            decoded
+                .and_then(|img| obscured_rgba_any(img.width(), img.height(), img.rgba()))
+                .map(CompletedThumb::Obscured)
+        } else {
+            decoded.map(CompletedThumb::Raw)
+        };
         let wake = {
             let mut q = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
             q.in_flight.retain(|u| u != &url);
-            if let Some(img) = decoded {
-                q.push_completed((url, img, blurred));
+            if let Some(item) = ready {
+                q.push_completed((url, item));
                 if !q.waker_signaled
                     && let Some(waker) = q.waker.clone()
                 {
@@ -252,7 +261,7 @@ fn rgba_byte_len(width: u32, height: u32) -> usize {
         .saturating_mul(4)
 }
 
-type ThumbPixelEntry = (Cell<u64>, Pixels, Option<Pixels>, usize, usize);
+type ThumbPixelEntry = (Cell<u64>, Option<Pixels>, Option<Pixels>, usize, usize);
 
 pub(crate) struct ThumbPixels {
     cap: usize,
@@ -295,14 +304,19 @@ impl ThumbPixels {
 
     pub(crate) fn get(&self, url: &str) -> Option<&Pixels> {
         let (used_at, px, _, _, _) = self.entries.get(url)?;
+        let res = px.as_ref()?;
         self.touch(used_at);
-        Some(px)
+        Some(res)
     }
 
     /// Fail-closed thumbnail lookup: when `obscure` is true, never falls back to the raw image.
     pub(crate) fn get_display(&self, url: &str, obscure: bool) -> Option<&Pixels> {
         let (used_at, px, blurred, _, _) = self.entries.get(url)?;
-        let result = if obscure { blurred.as_ref() } else { Some(px) }?;
+        let result = if obscure {
+            blurred.as_ref()
+        } else {
+            px.as_ref()
+        }?;
         self.touch(used_at);
         Some(result)
     }
@@ -315,7 +329,10 @@ impl ThumbPixels {
             if blurred.is_some() {
                 return;
             }
-            let Some(Some(img)) = px.with_rgba(obscured_rgba_any::<RgbaImage>) else {
+            let Some(Some(img)) = px
+                .as_ref()
+                .and_then(|p| p.with_rgba(obscured_rgba_any::<RgbaImage>))
+            else {
                 return;
             };
             let (bw, bh) = (img.width(), img.height());
@@ -334,88 +351,177 @@ impl ThumbPixels {
         if self.entries.is_empty() {
             return;
         }
-        let keys: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|(url, (_, _, blurred, _, _))| blurred.is_none() && is_nsfw(url))
-            .map(|(url, _)| url.clone())
-            .collect();
-        for url in keys {
-            self.ensure_obscured(&url);
+        let mut old_total = 0_usize;
+        let mut new_total = 0_usize;
+        let mut dropped = Vec::new();
+        for (url, (_, px, blurred, px_bytes, blur_bytes)) in &mut self.entries {
+            if !is_nsfw(url) {
+                continue;
+            }
+            if blurred.is_none()
+                && let Some(Some(img)) = px
+                    .as_ref()
+                    .and_then(|p| p.with_rgba(obscured_rgba_any::<RgbaImage>))
+            {
+                let (bw, bh) = (img.width(), img.height());
+                let bytes = rgba_byte_len(bw, bh);
+                *blurred = Some(Pixels::from_shared(bw, bh, img.into_shared()));
+                *blur_bytes = bytes;
+                new_total += bytes;
+            }
+            if blurred.is_some()
+                && let Some(raw) = px.take()
+            {
+                old_total += *px_bytes;
+                *px_bytes = 0;
+                dropped.push(raw);
+            }
+        }
+        self.adjust_tracked(old_total, new_total);
+        if !dropped.is_empty() {
+            crate::drop_off_ui(dropped);
         }
     }
 
     pub(crate) fn insert_rgba(&mut self, url: String, width: u32, height: u32, rgba: Vec<u8>) {
-        self.insert_shared_with_blur(url, width, height, Arc::from(rgba.into_boxed_slice()), None);
+        self.insert_variant(
+            url,
+            width,
+            height,
+            Arc::from(rgba.into_boxed_slice()),
+            false,
+        );
     }
 
-    pub(crate) fn insert_shared_rgba(
+    pub(crate) fn insert_completed(&mut self, url: String, item: CompletedThumb) {
+        match item {
+            CompletedThumb::Raw(img) => {
+                let (w, h) = (img.width(), img.height());
+                self.insert_variant(url, w, h, img.into_shared(), false);
+            }
+            CompletedThumb::Obscured(img) => {
+                let (w, h) = (img.width(), img.height());
+                self.insert_variant(url, w, h, img.into_shared(), true);
+            }
+        }
+    }
+
+    fn insert_variant(
         &mut self,
         url: String,
         width: u32,
         height: u32,
         rgba: Arc<[u8]>,
-    ) {
-        self.insert_shared_with_blur(url, width, height, rgba, None);
-    }
-
-    pub(crate) fn insert_shared_with_blur(
-        &mut self,
-        url: String,
-        width: u32,
-        height: u32,
-        rgba: Arc<[u8]>,
-        blurred_img: Option<RgbaImage>,
+        obscured: bool,
     ) {
         let stamp = self.tick_clock();
-        let px_bytes = rgba_byte_len(width, height);
-        let mut blur_bytes = 0;
-        let bpx = blurred_img.map(|img| {
-            let (bw, bh) = (img.width(), img.height());
-            blur_bytes = rgba_byte_len(bw, bh);
-            Pixels::from_shared(bw, bh, img.into_shared())
-        });
-        if let Some((used_at, existing, existing_blur, old_px, old_blur)) =
+        let bytes = rgba_byte_len(width, height);
+        if let Some((used_at, existing_raw, existing_blur, old_raw, old_blur)) =
             self.entries.get_mut(&url)
         {
-            let mut old_total = *old_px;
-            let mut new_total = px_bytes;
+            let prev_total = *old_raw + *old_blur;
             used_at.set(stamp);
-            existing.set_shared(width, height, rgba);
-            *old_px = px_bytes;
-            if bpx.is_some() {
-                old_total += *old_blur;
-                new_total += blur_bytes;
-                *existing_blur = bpx;
-                *old_blur = blur_bytes;
+            let dropped_other = if obscured {
+                let prev = existing_raw.take();
+                *old_raw = 0;
+                if let Some(b) = existing_blur {
+                    b.set_shared(width, height, rgba);
+                } else {
+                    *existing_blur = Some(Pixels::from_shared(width, height, rgba));
+                }
+                *old_blur = bytes;
+                prev
+            } else {
+                let prev = existing_blur.take();
+                *old_blur = 0;
+                if let Some(r) = existing_raw {
+                    r.set_shared(width, height, rgba);
+                } else {
+                    *existing_raw = Some(Pixels::from_shared(width, height, rgba));
+                }
+                *old_raw = bytes;
+                prev
+            };
+            if let Some(other) = dropped_other {
+                crate::drop_off_ui(other);
             }
-            self.adjust_tracked(old_total, new_total);
+            self.adjust_tracked(prev_total, bytes);
             return;
         }
         let px = Pixels::from_shared(width, height, rgba);
-        self.entries
-            .insert(url, (Cell::new(stamp), px, bpx, px_bytes, blur_bytes));
-        self.adjust_tracked(0, px_bytes + blur_bytes);
-        while self.entries.len() > self.cap {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (used_at, _, _, _, _))| used_at.get())
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some((_, _, _, evicted_px, evicted_blur)) = self.entries.remove(&oldest) {
-                self.adjust_tracked(evicted_px + evicted_blur, 0);
+        let entry = if obscured {
+            (Cell::new(stamp), None, Some(px), 0, bytes)
+        } else {
+            (Cell::new(stamp), Some(px), None, bytes, 0)
+        };
+        self.entries.insert(url, entry);
+        self.adjust_tracked(0, bytes);
+        if self.entries.len() > self.cap {
+            let mut evicted = Vec::new();
+            while self.entries.len() > self.cap {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (used_at, _, _, _, _))| used_at.get())
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some((_, raw, blur, evicted_px, evicted_blur)) = self.entries.remove(&oldest)
+                {
+                    self.adjust_tracked(evicted_px + evicted_blur, 0);
+                    evicted.push((raw, blur));
+                }
             }
+            if !evicted.is_empty() {
+                crate::drop_off_ui(evicted);
+            }
+        }
+    }
+
+    pub(crate) fn retain_recent(&mut self, keep: usize) {
+        if self.entries.len() <= keep {
+            return;
+        }
+        if keep == 0 {
+            self.clear_and_trim();
+            return;
+        }
+        let drop_count = self.entries.len() - keep;
+        let mut order: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .map(|(k, (used_at, _, _, _, _))| (used_at.get(), k.clone()))
+            .collect();
+        order.select_nth_unstable_by_key(drop_count, |&(stamp, _)| stamp);
+        let mut dropped_bytes = 0_usize;
+        let mut evicted = Vec::with_capacity(drop_count);
+        for (_, key) in order.into_iter().take(drop_count) {
+            if let Some((_, raw, blur, px_b, blur_b)) = self.entries.remove(&key) {
+                dropped_bytes += px_b + blur_b;
+                evicted.push((raw, blur));
+            }
+        }
+        let floor = keep.max(32);
+        if self.entries.capacity() > floor.saturating_mul(2) {
+            self.entries.shrink_to(floor);
+        }
+        self.adjust_tracked(dropped_bytes, 0);
+        if !evicted.is_empty() {
+            crate::drop_off_ui(evicted);
         }
     }
 
     pub(crate) fn clear_and_trim(&mut self) {
         if !self.entries.is_empty() {
-            self.entries.clear();
+            let evicted: Vec<(Option<Pixels>, Option<Pixels>)> = self
+                .entries
+                .drain()
+                .map(|(_, (_, raw, blur, _, _))| (raw, blur))
+                .collect();
+            self.entries.shrink_to(0);
             self.adjust_tracked(self.tracked_bytes, 0);
-            release_freed_memory();
+            crate::drop_off_ui(evicted);
         }
     }
 

@@ -59,6 +59,22 @@ Follow-up Shiv-only measurement on the same `lea` reference host after upgrading
 - **Tuned glibc vs `mimalloc v0.1.52`:** tested `mimalloc` against Shiv's default Linux allocator (`std::alloc::System` + `mallopt(64 KiB, M_ARENA_MAX=2)` + Rune `trim_c_heap_at_rest`). `mimalloc` tightened 60 s scroll latency (`1.68 ms` p50, `2.58 ms` p99, `0` frames > 16 ms), but increased FG PSS by **`+62.0 MB`** (`251.7 MB`), BG PSS by **`+67.3 MB`** (`223.4 MB`), BG private heap by **`+70.1 MB`** (`153.4 MB`), and stripped ELF size by **`+169 KiB`** (`+52 KiB` gzipped). Kept tuned glibc.
 - **`CpuFirst::Auto` vs `CpuFirst::Gpu`:** verified in Rune that both behave identically on hardware Vulkan adapters (`RTX 4090`), differing only on software adapters (`llvmpipe`/`WARP`). Kept default `CpuFirst::Auto`.
 
+## Memory & lifecycle pass — lea, 2026-12-12
+
+Back-to-back A/B on **lea** (`main` `73fefc2` vs `perf/memory-reclaim-and-guidelines`, `release-quick --features perf-diag`, warm `nvidia` shader cache + warm `14,044`-mod catalog, Hyprland workspace `9` focused for `FG` / `FG_REST` and switched away for `BG`):
+
+- Changes measured: eliminated `cached.mods.clone()` in `boot.rs`, compacted `CatalogBundle` (`Arc<[ModDto]>`, sorted `id_order: Arc<[u32]>`, inline `ShortDate`, `RowMeta <= 40 B`, zero-copy `thumb_url_cow`), added `DESC_UTF8_ASCII_CASE` + `AsciiCiNeedle` in `shiv-api`, switched `ThumbPixels` to single raw-or-obscured NSFW residency + `retain_recent` + `drop_off_ui`, wired Rune `on_active_trim` / `rune::task::on_idle` / finite `EyeBlink` (`Resting` after 2 blinks), removed redundant card `clip_rounded` / zero-radius `clip_rounded(0.0)`, and added Windows `SegmentHeap` + off-UI heap compaction (Windows-only).
+
+| Scenario & metric | `main` (`73fefc2`) | PR branch | Delta |
+| --- | --- | --- | --- |
+| Warm 304 `FG_ACTIVE` (8 s, 3-run median) — PSS / Anon | `171.4` / `97.2 MiB` | **`142.5` / `73.6 MiB`** | **`-28.9` / `-23.6 MiB`** |
+| Warm 304 `FG_REST` (22 s focused, 3-run median) — PSS / Anon / VRAM | `161.6` / `87.6 MiB` / `98 MiB` | **`139.1` / `70.2 MiB` / `74 MiB`** | **`-22.5` / `-17.4 MiB` / `-24 MiB`** |
+| Warm 304 `BG` (34 s, 3-run median) — PSS / Anon / `VmHWM` | `159.9` / `85.9` / `324.1 MiB` | **`139.6` / `70.7` / `256.6 MiB`** | **`-20.3` / `-15.2` / `-67.5 MiB`** |
+| Warm HTTP 200 `FG_ACTIVE` (8 s, 2-run mean) — PSS / Anon | `193.6` / `119.4 MiB` | **`143.8` / `74.9 MiB`** | **`-49.8` / `-44.5 MiB`** |
+| Warm HTTP 200 `BG` (20 s, 2-run mean) — PSS / Anon / `VmHWM` | `161.3` / `87.2` / `342.2 MiB` | **`140.7` / `71.9` / `257.8 MiB`** | **`-20.6` / `-15.3` / `-84.4 MiB`** |
+| 4 s catalog scroll (`SHIV_SCROLL_SECS=4`, `120 Hz`) | `2.87 ms` p50, `6.42 ms` p99, `1` >16 ms | **`2.64 ms` p50, `5.17 ms` p99, `0` >16 ms** | `-0.23 ms` p50, `0` jank |
+| `catalog_index_search_nonascii/10000` (`--quick`) | ~`495 µs` | `520.3 µs` | Within noise (`~+5%`) |
+
 ## Shiv scroll, search, and CI baselines
 
 Internal probes on `lea` (`v0.28.0`, 120 Hz Wayland output, isolated warm catalog, enforced by CI Criterion + allocation gates):
