@@ -749,7 +749,7 @@ fn sidebar(
         .key("sidebar")
         .w(bar_w)
         .h_full()
-        .clip_rounded(0.0)
+        .clip_soft(0.0)
         .px(if collapsed { 10.0 } else { 14.0 })
         .pt(if cfg!(target_os = "macos") {
             36.0

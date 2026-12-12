@@ -4,6 +4,7 @@
 //! box, aspect kept). Generic over [`PixelBuffer`] so frontends write decoded
 //! pixels directly into their native buffer without an extra copy.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -128,6 +129,12 @@ pub fn is_raster_image_url(url: &str) -> bool {
 /// 530 px variant, which is a fraction of the full image's size.
 #[must_use]
 pub fn thumb_url(m: &ModDto) -> Option<String> {
+    thumb_url_cow(m).map(Cow::into_owned)
+}
+
+/// Borrowed-when-unchanged thumbnail URL for a mod (rewriting `GameBanana` screenshots to 530 px).
+#[must_use]
+pub fn thumb_url_cow(m: &ModDto) -> Option<Cow<'_, str>> {
     let raw = m
         .effective_thumbnail_url()
         .filter(|s| is_raster_image_url(s))
@@ -137,20 +144,26 @@ pub fn thumb_url(m: &ModDto) -> Option<String> {
                 .map(String::as_str)
                 .find(|s| !s.is_empty() && is_raster_image_url(s))
         })?;
-    Some(small_variant(raw))
+    Some(small_variant_cow(raw))
 }
 
-/// The 530 px variant of a `GameBanana` screenshot; other URLs unchanged.
+/// Borrowed-when-unchanged 530 px variant of a `GameBanana` screenshot.
 #[must_use]
-pub fn small_variant(raw: &str) -> String {
+pub fn small_variant_cow(raw: &str) -> Cow<'_, str> {
     if let Some(file) = raw.strip_prefix(GAMEBANANA_SS)
         && !file.is_empty()
         && !file.contains('/')
         && !file.contains("-90_")
     {
-        return format!("{GAMEBANANA_SS}530-90_{file}");
+        return Cow::Owned(format!("{GAMEBANANA_SS}530-90_{file}"));
     }
-    raw.to_owned()
+    Cow::Borrowed(raw)
+}
+
+/// The 530 px variant of a `GameBanana` screenshot; other URLs unchanged.
+#[must_use]
+pub fn small_variant(raw: &str) -> String {
+    small_variant_cow(raw).into_owned()
 }
 
 /// Reverses [`small_variant`] back to the full `GameBanana` screenshot URL.
@@ -1176,5 +1189,31 @@ mod tests {
         let img2 = RgbaImage::from_rgba(2, 2, &shared);
         let owned = img2.into_rgba();
         assert_eq!(owned, vec![10_u8; 16]);
+    }
+
+    #[test]
+    fn thumb_url_cow_borrows_unchanged_urls() {
+        let pre_small = ModDto {
+            thumbnail_url: Some("https://images.gamebanana.com/img/ss/mods/530-90_abc.jpg".into()),
+            ..ModDto::default()
+        };
+        assert!(matches!(thumb_url_cow(&pre_small), Some(Cow::Borrowed(_))));
+
+        let external = ModDto {
+            images: vec!["https://cdn.example.com/preview.webp".into()],
+            ..ModDto::default()
+        };
+        assert!(matches!(thumb_url_cow(&external), Some(Cow::Borrowed(_))));
+
+        let full_gb = ModDto {
+            thumbnail_url: Some("https://images.gamebanana.com/img/ss/mods/abc.jpg".into()),
+            ..ModDto::default()
+        };
+        assert_eq!(
+            thumb_url_cow(&full_gb),
+            Some(Cow::Owned(
+                "https://images.gamebanana.com/img/ss/mods/530-90_abc.jpg".into()
+            ))
+        );
     }
 }

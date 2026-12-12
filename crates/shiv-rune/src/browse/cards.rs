@@ -10,6 +10,7 @@ use rune_kit::{
 };
 use shiv_api::ModDto;
 use shiv_app::format::fmt_count;
+use shiv_app::thumbs::thumb_url_cow;
 
 use super::worker::{start_add_files, start_install};
 use super::{BrowseState, CARD_TITLE, Hooks, InstallPhase, METRIC, RowMeta};
@@ -219,7 +220,8 @@ fn cover_surface(
 ) -> El {
     let obscure = mod_dto.is_nsfw && !state.show_nsfw;
     let is_audio = meta.map_or(mod_dto.is_audio, |rm| rm.is_audio);
-    let pixels = meta.and_then(|m| m.thumb_url.as_deref()).and_then(|url| {
+    let thumb = thumb_url_cow(mod_dto);
+    let pixels = thumb.as_deref().and_then(|url| {
         let px = state.thumb_pixels.get_display(url, obscure);
         if px.is_none() {
             if state.is_scroll_settled() {
@@ -405,7 +407,7 @@ fn mod_card<S: 'static>(
     let id = mod_dto.id.clone();
     let write = hooks.write;
     let hero_label = meta.and_then(|rm| rm.canonical_hero);
-    let date_label = meta.and_then(|rm| rm.date_label.as_deref());
+    let date_label = meta.and_then(|rm| rm.date_label.as_str());
     let author = mod_dto
         .author
         .as_deref()
@@ -637,7 +639,7 @@ pub(super) fn build_list_row<S: 'static>(
     let toggle_favorite = hooks.toggle_favorite;
     let is_fav = state.favorites.contains(&mod_dto.id);
     let is_installed = state.installed_ids.contains(&mod_dto.id);
-    let date_label = meta.and_then(|rm| rm.date_label.as_deref());
+    let date_label = meta.and_then(|rm| rm.date_label.as_str());
 
     let thumb = cover_surface(
         state,

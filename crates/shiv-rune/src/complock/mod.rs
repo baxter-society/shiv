@@ -21,7 +21,7 @@ pub(crate) use shiv_app::complock_calc::{
     format_signed_pct, fov_degrees, fov_stock_box_ratio, fov_stops, fov_zoom_scale,
 };
 use shiv_app::pack_store::PackStore;
-use shiv_app::thumbs::{PixelBuffer, Shape};
+use shiv_app::thumbs::Shape;
 use shiv_core::complock::{MOD_PREFIX, PackLoad, PackOption, Pak};
 
 use crate::i18n;
@@ -372,10 +372,8 @@ impl CompLockState {
         if items.is_empty() {
             return false;
         }
-        for (url, img, _) in items {
-            let (w, h) = (img.width(), img.height());
-            self.preview_pixels
-                .insert_shared_rgba(url, w, h, img.into_shared());
+        for (url, item) in items {
+            self.preview_pixels.insert_completed(url, item);
         }
         true
     }

@@ -8,7 +8,7 @@ mod taxonomy;
 mod worker;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -24,7 +24,7 @@ use shiv_api::{
 use shiv_app::builder_bridge::BuilderKind;
 use shiv_app::runtime::release_freed_memory;
 use shiv_app::source_filter::{self, SourceKey};
-use shiv_app::thumbs::{PixelBuffer as _, Shape, is_raster_image_url, thumb_url};
+use shiv_app::thumbs::{Shape, is_raster_image_url, thumb_url_cow};
 use shiv_core::link::is_web_link;
 use shiv_core::registry::AddedSource;
 
@@ -36,7 +36,7 @@ use crate::theme::Palette;
 use crate::thumbs_pool::{PIXEL_CACHE_CAP, ThumbPixels, ThumbPool};
 use crate::ui_kit::{self, Tone};
 
-pub(crate) use taxonomy::{CanonicalCategory, DEADLOCK_HEROES, HERO_NONE, is_audio_mod};
+pub(crate) use taxonomy::{CanonicalCategory, DEADLOCK_HEROES, HERO_NONE, ShortDate, is_audio_mod};
 
 pub(super) const SCROLL_SETTLE_MS: u64 = 140;
 
@@ -243,26 +243,25 @@ pub(crate) struct SourceSpan {
 }
 
 /// Precomputed per-mod display and normalized facet metadata so scroll frames allocate minimally.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RowMeta {
-    pub(crate) thumb_url: Option<Box<str>>,
     pub(crate) canonical_hero: Option<&'static str>,
+    pub(crate) date_label: ShortDate,
     pub(crate) canonical_category: CanonicalCategory,
     pub(crate) is_audio: bool,
     pub(crate) is_map: bool,
     pub(crate) is_outdated: bool,
-    pub(crate) date_label: Option<Box<str>>,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<RowMeta>() <= 56);
+const _: () = assert!(std::mem::size_of::<RowMeta>() <= 40);
 
-/// Shared catalog + custom-source backing vector and prebuilt index, built on a worker thread.
+/// Shared catalog + custom-source backing array and prebuilt index, built on a worker thread.
 #[derive(Clone, Debug)]
 pub(crate) struct CatalogBundle {
-    pub(crate) mods: Arc<Vec<ModDto>>,
+    pub(crate) mods: Arc<[ModDto]>,
     pub(crate) row_meta: Arc<[RowMeta]>,
-    pub(crate) id_to_index: Arc<HashMap<Box<str>, usize>>,
+    id_order: Arc<[u32]>,
     pub(crate) catalog_len: usize,
     pub(crate) source_spans: Vec<SourceSpan>,
     pub(crate) index: CatalogIndex,
@@ -271,14 +270,28 @@ pub(crate) struct CatalogBundle {
 impl Default for CatalogBundle {
     fn default() -> Self {
         Self {
-            mods: Arc::new(Vec::new()),
+            mods: Arc::from([]),
             row_meta: Arc::from([]),
-            id_to_index: Arc::new(HashMap::new()),
+            id_order: Arc::from([]),
             catalog_len: 0,
             source_spans: Vec::new(),
             index: CatalogIndex::default(),
         }
     }
+}
+
+fn build_id_order(mods: &[ModDto]) -> Arc<[u32]> {
+    let mut order: Vec<u32> = (0..mods.len())
+        .filter_map(|idx| u32::try_from(idx).ok())
+        .collect();
+    order.sort_unstable_by(|&a, &b| {
+        mods[a as usize]
+            .id
+            .cmp(&mods[b as usize].id)
+            .then_with(|| a.cmp(&b))
+    });
+    order.dedup_by(|b, a| mods[*a as usize].id == mods[*b as usize].id);
+    Arc::from(order)
 }
 
 /// Normalize a hero name or class name for fast case/punctuation-insensitive icon lookup.
@@ -303,20 +316,25 @@ pub(crate) fn normalize_hero_lookup(raw: &str) -> Option<String> {
 fn compute_row_meta(m: &mut ModDto, is_native_source: bool) -> RowMeta {
     m.shrink_to_fit();
     RowMeta {
-        thumb_url: thumb_url(m).map(String::into_boxed_str),
         canonical_hero: taxonomy::effective_hero(m),
+        date_label: m
+            .last_updated()
+            .map_or_else(ShortDate::default, taxonomy::format_short_date_inline),
         canonical_category: taxonomy::mod_canonical_category(m),
         is_audio: taxonomy::is_audio_mod(m),
         is_map: taxonomy::is_map_mod(m),
         is_outdated: taxonomy::is_outdated_mod(m, is_native_source),
-        date_label: m
-            .last_updated()
-            .and_then(taxonomy::format_short_date)
-            .map(String::into_boxed_str),
     }
 }
 
 impl CatalogBundle {
+    pub(crate) fn index_of(&self, id: &str) -> Option<usize> {
+        self.id_order
+            .binary_search_by(|&idx| self.mods[idx as usize].id.as_str().cmp(id))
+            .ok()
+            .map(|pos| self.id_order[pos] as usize)
+    }
+
     /// Worker body: replaces custom-source mods on top of the existing base catalog off the UI thread.
     pub(crate) fn with_replaced_sources(
         base_mods: &[ModDto],
@@ -339,20 +357,16 @@ impl CatalogBundle {
             });
         }
         let mut row_meta = Vec::with_capacity(catalog.len());
-        row_meta.extend(base_meta.iter().take(catalog_len).cloned());
+        row_meta.extend(base_meta.iter().take(catalog_len).copied());
         for m in &mut catalog[catalog_len..] {
             row_meta.push(compute_row_meta(m, true));
         }
-        let mut id_to_index: HashMap<Box<str>, usize> = HashMap::with_capacity(catalog.len());
-        for (idx, m) in catalog.iter().enumerate() {
-            id_to_index.entry(m.id.as_str().into()).or_insert(idx);
-        }
-        catalog.shrink_to_fit();
+        let id_order = build_id_order(&catalog);
         let index = CatalogIndex::build(&catalog);
         let bundle = Self {
-            mods: Arc::new(catalog),
+            mods: Arc::from(catalog),
             row_meta: Arc::from(row_meta),
-            id_to_index: Arc::new(id_to_index),
+            id_order,
             catalog_len,
             source_spans,
             index,
@@ -362,7 +376,7 @@ impl CatalogBundle {
     }
 }
 
-/// Worker body: packs catalog and custom-source mods into one `Arc<Vec<ModDto>>` and builds [`CatalogIndex`].
+/// Worker body: packs catalog and custom-source mods into one `Arc<[ModDto]>` and builds [`CatalogIndex`].
 pub(crate) fn build_catalog_bundle(
     mut catalog: Vec<ModDto>,
     sources: Vec<(AddedSource, Vec<ModDto>)>,
@@ -381,18 +395,16 @@ pub(crate) fn build_catalog_bundle(
         });
     }
     let mut row_meta = Vec::with_capacity(catalog.len());
-    let mut id_to_index: HashMap<Box<str>, usize> = HashMap::with_capacity(catalog.len());
     for (idx, m) in catalog.iter_mut().enumerate() {
         let is_native = idx >= catalog_len;
         row_meta.push(compute_row_meta(m, is_native));
-        id_to_index.entry(m.id.as_str().into()).or_insert(idx);
     }
-    catalog.shrink_to_fit();
+    let id_order = build_id_order(&catalog);
     let index = CatalogIndex::build(&catalog);
     CatalogBundle {
-        mods: Arc::new(catalog),
+        mods: Arc::from(catalog),
         row_meta: Arc::from(row_meta),
-        id_to_index: Arc::new(id_to_index),
+        id_order,
         catalog_len,
         source_spans,
         index,
@@ -722,7 +734,10 @@ impl BrowseState {
         bundle: CatalogBundle,
         listings: Vec<(AddedSource, NativeListing)>,
     ) {
-        self.bundle = bundle;
+        let old = std::mem::replace(&mut self.bundle, bundle);
+        if !old.mods.is_empty() {
+            crate::drop_off_ui(old);
+        }
         self.status = LoadStatus::Ready;
         self.set_listings(listings);
         self.refresh_active_sources();
@@ -733,7 +748,10 @@ impl BrowseState {
         bundle: CatalogBundle,
         listings: Vec<(AddedSource, NativeListing)>,
     ) {
-        self.bundle = bundle;
+        let old = std::mem::replace(&mut self.bundle, bundle);
+        if !old.mods.is_empty() {
+            crate::drop_off_ui(old);
+        }
         self.set_listings(listings);
         self.refresh_active_sources();
     }
@@ -940,11 +958,9 @@ impl BrowseState {
         if !on {
             self.nsfw_only = false;
             let mods = &self.bundle.mods;
-            let meta = &self.bundle.row_meta;
             self.thumb_pixels.ensure_obscured_matching(|url| {
                 mods.iter()
-                    .zip(meta.iter())
-                    .any(|(m, rm)| m.is_nsfw && rm.thumb_url.as_deref() == Some(url))
+                    .any(|m| m.is_nsfw && thumb_url_cow(m).as_deref() == Some(url))
             });
             self.gallery_pixels.ensure_obscured_matching(|url| {
                 mods.iter()
@@ -1008,26 +1024,20 @@ impl BrowseState {
         let mut changed = false;
         if drain_list_thumbs || (self.selected_id.is_none() && self.is_scroll_settled()) {
             let items = self.thumbs.drain_completed();
-            for (url, img, blurred) in items {
-                let (w, h) = (img.width(), img.height());
-                self.thumb_pixels
-                    .insert_shared_with_blur(url, w, h, img.into_shared(), blurred);
+            for (url, item) in items {
+                self.thumb_pixels.insert_completed(url, item);
                 changed = true;
             }
         }
         let hero_items = self.hero_icons.drain_completed();
-        for (url, img, _) in hero_items {
-            let (w, h) = (img.width(), img.height());
-            self.hero_icon_pixels
-                .insert_shared_with_blur(url, w, h, img.into_shared(), None);
+        for (url, item) in hero_items {
+            self.hero_icon_pixels.insert_completed(url, item);
             changed = true;
         }
         if self.selected_id.is_some() {
             let g_items = self.gallery_thumbs.drain_completed();
-            for (url, img, blurred) in g_items {
-                let (w, h) = (img.width(), img.height());
-                self.gallery_pixels
-                    .insert_shared_with_blur(url, w, h, img.into_shared(), blurred);
+            for (url, item) in g_items {
+                self.gallery_pixels.insert_completed(url, item);
                 changed = true;
             }
         }
@@ -1036,20 +1046,15 @@ impl BrowseState {
 
     pub(crate) fn find_mod(&self, id: &str) -> Option<&ModDto> {
         self.bundle
-            .id_to_index
-            .get(id)
-            .and_then(|&idx| self.bundle.mods.get(idx))
+            .index_of(id)
+            .and_then(|idx| self.bundle.mods.get(idx))
     }
 
-    pub(crate) fn find_thumb_url(&self, id: &str) -> Option<&str> {
-        self.bundle
-            .id_to_index
-            .get(id)
-            .and_then(|&idx| self.bundle.row_meta.get(idx))
-            .and_then(|rm| rm.thumb_url.as_deref())
+    pub(crate) fn find_thumb_url(&self, id: &str) -> Option<Cow<'_, str>> {
+        self.find_mod(id).and_then(thumb_url_cow)
     }
 
-    pub(crate) fn mods_arc(&self) -> Arc<Vec<ModDto>> {
+    pub(crate) fn mods_arc(&self) -> Arc<[ModDto]> {
         Arc::clone(&self.bundle.mods)
     }
 
@@ -1061,7 +1066,7 @@ impl BrowseState {
         self.close_menus();
         self.detail_origin = origin;
         self.selected_id = Some(id.to_owned());
-        let fallback_thumb = self.find_thumb_url(id).map(ToOwned::to_owned);
+        let fallback_thumb = self.find_thumb_url(id).map(Cow::into_owned);
         let Some(m) = self.find_mod(id).cloned() else {
             return;
         };
