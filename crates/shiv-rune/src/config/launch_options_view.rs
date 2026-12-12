@@ -155,6 +155,43 @@ fn steam_sync_panel<S: 'static>(
     Some(panel)
 }
 
+fn quick_add_chip<S: 'static>(
+    key: &'static str,
+    label: &'static str,
+    disabled: bool,
+    kit: &Kit,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let mut btn = Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Regular)
+        .icon(&icons::PLUS)
+        .on_press(on_press);
+    if disabled {
+        btn = btn.state(KitState::Disabled);
+    }
+    el().key(key).child(btn.build(kit))
+}
+
+fn card_header(p: &Palette) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(icon(&icons::ROCKET, 16.0).color(p.accent))
+        .child(
+            text(i18n::launch_options_title())
+                .font(CARD_TITLE)
+                .color(p.text),
+        )
+        .child(spacer())
+        .child(
+            text(i18n::launch_options_add_exec())
+                .font(MICRO_MONO)
+                .color(p.text_muted),
+        )
+}
+
 /// Renders the `Launch Options` tab.
 pub(crate) fn view<S: 'static>(state: &ConfigState, p: &Palette, kit: &Kit, hooks: Hooks<S>) -> El {
     let write = hooks.write;
@@ -179,14 +216,20 @@ pub(crate) fn view<S: 'static>(state: &ConfigState, p: &Palette, kit: &Kit, hook
         save_btn = save_btn.state(KitState::Disabled);
     }
 
-    let mut exec_chip = Button::new(i18n::launch_options_add_exec())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
-        .icon(&icons::PLUS)
-        .on_press(move |s: &mut S| write(s).launch_opts.append_exec_autoexec());
-    if lo.has_exec_autoexec() {
-        exec_chip = exec_chip.state(KitState::Disabled);
-    }
+    let exec_chip = quick_add_chip(
+        "lo-exec-chip",
+        i18n::launch_options_add_exec(),
+        lo.has_exec_autoexec(),
+        kit,
+        move |s: &mut S| write(s).launch_opts.append_exec_autoexec(),
+    );
+    let condebug_chip = quick_add_chip(
+        "lo-condebug-chip",
+        i18n::launch_options_add_condebug(),
+        lo.has_condebug(),
+        kit,
+        move |s: &mut S| write(s).launch_opts.append_condebug(),
+    );
 
     let mut card = col()
         .key("lo-card")
@@ -197,24 +240,7 @@ pub(crate) fn view<S: 'static>(state: &ConfigState, p: &Palette, kit: &Kit, hook
         .radius(radius::MD)
         .fill(p.surface)
         .border(1.0, p.border)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(icon(&icons::ROCKET, 16.0).color(p.accent))
-                .child(
-                    text(i18n::launch_options_title())
-                        .font(CARD_TITLE)
-                        .color(p.text),
-                )
-                .child(spacer())
-                .child(
-                    text(i18n::launch_options_add_exec())
-                        .font(MICRO_MONO)
-                        .color(p.text_muted),
-                ),
-        )
+        .child(card_header(p))
         .child(
             text(i18n::launch_options_subtitle())
                 .font(type_::LABEL)
@@ -227,7 +253,8 @@ pub(crate) fn view<S: 'static>(state: &ConfigState, p: &Palette, kit: &Kit, hook
                 .gap(8.0)
                 .center_y()
                 .child(el().grow(1.0).min_w(0.0).child(input))
-                .child(el().key("lo-exec-chip").child(exec_chip.build(kit)))
+                .child(exec_chip)
+                .child(condebug_chip)
                 .child(el().key("lo-save").child(save_btn.build(kit))),
         );
 

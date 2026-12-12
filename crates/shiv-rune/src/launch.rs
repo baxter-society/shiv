@@ -545,14 +545,19 @@ pub(crate) fn start_launch_now<S: 'static>(s: &mut S, vanilla_mode: bool, hooks:
             if vanilla_mode {
                 vanilla::enable(&paths).map_err(|e| e.to_string())?;
             }
-            if let Err(err) = shiv_core::launch_options::sync_before_launch(
+            let condebug_uri = match shiv_core::launch_options::sync_before_launch_with_condebug(
                 &launch_opts,
                 launch_opts_managed,
+                condebug,
                 preferred_account,
             ) {
-                shiv_app::log::line(format!("Could not sync Steam LaunchOptions: {err}"));
-            }
-            if let Err(err) = launch_cancellable_with_condebug(&paths, condebug, &cancel) {
+                Ok(outcome) => outcome.needs_condebug_uri(condebug),
+                Err(err) => {
+                    shiv_app::log::line(format!("Could not sync Steam LaunchOptions: {err}"));
+                    condebug
+                }
+            };
+            if let Err(err) = launch_cancellable_with_condebug(&paths, condebug_uri, &cancel) {
                 if vanilla_mode {
                     let _ = vanilla::restore(&paths);
                 }
