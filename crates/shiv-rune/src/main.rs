@@ -86,6 +86,25 @@ use crate::updater::UpdaterState;
 const DEFAULT_API_URL: &str = "https://api.deadlockmods.app/api";
 const MIN_WINDOW_W: f32 = 820.0;
 const MIN_WINDOW_H: f32 = 620.0;
+const ACTIVE_THUMB_KEEP: usize = 64;
+const REST_VISIBLE_THUMB_KEEP: usize = 32;
+const REST_HIDDEN_THUMB_KEEP: usize = 20;
+
+fn drop_queue() -> &'static rune::task::Queue<Box<dyn Send>> {
+    static QUEUE: std::sync::OnceLock<rune::task::Queue<Box<dyn Send>>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        rune::task::queue("bg-drop", |boxed: Box<dyn Send>| {
+            drop(boxed);
+            shiv_app::runtime::release_freed_memory();
+            std::ops::ControlFlow::Continue(())
+        })
+    })
+}
+
+pub(crate) fn drop_off_ui<T: Send + 'static>(value: T) {
+    let _ = drop_queue().send(Box::new(value));
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Screen {
@@ -293,6 +312,9 @@ impl State {
             self.cold_trim = ColdTrim::Requested;
         }
         self.screen = next;
+        if !self.boot.is_sample() {
+            self.launch.resume_blink(std::time::Instant::now());
+        }
         if !self.boot.is_sample() && next == Screen::CompLock {
             self.complock.enter_live();
         }
@@ -520,7 +542,7 @@ fn poll_state(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         changed |= if s.window_visible && s.window_focused {
             s.launch.poll_blink(now, tx)
         } else {
-            s.launch.pause_blink(now)
+            s.launch.pause_blink()
         };
     }
     if s.settings_ui.theme_picker.has_pending_timer() {
@@ -583,7 +605,7 @@ fn shrink_index_scratch(buf: &mut Vec<usize>) {
     }
 }
 
-fn on_app_rest(s: &mut State, _tx: &mut Tx) -> bool {
+fn trim_inactive_screen_caches(s: &mut State) {
     if s.browse.selected_id.is_none() {
         s.browse.gallery_pixels.clear_and_trim();
     }
@@ -599,12 +621,21 @@ fn on_app_rest(s: &mut State, _tx: &mut Tx) -> bool {
     s.theme_cache.borrow_mut().take();
     shrink_index_scratch(&mut s.browse.filtered);
     shrink_index_scratch(&mut s.installed.filtered);
+}
+
+fn on_active_trim(s: &mut State, _tx: &mut Tx) -> bool {
+    trim_inactive_screen_caches(s);
+    s.browse.thumb_pixels.retain_recent(ACTIVE_THUMB_KEEP);
+    let _ =
+        rune::task::spawn_background("shiv-active-trim", shiv_app::runtime::release_freed_memory);
     false
 }
 
-fn on_memory_warning(s: &mut State, tx: &mut Tx) -> bool {
-    let _ = on_app_rest(s, tx);
-    if !matches!(s.screen, Screen::Browse | Screen::Installed) {
+fn trim_for_rest(s: &mut State, thumb_keep: usize, compact_job: &'static str) {
+    trim_inactive_screen_caches(s);
+    if matches!(s.screen, Screen::Browse | Screen::Installed) {
+        s.browse.thumb_pixels.retain_recent(thumb_keep);
+    } else {
         s.browse.thumbs.clear();
         s.browse.thumb_pixels.clear_and_trim();
     }
@@ -612,12 +643,28 @@ fn on_memory_warning(s: &mut State, tx: &mut Tx) -> bool {
         s.browse.hero_icons.clear();
         s.browse.hero_icon_pixels.clear_and_trim();
     }
+    let _ = rune::task::spawn_background(compact_job, shiv_app::runtime::compact_heap_at_rest);
+}
+
+fn on_app_rest(s: &mut State, _tx: &mut Tx) -> bool {
+    let keep = if s.window_visible {
+        REST_VISIBLE_THUMB_KEEP
+    } else {
+        REST_HIDDEN_THUMB_KEEP
+    };
+    trim_for_rest(s, keep, "shiv-rest-compact");
+    false
+}
+
+fn on_memory_warning(s: &mut State, tx: &mut Tx) -> bool {
+    trim_for_rest(s, REST_HIDDEN_THUMB_KEEP, "shiv-memwarn-compact");
     tx.request_cold_trim();
     false
 }
 
 fn main() {
     tune_allocator();
+    rune::task::on_idle(shiv_app::runtime::release_freed_memory);
     #[cfg(target_os = "macos")]
     rune::prewarm_gpu();
 
@@ -660,6 +707,7 @@ fn main() {
         .gpu_memory_policy(GpuMemoryPolicy::MemoryUsage)
         .task_pool_keep_threads(0)
         .trim_c_heap_at_rest(true)
+        .on_active_trim(on_active_trim)
         .on_rest(on_app_rest)
         .on_memory_warning(on_memory_warning)
         .on_focus(on_window_focus)

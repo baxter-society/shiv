@@ -15,7 +15,7 @@ use rune_kit::{
 use shiv_api::ModDto;
 use shiv_app::format::{fmt_count, fmt_size};
 use shiv_app::runtime::{open_system_link, spawn_open_link};
-use shiv_app::thumbs::thumb_url;
+use shiv_app::thumbs::thumb_url_cow;
 use shiv_core::link::is_web_link;
 
 use super::list_view::install_control;
@@ -456,10 +456,7 @@ fn detail_gallery<S: 'static>(
         .detail
         .as_ref()
         .map_or((&[][..], 0), |d| (d.gallery.as_slice(), d.gallery_idx));
-    let fallback_thumb = state
-        .find_thumb_url(&m.id)
-        .map(std::borrow::Cow::Borrowed)
-        .or_else(|| thumb_url(m).map(std::borrow::Cow::Owned));
+    let fallback_thumb = state.find_thumb_url(&m.id).or_else(|| thumb_url_cow(m));
 
     detail_gallery_for_urls(
         state,

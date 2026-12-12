@@ -796,7 +796,7 @@ pub(crate) struct Hooks<S: 'static> {
     pub(crate) write_conflict: fn(&mut S) -> &mut ConflictState,
     pub(crate) handle_of: fn(&S) -> Option<AppHandle<S>>,
     pub(crate) pack_store: fn(&S) -> Arc<PackStore>,
-    pub(crate) catalog_snapshot: fn(&S) -> Arc<Vec<ModDto>>,
+    pub(crate) catalog_snapshot: fn(&S) -> Arc<[ModDto]>,
     pub(crate) open_browse_mod: fn(&mut S, &str),
     pub(crate) open_local_detail: OpenLocalDetailFn<S>,
     pub(crate) open_gb_link: fn(&mut S, bool, String),

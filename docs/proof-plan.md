@@ -168,6 +168,19 @@ in `docs/perf-results.md` before a release tag.
   `workflow_dispatch`, and `perf`-labeled PRs).
 - `docs/perf-results.md` — recorded baselines, experiments, and verdicts with
   date, machine, method, and commands.
+
+## Memory & performance PR checklist
+
+When a PR alters caches, catalog/model structs, animations, or allocator behavior:
+
+- Measure OS-native private memory (`RssAnon` + `AnonHugePages` / THP on Linux,
+  `Private WS` on Windows, `phys_footprint` on macOS) and GPU VRAM before/after,
+  not `VmRSS` alone.
+- Verify new or modified caches enforce explicit item/byte bounds, participate in
+  `on_active_trim` / `on_rest` / `on_memory_warning`, offload heavy drops with
+  `drop_off_ui`, and report Rust-heap bytes via `procwatch::Gauge::heap`.
+- Verify any `size_of` layout lock passes (`ModDto`, `Sidecar`, `RowMeta`, error
+  types) and no idle `< 10 s` `tx.wake_after` loop blocks Rune `on_rest`.
 - A release checklist item: refresh hardware-profile numbers in
   `docs/perf-results.md` on **lea** before tagging a release.
 

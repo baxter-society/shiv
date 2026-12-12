@@ -382,6 +382,7 @@ pub(crate) fn on_window_focus(st: &mut State, focused: bool, tx: &mut Tx) {
     if !focused {
         return;
     }
+    st.launch.resume_blink(std::time::Instant::now());
     tx.request_poll();
     #[cfg(target_os = "linux")]
     st.refresh_omarchy_theme();

@@ -18,13 +18,112 @@ pub fn tune_allocator() {
     }
 }
 
-/// Return freed heap pages to the OS (glibc only keeps them otherwise).
+/// Return freed heap pages to the OS (`malloc_trim` on glibc, `HeapOptimizeResources` on Windows).
 pub fn release_freed_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only releases free memory held by the allocator;
     // it takes no pointers and is safe to call from any thread.
     unsafe {
         libc::malloc_trim(0);
+    }
+    #[cfg(target_os = "windows")]
+    win_heap::optimize_heaps();
+}
+
+/// Coalesce and decommit freed backend heap pages when entering idle rest (off the UI thread).
+pub fn compact_heap_at_rest() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    release_freed_memory();
+    #[cfg(target_os = "windows")]
+    win_heap::compact_at_rest();
+}
+
+#[cfg(target_os = "windows")]
+mod win_heap {
+    use core::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const HEAP_OPTIMIZE_RESOURCES: i32 = 3;
+    const HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION: u32 = 1;
+
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+
+    #[repr(C)]
+    struct HeapOptimizeResourcesInfo {
+        version: u32,
+        flags: u32,
+    }
+
+    // SAFETY: kernel32 heap maintenance symbols exist on all supported Windows versions with the system ABI.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessHeap() -> *mut c_void;
+        fn HeapCompact(heap: *mut c_void, flags: u32) -> usize;
+        fn HeapSetInformation(
+            heap_handle: *mut c_void,
+            heap_information_class: i32,
+            heap_information: *const c_void,
+            heap_information_length: usize,
+        ) -> i32;
+    }
+
+    struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RUNNING.store(false, Ordering::Release);
+        }
+    }
+
+    fn try_enter() -> Option<Guard> {
+        RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Guard)
+    }
+
+    pub(super) fn optimize_heaps() {
+        let Some(_guard) = try_enter() else {
+            return;
+        };
+        let info = HeapOptimizeResourcesInfo {
+            version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+            flags: 0,
+        };
+        // SAFETY: `ptr::null_mut()` with `HEAP_OPTIMIZE_RESOURCES` trims front-end allocation caches
+        // across eligible process heaps; `info` matches `HEAP_OPTIMIZE_RESOURCES_INFORMATION`.
+        unsafe {
+            let _ = HeapSetInformation(
+                std::ptr::null_mut(),
+                HEAP_OPTIMIZE_RESOURCES,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of::<HeapOptimizeResourcesInfo>(),
+            );
+        }
+    }
+
+    pub(super) fn compact_at_rest() {
+        let Some(_guard) = try_enter() else {
+            return;
+        };
+        let info = HeapOptimizeResourcesInfo {
+            version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+            flags: 0,
+        };
+        // SAFETY: trims front-end caches then compacts freed backend subsegments on the non-null default
+        // process heap without `EmptyWorkingSet` / `SetProcessWorkingSetSizeEx`.
+        unsafe {
+            let _ = HeapSetInformation(
+                std::ptr::null_mut(),
+                HEAP_OPTIMIZE_RESOURCES,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of::<HeapOptimizeResourcesInfo>(),
+            );
+            let heap = GetProcessHeap();
+            if !heap.is_null() {
+                let _ = HeapCompact(heap, 0);
+            }
+        }
     }
 }
 

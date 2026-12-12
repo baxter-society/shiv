@@ -12,6 +12,7 @@ const INTERNED_FALLBACK: u16 = u16::MAX - 1;
 const DESC_NONE: u32 = u32::MAX;
 const DESC_ASCII: u32 = u32::MAX - 1;
 const DESC_FALLBACK: u32 = u32::MAX - 2;
+const DESC_UTF8_ASCII_CASE: u32 = u32::MAX - 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SortKey {
@@ -110,35 +111,125 @@ fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-fn contains_ascii_ci(hay: &[u8], lower_needle: &[u8]) -> bool {
-    if lower_needle.is_empty() {
-        return true;
-    }
-    let nlen = lower_needle.len();
-    if nlen > hay.len() {
-        return false;
-    }
-    let first_lo = lower_needle[0];
-    let first_up = first_lo.to_ascii_uppercase();
-    let tail = &lower_needle[1..];
-    let mut pos = 0;
-    let limit = hay.len() - nlen;
-    while pos <= limit {
-        let found = if first_lo == first_up {
-            memchr(first_lo, &hay[pos..=limit])
-        } else {
-            memchr2(first_lo, first_up, &hay[pos..=limit])
+const ASCII_CI_RANK: [u8; 256] = {
+    let mut rank = [0_u8; 256];
+    let mut i = 0_u8;
+    while i < 128 {
+        let b = i.to_ascii_lowercase();
+        rank[i as usize] = match b {
+            b' ' => 9,
+            b'e' | b't' | b'a' => 8,
+            b'o' | b'i' | b'n' | b's' => 7,
+            b'h' | b'r' | b'd' => 6,
+            b'l' | b'c' | b'u' | b'm' => 5,
+            b'w' | b'f' | b'g' | b'y' => 4,
+            b'p' | b'b' | b'v' | b'k' => 3,
+            b'j' | b'x' | b'q' | b'z' => 2,
+            _ => 1,
         };
-        let Some(rel) = found else {
-            return false;
+        i += 1;
+    }
+    rank
+};
+
+#[derive(Clone, Copy)]
+struct AsciiCiNeedle<'a> {
+    lower: &'a [u8],
+    rare_idx: usize,
+    rare_lo: u8,
+    rare_up: u8,
+    alt_idx: usize,
+    alt_lo: u8,
+}
+
+impl<'a> AsciiCiNeedle<'a> {
+    fn new(lower: &'a [u8]) -> Self {
+        let Some(&first) = lower.first() else {
+            return Self {
+                lower,
+                rare_idx: 0,
+                rare_lo: 0,
+                rare_up: 0,
+                alt_idx: 0,
+                alt_lo: 0,
+            };
         };
-        let hit = pos + rel;
-        if hay[hit + 1..hit + nlen].eq_ignore_ascii_case(tail) {
+        let mut rare_idx = 0_usize;
+        let mut rare_rank = ASCII_CI_RANK[usize::from(first)];
+        for (i, &b) in lower.iter().enumerate().skip(1) {
+            let r = ASCII_CI_RANK[usize::from(b)];
+            if r < rare_rank {
+                rare_rank = r;
+                rare_idx = i;
+            }
+        }
+        let mut alt_idx = rare_idx;
+        if lower.len() > 1 {
+            let mut alt_rank = u8::MAX;
+            let mut best_dist = 0_usize;
+            for (i, &b) in lower.iter().enumerate() {
+                if i == rare_idx {
+                    continue;
+                }
+                let r = ASCII_CI_RANK[usize::from(b)];
+                let dist = i.abs_diff(rare_idx);
+                if r < alt_rank || (r == alt_rank && dist > best_dist) {
+                    alt_rank = r;
+                    best_dist = dist;
+                    alt_idx = i;
+                }
+            }
+        }
+        let rare_lo = lower[rare_idx];
+        Self {
+            lower,
+            rare_idx,
+            rare_lo,
+            rare_up: rare_lo.to_ascii_uppercase(),
+            alt_idx,
+            alt_lo: lower[alt_idx],
+        }
+    }
+
+    fn matches(self, hay: &[u8]) -> bool {
+        let nlen = self.lower.len();
+        if nlen == 0 {
             return true;
         }
-        pos = hit + 1;
+        if nlen > hay.len() {
+            return false;
+        }
+        let last_start = hay.len() - nlen;
+        let mut pos = 0_usize;
+        while pos <= last_start {
+            let search = &hay[pos + self.rare_idx..=last_start + self.rare_idx];
+            let found = if self.rare_lo == self.rare_up {
+                memchr(self.rare_lo, search)
+            } else {
+                memchr2(self.rare_lo, self.rare_up, search)
+            };
+            let Some(rel) = found else {
+                return false;
+            };
+            let start = pos + rel;
+            if hay[start + self.alt_idx].to_ascii_lowercase() == self.alt_lo
+                && hay[start..start + nlen].eq_ignore_ascii_case(self.lower)
+            {
+                return true;
+            }
+            pos = start + 1;
+        }
+        false
     }
-    false
+}
+
+fn contains_ascii_ci(hay: &[u8], lower_needle: &[u8]) -> bool {
+    AsciiCiNeedle::new(lower_needle).matches(hay)
+}
+
+fn has_nonascii_case_fold(text: &str) -> bool {
+    text.chars()
+        .any(|c| !c.is_ascii() && c.to_lowercase().ne(std::iter::once(c)))
 }
 
 fn contains_ignore_case(haystack: &str, lower_needle: &str) -> bool {
@@ -316,7 +407,7 @@ impl CatalogIndex {
         let est_nonascii: usize = mods
             .iter()
             .filter_map(|m| m.description.as_deref())
-            .filter(|d| !d.is_ascii())
+            .filter(|d| !d.is_ascii() && has_nonascii_case_fold(d))
             .map(str::len)
             .sum();
 
@@ -433,13 +524,17 @@ impl CatalogIndex {
                 start: DESC_ASCII,
                 len: 0,
             },
+            Some(d) if !has_nonascii_case_fold(d) => DescSpan {
+                start: DESC_UTF8_ASCII_CASE,
+                len: 0,
+            },
             Some(d) => {
                 let d_start = nonascii_desc_blob.len();
                 push_lowercase(nonascii_desc_blob, d);
                 let d_len = nonascii_desc_blob.len() - d_start;
                 if !*overflowed
                     && let (Ok(s), Ok(l)) = (u32::try_from(d_start), u32::try_from(d_len))
-                    && s < DESC_FALLBACK
+                    && s < DESC_UTF8_ASCII_CASE
                 {
                     DescSpan { start: s, len: l }
                 } else {
@@ -459,6 +554,7 @@ impl CatalogIndex {
         idx: usize,
         lower_needle: &str,
         finder: &memmem::Finder<'_>,
+        ascii_needle: AsciiCiNeedle<'_>,
         needle_is_ascii: bool,
     ) -> bool {
         let hot = self.hot_ranges[idx];
@@ -489,8 +585,12 @@ impl CatalogIndex {
                     && mods[idx]
                         .description
                         .as_deref()
-                        .is_some_and(|d| contains_ascii_ci(d.as_bytes(), lower_needle.as_bytes()))
+                        .is_some_and(|d| ascii_needle.matches(d.as_bytes()))
             }
+            DESC_UTF8_ASCII_CASE => mods[idx]
+                .description
+                .as_deref()
+                .is_some_and(|d| ascii_needle.matches(d.as_bytes())),
             DESC_FALLBACK => mods[idx]
                 .description
                 .as_deref()
@@ -630,6 +730,7 @@ impl CatalogIndex {
             }
         });
         let finder = lower_needle.map(|n| memmem::Finder::new(n.as_bytes()));
+        let ascii_needle = lower_needle.map(|n| AsciiCiNeedle::new(n.as_bytes()));
         let needle_is_ascii = lower_needle.is_some_and(str::is_ascii);
 
         let mut hits = Vec::new();
@@ -660,8 +761,8 @@ impl CatalogIndex {
             {
                 continue;
             }
-            if let (Some(n), Some(f)) = (lower_needle, finder.as_ref())
-                && !self.matches_indexed_search(mods, idx, n, f, needle_is_ascii)
+            if let (Some(n), Some(f), Some(an)) = (lower_needle, finder.as_ref(), ascii_needle)
+                && !self.matches_indexed_search(mods, idx, n, f, an, needle_is_ascii)
             {
                 continue;
             }
@@ -1001,6 +1102,60 @@ mod tests {
                     "{q:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn nonascii_desc_blob_skips_case_invariant_punctuation_and_preserves_unicode_folding() {
+        let mut punctuation_only = m("Plain", "dev", "HUD", 10, 1, "2026-01-01");
+        punctuation_only.description =
+            Some("Smart quote’s — em-dash • 🎮 emoji & lowercase 日本語".into());
+        let p_idx = CatalogIndex::build(std::slice::from_ref(&punctuation_only));
+        assert!(p_idx.nonascii_desc_blob.is_empty());
+
+        let mut mods = vec![punctuation_only];
+        for (i, desc) in [
+            "Turkish \u{0130}stanbul pack",
+            "Temperature 300\u{212A} shader",
+            "Gro\u{1E9E}e Schrift",
+            "Привет Мир",
+            "CAFÉ Royale’",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut item = m(
+                &format!("Item {i}"),
+                "dev",
+                "Skins",
+                i as u64,
+                1,
+                "2026-01-02",
+            );
+            item.description = Some(desc.into());
+            mods.push(item);
+        }
+        let index = CatalogIndex::build(&mods);
+        assert!(!index.nonascii_desc_blob.is_empty());
+
+        for needle in [
+            "quote’s",
+            "EM-DASH",
+            "🎮",
+            "日本語",
+            "istanbul",
+            "300k",
+            "straße",
+            "große",
+            "привет",
+            "café",
+            "royale’",
+        ] {
+            let q = ModQuery {
+                search: Some(needle.into()),
+                ..ModQuery::default()
+            };
+            assert_eq!(index.query(&mods, &q), query_indices(&mods, &q), "{needle}");
         }
     }
 }

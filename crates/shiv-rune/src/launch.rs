@@ -30,13 +30,15 @@ const BLINK_INITIAL_DELAY: Duration = Duration::from_secs(3);
 const BLINK_INTERVAL: Duration = Duration::from_secs(5);
 const BLINK_STEP: Duration = Duration::from_millis(65);
 const BLINK_HOLD: Duration = Duration::from_millis(100);
+const BLINKS_PER_FOCUS: u8 = 2;
 
 #[derive(Clone, Copy)]
 enum EyeBlink {
-    Open { next_at: Instant },
-    Closing { step_at: Instant },
-    Closed { step_at: Instant },
-    Opening { step_at: Instant },
+    Resting,
+    Open { next_at: Instant, remaining: u8 },
+    Closing { step_at: Instant, remaining: u8 },
+    Closed { step_at: Instant, remaining: u8 },
+    Opening { step_at: Instant, remaining: u8 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -172,6 +174,7 @@ impl LaunchState {
             watching: false,
             blink: EyeBlink::Open {
                 next_at: Instant::now() + BLINK_INITIAL_DELAY,
+                remaining: BLINKS_PER_FOCUS,
             },
         }
     }
@@ -193,65 +196,82 @@ impl LaunchState {
             return 1.0;
         }
         match self.blink {
-            EyeBlink::Open { .. } => 1.0,
+            EyeBlink::Resting | EyeBlink::Open { .. } => 1.0,
             EyeBlink::Closing { .. } | EyeBlink::Opening { .. } => 0.42,
             EyeBlink::Closed { .. } => 0.03,
         }
     }
 
-    pub(crate) fn pause_blink(&mut self, now: Instant) -> bool {
-        let changed = !matches!(self.blink, EyeBlink::Open { .. });
-        self.blink = EyeBlink::Open {
-            next_at: now + BLINK_INTERVAL,
-        };
+    pub(crate) fn pause_blink(&mut self) -> bool {
+        let changed = matches!(
+            self.blink,
+            EyeBlink::Closing { .. } | EyeBlink::Closed { .. } | EyeBlink::Opening { .. }
+        );
+        self.blink = EyeBlink::Resting;
         changed
+    }
+
+    pub(crate) fn resume_blink(&mut self, now: Instant) {
+        if !self.activity.is_running()
+            && !self.activity.is_busy()
+            && matches!(self.blink, EyeBlink::Resting)
+        {
+            self.blink = EyeBlink::Open {
+                next_at: now + BLINK_INITIAL_DELAY,
+                remaining: BLINKS_PER_FOCUS,
+            };
+        }
     }
 
     pub(crate) fn poll_blink(&mut self, now: Instant, tx: &mut rune::Tx) -> bool {
         if self.activity.is_running() || self.activity.is_busy() {
-            if !matches!(self.blink, EyeBlink::Open { .. }) {
-                self.blink = EyeBlink::Open {
-                    next_at: now + BLINK_INTERVAL,
-                };
-            }
-            return false;
+            return self.pause_blink();
         }
         match self.blink {
-            EyeBlink::Open { next_at } if now >= next_at => {
+            EyeBlink::Resting => false,
+            EyeBlink::Open { next_at, remaining } if now >= next_at => {
                 self.blink = EyeBlink::Closing {
                     step_at: now + BLINK_STEP,
+                    remaining,
                 };
                 tx.wake_after(BLINK_STEP);
                 true
             }
-            EyeBlink::Open { next_at } => {
+            EyeBlink::Open { next_at, .. } => {
                 tx.wake_after(next_at.saturating_duration_since(now));
                 false
             }
-            EyeBlink::Closing { step_at } if now >= step_at => {
+            EyeBlink::Closing { step_at, remaining } if now >= step_at => {
                 self.blink = EyeBlink::Closed {
                     step_at: now + BLINK_HOLD,
+                    remaining,
                 };
                 tx.wake_after(BLINK_HOLD);
                 true
             }
-            EyeBlink::Closed { step_at } if now >= step_at => {
+            EyeBlink::Closed { step_at, remaining } if now >= step_at => {
                 self.blink = EyeBlink::Opening {
                     step_at: now + BLINK_STEP,
+                    remaining,
                 };
                 tx.wake_after(BLINK_STEP);
                 true
             }
-            EyeBlink::Opening { step_at } if now >= step_at => {
-                self.blink = EyeBlink::Open {
-                    next_at: now + BLINK_INTERVAL,
-                };
-                tx.wake_after(BLINK_INTERVAL);
+            EyeBlink::Opening { step_at, remaining } if now >= step_at => {
+                if remaining > 1 {
+                    self.blink = EyeBlink::Open {
+                        next_at: now + BLINK_INTERVAL,
+                        remaining: remaining - 1,
+                    };
+                    tx.wake_after(BLINK_INTERVAL);
+                } else {
+                    self.blink = EyeBlink::Resting;
+                }
                 true
             }
-            EyeBlink::Closing { step_at }
-            | EyeBlink::Closed { step_at }
-            | EyeBlink::Opening { step_at } => {
+            EyeBlink::Closing { step_at, .. }
+            | EyeBlink::Closed { step_at, .. }
+            | EyeBlink::Opening { step_at, .. } => {
                 tx.wake_after(step_at.saturating_duration_since(now));
                 false
             }

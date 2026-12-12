@@ -368,7 +368,7 @@ fn before_after_widget<S: 'static>(
     let after_clip = el()
         .absolute(0.0, 0.0)
         .size(split_x, inner_h)
-        .clip_rounded(0.0)
+        .clip_soft(0.0)
         .child(after_inner);
 
     let divider = el()

@@ -1233,7 +1233,7 @@ struct ShareExportJob {
     dmm_mods: Vec<SharedProfileMod>,
     dmm_order: Vec<String>,
     api_url: String,
-    catalog: Arc<Vec<ModDto>>,
+    catalog: Arc<[ModDto]>,
 }
 
 /// Worker body: executes share code generation, `.modprofile.json` save, or DMM upload.
