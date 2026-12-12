@@ -183,6 +183,8 @@ struct SessionState {
     last_sent_activity: Option<ActivityPayload>,
     last_timer_bucket: Option<u64>,
     last_status: Option<RpcStatus>,
+    /// Last logged connect failure, so retries every 10 s log only on change.
+    last_connect_error: Option<String>,
 }
 
 impl SessionState {
@@ -204,6 +206,7 @@ impl SessionState {
             last_sent_activity: None,
             last_timer_bucket: None,
             last_status: None,
+            last_connect_error: None,
         }
     }
 
@@ -325,13 +328,24 @@ impl SessionState {
                 self.emit_status(RpcStatus::ConnectingDiscord { summary }, on_status);
                 return;
             }
-            if let Ok(ipc) = DiscordIpc::connect(DEFAULT_DISCORD_APP_ID) {
-                self.client = Some(ipc);
-                self.last_sent_activity = None;
-            } else {
-                self.next_discord_attempt = Instant::now() + DISCORD_RETRY_INTERVAL;
-                self.emit_status(RpcStatus::ConnectingDiscord { summary }, on_status);
-                return;
+            match DiscordIpc::connect(DEFAULT_DISCORD_APP_ID) {
+                Ok(ipc) => {
+                    if self.last_connect_error.take().is_some() {
+                        crate::log::line("Discord RPC: connected");
+                    }
+                    self.client = Some(ipc);
+                    self.last_sent_activity = None;
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    if self.last_connect_error.as_deref() != Some(message.as_str()) {
+                        crate::log::line(format!("Discord RPC: cannot connect: {message}"));
+                        self.last_connect_error = Some(message);
+                    }
+                    self.next_discord_attempt = Instant::now() + DISCORD_RETRY_INTERVAL;
+                    self.emit_status(RpcStatus::ConnectingDiscord { summary }, on_status);
+                    return;
+                }
             }
         }
 

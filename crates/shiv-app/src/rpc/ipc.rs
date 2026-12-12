@@ -20,7 +20,9 @@ const OP_PONG: u32 = 4;
 const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
 const IPC_SLOT_COUNT: u8 = 10;
 #[cfg(unix)]
-const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Vesktop 1.7+ validates the client ID against Discord's API before replying `READY`,
+/// which can exceed 2 s on a cold renderer.
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Structured Discord Rich Presence activity payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -194,16 +196,18 @@ impl<S: Read + Write> DiscordIpc<S> {
         Ok(())
     }
 
-    /// Worker body: write a framed Discord IPC message.
+    /// Worker body: write a framed Discord IPC message as one contiguous write.
     fn write_frame(&mut self, opcode: u32, payload: &[u8]) -> io::Result<()> {
         let len = u32::try_from(payload.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "Discord IPC payload too large")
         })?;
-        let mut header = [0u8; 8];
-        header[..4].copy_from_slice(&opcode.to_le_bytes());
-        header[4..8].copy_from_slice(&len.to_le_bytes());
-        self.stream.write_all(&header)?;
-        self.stream.write_all(payload)?;
+        // arRPC (Vesktop/Equibop/Legcord) parses a frame from a single readable event and
+        // closes the socket if the body arrives in a later chunk than the header.
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.extend_from_slice(&opcode.to_le_bytes());
+        frame.extend_from_slice(&len.to_le_bytes());
+        frame.extend_from_slice(payload);
+        self.stream.write_all(&frame)?;
         self.stream.flush()
     }
 
@@ -241,11 +245,31 @@ impl<S: Read + Write> DiscordIpc<S> {
     }
 }
 
+/// Sandboxed Discord clients that expose `discord-ipc-N` under a per-app runtime directory.
 #[cfg(unix)]
-/// Worker body: probe standard, Flatpak, and Snap Discord IPC Unix sockets.
+const FLATPAK_APP_IDS: &[&str] = &[
+    "com.discordapp.Discord",
+    "com.discordapp.DiscordCanary",
+    "com.discordapp.DiscordPTB",
+    "dev.vencord.Vesktop",
+    "io.github.equicord.equibop",
+    "app.legcord.Legcord",
+];
+#[cfg(unix)]
+const SNAP_NAMES: &[&str] = &["discord", "discord-canary", "vesktop"];
+
+#[cfg(unix)]
+/// Worker body: probe native, Flatpak, and Snap Discord IPC Unix sockets in priority order.
 fn open_platform_stream() -> io::Result<PlatformStream> {
-    let mut last_err = io::Error::new(io::ErrorKind::NotFound, "Discord IPC socket not found");
-    for dir in unix_socket_dirs() {
+    let dirs = unix_socket_dirs(
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        current_uid(),
+        ["TMPDIR", "TMP", "TEMP"]
+            .iter()
+            .filter_map(|var| std::env::var_os(var).map(PathBuf::from)),
+    );
+    let mut last_err = None;
+    for dir in &dirs {
         for slot in 0..IPC_SLOT_COUNT {
             let path = dir.join(format!("discord-ipc-{slot}"));
             match std::os::unix::net::UnixStream::connect(&path) {
@@ -254,31 +278,73 @@ fn open_platform_stream() -> io::Result<PlatformStream> {
                     let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
                     return Ok(stream);
                 }
-                Err(err) => last_err = err,
+                // A missing socket says nothing; a stale or refused one is the useful diagnosis.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    last_err = Some(io::Error::new(
+                        err.kind(),
+                        format!("{}: {err}", path.display()),
+                    ));
+                }
             }
         }
     }
-    Err(last_err)
+    Err(last_err.unwrap_or_else(|| socket_not_found(&dirs)))
 }
 
 #[cfg(unix)]
-fn unix_socket_dirs() -> Vec<PathBuf> {
+#[cold]
+#[inline(never)]
+fn socket_not_found(dirs: &[PathBuf]) -> io::Error {
+    let searched = dirs
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("no discord-ipc-* socket in {searched}"),
+    )
+}
+
+/// Real user ID of this process, read from `/proc/self` ownership without libc.
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// Ordered, de-duplicated directories that may hold `discord-ipc-N` sockets.
+///
+/// Falls back to `/run/user/<uid>` when `XDG_RUNTIME_DIR` is unset (e.g. Steam launch
+/// wrappers or desktop launchers that scrub the environment).
+#[cfg(unix)]
+fn unix_socket_dirs(
+    xdg_runtime: Option<PathBuf>,
+    uid: Option<u32>,
+    tmp_vars: impl IntoIterator<Item = PathBuf>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut push_unique = |path: PathBuf| {
         if !path.as_os_str().is_empty() && !dirs.contains(&path) {
             dirs.push(path);
         }
     };
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let base = PathBuf::from(runtime);
+    let runtimes = xdg_runtime
+        .into_iter()
+        .chain(uid.map(|uid| PathBuf::from(format!("/run/user/{uid}"))));
+    for base in runtimes {
         push_unique(base.clone());
-        push_unique(base.join("app").join("com.discordapp.Discord"));
-        push_unique(base.join("snap.discord"));
-    }
-    for var in ["TMPDIR", "TMP", "TEMP"] {
-        if let Some(val) = std::env::var_os(var) {
-            push_unique(PathBuf::from(val));
+        for app in FLATPAK_APP_IDS {
+            push_unique(base.join("app").join(app));
+            push_unique(base.join(".flatpak").join(app).join("xdg-run"));
         }
+        for snap in SNAP_NAMES {
+            push_unique(base.join(format!("snap.{snap}")));
+        }
+    }
+    for tmp in tmp_vars {
+        push_unique(tmp);
     }
     push_unique(PathBuf::from("/tmp"));
     dirs
@@ -310,6 +376,7 @@ mod tests {
     struct MockPipe {
         incoming: VecDeque<u8>,
         outgoing: Vec<u8>,
+        write_calls: usize,
     }
 
     impl MockPipe {
@@ -317,6 +384,7 @@ mod tests {
             Self {
                 incoming: VecDeque::new(),
                 outgoing: Vec::new(),
+                write_calls: 0,
             }
         }
 
@@ -354,6 +422,7 @@ mod tests {
 
     impl Write for MockPipe {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_calls += 1;
             self.outgoing.extend_from_slice(buf);
             Ok(buf.len())
         }
@@ -410,6 +479,28 @@ mod tests {
         assert_eq!(frames[2].0, OP_PONG);
         assert_eq!(frames[3].0, OP_FRAME);
         assert!(frames[3].1["args"].get("activity").is_none());
+        // arRPC regression: each frame (header + body) must leave in exactly one write.
+        assert_eq!(client.stream.write_calls, frames.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_dirs_fall_back_to_run_user_and_cover_sandboxed_clients() {
+        let dirs = unix_socket_dirs(None, Some(1000), [PathBuf::from("/tmp")]);
+        assert_eq!(dirs[0], PathBuf::from("/run/user/1000"));
+        assert!(dirs.contains(&PathBuf::from("/run/user/1000/app/dev.vencord.Vesktop")));
+        assert!(dirs.contains(&PathBuf::from(
+            "/run/user/1000/.flatpak/com.discordapp.Discord/xdg-run"
+        )));
+        assert!(dirs.contains(&PathBuf::from("/run/user/1000/snap.discord")));
+        assert_eq!(dirs.iter().filter(|d| d.as_os_str() == "/tmp").count(), 1);
+
+        let same = unix_socket_dirs(
+            Some(PathBuf::from("/run/user/1000")),
+            Some(1000),
+            std::iter::empty(),
+        );
+        assert_eq!(same.len(), dirs.len());
     }
 
     #[test]
