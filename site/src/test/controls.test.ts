@@ -51,8 +51,8 @@ test('InstallTabs auto-detects OS, links direct downloads, and copies NixOS/CLI 
     label: 'Linux',
   });
   expect(detectPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel')).toEqual({
-    tab: 'source',
-    label: 'macOS (build from source)',
+    tab: 'macos',
+    label: 'macOS (Experimental)',
   });
 
   const writeText = vi.fn().mockResolvedValue(undefined);

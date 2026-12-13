@@ -1,5 +1,10 @@
 //! Headless CLI subcommands and pre-window single-instance URI handoff.
 
+mod complock;
+mod install;
+mod mods;
+mod self_update;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -11,7 +16,7 @@ use shiv_app::catalog_cache;
 use shiv_app::cli::{Cli, CliCommand, parse};
 use shiv_app::game_locator::{locate_game, set_game_root_override};
 use shiv_app::ipc::{AcquireError, SingleInstanceGuard, try_focus_existing, try_forward_uri};
-use shiv_core::complock;
+use shiv_core::complock as core_complock;
 use shiv_core::drift::{Drift, Published, drift};
 use shiv_core::game::{self, GamePaths};
 use shiv_core::health;
@@ -238,7 +243,7 @@ fn notify_running_instance(uri: Option<&str>) -> bool {
     }
 }
 
-fn resolve_paths() -> Result<(AppSettings, GamePaths), String> {
+pub(super) fn resolve_paths() -> Result<(AppSettings, GamePaths), String> {
     let app_settings = settings::load();
     set_game_root_override(
         app_settings
@@ -267,8 +272,18 @@ fn run_command(cmd: CliCommand, api_url: &str) -> Result<(), String> {
             no_fix,
         } => run_launch(profile.as_deref(), vanilla, no_fix),
         CliCommand::Status => run_status(),
+        CliCommand::List { conflicts } => mods::run_list(conflicts),
+        CliCommand::Enable { target } => mods::run_set_enabled(&target, true),
+        CliCommand::Disable { target } => mods::run_set_enabled(&target, false),
+        CliCommand::Remove { target } => mods::run_remove(&target),
+        CliCommand::Install { source, file } => {
+            install::run_install(&source, file.as_deref(), api_url)
+        }
         CliCommand::Repair { apply } => run_repair(apply),
         CliCommand::Update => run_update(api_url),
+        CliCommand::SelfUpdate { check } => self_update::run_self_update(check),
+        CliCommand::ComplockStatus => complock::run_complock_status(),
+        CliCommand::ComplockUpdate => complock::run_complock_update(),
         CliCommand::ProfilesList => run_profiles_list(),
         CliCommand::ProfilesSwitch { target } => run_profiles_switch(&target),
         CliCommand::ProfileExportCode {
@@ -682,16 +697,12 @@ fn pick_update_file<'a>(
     None
 }
 
-fn safe_archive_name(raw: &str) -> &str {
+pub(super) fn safe_archive_name(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains(['/', '\\', '\0'])
-    {
-        "mod.zip"
-    } else {
+    if shiv_api::is_safe_basename(trimmed) {
         trimmed
+    } else {
+        "mod.zip"
     }
 }
 
@@ -713,7 +724,7 @@ fn run_update(api_url: &str) -> Result<(), String> {
         let Some(sc) = item.sidecar.as_ref() else {
             continue;
         };
-        if sidecar::is_local(&sc.mod_id) || sc.mod_id.starts_with(complock::MOD_PREFIX) {
+        if sidecar::is_local(&sc.mod_id) || sc.mod_id.starts_with(core_complock::MOD_PREFIX) {
             continue;
         }
         let dto = by_id.get(sc.mod_id.as_str()).copied().or_else(|| {
@@ -746,6 +757,8 @@ fn run_update(api_url: &str) -> Result<(), String> {
         client
             .fetch(&dl.url, &dest, |_, _| {})
             .map_err(|e| e.to_string())?;
+        shiv_core::registry::check_download(&dest, None, dl.md5_checksum.as_deref())
+            .map_err(|e| e.to_string())?;
         let meta = ModMeta {
             mod_id: dto.id.clone(),
             name: dto.name.clone(),
@@ -768,8 +781,9 @@ fn run_update(api_url: &str) -> Result<(), String> {
         println!("Updated {} to {ver}", dto.name);
         updated += 1;
     }
-    if updated == 0 {
-        println!("All catalog mods are up to date.");
+    let cl_updated = complock::update_installed_complock(&paths)?;
+    if updated == 0 && cl_updated == 0 {
+        println!("All catalog mods and CompLock packs are up to date.");
     }
     Ok(())
 }

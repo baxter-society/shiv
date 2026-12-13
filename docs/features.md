@@ -1,6 +1,6 @@
 # Features
 
-Shiv is a native Rust mod manager for Deadlock (`v0.30.0`) for Linux and Windows (best tested on Linux).
+Shiv is a native Rust mod manager for Deadlock (`v0.30.0`) for Linux, Windows, and experimental macOS (best tested on Linux).
 
 ## Installing and managing mods
 
@@ -30,3 +30,4 @@ Shiv is a native Rust mod manager for Deadlock (`v0.30.0`) for Linux and Windows
 - **Post-patch repair and Vanilla launch:** Scan installed mods after game updates, preview and apply fixes (with undo), or launch Deadlock without mods in one click.
 - **Crosshair editor:** Live-preview crosshair builder with selectable zoom levels (`1×`–`6×`), backdrop modes, and direct config writeback.
 - **Profiles:** Content-addressed Vault with reflink/hardlink/copy deduplication (plain `citadel/addons/` directory, no symlinks required), portable `.modprofile.json` and `mp1:` share codes (GUI & CLI), DMM share IDs, and cross-manager imports, backed by integration tests.
+- **Terminal CLI:** Every installer puts `shiv` on your `PATH` for headless management (`shiv status`, `shiv list [--conflicts]`, `shiv install <path|url>`, `shiv enable`/`disable`/`remove <mod>`, `shiv update`, `shiv complock status|update`, `shiv repair [--apply]`, `shiv profiles`, `shiv self-update`, and `shiv launch`).

@@ -339,13 +339,13 @@ def build_site_docs(
         "install.md",
         with_frontmatter(
             "Install",
-            "Install Shiv on Linux (AppImage, Flatpak, Nix), Windows, or build from source.",
+            "Install Shiv on Linux, NixOS, Windows, macOS (Experimental), or build from source.",
             "Overview",
             2,
             readme_install,
         ),
         title="Install",
-        description="Install Shiv on Linux (AppImage, Flatpak, Nix), Windows, or build from source.",
+        description="Install Shiv on Linux, NixOS, Windows, macOS (Experimental), or build from source.",
         section="Overview",
         order=2,
     )
