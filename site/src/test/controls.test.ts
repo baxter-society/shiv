@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
 import { createAgent, registerTools } from '@ui-sdk/svelte/agent';
 import { expect, test, vi } from 'vitest';
@@ -7,6 +7,8 @@ import ComparisonMatrix from '../components/ComparisonMatrix.svelte';
 import FaqAccordion from '../components/FaqAccordion.svelte';
 import InstallTabs from '../components/InstallTabs.svelte';
 import ModeToggle from '../components/ModeToggle.svelte';
+import ThemeMenu from '../components/ThemeMenu.svelte';
+import { MODE_STORAGE_KEY, THEME_STORAGE_KEY } from '../lib/theme';
 
 import { detectPlatform } from '../data/landing';
 
@@ -159,4 +161,40 @@ test('CommandPalette opens, returns focus, and registers WebMCP tools', async ()
   const closeBtn = screen.getByRole('button', { name: 'Close quick navigation' });
   await user.click(closeBtn);
   expect(document.activeElement).toBe(trigger);
+});
+
+test('ThemeMenu previews on hover, persists theme and color mode, and restores on reopen', async () => {
+  const user = userEvent.setup();
+  const first = render(ThemeMenu);
+
+  const trigger = screen.getByRole('button', { name: 'Theme and color mode' });
+  await user.click(trigger);
+
+  const deadchaps = screen.getByRole('button', { name: 'Deadchaps' });
+  const statlocker = screen.getByRole('button', { name: 'Statlocker' });
+
+  await fireEvent.pointerEnter(deadchaps);
+  expect(document.documentElement.dataset.theme).toBe('deadchaps');
+
+  await user.click(statlocker);
+  expect(document.documentElement.dataset.theme).toBe('statlocker');
+  expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('statlocker');
+
+  const lightBtn = screen.getByRole('button', { name: 'Light' });
+  await user.click(lightBtn);
+  expect(document.documentElement.dataset.mode).toBe('light');
+  expect(localStorage.getItem(MODE_STORAGE_KEY)).toBe('light');
+
+  await user.keyboard('{Escape}');
+  expect(screen.queryByRole('dialog', { name: 'Theme switcher' })).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+
+  // Simulate closing and reopening the site: fresh mount restores persisted selection.
+  first.unmount();
+  render(ThemeMenu);
+  const reopenedTrigger = screen.getByRole('button', { name: 'Theme and color mode' });
+  expect(reopenedTrigger.textContent).toContain('Statlocker');
+  await user.click(reopenedTrigger);
+  expect(screen.getByRole('button', { name: 'Statlocker' }).getAttribute('aria-pressed')).toBe('true');
+  expect(screen.getByRole('button', { name: 'Light' }).getAttribute('aria-pressed')).toBe('true');
 });

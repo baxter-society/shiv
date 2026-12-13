@@ -1,0 +1,133 @@
+name: Refresh Screenshots
+
+# After a successful `Release` workflow run on a `v*` tag (or manual dispatch):
+# 1. Headlessly renders the 8 canonical Brass Noir dark screenshots (`docs/assets/shiv-*.webp`)
+#    plus all 72 themed dark/light variants (`docs/assets/themes/<theme>-<mode>/shiv-*.webp`).
+# 2. Publishes the 72 themed variants as `site-screenshots.tar.gz` on the rolling
+#    `site-screenshots` GitHub release (`--latest=false`, non-`v*` tag so it never
+#    triggers `release.yml` or app updates, and avoids committing ~4 MB of binaries to git).
+#    Completion triggers `Deploy Docs` (`docs.yml`) via `workflow_run` to unpack them.
+# 3. Opens or updates a PR on `chore/refresh-screenshots` only for the 8 canonical
+#    `docs/assets/shiv-*.webp` files if any changed.
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: "refresh-screenshots"
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  SCREENSHOTS_BRANCH: "chore/refresh-screenshots"
+  ROLLING_RELEASE_TAG: "site-screenshots"
+
+jobs:
+  capture:
+    # Run on manual dispatch or after a successful `Release` run on a `v*` tag.
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
+          fetch-depth: 0
+
+      - name: Validate screenshot manifest
+        run: python3 scripts/capture_screenshots.py --check-manifest
+
+      - name: Install build, font, and headless Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev pkg-config mold \
+            libvulkan1 mesa-vulkan-drivers webp \
+            fonts-dejavu-core fonts-liberation
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "linux-screenshots"
+          cache-on-failure: true
+
+      - name: Build shiv-rune (dev-fast)
+        run: cargo build --locked --profile dev-fast -p shiv-rune
+
+      - name: Capture canonical and themed screenshots
+        run: |
+          python3 scripts/capture_screenshots.py \
+            --bin target/dev-fast/shiv \
+            --out docs/assets \
+            --all-themes \
+            --pack-themes "$RUNNER_TEMP/site-screenshots.tar.gz"
+
+      - name: Publish themed screenshots to rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset="$RUNNER_TEMP/site-screenshots.tar.gz"
+          if gh release view "$ROLLING_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$ROLLING_RELEASE_TAG" "$asset" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$ROLLING_RELEASE_TAG" "$asset" \
+              --latest=false \
+              --title "Site Themed Screenshots" \
+              --notes "Rolling archive of themed dark/light Shiv screenshots unpacked by Deploy Docs during GitHub Pages builds." \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+
+      - name: Open or update canonical screenshots PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$(git status --porcelain -- docs/assets/shiv-*.webp)" ]; then
+            echo "Canonical screenshots are already up to date."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          label="${RELEASE_TAG:-$(git rev-parse --short HEAD)}"
+          subject="docs(screenshots): refresh UI screenshots (${label})"
+          body=$(cat <<EOF
+          Automated refresh of the 8 canonical \`docs/assets/shiv-*.webp\` screenshots rendered headlessly from \`crates/shiv-rune/src/scenes.rs\` for \`${label}\` via \`scripts/capture_screenshots.py\`.
+
+          Themed dark/light variants were published separately to the rolling \`${ROLLING_RELEASE_TAG}\` release asset (\`site-screenshots.tar.gz\`) for GitHub Pages without adding binary bloat to git history.
+          EOF
+          )
+
+          git checkout -B "$SCREENSHOTS_BRANCH"
+          git add docs/assets/shiv-*.webp
+          git commit -m "$subject"
+
+          if git ls-remote --exit-code --heads origin "$SCREENSHOTS_BRANCH" >/dev/null 2>&1; then
+            git fetch origin "refs/heads/${SCREENSHOTS_BRANCH}:refs/remotes/origin/${SCREENSHOTS_BRANCH}"
+            if git diff --quiet "origin/${SCREENSHOTS_BRANCH}" HEAD -- docs/assets/shiv-*.webp; then
+              echo "PR branch ${SCREENSHOTS_BRANCH} already carries these exact screenshots."
+              exit 0
+            fi
+          fi
+
+          git push --force-with-lease origin "HEAD:refs/heads/${SCREENSHOTS_BRANCH}"
+
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$SCREENSHOTS_BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --title "$subject" --body "$body"
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$SCREENSHOTS_BRANCH" --title "$subject" --body "$body"
+          fi

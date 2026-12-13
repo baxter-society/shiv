@@ -222,9 +222,11 @@ def _copy_assets(root: Path, public_dir: Path) -> None:
 
     extra_assets = root / "docs" / "assets"
     if extra_assets.is_dir():
-        for item in sorted(extra_assets.iterdir()):
+        for item in sorted(extra_assets.rglob("*")):
             if item.is_file():
-                shutil.copy2(item, public_dir / item.name)
+                dest = public_dir / item.relative_to(extra_assets)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, dest)
 
 
 def build_site_docs(

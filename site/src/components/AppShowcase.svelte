@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import {
     Carousel,
     CarouselContent,
@@ -10,6 +11,13 @@
     CarouselPrevious,
     CarouselViewport,
   } from '@ui-sdk/svelte/carousel';
+  import {
+    readDocumentMode,
+    readDocumentTheme,
+    THEME_SYNC_EVENT,
+    themedScreenshotSrc,
+    type ThemeId,
+  } from '../lib/theme';
   import styles from './AppShowcase.module.css';
 
   export interface ShowcaseScreen {
@@ -27,6 +35,45 @@
 
   let { screens, intervalMs = 6000 }: Props = $props();
   let page = $state(1);
+  let activeTheme = $state<ThemeId>('brass-noir');
+  let activeMode = $state<'dark' | 'light'>('dark');
+  let fallbackIds = $state<Record<string, boolean>>({});
+
+  onMount(() => {
+    const sync = () => {
+      const nextTheme = readDocumentTheme();
+      const nextMode = readDocumentMode();
+      if (nextTheme !== activeTheme || nextMode !== activeMode) {
+        activeTheme = nextTheme;
+        activeMode = nextMode;
+        fallbackIds = {};
+      }
+    };
+    sync();
+    window.addEventListener(THEME_SYNC_EVENT, sync);
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-mode'],
+    });
+    return () => {
+      window.removeEventListener(THEME_SYNC_EVENT, sync);
+      observer.disconnect();
+    };
+  });
+
+  function resolveSrc(screen: ShowcaseScreen): string {
+    if (fallbackIds[screen.id]) {
+      return screen.src;
+    }
+    return themedScreenshotSrc(screen.src, activeTheme, activeMode);
+  }
+
+  function handleImageError(screen: ShowcaseScreen) {
+    if (!fallbackIds[screen.id] && (activeTheme !== 'brass-noir' || activeMode !== 'dark')) {
+      fallbackIds = { ...fallbackIds, [screen.id]: true };
+    }
+  }
 </script>
 
 <Carousel
@@ -96,13 +143,14 @@
             <figure class={styles.figure}>
               <img
                 class={styles.image}
-                src={screen.src}
+                src={resolveSrc(screen)}
                 alt={screen.alt}
-                width="1892"
-                height="1026"
+                width="1440"
+                height="810"
                 loading={index === 0 ? 'eager' : 'lazy'}
                 decoding="async"
                 draggable="false"
+                onerror={() => handleImageError(screen)}
               />
               <figcaption class={styles.caption}>{screen.caption}</figcaption>
             </figure>

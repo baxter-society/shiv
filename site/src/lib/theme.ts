@@ -91,6 +91,43 @@ export function readStoredMode(): ColorMode {
   return 'system';
 }
 
+export function readDocumentTheme(): ThemeId {
+  if (typeof document !== 'undefined') {
+    const val = document.documentElement.dataset.theme;
+    if (
+      val === 'complock' ||
+      val === 'cursed-jade' ||
+      val === 'statlocker' ||
+      val === 'deadchaps'
+    ) {
+      return val;
+    }
+  }
+  return 'brass-noir';
+}
+
+export function readDocumentMode(): 'dark' | 'light' {
+  if (typeof document !== 'undefined') {
+    return document.documentElement.dataset.mode === 'light' ? 'light' : 'dark';
+  }
+  return 'dark';
+}
+
+export function themedScreenshotSrc(
+  baseSrc: string,
+  theme: ThemeId,
+  mode: 'dark' | 'light'
+): string {
+  if (theme === 'brass-noir' && mode === 'dark') {
+    return baseSrc;
+  }
+  const slash = baseSrc.lastIndexOf('/');
+  if (slash === -1) {
+    return `themes/${theme}-${mode}/${baseSrc}`;
+  }
+  return `${baseSrc.slice(0, slash + 1)}themes/${theme}-${mode}/${baseSrc.slice(slash + 1)}`;
+}
+
 export function readStoredTheme(): ThemeId {
   try {
     const val = localStorage.getItem(THEME_STORAGE_KEY);
