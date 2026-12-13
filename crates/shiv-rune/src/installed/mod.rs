@@ -656,6 +656,10 @@ impl InstalledState {
         self.modal.is_some()
     }
 
+    pub(crate) fn updatable_count(&self) -> usize {
+        self.rows.iter().filter(|r| r.has_update).count()
+    }
+
     pub(crate) fn updatable_ids(&self) -> Vec<String> {
         self.rows
             .iter()

@@ -659,7 +659,7 @@ fn resize_rgba_region(
     let mut row_cache: VecDeque<(u32, Vec<[f32; 4]>)> = VecDeque::new();
     let mut recycled: Vec<Vec<[f32; 4]>> = Vec::new();
     let mut acc = vec![[0.0f32; 4]; out_width];
-    let mut out = Vec::with_capacity(out_width * out_height * 4);
+    let mut out = vec![0u8; out_width * out_height * 4];
 
     let mut v_offset = 0usize;
     for dy in 0..out_height {
@@ -687,9 +687,9 @@ fn resize_rgba_region(
             let row_base = (crop_y as usize + sy as usize) * stride_bytes + crop_x_bytes;
             let src_row = &src[row_base..row_base + crop_w as usize * 4];
             let mut h_offset = 0usize;
-            for dx in 0..out_width {
-                let xs = hx.starts[dx] as usize;
-                let xc = hx.counts[dx] as usize;
+            for ((dst_px, &xs_u32), &xc_u32) in hbuf.iter_mut().zip(&hx.starts).zip(&hx.counts) {
+                let xs = xs_u32 as usize;
+                let xc = xc_u32 as usize;
                 let ws = &hx.weights[h_offset..h_offset + xc];
                 h_offset += xc;
                 let px_slice = &src_row[xs * 4..(xs + xc) * 4];
@@ -700,7 +700,7 @@ fn resize_rgba_region(
                     sum[2] += f32::from(px[2]) * w;
                     sum[3] += f32::from(px[3]) * w;
                 }
-                hbuf[dx] = sum;
+                *dst_px = sum;
             }
             row_cache.push_back((sy, hbuf));
         }
@@ -718,11 +718,12 @@ fn resize_rgba_region(
                 dst[3] += src_px[3] * vw;
             }
         }
-        for px in &acc {
-            out.push((px[0] + 0.5).clamp(0.0, 255.0) as u8);
-            out.push((px[1] + 0.5).clamp(0.0, 255.0) as u8);
-            out.push((px[2] + 0.5).clamp(0.0, 255.0) as u8);
-            out.push((px[3] + 0.5).clamp(0.0, 255.0) as u8);
+        let out_row = &mut out[dy * out_width * 4..(dy + 1) * out_width * 4];
+        for (dst_px, px) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&acc) {
+            dst_px[0] = (px[0] + 0.5).clamp(0.0, 255.0) as u8;
+            dst_px[1] = (px[1] + 0.5).clamp(0.0, 255.0) as u8;
+            dst_px[2] = (px[2] + 0.5).clamp(0.0, 255.0) as u8;
+            dst_px[3] = (px[3] + 0.5).clamp(0.0, 255.0) as u8;
         }
     }
     out

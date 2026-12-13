@@ -101,14 +101,48 @@ fn eq_ignore_case(a: &str, lower_b: &str) -> bool {
     }
 }
 
-fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        a.bytes()
-            .map(|b| b.to_ascii_lowercase())
-            .cmp(b.bytes().map(|b| b.to_ascii_lowercase()))
-    } else {
-        a.to_lowercase().cmp(&b.to_lowercase())
+fn cmp_ignore_case(lhs: &str, rhs: &str) -> std::cmp::Ordering {
+    for (&lb, &rb) in lhs.as_bytes().iter().zip(rhs.as_bytes()) {
+        if (lb | rb) >= 0x80 {
+            return lhs.to_lowercase().cmp(&rhs.to_lowercase());
+        }
+        let ord = lb.to_ascii_lowercase().cmp(&rb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
     }
+    lhs.len().cmp(&rhs.len())
+}
+
+#[cold]
+#[inline(never)]
+fn name_sort_prefix_unicode(name: &str) -> u64 {
+    let lower = name.to_lowercase();
+    lowered_sort_prefix(&lower)
+}
+
+#[inline]
+fn lowered_sort_prefix(lower: &str) -> u64 {
+    let bytes = lower.as_bytes();
+    let mut buf = [0u8; 8];
+    let n = bytes.len().min(8);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    u64::from_be_bytes(buf)
+}
+
+#[inline]
+fn name_sort_prefix(name: &str) -> u64 {
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(8);
+    let mut buf = [0u8; 8];
+    for i in 0..n {
+        let b = bytes[i];
+        if b >= 0x80 {
+            return name_sort_prefix_unicode(name);
+        }
+        buf[i] = b.to_ascii_lowercase();
+    }
+    u64::from_be_bytes(buf)
 }
 
 const ASCII_CI_RANK: [u8; 256] = {
@@ -268,13 +302,7 @@ fn push_lowercase(dst: &mut String, text: &str) {
         bytes[start..].make_ascii_lowercase();
         return;
     }
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            dst.push(ch.to_ascii_lowercase());
-        } else {
-            dst.extend(ch.to_lowercase());
-        }
-    }
+    dst.push_str(&text.to_lowercase());
 }
 
 fn sort_u64_desc<F: Fn(&ModDto) -> u64>(mods: &[ModDto], key: F) -> Vec<u32> {
@@ -336,22 +364,22 @@ struct DescSpan {
     len: u32,
 }
 
-const ASCII_MASK_TABLE: [u64; 256] = {
-    let mut table = [0u64; 256];
+const ASCII_CHAR_CLASS: [u8; 256] = {
+    let mut table = [u8::MAX; 256];
     let mut i = 0u8;
     while i < 128 {
         let b = i.to_ascii_lowercase();
         table[i as usize] = match b {
-            b'a'..=b'z' => 1u64 << (b - b'a'),
-            b'0'..=b'9' => 1u64 << (26 + (b - b'0')),
-            b' ' => 1u64 << 36,
-            b'-' => 1u64 << 37,
-            b'_' => 1u64 << 38,
-            b'.' => 1u64 << 39,
-            b'/' => 1u64 << 40,
-            b':' => 1u64 << 41,
-            b'\'' => 1u64 << 42,
-            _ => 0,
+            b'a'..=b'z' => b - b'a',
+            b'0'..=b'9' => 26 + (b - b'0'),
+            b' ' => 36,
+            b'-' => 37,
+            b'_' => 38,
+            b'.' => 39,
+            b'/' => 40,
+            b':' => 41,
+            b'\'' => 42,
+            _ => u8::MAX,
         };
         i += 1;
     }
@@ -359,12 +387,30 @@ const ASCII_MASK_TABLE: [u64; 256] = {
 };
 
 #[inline]
-fn ascii_char_mask(bytes: &[u8]) -> u64 {
-    let mut mask = 0u64;
+fn ascii_char_mask(bytes: &[u8]) -> u128 {
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    let mut prev = u8::MAX;
     for &b in bytes {
-        mask |= ASCII_MASK_TABLE[usize::from(b)];
+        let cls = ASCII_CHAR_CLASS[usize::from(b)];
+        if cls < 43 {
+            lo |= 1u64 << cls;
+            if cls < 26 {
+                if prev < 26 {
+                    let h = ((u32::from(prev) * 26 + u32::from(cls)).wrapping_mul(0x9E37_79B1)
+                        >> 26)
+                        & 63;
+                    hi |= 1u64 << h;
+                }
+                prev = cls;
+            } else {
+                prev = u8::MAX;
+            }
+        } else {
+            prev = u8::MAX;
+        }
     }
-    mask
+    u128::from(lo) | (u128::from(hi) << 64)
 }
 
 /// Precomputed compact search corpus, interned facet tables, and per-[`SortKey`]
@@ -375,7 +421,7 @@ pub struct CatalogIndex {
     hot_ranges: Box<[HotRange]>,
     nonascii_desc_blob: Box<str>,
     desc_spans: Box<[DescSpan]>,
-    ascii_masks: Box<[u64]>,
+    ascii_masks: Box<[u128]>,
     categories: Box<[Box<str>]>,
     mod_category: Box<[u16]>,
     has_cat_fallback: bool,
@@ -408,18 +454,20 @@ fn build_name_order(
         keyed.sort_unstable();
         keyed.into_iter().map(|(_, idx)| idx).collect()
     } else {
-        let mut keyed: Vec<(&str, u32)> = hot_ranges
+        let mut keyed: Vec<(u64, &str, u32)> = hot_ranges
             .iter()
             .enumerate()
             .filter_map(|(i, r)| {
                 let idx = u32::try_from(i).ok()?;
                 let s = r.start as usize;
                 let e = s + usize::from(r.name_len);
-                hot_blob.get(s..e).map(|name| (name, idx))
+                hot_blob
+                    .get(s..e)
+                    .map(|name| (lowered_sort_prefix(name), name, idx))
             })
             .collect();
         keyed.sort_unstable();
-        keyed.into_iter().map(|(_, idx)| idx).collect()
+        keyed.into_iter().map(|(_, _, idx)| idx).collect()
     }
 }
 
@@ -434,6 +482,14 @@ enum CategoryFilter {
     Any,
     NoMatch,
     Id(u16),
+}
+
+struct SearchNeedle<'a> {
+    lower: &'a str,
+    finder: &'a memmem::Finder<'a>,
+    ascii: AsciiCiNeedle<'a>,
+    is_ascii: bool,
+    mask: u128,
 }
 
 impl CatalogIndex {
@@ -473,20 +529,20 @@ impl CatalogIndex {
                 &mut desc_overflowed,
             );
             let mut mask = if hot.start == u32::MAX {
-                u64::MAX
+                u128::MAX
             } else {
                 let s = hot.start as usize;
                 let e = s + usize::from(hot.total_len);
                 ascii_char_mask(&hot_blob.as_bytes()[s..e])
             };
-            if mask != u64::MAX {
+            if mask != u128::MAX {
                 mask |= match span.start {
                     DESC_NONE => 0,
                     DESC_ASCII | DESC_UTF8_ASCII_CASE => m
                         .description
                         .as_deref()
                         .map_or(0, |d| ascii_char_mask(d.as_bytes())),
-                    DESC_FALLBACK => u64::MAX,
+                    DESC_FALLBACK => u128::MAX,
                     start => {
                         let s = start as usize;
                         let e = s + span.len as usize;
@@ -733,6 +789,90 @@ impl CatalogIndex {
         }
     }
 
+    fn push_search_matches(
+        &self,
+        mods: &[ModDto],
+        ordered: &[u32],
+        needle: &SearchNeedle<'_>,
+        out: &mut Vec<usize>,
+    ) {
+        let masks = &self.ascii_masks;
+        for &raw_idx in ordered {
+            let idx = raw_idx as usize;
+            if (masks[idx] & needle.mask) == needle.mask
+                && self.matches_indexed_search(
+                    mods,
+                    idx,
+                    needle.lower,
+                    needle.finder,
+                    needle.ascii,
+                    needle.is_ascii,
+                )
+            {
+                out.push(idx);
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal filtered loop splitting query_ref_into"
+    )]
+    fn push_filtered_matches(
+        &self,
+        mods: &[ModDto],
+        ordered: &[u32],
+        matched_cat: Option<u16>,
+        cat_lower_fallback: Option<&str>,
+        hero_filter: Option<&HeroFilter>,
+        author_id: Option<&str>,
+        search: Option<&SearchNeedle<'_>>,
+        out: &mut Vec<usize>,
+    ) {
+        for &raw_idx in ordered {
+            let idx = raw_idx as usize;
+            if let Some(want_id) = matched_cat {
+                if self.mod_category[idx] != want_id {
+                    continue;
+                }
+                if want_id == INTERNED_FALLBACK
+                    && !cat_lower_fallback.is_some_and(|c| {
+                        mods[idx]
+                            .category
+                            .as_deref()
+                            .is_some_and(|mc| eq_ignore_case(mc, c))
+                    })
+                {
+                    continue;
+                }
+            }
+            if let Some(hf) = hero_filter
+                && !self.matches_hero(mods, idx, hf)
+            {
+                continue;
+            }
+            if let Some(a) = author_id
+                && mods[idx].mod_author_id.as_deref() != Some(a)
+            {
+                continue;
+            }
+            if let Some(needle) = search
+                && ((self.ascii_masks[idx] & needle.mask) != needle.mask
+                    || !self.matches_indexed_search(
+                        mods,
+                        idx,
+                        needle.lower,
+                        needle.finder,
+                        needle.ascii,
+                        needle.is_ascii,
+                    ))
+            {
+                continue;
+            }
+            out.push(idx);
+        }
+    }
+
     /// Filter `mods` into `out` (reusing its capacity) using pre-sorted index order
     /// and the precomputed lowercase search corpus without requiring owned filter strings.
     pub fn query_ref_into(&self, mods: &[ModDto], q: &ModQueryRef<'_>, out: &mut Vec<usize>) {
@@ -789,47 +929,35 @@ impl CatalogIndex {
             }
         });
         let finder = lower_needle.map(|n| memmem::Finder::new(n.as_bytes()));
-        let ascii_needle = lower_needle.map(|n| AsciiCiNeedle::new(n.as_bytes()));
-        let needle_is_ascii = lower_needle.is_some_and(str::is_ascii);
-        let needle_mask = lower_needle.map_or(0, |n| ascii_char_mask(n.as_bytes()));
+        let search = lower_needle
+            .zip(finder.as_ref())
+            .map(|(lower, finder)| SearchNeedle {
+                lower,
+                finder,
+                ascii: AsciiCiNeedle::new(lower.as_bytes()),
+                is_ascii: lower.is_ascii(),
+                mask: ascii_char_mask(lower.as_bytes()),
+            });
 
-        for &raw_idx in ordered {
-            let idx = raw_idx as usize;
-            if needle_mask != 0 && (self.ascii_masks[idx] & needle_mask) != needle_mask {
-                continue;
-            }
-            if let Some(want_id) = matched_cat {
-                if self.mod_category[idx] != want_id {
-                    continue;
-                }
-                if want_id == INTERNED_FALLBACK
-                    && !cat_lower_fallback.as_deref().is_some_and(|c| {
-                        mods[idx]
-                            .category
-                            .as_deref()
-                            .is_some_and(|mc| eq_ignore_case(mc, c))
-                    })
-                {
-                    continue;
-                }
-            }
-            if let Some(hf) = &hero_filter
-                && !self.matches_hero(mods, idx, hf)
-            {
-                continue;
-            }
-            if let Some(a) = q.author_id
-                && mods[idx].mod_author_id.as_deref() != Some(a)
-            {
-                continue;
-            }
-            if let (Some(n), Some(f), Some(an)) = (lower_needle, finder.as_ref(), ascii_needle)
-                && !self.matches_indexed_search(mods, idx, n, f, an, needle_is_ascii)
-            {
-                continue;
-            }
-            out.push(idx);
+        if matched_cat.is_none()
+            && hero_filter.is_none()
+            && q.author_id.is_none()
+            && let Some(needle) = &search
+        {
+            self.push_search_matches(mods, ordered, needle, out);
+            return;
         }
+
+        self.push_filtered_matches(
+            mods,
+            ordered,
+            matched_cat,
+            cat_lower_fallback.as_deref(),
+            hero_filter.as_ref(),
+            q.author_id,
+            search.as_ref(),
+            out,
+        );
     }
 
     /// Filter `mods` using pre-sorted index order and the precomputed
@@ -916,15 +1044,20 @@ fn query_indices_ref(mods: &[ModDto], q: &ModQueryRef<'_>) -> Vec<usize> {
             hits.sort_unstable_by_key(|&idx| (Reverse(mods[idx].likes), idx));
         }
         SortKey::Name => {
-            let mut keyed: Vec<(&str, usize)> = hits
+            let mut keyed: Vec<(u64, &str, usize)> = hits
                 .iter()
-                .map(|&idx| (mods[idx].name.as_str(), idx))
+                .map(|&idx| {
+                    let name = mods[idx].name.as_str();
+                    (name_sort_prefix(name), name, idx)
+                })
                 .collect();
-            keyed.sort_unstable_by(|&(na, a), &(nb, b)| {
-                cmp_ignore_case(na, nb).then_with(|| a.cmp(&b))
+            keyed.sort_unstable_by(|&(pa, na, a), &(pb, nb, b)| {
+                pa.cmp(&pb)
+                    .then_with(|| cmp_ignore_case(na, nb))
+                    .then_with(|| a.cmp(&b))
             });
             hits.clear();
-            hits.extend(keyed.into_iter().map(|(_, idx)| idx));
+            hits.extend(keyed.into_iter().map(|(_, _, idx)| idx));
         }
     }
 
@@ -1304,7 +1437,6 @@ mod tests {
             );
         }
 
-        // Verify dirty buffer clearing across early-return and fast-path branches.
         buf.extend_from_slice(&[1, 2, 3]);
         let no_cat = ModQueryRef {
             category: Some("NonExistentCategory"),
@@ -1326,7 +1458,6 @@ mod tests {
         index.query_ref_into(&mods, &ModQueryRef::default(), &mut buf);
         assert_eq!(buf.len(), mods.len());
 
-        // Mismatched slice length falls back cleanly and clears stale entries.
         buf.extend_from_slice(&[77, 88]);
         index.query_ref_into(&mods[..2], &ModQueryRef::default(), &mut buf);
         assert_eq!(buf.len(), 2);

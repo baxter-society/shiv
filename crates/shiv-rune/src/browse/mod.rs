@@ -342,14 +342,15 @@ pub(crate) fn normalize_hero_lookup(raw: &str) -> Option<String> {
 
 fn compute_row_meta(m: &mut ModDto, is_native_source: bool) -> RowMeta {
     m.shrink_to_fit();
+    let canonical_category = taxonomy::mod_canonical_category(m);
     RowMeta {
         canonical_hero: taxonomy::effective_hero(m),
         date_label: m
             .last_updated()
             .map_or_else(ShortDate::default, taxonomy::format_short_date_inline),
-        canonical_category: taxonomy::mod_canonical_category(m),
+        canonical_category,
         is_audio: taxonomy::is_audio_mod(m),
-        is_map: taxonomy::is_map_mod(m),
+        is_map: canonical_category == CanonicalCategory::Maps,
         is_outdated: taxonomy::is_outdated_mod(m, is_native_source),
     }
 }
@@ -676,7 +677,7 @@ impl BrowseState {
 
         let mut general_count = 0_usize;
         let mut per_hero: FxHashMap<&'static str, usize> = FxHashMap::default();
-        let mut per_cat: BTreeMap<CanonicalCategory, usize> = BTreeMap::new();
+        let mut per_cat = [0_usize; CanonicalCategory::ALL.len()];
 
         let mut tally = |range: std::ops::Range<usize>| {
             for idx in range {
@@ -691,7 +692,7 @@ impl BrowseState {
                 } else {
                     general_count += 1;
                 }
-                *per_cat.entry(rm.canonical_category).or_insert(0) += 1;
+                per_cat[rm.canonical_category as usize] += 1;
             }
         };
 
@@ -719,7 +720,7 @@ impl BrowseState {
         self.category_counts = CanonicalCategory::ALL
             .into_iter()
             .filter_map(|cat| {
-                let n = per_cat.get(&cat).copied().unwrap_or(0);
+                let n = per_cat[cat as usize];
                 (n > 0 || self.selected_categories.contains(&cat)).then_some((cat, n))
             })
             .collect();
@@ -817,56 +818,71 @@ impl BrowseState {
             && self.bundle.source_spans.iter().all(|s| s.source.enabled);
         let include = self.filter_mode == FilterMode::Include;
         let has_hero_filter = !self.selected_heroes.is_empty();
-        let has_cat_filter = !self.selected_categories.is_empty();
+        let mut cat_mask = 0_u16;
+        for &cat in &self.selected_categories {
+            cat_mask |= 1_u16 << (cat as usize);
+        }
+        let has_cat_filter = cat_mask != 0;
         let filter_nsfw_only = self.show_nsfw && self.nsfw_only;
 
-        hits.retain(|&idx| {
-            if !all_gb_and_sources && !self.index_visible(idx) {
-                return false;
-            }
-            let Some(m) = self.bundle.mods.get(idx) else {
-                return false;
-            };
-            let Some(rm) = self.bundle.row_meta.get(idx) else {
-                return false;
-            };
-            if !Self::matches_tab(self.content_tab, rm) {
-                return false;
-            }
-            if has_hero_filter {
-                let matched = rm.canonical_hero.map_or_else(
-                    || self.selected_heroes.contains(HERO_NONE),
-                    |h| self.selected_heroes.contains(h),
-                );
-                if matched != include {
+        let needs_post_filter = !all_gb_and_sources
+            || self.content_tab != BrowseContentTab::All
+            || has_hero_filter
+            || has_cat_filter
+            || self.favorites_only
+            || filter_nsfw_only
+            || self.hide_outdated
+            || self.author_filter.is_some();
+
+        if needs_post_filter {
+            hits.retain(|&idx| {
+                if !all_gb_and_sources && !self.index_visible(idx) {
                     return false;
                 }
-            }
-            if has_cat_filter {
-                let matched = self.selected_categories.contains(&rm.canonical_category);
-                if matched != include {
+                let Some(m) = self.bundle.mods.get(idx) else {
+                    return false;
+                };
+                let Some(rm) = self.bundle.row_meta.get(idx) else {
+                    return false;
+                };
+                if !Self::matches_tab(self.content_tab, rm) {
                     return false;
                 }
-            }
-            if self.favorites_only && !self.favorites.contains(&m.id) {
-                return false;
-            }
-            if filter_nsfw_only && !m.is_nsfw {
-                return false;
-            }
-            if self.hide_outdated && rm.is_outdated {
-                return false;
-            }
-            if let Some(author) = self.author_filter.as_deref()
-                && !m
-                    .author
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(author))
-            {
-                return false;
-            }
-            true
-        });
+                if has_hero_filter {
+                    let matched = rm.canonical_hero.map_or_else(
+                        || self.selected_heroes.contains(HERO_NONE),
+                        |h| self.selected_heroes.contains(h),
+                    );
+                    if matched != include {
+                        return false;
+                    }
+                }
+                if has_cat_filter {
+                    let matched = (cat_mask & (1_u16 << (rm.canonical_category as usize))) != 0;
+                    if matched != include {
+                        return false;
+                    }
+                }
+                if self.favorites_only && !self.favorites.contains(&m.id) {
+                    return false;
+                }
+                if filter_nsfw_only && !m.is_nsfw {
+                    return false;
+                }
+                if self.hide_outdated && rm.is_outdated {
+                    return false;
+                }
+                if let Some(author) = self.author_filter.as_deref()
+                    && !m
+                        .author
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(author))
+                {
+                    return false;
+                }
+                true
+            });
+        }
         self.filtered = hits;
         self.list_version = self.list_version.wrapping_add(1);
         if self.selected_id.is_none() {
@@ -991,14 +1007,19 @@ impl BrowseState {
             let need_gallery = !self.gallery_pixels.is_empty();
             if need_thumbs || need_gallery {
                 let mut nsfw_thumbs: FxHashSet<Cow<'_, str>> = FxHashSet::default();
-                let mut nsfw_gallery: FxHashSet<&str> = FxHashSet::default();
+                let mut nsfw_gallery: FxHashSet<Cow<'_, str>> = FxHashSet::default();
                 for m in self.bundle.mods.iter().filter(|m| m.is_nsfw) {
                     if need_thumbs && let Some(u) = thumb_url_cow(m) {
                         nsfw_thumbs.insert(u);
                     }
                     if need_gallery {
                         for img in &m.images {
-                            nsfw_gallery.insert(img.as_str());
+                            nsfw_gallery.insert(Cow::Borrowed(img.as_str()));
+                        }
+                        if m.images.is_empty()
+                            && let Some(u) = thumb_url_cow(m)
+                        {
+                            nsfw_gallery.insert(u);
                         }
                     }
                 }

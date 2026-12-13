@@ -75,18 +75,39 @@ Back-to-back A/B on **lea** (`main` `73fefc2` vs `perf/memory-reclaim-and-guidel
 | 4 s catalog scroll (`SHIV_SCROLL_SECS=4`, `120 Hz`) | `2.87 ms` p50, `6.42 ms` p99, `1` >16 ms | **`2.64 ms` p50, `5.17 ms` p99, `0` >16 ms** | `-0.23 ms` p50, `0` jank |
 | `catalog_index_search_nonascii/10000` (`--quick`) | ~`495 µs` | `520.3 µs` | Within noise (`~+5%`) |
 
+## Catalog parse, query & hot-path pass — lea, 2026-12-13
+
+Back-to-back A/B on **lea** (`origin/main` `64812ed` vs `perf/audit-catalog-ui-hot-paths`, `--release`, warm `14,058`-mod catalog, Hyprland Wayland `72 Hz` output):
+
+- Changes measured: single-pass chunked streaming parser + non-generic `parse_catalog_dyn` & zero-alloc `is_donation_url` (`dto.rs`), `u128` unigram + ASCII alpha-bigram `CatalogIndex` prefilter + 8-byte `name_sort_prefix` + ASCII-fast `cmp_ignore_case` (`query.rs`), bounds-check-free `thumbs` Lanczos inner loops (`shiv-app`), single-stat `read_regular_bytes_limited_into` & reused `sidecar`/`addons` buffers (`shiv-core`), zero-alloc `taxonomy` normalization, lazy `Popover` triggers/sorts, `updatable_count` scalar, and fixed-stack `Client` conditional header.
+- Warm Shiv-only 3-run median on `perf/audit-catalog-ui-hot-paths` (`scripts/bench_compare.py --apps shiv --mode warm --runs 3 --fg-secs 20 --bg-secs 60`): `44.8 ms` window mapped, `186.3 MB` FG PSS (`264.7 MB` RSS), `187.0 MB` BG PSS (`265.4 MB` RSS), `55 MiB` VRAM (FG & BG), `0.011 s` (`0.018%`) BG CPU over 60 s.
+
+| Benchmark / probe | `main` (`64812ed`) | PR branch | Delta |
+| --- | --- | --- | --- |
+| `catalog/list_mods/10000` | `15.856 ms` (`469.03 MiB/s`) | **`13.114 ms` (`567.09 MiB/s`)** | **`-17.29%`** |
+| `query/query_indices_search/10000` | `567.29 µs` | **`450.77 µs`** | **`-20.26%`** |
+| `query/query_indices_sort_name/10000` | `2.5601 ms` | **`1.6232 ms`** | **`-36.60%`** |
+| `query/catalog_index_search_nonascii/10000` | `488.12 µs` | **`125.69 µs`** | **`-74.28%`** |
+| `query/catalog_index_sort_name/10000` | `753.74 ns` | `776.03 ns` | `+2.98%` (`+22 ns`) |
+| `reorder/move_mod/{25, 50, 99}` | `165.32 / 327.41 / 653.23 µs` | **`159.35 / 311.11 / 618.81 µs`** | **`-4.01%` / `-4.99%` / `-5.27%`** |
+| `reorder/set_pak/{25, 50, 99}` | `214.26 / 422.47 / 836.11 µs` | **`196.20 / 385.22 / 765.44 µs`** | **`-8.47%` / `-8.82%` / `-8.45%`** |
+| `reorder/group/{100, 500, 1000}` | `192.12 µs / 988.62 µs / 1.9857 ms` | **`148.06 µs / 862.91 µs / 1.7947 ms`** | **`-23.03%` / `-12.72%` / `-9.62%`** |
+| Search probe (`hazeskinmod`) refresh / frame p50 / max | `483–3119 µs` / `656 µs` / `32.23 ms` (`1` >16 ms) | **`282–2152 µs` / `664 µs` / `6.09 ms` (`0` >16 ms)** | **`0` jank, `-81%` max** |
+| 60 s scroll (`72 Hz`, `4,374` vs `4,894` frames) | `1.15 ms` p50, `1.80 ms` p99, `6` >16 ms (`1` encode) | **`1.16 ms` p50, `1.81 ms` p99, `2` >16 ms (`0` encode)** | **`-4` >16 ms frames** |
+| Stripped Linux ELF / gzipped | `44.86 MiB` (`47,036,792 B`) / `22.00 MiB` (`23,066,757 B`) | **`43.82 MiB` (`45,951,400 B`) / `21.63 MiB` (`22,681,010 B`)** | **`-1,085,392 B` (`-2.31%`)** |
+
 ## Shiv scroll, search, and CI baselines
 
-Internal probes on `lea` (`v0.28.0`, 120 Hz Wayland output, isolated warm catalog, enforced by CI Criterion + allocation gates):
+Internal probes on `lea` (72 Hz Wayland output, isolated `14,058`-mod warm catalog, enforced by CI Criterion + allocation gates):
 
 | Probe | Measured on `lea` | Gate |
 | --- | --- | --- |
-| 60 s full-catalog scroll (120 Hz, 7,167 frames) | `1.80 ms` p50, `2.33 ms` p95, `3.58 ms` p99 (`5` startup/sync frames > 16 ms) | `< 16 ms` steady-state budget |
-| Search keystroke rebuild (`hazeskinmod`, 21 frames) | `0.42–4.13 ms` per refresh, `1.14 ms` frame p50, `10.99 ms` max, `0` frames > 16 ms | `< 16 ms` per keystroke |
-| Criterion `reorder` (`move_mod/25`, `/99`, `group/1000`, `/dev/shm`) | `174.0 µs` / `680.3 µs` / `2.01 ms` | `> 25%` regression gate |
-| Criterion `catalog` (`list_mods/10000`, `query_search/10000`, `sort_name/10000`) | `15.14 ms` (`491 MiB/s`) / `429.9 µs` / `775.5 ns` | `> 25%` regression gate |
+| 60 s full-catalog scroll (72 Hz, 4,894 frames) | `1.16 ms` p50, `1.69 ms` p95, `1.81 ms` p99 (`2` frames > 16 ms, `0` encode > 16 ms) | `< 16 ms` steady-state budget |
+| Search keystroke rebuild (`hazeskinmod`, 78 frames) | `0.28–2.15 ms` per refresh, `0.66 ms` frame p50, `6.09 ms` max, `0` frames > 16 ms | `< 16 ms` per keystroke |
+| Criterion `reorder` (`move_mod/25`, `/99`, `group/1000`, `/dev/shm`) | `159.4 µs` / `618.8 µs` / `1.79 ms` | `> 25%` regression gate |
+| Criterion `catalog` (`list_mods/10000`, `query_search/10000`, `sort_name/10000`) | `13.11 ms` (`567.09 MiB/s`) / `450.8 µs` / `776.0 ns` | `> 25%` regression gate |
 | Allocation ceilings (`alloc_ceilings`, `interchange_import_peak`) | All 4 ceiling checks green | Hard ceiling assertions |
-| Stripped Linux ELF binary | `45.66 MiB` (`47,878,264 B`, `26,295,946 B` gzipped) | Dependency budget checked in CI |
+| Stripped Linux ELF binary | `43.82 MiB` (`45,951,400 B`, `22,681,010 B` gzipped) | Dependency budget checked in CI |
 
 CI (`.github/workflows/ci.yml`) runs same-runner Criterion A/B benchmarks (`reorder` and `catalog` on `tmpfs`), allocation ceiling tests (`alloc_ceilings`, `interchange_import_peak`), and dependency budget checks (`scripts/check_dep_budget.py`), failing closed on missing logs or `>25%` regressions.
 

@@ -134,16 +134,22 @@ impl ThumbPool {
             if q.in_flight.iter().any(|u| u == url) {
                 return;
             }
-            if blur && !q.need_blur.contains(url) {
-                q.need_blur.insert(url.to_owned());
+            if blur {
+                if !q.need_blur.contains(url) {
+                    q.need_blur.insert(url.to_owned());
+                }
+            } else {
+                q.need_blur.remove(url);
             }
             if let Some(pos) = q.pending.iter().position(|u| u == url) {
                 if let Some(existing) = q.pending.remove(pos) {
                     q.pending.push_back(existing);
                 }
             } else {
-                if q.pending.len() >= self.queue_cap {
-                    q.pending.pop_front();
+                if q.pending.len() >= self.queue_cap
+                    && let Some(evicted) = q.pending.pop_front()
+                {
+                    q.need_blur.remove(&evicted);
                 }
                 q.pending.push_back(url.to_owned());
             }

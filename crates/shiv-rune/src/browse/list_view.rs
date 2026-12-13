@@ -447,6 +447,11 @@ fn hero_popover<S: 'static>(
     let active = !state.selected_heroes.is_empty();
     let open = state.open_menu == Some(BrowseMenu::Hero);
     let trigger = hero_popover_trigger(state, label, active, open, p, write);
+    if !open {
+        return Popover::new("browse-hero-pop")
+            .trigger(trigger)
+            .build_trigger(kit);
+    }
 
     let search_input = ui_kit::InputSpec::new(
         "browse-hero-search",
@@ -569,6 +574,11 @@ fn category_popover<S: 'static>(
         p,
         move |s: &mut S| write(s).toggle_menu(BrowseMenu::Category),
     );
+    if !open {
+        return Popover::new("browse-cat-pop")
+            .trigger(trigger)
+            .build_trigger(kit);
+    }
 
     let search_input = ui_kit::InputSpec::new(
         "browse-cat-search",
@@ -706,6 +716,11 @@ fn filters_popover<S: 'static>(
         p,
         move |s: &mut S| write(s).toggle_menu(BrowseMenu::Filters),
     );
+    if !open {
+        return Popover::new("browse-filters-pop")
+            .trigger(trigger)
+            .build_trigger(kit);
+    }
 
     let nsfw_on = state.show_nsfw;
     let nsfw_only_on = state.nsfw_only;
@@ -789,13 +804,13 @@ fn sort_select<S: 'static>(
     write: fn(&mut S) -> &mut BrowseState,
     overlay_layer: &mut Vec<El>,
 ) -> El {
-    let entries: Vec<(String, _)> = SORTS
-        .into_iter()
-        .map(|k| (i18n::sort_label(k).to_owned(), k))
-        .collect();
     let current = i18n::sort_label(state.sort);
 
     if state.open_menu == Some(BrowseMenu::Sort) {
+        let entries: Vec<(String, _)> = SORTS
+            .into_iter()
+            .map(|k| (i18n::sort_label(k).to_owned(), k))
+            .collect();
         overlay_layer.push(ui_kit::choice_popover(
             "browse-sort-popover",
             "browse-sort-select",

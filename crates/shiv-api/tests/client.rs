@@ -973,3 +973,207 @@ fn gamebanana_mod_summary_parses_profile_and_rejects_bad_ids() {
         Err(ApiError::Parse(_))
     ));
 }
+
+#[test]
+fn parse_catalog_reader_matches_across_arbitrary_chunk_sizes() {
+    use std::io;
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+    impl io::Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = (self.data.len() - self.pos).min(self.step).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    let payload = r#"[
+        {"id":"m1","remoteId":"101","name":"Éclair 🎮","description":"Escaped \"quote\" \\\\ slash & 日本語 \uD83C\uDF89","likes":12,"downloadCount":340,"downloadable":true,"images":["https://img.test/1.webp"],"thumbnailUrl":"https://img.test/1.webp","metadata":{"donationLinks":[{"url":"https://WWW.Ko-Fi.com/dev","platform":"Ko-fi"}]}},
+        null,
+        42,
+        "skip-me",
+        [1, 2, {"nested": true}],
+        {"id":"missing-remote","name":"NoRemote"},
+        {"id":"bad-likes","remoteId":"102","name":"BadLikes","likes":"oops"},
+        {"id":"m2","remoteId":"103","name":"Clean Mod","description":null,"isNSFW":true,"metadata":{"donationLinks":[{"url":"https://evil.test/nope"}]}},
+        {"id":"m3","remoteId":"104","name":"Trailing","unknown":{"a":[1,null,false],"b":"{braces}"}}
+    ]"#
+    .as_bytes();
+    let baseline = shiv_api::parse_catalog_reader(io::Cursor::new(payload), 4).unwrap();
+    assert_eq!(baseline.len(), 3);
+    assert_eq!(baseline[0].id, "m1");
+    assert_eq!(baseline[0].name, "Éclair 🎮");
+    assert_eq!(
+        baseline[0].description.as_deref(),
+        Some("Escaped \"quote\" \\\\ slash & 日本語 🎉")
+    );
+    assert_eq!(baseline[0].thumbnail_url, None);
+    assert_eq!(
+        baseline[0].donation_link(),
+        Some(("Ko-fi", "https://WWW.Ko-Fi.com/dev"))
+    );
+    assert_eq!(baseline[1].id, "m2");
+    assert_eq!(baseline[1].donation_link(), None);
+    assert_eq!(baseline[2].id, "m3");
+
+    for step in [1usize, 7, 13, 64, 4096] {
+        let parsed = shiv_api::parse_catalog_reader(
+            ChunkedReader {
+                data: payload,
+                pos: 0,
+                step,
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(parsed, baseline, "step={step}");
+    }
+}
+
+#[test]
+fn parse_catalog_reader_rejects_malformed_and_truncated_json_across_chunks() {
+    use std::io;
+
+    struct OneByteReader<'a>(&'a [u8]);
+    impl io::Read for OneByteReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.0[0];
+            self.0 = &self.0[1..];
+            Ok(1)
+        }
+    }
+
+    for bad in [
+        br#"[{"id":"a","remoteId":"1","name":"A""#.as_slice(),
+        br#"[{"id":"a","remoteId":"1","name":"A"} trailing]"#.as_slice(),
+        br#"[{"id":"a","remoteId":"1","name":"A"},]"#.as_slice(),
+        br#"[{"id":"a","remoteId":"1","name":bad}]"#.as_slice(),
+        br#"[{"id":"a","remoteId":"1","name":"\u123"}]"#.as_slice(),
+    ] {
+        assert!(
+            matches!(
+                shiv_api::parse_catalog_reader(io::Cursor::new(bad), 2),
+                Err(ApiError::Parse(_))
+            ),
+            "full slice should fail for {:?}",
+            String::from_utf8_lossy(bad)
+        );
+        assert!(
+            matches!(
+                shiv_api::parse_catalog_reader(OneByteReader(bad), 2),
+                Err(ApiError::Parse(_))
+            ),
+            "1-byte chunked should fail for {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+#[test]
+fn is_donation_url_handles_mixed_case_www_and_hosts() {
+    assert!(shiv_api::is_donation_url("https://WWW.Ko-Fi.com/x"));
+    assert!(shiv_api::is_donation_url("https://Www.Patreon.com/x"));
+    assert!(!shiv_api::is_donation_url("http://WWW.Ko-Fi.com/x"));
+    assert!(!shiv_api::is_donation_url("https://user@www.ko-fi.com/x"));
+    assert!(!shiv_api::is_donation_url("https://www.ko-fi.com:443/x"));
+    assert!(!shiv_api::is_donation_url("https://www.evil.test/x"));
+}
+
+#[test]
+fn bigram_mask_and_name_sort_prefix_match_naive_unicode_semantics() {
+    use shiv_api::{CatalogIndex, ModDto, ModQuery, ModQueryRef, SortKey, query_indices};
+
+    let mut mods: Vec<ModDto> = [
+        ("ab", "Skins"),
+        ("a\0b", "Skins"),
+        ("a\0", "Skins"),
+        ("a", "Skins"),
+        ("", "Skins"),
+        ("Éclair HUD", "HUD"),
+        ("300\u{212A} Shader", "Skins"),
+        ("300k Preset", "Skins"),
+        ("aΣ", "Skins"),
+        ("aς", "Skins"),
+        ("DuplicateName", "HUD"),
+        ("duplicatename", "HUD"),
+        ("EmojiPack", "Skins"),
+    ]
+    .into_iter()
+    .map(|(name, cat)| ModDto {
+        name: name.into(),
+        author: Some("dev".into()),
+        category: Some(cat.into()),
+        ..ModDto::default()
+    })
+    .collect();
+    mods[6].description = Some("foo\u{212A}bar & Turkish \u{0130}stanbul".into());
+    mods[12].description = Some("✨ 🎮 effects & 日本語 text".into());
+
+    let index = CatalogIndex::build(&mods);
+    let mut buf = Vec::new();
+    for needle in [
+        None,
+        Some("fookbar"),
+        Some("foo\u{212A}bar"),
+        Some("istanbul"),
+        Some("🎮"),
+        Some("日本語"),
+        Some("ab"),
+        Some("ba"),
+        Some("duplicatename"),
+    ] {
+        for cat in [None, Some("skins"), Some("hud")] {
+            let q = ModQuery {
+                search: needle.map(str::to_owned),
+                category: cat.map(str::to_owned),
+                sort: SortKey::Name,
+                ..ModQuery::default()
+            };
+            let qref = ModQueryRef::from_owned(&q);
+            index.query_ref_into(&mods, &qref, &mut buf);
+            let linear = query_indices(&mods, &q);
+            assert_eq!(buf, linear, "needle={needle:?} cat={cat:?}");
+
+            let mut naive: Vec<usize> = mods
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    cat.is_none_or(|c| {
+                        m.category
+                            .as_deref()
+                            .is_some_and(|mc| mc.to_lowercase() == c)
+                    })
+                })
+                .filter(|(_, m)| {
+                    needle.is_none_or(|raw| {
+                        let n = raw.to_lowercase();
+                        m.name.to_lowercase().contains(&n)
+                            || m.author
+                                .as_deref()
+                                .is_some_and(|a| a.to_lowercase().contains(&n))
+                            || m.description
+                                .as_deref()
+                                .is_some_and(|d| d.to_lowercase().contains(&n))
+                    })
+                })
+                .map(|(i, _)| i)
+                .collect();
+            naive.sort_unstable_by(|&a, &b| {
+                mods[a]
+                    .name
+                    .to_lowercase()
+                    .cmp(&mods[b].name.to_lowercase())
+                    .then_with(|| a.cmp(&b))
+            });
+            assert_eq!(buf, naive, "naive parity needle={needle:?} cat={cat:?}");
+        }
+    }
+}

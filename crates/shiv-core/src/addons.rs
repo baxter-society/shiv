@@ -258,7 +258,7 @@ pub fn list(addons: &Path) -> Result<Vec<InstalledVpk>, AddonsError> {
             None => out.push(chunk),
         }
     }
-    out.sort_by_key(|v| (v.pak, !v.enabled));
+    out.sort_unstable_by(|a, b| (a.pak, !a.enabled, &a.file).cmp(&(b.pak, !b.enabled, &b.file)));
     Ok(out)
 }
 
@@ -347,6 +347,23 @@ pub fn set_enabled(vpk: &InstalledVpk, enabled: bool) -> Result<(), AddonsError>
 /// target must be free or itself be moved; renames already done are undone if
 /// a later one fails.
 pub(crate) fn apply_moves(moves: &[(PathBuf, PathBuf)]) -> Result<(), AddonsError> {
+    fn rename_step<'a>(
+        from: &'a Path,
+        to: &'a Path,
+        done: &mut Vec<(&'a Path, &'a Path)>,
+    ) -> Result<(), AddonsError> {
+        match fs::rename(from, to) {
+            Ok(()) => {
+                done.push((from, to));
+                Ok(())
+            }
+            Err(source) => Err(AddonsError::Io {
+                path: from.to_path_buf(),
+                source,
+            }),
+        }
+    }
+
     let sources: std::collections::HashSet<&Path> =
         moves.iter().map(|(f, _)| f.as_path()).collect();
     let mut targets: std::collections::HashSet<&Path> =
@@ -356,6 +373,7 @@ pub(crate) fn apply_moves(moves: &[(PathBuf, PathBuf)]) -> Result<(), AddonsErro
         name.push(".reorder");
         PathBuf::from(name)
     };
+    let mut stagings: Vec<PathBuf> = Vec::with_capacity(moves.len());
     for (from, to) in moves {
         if !from.exists() {
             return Err(AddonsError::Io {
@@ -370,22 +388,22 @@ pub(crate) fn apply_moves(moves: &[(PathBuf, PathBuf)]) -> Result<(), AddonsErro
         if staging.exists() {
             return Err(AddonsError::TargetExists { target: staging });
         }
+        stagings.push(staging);
     }
-    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut step = |from: PathBuf, to: PathBuf| match fs::rename(&from, &to) {
-        Ok(()) => {
-            done.push((from, to));
-            Ok(())
-        }
-        Err(source) => Err(AddonsError::Io { path: from, source }),
-    };
+    let mut done: Vec<(&Path, &Path)> = Vec::with_capacity(moves.len() * 2);
     let result = moves
         .iter()
-        .try_for_each(|(from, _)| step(from.clone(), tmp(from)))
+        .zip(stagings.iter())
+        .try_for_each(|((from, _), staging)| {
+            rename_step(from.as_path(), staging.as_path(), &mut done)
+        })
         .and_then(|()| {
             moves
                 .iter()
-                .try_for_each(|(from, to)| step(tmp(from), to.clone()))
+                .zip(stagings.iter())
+                .try_for_each(|((_, to), staging)| {
+                    rename_step(staging.as_path(), to.as_path(), &mut done)
+                })
         });
     if result.is_err() {
         for (from, to) in done.into_iter().rev() {
