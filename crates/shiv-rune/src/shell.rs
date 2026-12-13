@@ -38,21 +38,27 @@ fn resolved_tracker_links(s: &State) -> Vec<(TrackerSite, String)> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct ViewportMetrics {
+    stage_width: f32,
+    window_size: (f32, f32),
+    display_scale: f32,
+}
+
 fn active_screen_content(
     s: &State,
     p: &Palette,
     kit: &Kit,
     sys_theme: SystemThemeCtx<'_>,
-    stage_width: f32,
-    window_size: (f32, f32),
+    vp: ViewportMetrics,
     overlay_layer: &mut Vec<El>,
 ) -> El {
     match s.screen {
         Screen::Browse => browse::view(
             &s.browse,
             s.launch.is_running(),
-            stage_width,
-            window_size,
+            vp.stage_width,
+            vp.window_size,
             p,
             kit,
             browse_hooks(),
@@ -62,7 +68,7 @@ fn active_screen_content(
             &s.installed,
             s.browse.view_mode,
             s.launch.is_running(),
-            stage_width,
+            vp.stage_width,
             p,
             kit,
             installed_hooks(),
@@ -70,7 +76,8 @@ fn active_screen_content(
         Screen::Crosshair => crosshair::view(
             &s.crosshair,
             s.launch.is_running(),
-            stage_width,
+            vp.stage_width,
+            vp.display_scale,
             p,
             kit,
             crosshair_hooks(),
@@ -79,7 +86,7 @@ fn active_screen_content(
             &s.complock,
             &s.perf,
             s.launch.is_running(),
-            stage_width,
+            vp.stage_width,
             p,
             kit,
             complock_hooks(),
@@ -89,7 +96,7 @@ fn active_screen_content(
             &s.config,
             &s.perf,
             s.launch.is_running(),
-            stage_width,
+            vp.stage_width,
             p,
             kit,
             config_hooks(),
@@ -116,8 +123,8 @@ fn active_screen_content(
                 ui: &s.settings_ui,
                 updater: &s.updater,
                 sys_theme,
-                stage_width,
-                window_size,
+                stage_width: vp.stage_width,
+                window_size: vp.window_size,
                 registries_count: s.settings_ui.saved_sources.len(),
                 cache_counts: (s.browse.thumb_pixels.len(), s.complock.preview_pixels.len()),
             },
@@ -420,16 +427,13 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let stage_width = (win_w - sidebar_w).max(320.0);
 
-    let mut overlay_layer = Vec::new();
-    let content = active_screen_content(
-        s,
-        &p,
-        &kit,
-        sys_theme,
+    let vp = ViewportMetrics {
         stage_width,
-        (win_w, win_h),
-        &mut overlay_layer,
-    );
+        window_size: (win_w, win_h),
+        display_scale: cx.env().scale,
+    };
+    let mut overlay_layer = Vec::new();
+    let content = active_screen_content(s, &p, &kit, sys_theme, vp, &mut overlay_layer);
     let shell_el = app_shell(s, &p, &kit, items, trackers, nav_pres, content);
 
     let mut root = el()

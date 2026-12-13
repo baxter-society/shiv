@@ -24,6 +24,14 @@ pub(crate) use worker::reload;
 const FLASH_DURATION: Duration = Duration::from_secs(2);
 const SPLIT_LAYOUT_MIN_W: f32 = 960.0;
 
+pub(super) fn clamped_dpr(display_scale: f32) -> f32 {
+    if display_scale.is_finite() {
+        display_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum StageBackground {
     #[default]
@@ -176,6 +184,7 @@ pub(crate) struct ReticleCacheKey {
     resolution: ResolutionPreset,
     zoom: ZoomStep,
     canvas_size: u32,
+    dpr_bits: u32,
 }
 
 impl ReticleCacheKey {
@@ -184,6 +193,7 @@ impl ReticleCacheKey {
         resolution: ResolutionPreset,
         zoom: ZoomStep,
         canvas_size: u32,
+        dpr: f32,
     ) -> Self {
         Self {
             color: [cfg.color.r, cfg.color.g, cfg.color.b],
@@ -209,6 +219,7 @@ impl ReticleCacheKey {
             resolution,
             zoom,
             canvas_size,
+            dpr_bits: dpr.to_bits(),
         }
     }
 }
@@ -219,7 +230,7 @@ pub(crate) struct StagePixelCache {
     thumb_street: Option<Pixels>,
     thumb_sandbox: Option<Pixels>,
     reticle: Option<(ReticleCacheKey, Pixels)>,
-    preset_thumbs: HashMap<String, (CrosshairConfig, Pixels)>,
+    preset_thumbs: HashMap<String, (CrosshairConfig, u32, Pixels)>,
 }
 
 /// Interactive state for the Crosshair Studio screen.
@@ -418,6 +429,7 @@ pub(crate) fn view<S: 'static>(
     state: &CrosshairState,
     game_running: bool,
     stage_width: f32,
+    display_scale: f32,
     p: &Palette,
     kit: &Kit,
     hooks: Hooks<S>,
@@ -451,8 +463,8 @@ pub(crate) fn view<S: 'static>(
 
     page = render_banners(state, game_running, p, kit, page, write);
 
-    let stage_el = stage::view(state, p, kit, write);
-    let presets_el = presets::view(state, p, kit, hooks);
+    let stage_el = stage::view(state, display_scale, p, kit, write);
+    let presets_el = presets::view(state, display_scale, p, kit, hooks);
     let controls_el = controls::view(state, p, kit, write);
 
     if stage_width >= SPLIT_LAYOUT_MIN_W {

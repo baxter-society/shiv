@@ -93,7 +93,8 @@ pub fn compute_layout(c: &CrosshairConfig, scale: f32) -> CrosshairLayout {
 #[must_use]
 pub fn crosshair_reach(c: &CrosshairConfig) -> f32 {
     let d = (PIP_BASE_OFFSET + c.gap.trunc()).abs();
-    let pip_reach = d + c.height * 0.5 + c.pip_outline_gap * 0.5 + c.pip_outline_border;
+    let pip_extent = (d + c.height * 0.5).max(c.width * 0.5);
+    let pip_reach = pip_extent + c.pip_outline_gap * 0.5 + c.pip_outline_border;
     let dot_reach = f32::midpoint(c.dot_size, c.dot_outline_gap) + c.dot_outline_border;
     pip_reach.max(dot_reach) + 4.0
 }
@@ -226,6 +227,62 @@ fn fill_annulus(
     }
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "pixel coordinates are clamped to buffer bounds [0, px]"
+)]
+fn fill_rect_frame(buf: &mut [u8], px: u32, outer: [f32; 4], border: f32, rgb: Rgb, opacity: f32) {
+    let [ox, oy, ow, oh] = outer;
+    if ow <= 0.0 || oh <= 0.0 || opacity <= 0.0 {
+        return;
+    }
+    if ow <= 2.0 * border || oh <= 2.0 * border {
+        fill_rect(buf, px, outer, rgb, opacity);
+        return;
+    }
+    let ox0 = ox;
+    let oy0 = oy;
+    let ox1 = ox + ow;
+    let oy1 = oy + oh;
+
+    let ix0 = ox + border;
+    let iy0 = oy + border;
+    let ix1 = ox1 - border;
+    let iy1 = oy1 - border;
+
+    let min_x = (ox0.floor().max(0.0) as u32).min(px);
+    let max_x = (ox1.ceil().max(0.0) as u32).min(px);
+    let min_y = (oy0.floor().max(0.0) as u32).min(px);
+    let max_y = (oy1.ceil().max(0.0) as u32).min(px);
+
+    for py in min_y..max_y {
+        let row_y = py as f32;
+        let ocy = ((row_y + 1.0).min(oy1) - row_y.max(oy0)).max(0.0);
+        if ocy <= 0.0 {
+            continue;
+        }
+        let icy = ((row_y + 1.0).min(iy1) - row_y.max(iy0)).max(0.0);
+        let row_off = (py as usize) * (px as usize) * 4;
+        for px_i in min_x..max_x {
+            let col_x = px_i as f32;
+            let ocx = ((col_x + 1.0).min(ox1) - col_x.max(ox0)).max(0.0);
+            let outer_cov = ocx * ocy;
+            let inner_cov = if icy > 0.0 {
+                let icx = ((col_x + 1.0).min(ix1) - col_x.max(ix0)).max(0.0);
+                icx * icy
+            } else {
+                0.0
+            };
+            let cov = (outer_cov - inner_cov).max(0.0);
+            if cov > 0.0 {
+                blend_pixel(buf, row_off + (px_i as usize) * 4, rgb, opacity * cov);
+            }
+        }
+    }
+}
+
 /// Rasterize the crosshair into a transparent RGBA8 buffer (`width, height, rgba`).
 ///
 /// `logical_size` is the canvas size in CSS/logical points, `scale` is `resolution_h / 1080.0`,
@@ -244,58 +301,43 @@ pub fn render_rgba(
     zoom: f32,
     dpr: f32,
 ) -> (u32, u32, Vec<u8>) {
-    let px = ((logical_size as f32) * dpr).round().clamp(1.0, 2800.0) as u32;
+    let logical = logical_size.max(1);
+    let safe_dpr = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let px = ((logical as f32) * safe_dpr).round().clamp(1.0, 2800.0) as u32;
     let mut buf = vec![0_u8; (px as usize) * (px as usize) * 4];
     let center = (px as f32) * 0.5;
-    let mul = zoom * dpr;
+    let effective_dpr = (px as f32) / (logical as f32);
+    let mul = zoom * effective_dpr;
     let layout = compute_layout(cfg, scale);
+    // Panorama centres the dot/dot-outline panels with `center_nopixelsnap`, so odd
+    // device-pixel diameters shift +0.5 device px to stay aligned with odd-width pips.
+    let circle_center = |size: f32| {
+        let off = round_half_up(-size * 0.5) + size * 0.5;
+        let c = center + off * mul;
+        [c, c]
+    };
 
-    // 1. Pip outlines (inward border strips so the interior remains punched out).
+    // 1. Pip outlines (single-pass outer-minus-inner coverage matches Canvas evenodd fill).
     if layout.pip_outline_border > 0.0 && cfg.pip_outline_opacity > 0.0 {
         let border = layout.pip_outline_border * mul;
         for outline in &layout.pip_outlines {
-            let ox = center + outline.x * mul;
-            let oy = center + outline.y * mul;
-            let ow = outline.w * mul;
-            let oh = outline.h * mul;
-            if ow > 2.0 * border && oh > 2.0 * border {
-                fill_rect(
-                    &mut buf,
-                    px,
-                    [ox, oy, ow, border],
-                    cfg.outline_color,
-                    cfg.pip_outline_opacity,
-                );
-                fill_rect(
-                    &mut buf,
-                    px,
-                    [ox, oy + oh - border, ow, border],
-                    cfg.outline_color,
-                    cfg.pip_outline_opacity,
-                );
-                fill_rect(
-                    &mut buf,
-                    px,
-                    [ox, oy + border, border, oh - 2.0 * border],
-                    cfg.outline_color,
-                    cfg.pip_outline_opacity,
-                );
-                fill_rect(
-                    &mut buf,
-                    px,
-                    [ox + ow - border, oy + border, border, oh - 2.0 * border],
-                    cfg.outline_color,
-                    cfg.pip_outline_opacity,
-                );
-            } else {
-                fill_rect(
-                    &mut buf,
-                    px,
-                    [ox, oy, ow, oh],
-                    cfg.outline_color,
-                    cfg.pip_outline_opacity,
-                );
-            }
+            fill_rect_frame(
+                &mut buf,
+                px,
+                [
+                    center + outline.x * mul,
+                    center + outline.y * mul,
+                    outline.w * mul,
+                    outline.h * mul,
+                ],
+                border,
+                cfg.outline_color,
+                cfg.pip_outline_opacity,
+            );
         }
     }
 
@@ -309,7 +351,7 @@ pub fn render_rgba(
         fill_annulus(
             &mut buf,
             px,
-            [center, center],
+            circle_center(layout.dot_outline_size),
             r_out,
             r_in,
             cfg.outline_color,
@@ -340,7 +382,7 @@ pub fn render_rgba(
         fill_annulus(
             &mut buf,
             px,
-            [center, center],
+            circle_center(layout.dot_size),
             (layout.dot_size * 0.5) * mul,
             0.0,
             cfg.color,
@@ -477,5 +519,54 @@ mod tests {
         assert_eq!(rgba[idx_left + 3], 0);
         assert_eq!(&rgba[idx_mid..idx_mid + 4], &[5, 254, 254, 255]);
         assert_eq!(rgba[idx_right + 3], 0);
+    }
+
+    #[test]
+    fn render_rgba_pip_outline_corners_have_no_seam_at_fractional_zoom() {
+        let cfg = CrosshairConfig {
+            width: 2.0,
+            height: 10.0,
+            gap: 5.0,
+            pip_opacity: 0.0,
+            pip_outline_border: 1.0,
+            pip_outline_gap: 0.0,
+            pip_outline_opacity: 1.0,
+            dot_opacity: 0.0,
+            dot_outline_opacity: 0.0,
+            ..CrosshairConfig::default()
+        };
+        // 1080p grid displayed on 1440p stage: device_to_css = 4/3 (non-integer).
+        let size = 120_u32;
+        let (w, h, rgba) = render_rgba(&cfg, size, 1.0, 1440.0 / 1080.0, 1.0);
+        assert_eq!((w, h), (120, 120));
+        // Top outline box at scale=1.0: x=-2, y=-15, w=4, h=12, border=1.
+        // At mul=4/3, center=60: ox=57.333, oy=40.0, border=1.333 -> inner box starts at (58.667, 41.333).
+        // Pixel (58, 41) has outer_cov=1.0 and inner_cov=(1/3)*(2/3)=2/9, so exact single-pass
+        // coverage is 7/9 -> alpha = round(7/9 * 255) = 198 (4 separate fill_rect calls gave 161).
+        let idx = (41 * 120 + 58) * 4;
+        assert_eq!(rgba[idx + 3], 198);
+    }
+
+    #[test]
+    fn render_rgba_aligns_odd_dot_with_odd_width_pips_at_1440p() {
+        let cfg = CrosshairConfig {
+            width: 2.0,
+            height: 6.0,
+            dot_size: 4.0,
+            dot_opacity: 1.0,
+            pip_opacity: 0.0,
+            pip_outline_opacity: 0.0,
+            dot_outline_opacity: 0.0,
+            ..CrosshairConfig::default()
+        };
+        // At 1440p (4/3): pip.w = 3 (spans [-1, 2), center +0.5), dot_size = 5 (spans [-2, 3), center +0.5).
+        let size = 64_u32;
+        let (_, _, rgba) = render_rgba(&cfg, size, SCALE_1440, 1.0, 1.0);
+        // Dot spans columns 30..35 (centered on column 32, i.e. x=32.5); symmetric around col 32.
+        let alpha_at = |x: usize, y: usize| rgba[(y * 64 + x) * 4 + 3];
+        assert_eq!(alpha_at(30, 32), alpha_at(34, 32));
+        assert!(alpha_at(30, 32) > 0);
+        assert_eq!(alpha_at(29, 32), 0);
+        assert_eq!(alpha_at(35, 32), 0);
     }
 }

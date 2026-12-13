@@ -1,7 +1,9 @@
 //! Horizontal saved crosshair preset rail below the stage.
 
 use rune::tok::{TextStyle, radius, type_};
-use rune::{Color, Cursor, El, Pixels, SurfaceFit, TextEdit, col, el, icon, row, spacer, text};
+use rune::{
+    Color, Cursor, El, ImageFilter, Pixels, SurfaceFit, TextEdit, col, el, icon, row, spacer, text,
+};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar};
 use shiv_core::crosshair::{CrosshairPreset, render_rgba};
 
@@ -15,18 +17,21 @@ const PRESET_TILE_PX: u32 = 72;
 const PRESET_SCALE_1440: f32 = 1440.0 / 1080.0;
 const PRESET_NAME_FONT: TextStyle = TextStyle::new(10.0, 600.0);
 
-fn preset_thumb(state: &CrosshairState, preset: &CrosshairPreset) -> Pixels {
+fn preset_thumb(state: &CrosshairState, preset: &CrosshairPreset, display_scale: f32) -> Pixels {
+    let dpr = super::clamped_dpr(display_scale);
+    let dpr_bits = dpr.to_bits();
     let mut cache = state.pixels.borrow_mut();
-    if let Some((cached_cfg, px)) = cache.preset_thumbs.get(&preset.id)
+    if let Some((cached_cfg, cached_dpr, px)) = cache.preset_thumbs.get(&preset.id)
         && *cached_cfg == preset.config
+        && *cached_dpr == dpr_bits
     {
         return px.clone();
     }
-    let (w, h, rgba) = render_rgba(&preset.config, PRESET_TILE_PX, PRESET_SCALE_1440, 1.0, 2.0);
+    let (w, h, rgba) = render_rgba(&preset.config, PRESET_TILE_PX, PRESET_SCALE_1440, 1.0, dpr);
     let px = Pixels::from_rgba(w, h, rgba);
     cache
         .preset_thumbs
-        .insert(preset.id.clone(), (preset.config, px.clone()));
+        .insert(preset.id.clone(), (preset.config, dpr_bits, px.clone()));
     px
 }
 
@@ -114,6 +119,7 @@ fn rail_header_controls<S: 'static>(
 
 pub(super) fn view<S: 'static>(
     state: &CrosshairState,
+    display_scale: f32,
     p: &Palette,
     kit: &Kit,
     hooks: Hooks<S>,
@@ -130,7 +136,7 @@ pub(super) fn view<S: 'static>(
     } else {
         let mut strip = row().gap(10.0).px(12.0).py(12.0).center_y();
         for preset in &state.presets {
-            strip = strip.child(preset_tile(state, preset, p, hooks));
+            strip = strip.child(preset_tile(state, preset, display_scale, p, hooks));
         }
         el().key("xh-preset-strip-scroll")
             .w_full()
@@ -166,12 +172,13 @@ pub(super) fn view<S: 'static>(
 fn preset_tile<S: 'static>(
     state: &CrosshairState,
     preset: &CrosshairPreset,
+    display_scale: f32,
     p: &Palette,
     hooks: Hooks<S>,
 ) -> El {
     let write = hooks.write;
     let active = state.active_preset_id.as_deref() == Some(preset.id.as_str());
-    let thumb_px = preset_thumb(state, preset);
+    let thumb_px = preset_thumb(state, preset, display_scale);
     let load_cfg = preset.config;
     let apply_id = preset.id.clone();
     let delete_id = preset.id.clone();
@@ -195,7 +202,8 @@ fn preset_tile<S: 'static>(
         .child(
             el().w_full().h_full().center().child(
                 el().size(72.0, 72.0)
-                    .pixels_fit(&thumb_px, SurfaceFit::Stretch),
+                    .pixels_fit(&thumb_px, SurfaceFit::Stretch)
+                    .image_filter(ImageFilter::Nearest),
             ),
         )
         .child(
