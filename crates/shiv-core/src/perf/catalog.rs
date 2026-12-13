@@ -43,7 +43,7 @@ where
         .filter(|v| {
             v.get("tier")
                 .filter(|t| t.is_string())
-                .is_none_or(|t| serde_json::from_value::<Tier>(t.clone()).is_ok())
+                .is_none_or(|t| Tier::deserialize(t).is_ok())
         })
         .map(|v| serde_json::from_value(v).map_err(D::Error::custom))
         .collect()

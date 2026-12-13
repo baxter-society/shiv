@@ -455,14 +455,7 @@ pub(crate) fn resolve_file(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Open `path` for reading only if it resolves directly to a regular file
-/// without following a final symlink or blocking on special files.
-///
-/// # Errors
-///
-/// Returns an [`io::Error`] when `path` does not exist, is a symlink/FIFO/directory,
-/// or cannot be opened.
-pub fn open_regular_untrusted(path: &Path) -> io::Result<File> {
+fn open_regular_untrusted_with_meta(path: &Path) -> io::Result<(File, fs::Metadata)> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -501,7 +494,54 @@ pub fn open_regular_untrusted(path: &Path) -> io::Result<File> {
             "not a regular file",
         ));
     }
-    Ok(file)
+    Ok((file, meta))
+}
+
+/// Open `path` for reading only if it resolves directly to a regular file
+/// without following a final symlink or blocking on special files.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] when `path` does not exist, is a symlink/FIFO/directory,
+/// or cannot be opened.
+pub fn open_regular_untrusted(path: &Path) -> io::Result<File> {
+    open_regular_untrusted_with_meta(path).map(|(file, _)| file)
+}
+
+/// Read at most `max_bytes` from `path` into `buf` (reusing its capacity) after
+/// verifying via [`open_regular_untrusted`] that it is a regular non-symlink file.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidData`] if the file exceeds `max_bytes`, or
+/// any I/O error from opening or reading.
+pub(crate) fn read_regular_bytes_limited_into(
+    path: &Path,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    let (file, meta) = open_regular_untrusted_with_meta(path)?;
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds byte limit",
+        ));
+    }
+    buf.clear();
+    let reserve = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .saturating_add(1);
+    buf.reserve(reserve);
+    file.take(limit.saturating_add(1)).read_to_end(buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds byte limit",
+        ));
+    }
+    Ok(())
 }
 
 /// Read at most `max_bytes` from `path` after verifying via [`open_regular_untrusted`]
@@ -512,16 +552,8 @@ pub fn open_regular_untrusted(path: &Path) -> io::Result<File> {
 /// Returns [`io::ErrorKind::InvalidData`] if the file exceeds `max_bytes`, or
 /// any I/O error from opening or reading.
 pub fn read_regular_bytes_limited(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let file = open_regular_untrusted(path)?;
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds byte limit",
-        ));
-    }
+    read_regular_bytes_limited_into(path, max_bytes, &mut bytes)?;
     Ok(bytes)
 }
 

@@ -248,10 +248,15 @@ impl Client {
         etag: Option<&str>,
     ) -> Result<Option<CatalogResponse>, ApiError> {
         let url = format!("{}/v2/mods", self.base);
-        let headers: Vec<(&str, &str)> = etag
-            .filter(|e| !e.trim().is_empty())
-            .map_or_else(Vec::new, |e| vec![("If-None-Match", e)]);
-        let mut resp = get_with_redirects(&self.api, &url, &headers, None)?;
+        let header_buf;
+        let headers: &[(&str, &str)] = match etag.filter(|e| !e.trim().is_empty()) {
+            Some(e) => {
+                header_buf = [("If-None-Match", e)];
+                &header_buf
+            }
+            None => &[],
+        };
+        let mut resp = get_with_redirects(&self.api, &url, headers, None)?;
         if resp.status().as_u16() == 304 {
             return Ok(None);
         }

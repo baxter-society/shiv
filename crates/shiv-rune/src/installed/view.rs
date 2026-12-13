@@ -34,7 +34,7 @@ fn installed_header_actions<S: 'static>(
     hooks: Hooks<S>,
 ) -> El {
     let write = hooks.write;
-    let updatable = state.updatable_ids().len();
+    let updatable = state.updatable_count();
     let has_movable = state.rows.iter().any(|r| !r.pak_numbers.is_empty());
     let mut actions = row().gap(8.0).center_y();
 

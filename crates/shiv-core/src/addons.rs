@@ -221,13 +221,14 @@ pub fn list(addons: &Path) -> Result<Vec<InstalledVpk>, AddonsError> {
     let mut chunks: Vec<(u32, InstalledVpk)> = Vec::new();
     for entry in entries {
         let entry = entry.map_err(io_err)?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
         if !entry.file_type().map_err(io_err)?.is_file() {
             continue;
         }
-        let Some((stem, enabled)) = split_name(&name) else {
+        let raw_name = entry.file_name();
+        let Some(name) = raw_name.to_str() else {
+            continue;
+        };
+        let Some((stem, enabled)) = split_name(name) else {
             continue;
         };
         let (pak, chunk_of) = match parse_pak(stem) {
@@ -246,7 +247,7 @@ pub fn list(addons: &Path) -> Result<Vec<InstalledVpk>, AddonsError> {
             None => out.push(vpk),
         }
     }
-    chunks.sort_by(|a, b| a.1.file.cmp(&b.1.file));
+    chunks.sort_unstable_by(|a, b| a.1.file.cmp(&b.1.file));
     for (n, chunk) in chunks {
         let owner = out
             .iter_mut()
@@ -257,7 +258,7 @@ pub fn list(addons: &Path) -> Result<Vec<InstalledVpk>, AddonsError> {
             None => out.push(chunk),
         }
     }
-    out.sort_by_key(|v| (v.pak, !v.enabled));
+    out.sort_unstable_by(|a, b| (a.pak, !a.enabled, &a.file).cmp(&(b.pak, !b.enabled, &b.file)));
     Ok(out)
 }
 
@@ -291,10 +292,11 @@ pub fn set_enabled(vpk: &InstalledVpk, enabled: bool) -> Result<(), AddonsError>
         };
         for entry in fs::read_dir(&dir).map_err(io_err)? {
             let entry = entry.map_err(io_err)?;
-            let Some(n) = entry.file_name().to_str().map(str::to_owned) else {
+            let raw_name = entry.file_name();
+            let Some(n) = raw_name.to_str() else {
                 continue;
             };
-            if let Some((s, _)) = split_name(&n)
+            if let Some((s, _)) = split_name(n)
                 && matches!(parse_pak(s), Some((c, PakKind::Chunk(_))) if c == number)
                 && !stems.iter().any(|x| x == s)
             {
@@ -345,6 +347,23 @@ pub fn set_enabled(vpk: &InstalledVpk, enabled: bool) -> Result<(), AddonsError>
 /// target must be free or itself be moved; renames already done are undone if
 /// a later one fails.
 pub(crate) fn apply_moves(moves: &[(PathBuf, PathBuf)]) -> Result<(), AddonsError> {
+    fn rename_step<'a>(
+        from: &'a Path,
+        to: &'a Path,
+        done: &mut Vec<(&'a Path, &'a Path)>,
+    ) -> Result<(), AddonsError> {
+        match fs::rename(from, to) {
+            Ok(()) => {
+                done.push((from, to));
+                Ok(())
+            }
+            Err(source) => Err(AddonsError::Io {
+                path: from.to_path_buf(),
+                source,
+            }),
+        }
+    }
+
     let sources: std::collections::HashSet<&Path> =
         moves.iter().map(|(f, _)| f.as_path()).collect();
     let mut targets: std::collections::HashSet<&Path> =
@@ -354,6 +373,7 @@ pub(crate) fn apply_moves(moves: &[(PathBuf, PathBuf)]) -> Result<(), AddonsErro
         name.push(".reorder");
         PathBuf::from(name)
     };
+    let mut stagings: Vec<PathBuf> = Vec::with_capacity(moves.len());
     for (from, to) in moves {
         if !from.exists() {
             return Err(AddonsError::Io {
@@ -368,22 +388,22 @@ pub(crate) fn apply_moves(moves: &[(PathBuf, PathBuf)]) -> Result<(), AddonsErro
         if staging.exists() {
             return Err(AddonsError::TargetExists { target: staging });
         }
+        stagings.push(staging);
     }
-    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut step = |from: PathBuf, to: PathBuf| match fs::rename(&from, &to) {
-        Ok(()) => {
-            done.push((from, to));
-            Ok(())
-        }
-        Err(source) => Err(AddonsError::Io { path: from, source }),
-    };
+    let mut done: Vec<(&Path, &Path)> = Vec::with_capacity(moves.len() * 2);
     let result = moves
         .iter()
-        .try_for_each(|(from, _)| step(from.clone(), tmp(from)))
+        .zip(stagings.iter())
+        .try_for_each(|((from, _), staging)| {
+            rename_step(from.as_path(), staging.as_path(), &mut done)
+        })
         .and_then(|()| {
             moves
                 .iter()
-                .try_for_each(|(from, to)| step(tmp(from), to.clone()))
+                .zip(stagings.iter())
+                .try_for_each(|((_, to), staging)| {
+                    rename_step(staging.as_path(), to.as_path(), &mut done)
+                })
         });
     if result.is_err() {
         for (from, to) in done.into_iter().rev() {

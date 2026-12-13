@@ -659,7 +659,7 @@ fn resize_rgba_region(
     let mut row_cache: VecDeque<(u32, Vec<[f32; 4]>)> = VecDeque::new();
     let mut recycled: Vec<Vec<[f32; 4]>> = Vec::new();
     let mut acc = vec![[0.0f32; 4]; out_width];
-    let mut out = Vec::with_capacity(out_width * out_height * 4);
+    let mut out = vec![0u8; out_width * out_height * 4];
 
     let mut v_offset = 0usize;
     for dy in 0..out_height {
@@ -687,20 +687,20 @@ fn resize_rgba_region(
             let row_base = (crop_y as usize + sy as usize) * stride_bytes + crop_x_bytes;
             let src_row = &src[row_base..row_base + crop_w as usize * 4];
             let mut h_offset = 0usize;
-            for dx in 0..out_width {
-                let xs = hx.starts[dx] as usize;
-                let xc = hx.counts[dx] as usize;
+            for ((dst_px, &xs_u32), &xc_u32) in hbuf.iter_mut().zip(&hx.starts).zip(&hx.counts) {
+                let xs = xs_u32 as usize;
+                let xc = xc_u32 as usize;
                 let ws = &hx.weights[h_offset..h_offset + xc];
                 h_offset += xc;
+                let px_slice = &src_row[xs * 4..(xs + xc) * 4];
                 let mut sum = [0.0f32; 4];
-                for (i, &w) in ws.iter().enumerate() {
-                    let p = (xs + i) * 4;
-                    sum[0] += f32::from(src_row[p]) * w;
-                    sum[1] += f32::from(src_row[p + 1]) * w;
-                    sum[2] += f32::from(src_row[p + 2]) * w;
-                    sum[3] += f32::from(src_row[p + 3]) * w;
+                for (px, &w) in px_slice.as_chunks::<4>().0.iter().zip(ws) {
+                    sum[0] += f32::from(px[0]) * w;
+                    sum[1] += f32::from(px[1]) * w;
+                    sum[2] += f32::from(px[2]) * w;
+                    sum[3] += f32::from(px[3]) * w;
                 }
-                hbuf[dx] = sum;
+                *dst_px = sum;
             }
             row_cache.push_back((sy, hbuf));
         }
@@ -711,18 +711,19 @@ fn resize_rgba_region(
             let sy = y_start + u32::try_from(i).unwrap_or(0);
             let cache_idx = (sy - base_cached_y) as usize;
             let hrow = &row_cache[cache_idx].1;
-            for dx in 0..out_width {
-                acc[dx][0] += hrow[dx][0] * vw;
-                acc[dx][1] += hrow[dx][1] * vw;
-                acc[dx][2] += hrow[dx][2] * vw;
-                acc[dx][3] += hrow[dx][3] * vw;
+            for (dst, src_px) in acc.iter_mut().zip(hrow.iter()) {
+                dst[0] += src_px[0] * vw;
+                dst[1] += src_px[1] * vw;
+                dst[2] += src_px[2] * vw;
+                dst[3] += src_px[3] * vw;
             }
         }
-        for px in &acc {
-            out.push((px[0] + 0.5).clamp(0.0, 255.0) as u8);
-            out.push((px[1] + 0.5).clamp(0.0, 255.0) as u8);
-            out.push((px[2] + 0.5).clamp(0.0, 255.0) as u8);
-            out.push((px[3] + 0.5).clamp(0.0, 255.0) as u8);
+        let out_row = &mut out[dy * out_width * 4..(dy + 1) * out_width * 4];
+        for (dst_px, px) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&acc) {
+            dst_px[0] = (px[0] + 0.5).clamp(0.0, 255.0) as u8;
+            dst_px[1] = (px[1] + 0.5).clamp(0.0, 255.0) as u8;
+            dst_px[2] = (px[2] + 0.5).clamp(0.0, 255.0) as u8;
+            dst_px[3] = (px[3] + 0.5).clamp(0.0, 255.0) as u8;
         }
     }
     out

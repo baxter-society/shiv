@@ -330,9 +330,9 @@ fn path_for(addons: &Path, mod_id: &str) -> PathBuf {
 
 const MAX_SIDECAR_BYTES: usize = 512 * 1024;
 
-fn read_file(path: &Path) -> Result<Option<Sidecar>, SidecarError> {
-    let bytes = match crate::fs_util::read_regular_bytes_limited(path, MAX_SIDECAR_BYTES) {
-        Ok(b) => b,
+fn read_file_with_buf(path: &Path, buf: &mut Vec<u8>) -> Result<Option<Sidecar>, SidecarError> {
+    match crate::fs_util::read_regular_bytes_limited_into(path, MAX_SIDECAR_BYTES, buf) {
+        Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(SidecarError::Io {
@@ -340,13 +340,18 @@ fn read_file(path: &Path) -> Result<Option<Sidecar>, SidecarError> {
                 source,
             });
         }
-    };
-    serde_json::from_slice(&bytes)
+    }
+    serde_json::from_slice(buf)
         .map(Some)
         .map_err(|source| SidecarError::Parse {
             path: path.to_path_buf(),
             source,
         })
+}
+
+fn read_file(path: &Path) -> Result<Option<Sidecar>, SidecarError> {
+    let mut buf = Vec::new();
+    read_file_with_buf(path, &mut buf)
 }
 
 /// Read the sidecar for `mod_id`. Missing is `Ok(None)`; corrupt is an error.
@@ -623,35 +628,33 @@ fn enabled_name(vpk: &InstalledVpk) -> Option<String> {
 /// All sidecars in `<addons>/.shiv`; only `<valid-id>.json` files are considered
 /// and corrupt ones are skipped.
 fn read_all(addons: &Path) -> Vec<Sidecar> {
-    let Ok(entries) = fs::read_dir(addons.join(DIR)) else {
+    let mut path = addons.join(DIR);
+    let Ok(entries) = fs::read_dir(&path) else {
         return Vec::new();
     };
-    let mut out = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut buf = Vec::with_capacity(1024);
     for entry in entries.flatten() {
-        let is_file = entry
-            .file_type()
-            .is_ok_and(|ft| ft.is_file() || (ft.is_symlink() && entry.path().is_file()));
-        if !is_file {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
             continue;
         }
-        let path = entry.path();
-        let Some(id) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_suffix(".json"))
-        else {
+        let raw_name = entry.file_name();
+        let Some(id) = raw_name.to_str().and_then(|n| n.strip_suffix(".json")) else {
             continue;
         };
         if validate(id).is_err() {
             continue;
         }
-        if let Ok(Some(s)) = read_file(&path)
+        path.push(&raw_name);
+        if let Ok(Some(s)) = read_file_with_buf(&path, &mut buf)
             && s.mod_id == id
         {
-            out.insert(s.mod_id.clone(), s);
+            out.push(s);
         }
+        path.pop();
     }
-    out.into_values().collect()
+    out.sort_unstable_by(|a, b| a.mod_id.cmp(&b.mod_id));
+    out
 }
 
 /// Group installed VPKs by sidecar. Sidecar mods come first (by mod id), then
@@ -675,8 +678,17 @@ pub fn group(addons: &Path) -> Vec<InstalledMod> {
             }
         }
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(by_name.len());
     for s in read_all(addons) {
+        if s.vpks.len() == 1 && dupes.is_empty() {
+            if let Some((_, v)) = by_name.remove(&s.vpks[0]) {
+                out.push(InstalledMod {
+                    sidecar: Some(s),
+                    vpks: vec![v],
+                });
+            }
+            continue;
+        }
         let mut mine: Vec<(usize, InstalledVpk)> = Vec::new();
         for name in &s.vpks {
             if let Some(entry) = by_name.remove(name) {
@@ -695,7 +707,7 @@ pub fn group(addons: &Path) -> Vec<InstalledMod> {
         }
         if !mine.is_empty() {
             if mine.len() > 1 {
-                mine.sort_by_key(|(idx, _)| *idx);
+                mine.sort_unstable_by_key(|(idx, _)| *idx);
             }
             out.push(InstalledMod {
                 sidecar: Some(s),
@@ -708,7 +720,7 @@ pub fn group(addons: &Path) -> Vec<InstalledMod> {
         .map(|(name, (idx, v))| (name, idx, v))
         .chain(dupes)
         .collect();
-    leftover.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    leftover.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     out.extend(leftover.into_iter().map(|(_, _, v)| InstalledMod {
         sidecar: None,
         vpks: vec![v],
@@ -1237,37 +1249,38 @@ fn pak_of(v: &addons::InstalledVpk) -> u32 {
 struct SidecarRef<'a> {
     mod_id: &'a str,
     name: &'a str,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     version: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     version_label: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     thumbnail_url: &'a Option<String>,
-    vpks: &'a [String],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vpks: &'a [&'a str],
+    #[serde(skip_serializing_if = "Option::is_none")]
     nsfw: &'a Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     hero: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     category: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     notes: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     source: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     stamps: &'a Option<Vec<Stamp>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     unverified: &'a Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     files: &'a Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     position_locked: &'a Option<bool>,
 }
 
 fn write_with_vpks_buf(
-    dir: &Path,
+    path_buf: &mut PathBuf,
+    file_name: &mut String,
     s: &Sidecar,
-    vpks: &[String],
+    vpks: &[&str],
     json_buf: &mut Vec<u8>,
 ) -> Result<(), SidecarError> {
     validate(&s.mod_id)?;
@@ -1294,11 +1307,21 @@ fn write_with_vpks_buf(
         position_locked: &s.position_locked,
     };
     serde_json::to_writer_pretty(&mut *json_buf, &view).map_err(|source| SidecarError::Parse {
-        path: dir.to_path_buf(),
+        path: path_buf.clone(),
         source,
     })?;
-    let final_path = dir.join(format!("{}.json", s.mod_id));
-    crate::fs_util::write_atomic(&final_path, json_buf).map_err(|e| io_err(&final_path, e))
+    file_name.clear();
+    file_name.push_str(&s.mod_id);
+    file_name.push_str(".json");
+    path_buf.push(&*file_name);
+    let write_res = crate::fs_util::write_atomic(path_buf, json_buf);
+    if let Err(e) = write_res {
+        let err = io_err(path_buf, e);
+        path_buf.pop();
+        return Err(err);
+    }
+    path_buf.pop();
+    Ok(())
 }
 
 /// Apply `plan`'s renames, then keep the sidecars in `order` pointing at the
@@ -1316,11 +1339,12 @@ fn apply_plan(
         .iter()
         .map(|(old, new)| (old.as_str(), new.as_str()))
         .collect();
-    let dir = addons.join(DIR);
+    let mut path_buf = addons.join(DIR);
     let mut dir_created = false;
     let mut json_buf = Vec::with_capacity(512);
-    let mut new_vpks: Vec<String> = Vec::new();
-    let mut written: Vec<&Sidecar> = Vec::new();
+    let mut file_name = String::with_capacity(64);
+    let mut new_vpks: Vec<&str> = Vec::new();
+    let mut written: Vec<&Sidecar> = Vec::with_capacity(renames.len());
     for s in order.iter().filter_map(|m| m.sidecar.as_ref()) {
         if !s
             .vpks
@@ -1330,8 +1354,8 @@ fn apply_plan(
             continue;
         }
         if !dir_created {
-            fs::create_dir_all(&dir).map_err(|source| SidecarError::Io {
-                path: dir.clone(),
+            fs::create_dir_all(&path_buf).map_err(|source| SidecarError::Io {
+                path: path_buf.clone(),
                 source,
             })?;
             dir_created = true;
@@ -1339,11 +1363,21 @@ fn apply_plan(
         new_vpks.clear();
         for name in &s.vpks {
             let next = renames.get(name.as_str()).copied().unwrap_or(name.as_str());
-            new_vpks.push(next.to_owned());
+            new_vpks.push(next);
         }
-        if let Err(e) = write_with_vpks_buf(&dir, s, &new_vpks, &mut json_buf) {
+        if let Err(e) =
+            write_with_vpks_buf(&mut path_buf, &mut file_name, s, &new_vpks, &mut json_buf)
+        {
             for old in written {
-                let _ = write_with_vpks_buf(&dir, old, &old.vpks, &mut json_buf);
+                new_vpks.clear();
+                new_vpks.extend(old.vpks.iter().map(String::as_str));
+                let _ = write_with_vpks_buf(
+                    &mut path_buf,
+                    &mut file_name,
+                    old,
+                    &new_vpks,
+                    &mut json_buf,
+                );
             }
             let undo: Vec<_> = plan
                 .moves

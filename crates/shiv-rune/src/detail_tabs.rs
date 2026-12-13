@@ -204,7 +204,7 @@ impl DetailTabsState {
             cache.query.clear();
         }
         if had_heavy {
-            release_freed_memory();
+            let _ = rune::task::spawn_background("shiv-detail-tabs-trim", release_freed_memory);
         }
     }
 

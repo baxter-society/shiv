@@ -23,7 +23,7 @@ const ZOOM_CHIP_FONT: TextStyle = TextStyle::new(11.5, 600.0).mono();
 
 fn decode_backdrop(bytes: &[u8]) -> Pixels {
     if let Ok(img) = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP) {
-        let rgba = img.to_rgba8();
+        let rgba = img.into_rgba8();
         Pixels::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
     } else {
         Pixels::new()
@@ -34,7 +34,7 @@ fn decode_thumbnail(bytes: &[u8]) -> Pixels {
     if let Ok(img) = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP) {
         let thumb = img
             .resize_to_fill(96, 54, image::imageops::FilterType::Triangle)
-            .to_rgba8();
+            .into_rgba8();
         Pixels::from_rgba(thumb.width(), thumb.height(), thumb.into_raw())
     } else {
         Pixels::new()

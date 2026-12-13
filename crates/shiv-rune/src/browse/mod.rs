@@ -17,7 +17,7 @@ use std::time::Instant;
 use rune::tok::TextStyle;
 use rune::{AppHandle, El, Pixels, TextEdit, col};
 use rune_kit::Kit;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use shiv_api::{
     CatalogIndex, DownloadFile, HeroIconEntry, ModDto, ModQueryRef, NativeListing, SortKey,
 };
@@ -40,7 +40,6 @@ pub(crate) use taxonomy::{CanonicalCategory, DEADLOCK_HEROES, HERO_NONE, ShortDa
 
 pub(super) const SCROLL_SETTLE_MS: u64 = 140;
 
-pub(super) const CARD_TITLE: TextStyle = TextStyle::new(13.5, 650.0);
 pub(super) const DETAIL_TITLE: TextStyle = TextStyle::new(20.0, 700.0);
 pub(super) const METRIC: TextStyle = TextStyle::new(12.0, 650.0).mono();
 
@@ -294,8 +293,7 @@ fn build_id_order(mods: &[ModDto]) -> Arc<[u32]> {
     Arc::from(order)
 }
 
-/// Normalize a hero name or class name for fast case/punctuation-insensitive icon lookup.
-pub(crate) fn normalize_hero_lookup(raw: &str) -> Option<String> {
+fn normalize_hero_into<'a>(raw: &str, stack_buf: &'a mut [u8; 64]) -> Option<Cow<'a, str>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -304,25 +302,55 @@ pub(crate) fn normalize_hero_lookup(raw: &str) -> Option<String> {
         .get(..4)
         .filter(|p| p.eq_ignore_ascii_case("the "))
         .map_or(trimmed, |_| &trimmed[4..]);
-    let mut out = String::with_capacity(without_article.len());
+    let mut len = 0usize;
+    let mut overflow: Option<String> = None;
     for b in without_article.bytes() {
-        if b.is_ascii_alphanumeric() {
-            out.push(char::from(b.to_ascii_lowercase()));
+        if !b.is_ascii_alphanumeric() {
+            continue;
+        }
+        let lower = b.to_ascii_lowercase();
+        if let Some(buf) = overflow.as_mut() {
+            buf.push(char::from(lower));
+        } else if len < stack_buf.len() {
+            stack_buf[len] = lower;
+            len += 1;
+        } else {
+            let mut buf = String::with_capacity(without_article.len());
+            if let Ok(prefix) = std::str::from_utf8(&stack_buf[..len]) {
+                buf.push_str(prefix);
+            }
+            buf.push(char::from(lower));
+            overflow = Some(buf);
         }
     }
-    (!out.is_empty()).then_some(out)
+    if let Some(buf) = overflow {
+        return Some(Cow::Owned(buf));
+    }
+    if len == 0 {
+        return None;
+    }
+    std::str::from_utf8(&stack_buf[..len])
+        .ok()
+        .map(Cow::Borrowed)
+}
+
+/// Normalize a hero name or class name for fast case/punctuation-insensitive icon lookup.
+pub(crate) fn normalize_hero_lookup(raw: &str) -> Option<String> {
+    let mut stack_buf = [0u8; 64];
+    normalize_hero_into(raw, &mut stack_buf).map(Cow::into_owned)
 }
 
 fn compute_row_meta(m: &mut ModDto, is_native_source: bool) -> RowMeta {
     m.shrink_to_fit();
+    let canonical_category = taxonomy::mod_canonical_category(m);
     RowMeta {
         canonical_hero: taxonomy::effective_hero(m),
         date_label: m
             .last_updated()
             .map_or_else(ShortDate::default, taxonomy::format_short_date_inline),
-        canonical_category: taxonomy::mod_canonical_category(m),
+        canonical_category,
         is_audio: taxonomy::is_audio_mod(m),
-        is_map: taxonomy::is_map_mod(m),
+        is_map: canonical_category == CanonicalCategory::Maps,
         is_outdated: taxonomy::is_outdated_mod(m, is_native_source),
     }
 }
@@ -649,7 +677,7 @@ impl BrowseState {
 
         let mut general_count = 0_usize;
         let mut per_hero: FxHashMap<&'static str, usize> = FxHashMap::default();
-        let mut per_cat: BTreeMap<CanonicalCategory, usize> = BTreeMap::new();
+        let mut per_cat = [0_usize; CanonicalCategory::ALL.len()];
 
         let mut tally = |range: std::ops::Range<usize>| {
             for idx in range {
@@ -664,7 +692,7 @@ impl BrowseState {
                 } else {
                     general_count += 1;
                 }
-                *per_cat.entry(rm.canonical_category).or_insert(0) += 1;
+                per_cat[rm.canonical_category as usize] += 1;
             }
         };
 
@@ -692,7 +720,7 @@ impl BrowseState {
         self.category_counts = CanonicalCategory::ALL
             .into_iter()
             .filter_map(|cat| {
-                let n = per_cat.get(&cat).copied().unwrap_or(0);
+                let n = per_cat[cat as usize];
                 (n > 0 || self.selected_categories.contains(&cat)).then_some((cat, n))
             })
             .collect();
@@ -781,62 +809,80 @@ impl BrowseState {
             heroes: &[],
             author_id: None,
         };
-        let mut hits = self.bundle.index.query_ref(&self.bundle.mods, &query);
+        let mut hits = std::mem::take(&mut self.filtered);
+        self.bundle
+            .index
+            .query_ref_into(&self.bundle.mods, &query, &mut hits);
         let all_gb_and_sources = self.gamebanana_enabled
             && matches!(self.active_source, SourceKey::All)
             && self.bundle.source_spans.iter().all(|s| s.source.enabled);
         let include = self.filter_mode == FilterMode::Include;
         let has_hero_filter = !self.selected_heroes.is_empty();
-        let has_cat_filter = !self.selected_categories.is_empty();
+        let mut cat_mask = 0_u16;
+        for &cat in &self.selected_categories {
+            cat_mask |= 1_u16 << (cat as usize);
+        }
+        let has_cat_filter = cat_mask != 0;
         let filter_nsfw_only = self.show_nsfw && self.nsfw_only;
 
-        hits.retain(|&idx| {
-            if !all_gb_and_sources && !self.index_visible(idx) {
-                return false;
-            }
-            let Some(m) = self.bundle.mods.get(idx) else {
-                return false;
-            };
-            let Some(rm) = self.bundle.row_meta.get(idx) else {
-                return false;
-            };
-            if !Self::matches_tab(self.content_tab, rm) {
-                return false;
-            }
-            if has_hero_filter {
-                let matched = rm.canonical_hero.map_or_else(
-                    || self.selected_heroes.contains(HERO_NONE),
-                    |h| self.selected_heroes.contains(h),
-                );
-                if matched != include {
+        let needs_post_filter = !all_gb_and_sources
+            || self.content_tab != BrowseContentTab::All
+            || has_hero_filter
+            || has_cat_filter
+            || self.favorites_only
+            || filter_nsfw_only
+            || self.hide_outdated
+            || self.author_filter.is_some();
+
+        if needs_post_filter {
+            hits.retain(|&idx| {
+                if !all_gb_and_sources && !self.index_visible(idx) {
                     return false;
                 }
-            }
-            if has_cat_filter {
-                let matched = self.selected_categories.contains(&rm.canonical_category);
-                if matched != include {
+                let Some(m) = self.bundle.mods.get(idx) else {
+                    return false;
+                };
+                let Some(rm) = self.bundle.row_meta.get(idx) else {
+                    return false;
+                };
+                if !Self::matches_tab(self.content_tab, rm) {
                     return false;
                 }
-            }
-            if self.favorites_only && !self.favorites.contains(&m.id) {
-                return false;
-            }
-            if filter_nsfw_only && !m.is_nsfw {
-                return false;
-            }
-            if self.hide_outdated && rm.is_outdated {
-                return false;
-            }
-            if let Some(author) = self.author_filter.as_deref()
-                && !m
-                    .author
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(author))
-            {
-                return false;
-            }
-            true
-        });
+                if has_hero_filter {
+                    let matched = rm.canonical_hero.map_or_else(
+                        || self.selected_heroes.contains(HERO_NONE),
+                        |h| self.selected_heroes.contains(h),
+                    );
+                    if matched != include {
+                        return false;
+                    }
+                }
+                if has_cat_filter {
+                    let matched = (cat_mask & (1_u16 << (rm.canonical_category as usize))) != 0;
+                    if matched != include {
+                        return false;
+                    }
+                }
+                if self.favorites_only && !self.favorites.contains(&m.id) {
+                    return false;
+                }
+                if filter_nsfw_only && !m.is_nsfw {
+                    return false;
+                }
+                if self.hide_outdated && rm.is_outdated {
+                    return false;
+                }
+                if let Some(author) = self.author_filter.as_deref()
+                    && !m
+                        .author
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(author))
+                {
+                    return false;
+                }
+                true
+            });
+        }
         self.filtered = hits;
         self.list_version = self.list_version.wrapping_add(1);
         if self.selected_id.is_none() {
@@ -957,15 +1003,35 @@ impl BrowseState {
         self.show_nsfw = on;
         if !on {
             self.nsfw_only = false;
-            let mods = &self.bundle.mods;
-            self.thumb_pixels.ensure_obscured_matching(|url| {
-                mods.iter()
-                    .any(|m| m.is_nsfw && thumb_url_cow(m).as_deref() == Some(url))
-            });
-            self.gallery_pixels.ensure_obscured_matching(|url| {
-                mods.iter()
-                    .any(|m| m.is_nsfw && m.images.iter().any(|img| img == url))
-            });
+            let need_thumbs = !self.thumb_pixels.is_empty();
+            let need_gallery = !self.gallery_pixels.is_empty();
+            if need_thumbs || need_gallery {
+                let mut nsfw_thumbs: FxHashSet<Cow<'_, str>> = FxHashSet::default();
+                let mut nsfw_gallery: FxHashSet<Cow<'_, str>> = FxHashSet::default();
+                for m in self.bundle.mods.iter().filter(|m| m.is_nsfw) {
+                    if need_thumbs && let Some(u) = thumb_url_cow(m) {
+                        nsfw_thumbs.insert(u);
+                    }
+                    if need_gallery {
+                        for img in &m.images {
+                            nsfw_gallery.insert(Cow::Borrowed(img.as_str()));
+                        }
+                        if m.images.is_empty()
+                            && let Some(u) = thumb_url_cow(m)
+                        {
+                            nsfw_gallery.insert(u);
+                        }
+                    }
+                }
+                if need_thumbs {
+                    self.thumb_pixels
+                        .ensure_obscured_matching(|url| nsfw_thumbs.contains(url));
+                }
+                if need_gallery {
+                    self.gallery_pixels
+                        .ensure_obscured_matching(|url| nsfw_gallery.contains(url));
+                }
+            }
         }
         self.apply_filter();
     }
@@ -1012,8 +1078,9 @@ impl BrowseState {
 
     /// Resolve a hero head icon for a hero name (used by hero filter popover and mod cards).
     pub(crate) fn hero_icon_for_name(&self, name: &str) -> Option<(Option<&Pixels>, &str)> {
-        let key = normalize_hero_lookup(name)?;
-        let url = self.hero_icon_urls.get(&key)?.as_str();
+        let mut stack_buf = [0u8; 64];
+        let key = normalize_hero_into(name, &mut stack_buf)?;
+        let url = self.hero_icon_urls.get(key.as_ref())?.as_str();
         let px = self.hero_icon_pixels.get_display(url, false);
         Some((px, url))
     }
@@ -1159,7 +1226,7 @@ impl BrowseState {
         self.gallery_thumbs.clear();
         self.gallery_pixels.clear_and_trim();
         self.pending_cold_trim = true;
-        release_freed_memory();
+        let _ = rune::task::spawn_background("shiv-detail-trim", release_freed_memory);
     }
 
     pub(crate) fn take_cold_trim(&mut self) -> bool {

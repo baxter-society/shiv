@@ -102,9 +102,14 @@ pub fn is_donation_url(url: &str) -> bool {
     if host.is_empty() || host.contains(['@', ':', '\\']) {
         return false;
     }
-    let host = host.to_ascii_lowercase();
-    let host = host.strip_prefix("www.").unwrap_or(&host);
-    DONATION_HOSTS.contains(&host)
+    let host = if host.len() >= 4 && host.as_bytes()[..4].eq_ignore_ascii_case(b"www.") {
+        &host[4..]
+    } else {
+        host
+    };
+    DONATION_HOSTS
+        .iter()
+        .any(|known| host.eq_ignore_ascii_case(known))
 }
 
 fn non_empty(s: Option<&str>) -> Option<&str> {
@@ -332,8 +337,16 @@ pub fn write_catalog_writer(writer: impl io::Write, mods: &[ModDto]) -> Result<(
 ///
 /// Returns [`ApiError::Parse`] on malformed JSON syntax or [`ApiError::Network`]
 /// when reading `reader` fails.
+#[inline]
 pub fn parse_catalog_reader(
-    reader: impl io::Read,
+    mut reader: impl io::Read,
+    capacity_hint: usize,
+) -> Result<Vec<ModDto>, ApiError> {
+    parse_catalog_dyn(&mut reader, capacity_hint)
+}
+
+fn parse_catalog_dyn(
+    reader: &mut dyn io::Read,
     capacity_hint: usize,
 ) -> Result<Vec<ModDto>, ApiError> {
     let mut stream = ChunkReader::new(reader);
@@ -360,13 +373,32 @@ pub fn parse_catalog_reader(
             return Err(ApiError::Parse("trailing comma in catalog array".into()));
         }
         let mut elem_start = stream.cursor;
-        let elem_end = match first {
-            b'{' | b'[' => stream.scan_container(&mut elem_start)?,
-            b'"' => stream.scan_quoted(&mut elem_start)?,
-            _ => stream.scan_primitive(&mut elem_start)?,
+        let row: StreamingRow = if first == b'{' {
+            let mut de =
+                serde_json::Deserializer::from_slice(&stream.buf[elem_start..stream.filled])
+                    .into_iter::<StreamingRow>();
+            match de.next() {
+                Some(Ok(row)) => {
+                    stream.cursor = elem_start + de.byte_offset();
+                    row
+                }
+                Some(Err(err)) if err.is_eof() && !stream.eof => {
+                    let elem_end = stream.scan_container(&mut elem_start)?;
+                    serde_json::from_slice(&stream.buf[elem_start..elem_end])
+                        .map_err(|e| ApiError::Parse(e.to_string()))?
+                }
+                Some(Err(err)) => return Err(ApiError::Parse(err.to_string())),
+                None => return Err(ApiError::Parse("unexpected EOF in catalog entry".into())),
+            }
+        } else {
+            let elem_end = match first {
+                b'[' => stream.scan_container(&mut elem_start)?,
+                b'"' => stream.scan_quoted(&mut elem_start)?,
+                _ => stream.scan_primitive(&mut elem_start)?,
+            };
+            serde_json::from_slice(&stream.buf[elem_start..elem_end])
+                .map_err(|e| ApiError::Parse(e.to_string()))?
         };
-        let row: StreamingRow = serde_json::from_slice(&stream.buf[elem_start..elem_end])
-            .map_err(|e| ApiError::Parse(e.to_string()))?;
         if let Some(m) = row.0 {
             mods.push(m);
         }
@@ -388,16 +420,16 @@ pub fn parse_catalog_reader(
 
 const CATALOG_CHUNK: usize = 256 * 1024;
 
-struct ChunkReader<R> {
-    reader: R,
+struct ChunkReader<'a> {
+    reader: &'a mut dyn io::Read,
     buf: Vec<u8>,
     cursor: usize,
     filled: usize,
     eof: bool,
 }
 
-impl<R: io::Read> ChunkReader<R> {
-    fn new(reader: R) -> Self {
+impl<'a> ChunkReader<'a> {
+    fn new(reader: &'a mut dyn io::Read) -> Self {
         Self {
             reader,
             buf: vec![0u8; CATALOG_CHUNK],
@@ -561,9 +593,10 @@ impl<R: io::Read> ChunkReader<R> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) struct CatalogRows(pub Vec<ModDto>);
 
+#[cfg(test)]
 impl<'de> Deserialize<'de> for CatalogRows {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct RowsVisitor;
@@ -798,7 +831,7 @@ impl<'de> Deserialize<'de> for ModField {
                 })
             }
         }
-        deserializer.deserialize_str(V)
+        deserializer.deserialize_identifier(V)
     }
 }
 
@@ -867,7 +900,7 @@ impl<'de> Deserialize<'de> for MetadataField {
                 })
             }
         }
-        deserializer.deserialize_str(V)
+        deserializer.deserialize_identifier(V)
     }
 }
 
@@ -894,7 +927,7 @@ impl<'de> Deserialize<'de> for DonationLinkField {
                 })
             }
         }
-        deserializer.deserialize_str(V)
+        deserializer.deserialize_identifier(V)
     }
 }
 

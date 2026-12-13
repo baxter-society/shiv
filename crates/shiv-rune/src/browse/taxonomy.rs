@@ -83,17 +83,23 @@ pub(crate) fn normalize_hero(raw: &str) -> Option<&'static str> {
             return Some(hero);
         }
     }
-    let compact: String = trimmed
-        .bytes()
-        .filter(u8::is_ascii_alphanumeric)
-        .map(|b| char::from(b.to_ascii_lowercase()))
-        .collect();
-    match compact.as_str() {
-        "viktor" => Some("Victor"),
-        "moandkrill" => Some("Mo & Krill"),
-        "7" | "gigawatt" | "gigawattprisoner" => Some("Seven"),
-        "deadpack" => Some("Deadman Danny"),
-        "chessmaster" => Some("Solomon"),
+    let mut buf = [0u8; 24];
+    let mut len = 0usize;
+    for b in trimmed.bytes() {
+        if b.is_ascii_alphanumeric() {
+            if len >= buf.len() {
+                return None;
+            }
+            buf[len] = b.to_ascii_lowercase();
+            len += 1;
+        }
+    }
+    match &buf[..len] {
+        b"viktor" => Some("Victor"),
+        b"moandkrill" => Some("Mo & Krill"),
+        b"7" | b"gigawatt" | b"gigawattprisoner" => Some("Seven"),
+        b"deadpack" => Some("Deadman Danny"),
+        b"chessmaster" => Some("Solomon"),
         _ => None,
     }
 }
@@ -175,59 +181,71 @@ impl CanonicalCategory {
     }
 }
 
+fn ascii_lower_trimmed<'a>(raw: &str, buf: &'a mut [u8; 32]) -> Option<&'a [u8]> {
+    let trimmed = raw.trim().as_bytes();
+    if trimmed.len() > buf.len() {
+        return None;
+    }
+    for (dst, &b) in buf.iter_mut().zip(trimmed) {
+        *dst = b.to_ascii_lowercase();
+    }
+    Some(&buf[..trimmed.len()])
+}
+
 /// Map any raw catalog category string onto a curated [`CanonicalCategory`].
 /// Hero names and stray tags fold into [`CanonicalCategory::Other`] instead of polluting the filter.
 pub(crate) fn canonical_category(raw: &str) -> CanonicalCategory {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "skins" | "skin" => CanonicalCategory::Skins,
-        "gameplay modifications"
-        | "gameplay"
-        | "gameplay events"
-        | "movement"
-        | "quality of life/fixes" => CanonicalCategory::Gameplay,
-        "hud" | "huds" | "guis" | "gui" | "ui" => CanonicalCategory::Hud,
-        "model replacement" | "models" | "model" | "animations" | "npcs" | "soul container" => {
-            CanonicalCategory::Models
-        }
-        "music" | "in-game music" => CanonicalCategory::Music,
-        "maps" | "map" => CanonicalCategory::Maps,
-        "abilities" | "ability sounds" => CanonicalCategory::AbilitySounds,
-        "weapons" | "weapon sounds" | "rifles" => CanonicalCategory::WeaponSounds,
-        "vos" | "voice lines" | "vo" => CanonicalCategory::VoiceLines,
-        "killsounds" | "kill sounds" => CanonicalCategory::KillSounds,
-        "killstreak music" => CanonicalCategory::KillstreakMusic,
+    let mut buf = [0u8; 32];
+    let Some(lower) = ascii_lower_trimmed(raw, &mut buf) else {
+        return CanonicalCategory::Other;
+    };
+    match lower {
+        b"skins" | b"skin" => CanonicalCategory::Skins,
+        b"gameplay modifications"
+        | b"gameplay"
+        | b"gameplay events"
+        | b"movement"
+        | b"quality of life/fixes" => CanonicalCategory::Gameplay,
+        b"hud" | b"huds" | b"guis" | b"gui" | b"ui" => CanonicalCategory::Hud,
+        b"model replacement" | b"models" | b"model" | b"animations" | b"npcs"
+        | b"soul container" => CanonicalCategory::Models,
+        b"music" | b"in-game music" => CanonicalCategory::Music,
+        b"maps" | b"map" => CanonicalCategory::Maps,
+        b"abilities" | b"ability sounds" => CanonicalCategory::AbilitySounds,
+        b"weapons" | b"weapon sounds" | b"rifles" => CanonicalCategory::WeaponSounds,
+        b"vos" | b"voice lines" | b"vo" => CanonicalCategory::VoiceLines,
+        b"killsounds" | b"kill sounds" => CanonicalCategory::KillSounds,
+        b"killstreak music" => CanonicalCategory::KillstreakMusic,
         _ => CanonicalCategory::Other,
     }
 }
 
 pub(crate) fn is_audio_category_name(name: &str) -> bool {
+    let mut buf = [0u8; 32];
+    let Some(lower) = ascii_lower_trimmed(name, &mut buf) else {
+        return false;
+    };
     matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "audio"
-            | "sound"
-            | "sounds"
-            | "sound packs"
-            | "in-game music"
-            | "vos"
-            | "voice lines"
-            | "item sounds"
-            | "killsounds"
-            | "kill sounds"
-            | "killstreak music"
-            | "music"
-            | "ability sounds"
-            | "weapon sounds"
+        lower,
+        b"audio"
+            | b"sound"
+            | b"sounds"
+            | b"sound packs"
+            | b"in-game music"
+            | b"vos"
+            | b"voice lines"
+            | b"item sounds"
+            | b"killsounds"
+            | b"kill sounds"
+            | b"killstreak music"
+            | b"music"
+            | b"ability sounds"
+            | b"weapon sounds"
     )
 }
 
 pub(crate) fn is_audio_mod(m: &ModDto) -> bool {
     m.is_audio || m.category.as_deref().is_some_and(is_audio_category_name)
-}
-
-pub(crate) fn is_map_mod(m: &ModDto) -> bool {
-    m.category
-        .as_deref()
-        .is_some_and(|c| canonical_category(c) == CanonicalCategory::Maps)
 }
 
 pub(crate) fn mod_canonical_category(m: &ModDto) -> CanonicalCategory {

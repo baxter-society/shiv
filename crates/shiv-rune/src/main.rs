@@ -535,10 +535,10 @@ fn poll_state(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= s.complock.drain_completed();
-    changed |= s.crosshair.poll_flash(std::time::Instant::now(), tx);
-    changed |= s.config.poll_flash(std::time::Instant::now(), tx);
+    let now = std::time::Instant::now();
+    changed |= s.crosshair.poll_flash(now, tx);
+    changed |= s.config.poll_flash(now, tx);
     if s.boot.is_live() && matches!(s.probe, ActiveProbe::None) {
-        let now = std::time::Instant::now();
         changed |= if s.window_visible && s.window_focused {
             s.launch.poll_blink(now, tx)
         } else {
@@ -546,12 +546,7 @@ fn poll_state(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         };
     }
     if s.settings_ui.theme_picker.has_pending_timer() {
-        changed |= s.dispatch_theme_picker(
-            ThemePickerEvent::Tick {
-                now: std::time::Instant::now(),
-            },
-            tx,
-        );
+        changed |= s.dispatch_theme_picker(ThemePickerEvent::Tick { now }, tx);
     }
     if !s.boot.is_sample()
         && s.boot.is_live()
