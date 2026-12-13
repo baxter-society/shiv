@@ -366,6 +366,7 @@ fn profile_card_actions<S: 'static>(
     name: &str,
     is_active: bool,
     locked: bool,
+    p: &Palette,
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
@@ -387,7 +388,7 @@ fn profile_card_actions<S: 'static>(
     } else {
         let sw_id = id.to_owned();
         let mut sw_btn = Button::new(i18n::profiles_switch())
-            .variant(ButtonVariant::Submit)
+            .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut S| switch_profile(s, sw_id.clone(), hooks));
         if locked {
@@ -455,14 +456,18 @@ fn profile_card_actions<S: 'static>(
 
     if !is_active {
         let del_id = id.to_owned();
-        actions = actions.child(icon_action(
-            format!("prof-del-{id}"),
-            &icons::TRASH,
-            i18n::delete_label(),
-            locked,
-            kit,
-            move |s: &mut S| write(s).open_delete_modal(&del_id),
-        ));
+        let mut del_btn = IconButton::new(&icons::TRASH)
+            .variant(IconButtonVariant::GhostDanger)
+            .control_size(ControlSize::Small)
+            .label(i18n::delete_label())
+            .help(i18n::delete_label())
+            .on_press(move |s: &mut S| write(s).open_delete_modal(&del_id));
+        if locked {
+            del_btn = del_btn.state(KitState::Disabled);
+        }
+        actions = actions
+            .child(el().w(1.0).h(14.0).mx(3.0).fill(p.border))
+            .child(del_btn.build(kit).key(format!("prof-del-{id}")));
     }
     actions
 }
@@ -623,7 +628,7 @@ fn profile_card<S: 'static>(
                 },
             )
             .child(row().w_full().gap(12.0).center_y().child(left_info).child(
-                profile_card_actions(&id, &name, is_active, locked, kit, hooks),
+                profile_card_actions(&id, &name, is_active, locked, p, kit, hooks),
             ))
             .child(
                 row()

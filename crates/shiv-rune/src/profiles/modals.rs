@@ -2,10 +2,10 @@
 //! and selective Share Code generation.
 
 use rune::tok::{radius, type_};
-use rune::{Cursor, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Cursor, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Kit, Progress, ScrollBar, SegmentedControl,
-    State as KitState, Switch,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Progress, ScrollBar,
+    SegmentedControl, State as KitState, Switch,
 };
 use shiv_app::format::fmt_bytes;
 
@@ -1157,45 +1157,64 @@ fn share_outcome_view<S: 'static>(
 
 fn share_modal_toggles<S: 'static>(
     modal: &ShareCodeModal,
+    p: &Palette,
     kit: &Kit,
     write: fn(&mut S) -> &mut ProfilesState,
     card: El,
 ) -> El {
     let inc_gi = modal.include.gameinfo;
     let inc_xh = modal.include.crosshair;
+    let gi_label = i18n::profiles_share_include_gameinfo();
+    let xh_label = i18n::profiles_share_include_crosshair();
+    let mut gi_sw = Switch::new(inc_gi)
+        .label(gi_label)
+        .hide_label()
+        .on_toggle(move |s: &mut S| {
+            if let Some(m) = write(s).share_modal_mut()
+                && !m.busy
+            {
+                m.include.gameinfo = !inc_gi;
+                m.outcome = None;
+                m.copied = false;
+                m.error = None;
+            }
+        });
+    let mut xh_sw = Switch::new(inc_xh)
+        .label(xh_label)
+        .hide_label()
+        .on_toggle(move |s: &mut S| {
+            if let Some(m) = write(s).share_modal_mut()
+                && !m.busy
+            {
+                m.include.crosshair = !inc_xh;
+                m.outcome = None;
+                m.copied = false;
+                m.error = None;
+            }
+        });
+    if modal.busy {
+        gi_sw = gi_sw.state(KitState::Disabled);
+        xh_sw = xh_sw.state(KitState::Disabled);
+    }
     card.child(
-        el().key("prof-share-inc-gameinfo").child(
-            Switch::new(inc_gi)
-                .label(i18n::profiles_share_include_gameinfo())
-                .on_toggle(move |s: &mut S| {
-                    if let Some(m) = write(s).share_modal_mut()
-                        && !m.busy
-                    {
-                        m.include.gameinfo = !inc_gi;
-                        m.outcome = None;
-                        m.copied = false;
-                        m.error = None;
-                    }
-                })
-                .build(kit),
-        ),
+        row()
+            .key("prof-share-inc-gameinfo")
+            .w_full()
+            .center_y()
+            .gap(12.0)
+            .child(text(gi_label).font(type_::LABEL).color(p.text_muted))
+            .child(spacer())
+            .child(gi_sw.build(kit)),
     )
     .child(
-        el().key("prof-share-inc-crosshair").child(
-            Switch::new(inc_xh)
-                .label(i18n::profiles_share_include_crosshair())
-                .on_toggle(move |s: &mut S| {
-                    if let Some(m) = write(s).share_modal_mut()
-                        && !m.busy
-                    {
-                        m.include.crosshair = !inc_xh;
-                        m.outcome = None;
-                        m.copied = false;
-                        m.error = None;
-                    }
-                })
-                .build(kit),
-        ),
+        row()
+            .key("prof-share-inc-crosshair")
+            .w_full()
+            .center_y()
+            .gap(12.0)
+            .child(text(xh_label).font(type_::LABEL).color(p.text_muted))
+            .child(spacer())
+            .child(xh_sw.build(kit)),
     )
 }
 
@@ -1264,6 +1283,51 @@ fn share_modal_footer<S: 'static>(modal: &ShareCodeModal, kit: &Kit, hooks: Hook
     ui_kit::modal_footer(actions)
 }
 
+fn share_modal_header<S: 'static>(
+    profile_name: &str,
+    p: &Palette,
+    kit: &Kit,
+    write: fn(&mut S) -> &mut ProfilesState,
+) -> El {
+    let close_lbl = i18n::close_label();
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text(i18n::profiles_share_modal_title())
+                        .font(KICKER)
+                        .color(p.text_subtle),
+                )
+                .child(spacer())
+                .child(
+                    IconButton::new(&icons::CLOSE)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .label(close_lbl)
+                        .help(close_lbl)
+                        .on_press(move |s: &mut S| write(s).close_modal())
+                        .build(kit)
+                        .key("prof-share-close-x"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::SHARE, 15.0).color(p.accent))
+                .child(
+                    text(profile_name.to_owned())
+                        .font(ui_kit::CARD_TITLE)
+                        .color(p.text),
+                ),
+        )
+}
+
 fn share_modal_view<S: 'static>(
     modal: &ShareCodeModal,
     p: &Palette,
@@ -1309,23 +1373,7 @@ fn share_modal_view<S: 'static>(
     let mut card = col()
         .w_full()
         .gap(12.0)
-        .child(
-            text(i18n::profiles_share_modal_title())
-                .font(KICKER)
-                .color(p.text_subtle),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(icon(&icons::SHARE, 15.0).color(p.accent))
-                .child(
-                    text(modal.profile_name.clone())
-                        .font(ui_kit::CARD_TITLE)
-                        .color(p.text),
-                ),
-        )
+        .child(share_modal_header(&modal.profile_name, p, kit, write))
         .child(format_switcher);
 
     if modal.shareable_items.is_empty() {
@@ -1345,7 +1393,7 @@ fn share_modal_view<S: 'static>(
     }
 
     if modal.format != ShareFormat::DmmHosted {
-        card = share_modal_toggles(modal, kit, write, card);
+        card = share_modal_toggles(modal, p, kit, write, card);
     }
 
     if let Some(outcome) = &modal.outcome {

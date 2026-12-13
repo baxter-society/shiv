@@ -282,6 +282,13 @@ pub(crate) static IMPORT: Icon = Icon {
     body: r#"<path d="M8 2.25V9.75M5.25 7L8 9.75L10.75 7M3 10.75V12.5A1 1 0 0 0 4 13.5H12A1 1 0 0 0 13 12.5V10.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
+/// Upward chevron for load-order step controls.
+pub(crate) static CHEVRON_UP: Icon = Icon {
+    name: "shiv-chevron-up",
+    view: 16.0,
+    body: r#"<path d="M4 9.75L8 5.75L12 9.75" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 /// Downward chevron for dropdowns and expandable rows.
 pub(crate) static CHEVRON_DOWN: Icon = Icon {
     name: "shiv-chevron-down",

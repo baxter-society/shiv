@@ -223,7 +223,12 @@ pub(crate) fn catalog_error(err: &str) -> String {
 
 pub(crate) fn mod_count(n: usize) -> String {
     let count = n as u64;
-    I18N.plural_format(p_k!("browse.mods_count"), count, &[])
+    let raw = I18N.plural_format(p_k!("browse.mods_count"), count, &[]);
+    if count < 1_000 {
+        return raw;
+    }
+    let formatted = shiv_app::format::fmt_count(count);
+    raw.replacen(&count.to_string(), &formatted, 1)
 }
 
 pub(crate) fn retry() -> &'static str {
@@ -1701,6 +1706,14 @@ pub(crate) fn installed_reorder_lock_position() -> &'static str {
 
 pub(crate) fn installed_reorder_unlock_position() -> &'static str {
     tr(k!("installed.reorder.unlock_position"))
+}
+
+pub(crate) fn installed_reorder_move_up() -> &'static str {
+    tr(k!("installed.reorder.move_up"))
+}
+
+pub(crate) fn installed_reorder_move_down() -> &'static str {
+    tr(k!("installed.reorder.move_down"))
 }
 
 pub(crate) fn installed_reorder_no_movable() -> &'static str {

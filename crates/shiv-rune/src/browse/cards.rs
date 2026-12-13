@@ -150,7 +150,13 @@ fn compact_install_control<S: 'static>(
                 .child(spacer())
                 .child(
                     el().key(format!("br-cancel-{cid}"))
+                        .size(24.0, 24.0)
+                        .center()
                         .cursor(Cursor::Pointer)
+                        .radius(radius::SM)
+                        .hover_fill(p.pill_hover)
+                        .label(i18n::cancel())
+                        .help(i18n::cancel())
                         .child(icon(&icons::CLOSE, 11.0).color(p.text_muted))
                         .on_press(move |s: &mut S| write(s).cancel_install(&cid)),
                 ),
@@ -294,27 +300,27 @@ fn card_cover<S: 'static>(
     if is_installed || is_map || mod_dto.is_nsfw {
         let mut overlay_badges = row().gap(4.0).center_y();
         if is_installed {
-            overlay_badges = overlay_badges.child(ui_kit::pill(
+            overlay_badges = overlay_badges.child(ui_kit::overlay_pill(
                 i18n::installed_label(),
-                p.ok_soft,
                 p.ok.alpha(0.55),
                 p.ok,
+                p,
             ));
         }
         if is_map {
             overlay_badges = overlay_badges.child(ui_kit::pill(
                 i18n::browse_map_badge(),
-                Color::BLACK.alpha(0.65),
+                Color::BLACK.alpha(0.76),
                 Color::WHITE.alpha(0.2),
                 Color::WHITE,
             ));
         }
         if mod_dto.is_nsfw {
-            overlay_badges = overlay_badges.child(ui_kit::pill(
+            overlay_badges = overlay_badges.child(ui_kit::overlay_pill(
                 i18n::nsfw_label(),
-                p.danger_soft,
                 p.danger.alpha(0.55),
                 p.danger,
+                p,
             ));
         }
         overlay_col = overlay_col

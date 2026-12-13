@@ -114,6 +114,7 @@ fn pak_pill_inline(item: &RowItem, p: &Palette) -> Option<El> {
 fn health_pill<S: 'static>(
     status: RepairStatus,
     crash_risk: bool,
+    on_cover: bool,
     p: &Palette,
     open_repair: fn(&mut S),
 ) -> El {
@@ -129,13 +130,14 @@ fn health_pill<S: 'static>(
     } else {
         (p.pill, p.border, p.text_subtle)
     };
+    let label = i18n::repair_status_label(status);
+    let pill = if on_cover {
+        ui_kit::overlay_pill(label, border, fg, p)
+    } else {
+        ui_kit::pill(label, fill, border, fg)
+    };
     el().cursor(Cursor::Pointer)
-        .child(ui_kit::pill(
-            i18n::repair_status_label(status),
-            fill,
-            border,
-            fg,
-        ))
+        .child(pill)
         .on_press(move |s: &mut S| open_repair(s))
 }
 
@@ -175,7 +177,7 @@ fn update_action_button<S: 'static>(
     );
     let mut btn = Button::new(i18n::update_label())
         .icon(&icons::DOWNLOAD)
-        .variant(ButtonVariant::Submit)
+        .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .help(tip)
         .on_press(move |s: &mut S| upd_cb(s, upd_id.clone()));
@@ -271,7 +273,7 @@ fn compact_actions<S: 'static>(
     let del_id = id.clone();
     let del_lbl = i18n::installed_uninstall_mod();
     let mut del_btn = IconButton::new(&icons::TRASH)
-        .variant(IconButtonVariant::GhostMuted)
+        .variant(IconButtonVariant::GhostDanger)
         .control_size(ControlSize::Small)
         .label(del_lbl)
         .help(del_lbl)
@@ -279,7 +281,9 @@ fn compact_actions<S: 'static>(
     if game_running || state.bulk_busy {
         del_btn = del_btn.state(KitState::Disabled);
     }
-    strip.child(del_btn.build(kit).key(format!("inst-del-{id}")))
+    strip
+        .child(el().w(1.0).h(14.0).mx(3.0).fill(p.border))
+        .child(del_btn.build(kit).key(format!("inst-del-{id}")))
 }
 
 fn enable_switch<S: 'static>(
@@ -360,20 +364,20 @@ fn grid_card_cover<S: 'static>(
         has_bottom = true;
     }
     if item.has_update {
-        bottom_badges = bottom_badges.child(ui_kit::pill(
+        bottom_badges = bottom_badges.child(ui_kit::overlay_pill(
             i18n::installed_badge_update_available(),
-            p.ok_soft,
             p.ok.alpha(0.55),
             p.ok,
+            p,
         ));
         has_bottom = true;
     }
     if item.nsfw {
-        bottom_badges = bottom_badges.child(ui_kit::pill(
+        bottom_badges = bottom_badges.child(ui_kit::overlay_pill(
             i18n::nsfw_label(),
-            p.danger_soft,
             p.danger.alpha(0.55),
             p.danger,
+            p,
         ));
         has_bottom = true;
     }
@@ -381,12 +385,7 @@ fn grid_card_cover<S: 'static>(
         let badge = i18n::installed_conflicts_row_badge(conflict_count);
         bottom_badges = bottom_badges.child(
             el().cursor(Cursor::Pointer)
-                .child(ui_kit::pill(
-                    &badge,
-                    p.warn_soft,
-                    p.warn.alpha(0.55),
-                    p.warn,
-                ))
+                .child(ui_kit::overlay_pill(&badge, p.warn.alpha(0.55), p.warn, p))
                 .on_press(move |s: &mut S| {
                     write(s).open_conflicts_modal();
                 }),
@@ -400,7 +399,8 @@ fn grid_card_cover<S: 'static>(
                 RepairStatus::NeedsUpdate | RepairStatus::Fixable | RepairStatus::PartlyFixable
             ))
     {
-        bottom_badges = bottom_badges.child(health_pill(status, crash_risk, p, hooks.open_repair));
+        bottom_badges =
+            bottom_badges.child(health_pill(status, crash_risk, true, p, hooks.open_repair));
         has_bottom = true;
     }
 
@@ -629,7 +629,7 @@ fn list_row_title_line<S: 'static>(
         Drift::Pristine | Drift::Untracked => title_line,
     };
     if let Some((status, crash_risk)) = state.health_by_id.get(&item.id).copied() {
-        title_line = title_line.child(health_pill(status, crash_risk, p, hooks.open_repair));
+        title_line = title_line.child(health_pill(status, crash_risk, false, p, hooks.open_repair));
     }
     let conflict_count = state.conflict_counts.get(&item.id).copied().unwrap_or(0);
     if conflict_count > 0 {

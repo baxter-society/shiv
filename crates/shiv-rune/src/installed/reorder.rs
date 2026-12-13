@@ -183,6 +183,29 @@ impl ReorderModal {
         self.recompute_preview(addons_dir, raw_mods);
     }
 
+    pub(crate) fn move_step(
+        &mut self,
+        index: usize,
+        up: bool,
+        addons_dir: &Path,
+        raw_mods: &[InstalledMod],
+    ) {
+        if index >= self.entries.len() || self.entries[index].is_locked() {
+            return;
+        }
+        let target = if up {
+            (0..index).rev().find(|&i| !self.entries[i].is_locked())
+        } else {
+            ((index + 1)..self.entries.len()).find(|&i| !self.entries[i].is_locked())
+        };
+        let Some(swap_idx) = target else {
+            return;
+        };
+        self.entries.swap(index, swap_idx);
+        self.error = None;
+        self.recompute_preview(addons_dir, raw_mods);
+    }
+
     pub(crate) fn recompute_preview(&mut self, addons_dir: &Path, raw_mods: &[InstalledMod]) {
         if self.entries.is_empty() {
             self.previews.clear();
@@ -285,7 +308,62 @@ fn reorder_lock_button<S: 'static>(
         .child(lock_btn.build(kit))
 }
 
+#[derive(Clone, Copy)]
+struct RowStep {
+    index: usize,
+    can_up: bool,
+    can_down: bool,
+}
+
+fn reorder_step_buttons<S: 'static>(
+    step: RowStep,
+    mod_id: &str,
+    disabled: bool,
+    kit: &Kit,
+    write: fn(&mut S) -> &mut InstalledState,
+) -> El {
+    let index = step.index;
+    let mut up_btn = IconButton::new(&icons::CHEVRON_UP)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(i18n::installed_reorder_move_up())
+        .help(i18n::installed_reorder_move_up())
+        .on_press(move |s: &mut S| {
+            let st = write(s);
+            let addons = st.addons_dir.clone();
+            let raw_mods = st.raw_mods.clone();
+            if let Some(m) = st.reorder_modal_mut() {
+                m.move_step(index, true, &addons, &raw_mods);
+            }
+        });
+    if disabled || !step.can_up {
+        up_btn = up_btn.state(KitState::Disabled);
+    }
+    let mut down_btn = IconButton::new(&icons::CHEVRON_DOWN)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(i18n::installed_reorder_move_down())
+        .help(i18n::installed_reorder_move_down())
+        .on_press(move |s: &mut S| {
+            let st = write(s);
+            let addons = st.addons_dir.clone();
+            let raw_mods = st.raw_mods.clone();
+            if let Some(m) = st.reorder_modal_mut() {
+                m.move_step(index, false, &addons, &raw_mods);
+            }
+        });
+    if disabled || !step.can_down {
+        down_btn = down_btn.state(KitState::Disabled);
+    }
+    row()
+        .gap(2.0)
+        .center_y()
+        .child(up_btn.build(kit).key(format!("reorder-up-{mod_id}")))
+        .child(down_btn.build(kit).key(format!("reorder-down-{mod_id}")))
+}
+
 fn reorder_row<S: 'static>(
+    step: RowStep,
     entry: &ReorderEntry,
     busy: bool,
     p: &Palette,
@@ -346,6 +424,7 @@ fn reorder_row<S: 'static>(
         p.border
     };
     let hover_col = if locked { p.sunken } else { p.surface_raised };
+    let step_btns = reorder_step_buttons(step, &entry.mod_id, busy || locked, kit, hooks.write);
     let lock_btn = reorder_lock_button(entry, busy, kit, hooks.write);
 
     SortableItem::with_handle(
@@ -365,6 +444,7 @@ fn reorder_row<S: 'static>(
                 .child(handle.bind(grip_or_lock))
                 .child(pak_badge)
                 .child(el().grow(1.0).min_w(0.0).shrink().child(meta_row))
+                .child(step_btns)
                 .child(lock_btn)
         },
     )
@@ -505,7 +585,16 @@ fn reorder_list_pane<S: 'static>(
     let items: Vec<SortableItem> = modal
         .entries
         .iter()
-        .map(|e| reorder_row(e, modal.busy || game_running, p, kit, hooks))
+        .enumerate()
+        .map(|(index, e)| {
+            let step = RowStep {
+                index,
+                can_up: !e.is_locked() && modal.entries[..index].iter().any(|o| !o.is_locked()),
+                can_down: !e.is_locked()
+                    && modal.entries[(index + 1)..].iter().any(|o| !o.is_locked()),
+            };
+            reorder_row(step, e, modal.busy || game_running, p, kit, hooks)
+        })
         .collect();
     if items.is_empty() {
         return el()
