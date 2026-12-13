@@ -22,7 +22,7 @@ export const THEME_OPTIONS: ThemeOption[] = [
   { id: 'complock', label: 'CompLock', accentHex: '#38BDF8' },
   { id: 'cursed-jade', label: 'Cursed Jade', accentHex: '#2DD4BF' },
   { id: 'statlocker', label: 'Statlocker', accentHex: '#69E799' },
-  { id: 'deadchaps', label: 'Deadchaps', accentHex: '#9D74F7' },
+  { id: 'deadchaps', label: 'Deadchaps', accentHex: '#9B72F8' },
 ];
 
 export function resolveEffectiveMode(mode: ColorMode): 'dark' | 'light' {

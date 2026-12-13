@@ -26,13 +26,13 @@
       darkNote: 'Warm charcoal & antique brass',
       lightNote: 'Warm parchment & burnished brass',
       darkSwatches: ['#121110', '#1E1B17', '#C9A44C', '#EDE6D6'],
-      lightSwatches: ['#F6F2E8', '#FFFFFF', '#9C7B2E', '#121110'],
+      lightSwatches: ['#F6F2E8', '#FFFFFF', '#856927', '#121110'],
     },
     complock: {
       darkNote: 'Crisp slate & cyan telemetry',
       lightNote: 'Paper slate & signal vermilion',
       darkSwatches: ['#0F1114', '#161A20', '#38BDF8', '#F2F4F7'],
-      lightSwatches: ['#F1F1EE', '#FAFAF8', '#C73B00', '#111210'],
+      lightSwatches: ['#F1F1EE', '#FAFAF8', '#C43B00', '#111210'],
     },
     'cursed-jade': {
       darkNote: 'Deep abyssal teal & jade',
@@ -49,8 +49,8 @@
     deadchaps: {
       darkNote: 'Pure black & neon violet',
       lightNote: 'Soft lavender & royal violet',
-      darkSwatches: ['#0A0A0A', '#141415', '#9D74F7', '#FFFFFF'],
-      lightSwatches: ['#F6F5FB', '#FFFFFF', '#6D28D9', '#161321'],
+      darkSwatches: ['#0A0A0A', '#141415', '#9B72F8', '#FFFFFF'],
+      lightSwatches: ['#F6F5FB', '#FFFFFF', '#7C3AED', '#161321'],
     },
   };
 
