@@ -145,8 +145,8 @@ impl UpdaterState {
             Target::Managed(ManagedChannel::Nix) => Some(i18n::updater_managed_nix()),
             Target::Managed(ManagedChannel::Flatpak) => Some(i18n::updater_managed_flatpak()),
             Target::Managed(ManagedChannel::Distro) => Some(i18n::updater_managed_distro()),
+            Target::Managed(ManagedChannel::MacApp) | Target::Swap(_) | Target::Installer => None,
             Target::Dev => Some(i18n::updater_dev_build()),
-            Target::Swap(_) | Target::Installer => None,
         }
     }
 
@@ -158,7 +158,8 @@ impl UpdaterState {
             (Target::Managed(ManagedChannel::Distro), _) => i18n::updates_toast_distro(ver),
             (Target::Dev, _) => i18n::updates_toast_dev(ver),
             (Target::Swap(_) | Target::Installer, true) => i18n::updates_toast_self_update(ver),
-            (Target::Swap(_) | Target::Installer, false) => i18n::updates_toast_standalone(ver),
+            (Target::Managed(ManagedChannel::MacApp), _)
+            | (Target::Swap(_) | Target::Installer, false) => i18n::updates_toast_standalone(ver),
         }
     }
 

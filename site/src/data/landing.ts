@@ -48,7 +48,7 @@ export interface CommandBlock {
 }
 
 export interface InstallMethod {
-  id: 'linux' | 'windows' | 'nixos' | 'source' | 'cli';
+  id: 'linux' | 'windows' | 'macos' | 'nixos' | 'source' | 'cli';
   label: string;
   summary: string;
   downloads?: DownloadAsset[];
@@ -76,7 +76,7 @@ export const MAIN_FEATURES: MainFeature[] = [
   {
     title: 'Much faster and lighter than the competition',
     detail:
-      'Built as a native Rust GPU app instead of Electron or a WebView, Shiv beats both Deadlock Mod Manager and Grimoire by a wide margin on startup speed, memory, and background CPU. It opens in 45 ms, scrolls smoothly across the full catalog, trims idle heap and VRAM down to 156 MB PSS / 63 MiB, and sits at ~0.008% CPU if you leave it open in the background. Runs on Linux and Windows, with Linux best tested today.',
+      'Built as a native Rust GPU app instead of Electron or a WebView, Shiv beats both Deadlock Mod Manager and Grimoire by a wide margin on startup speed, memory, and background CPU. It opens in 45 ms, scrolls smoothly across the full catalog, trims idle heap and VRAM down to 156 MB PSS / 63 MiB, and sits at ~0.008% CPU if you leave it open in the background. Runs on Linux, Windows, and experimental macOS, with Linux best tested today.',
     href: '#benchmarks',
     linkLabel: 'See the 3-way benchmarks',
   },
@@ -293,6 +293,9 @@ export function detectPlatform(
   if (!hint.trim()) {
     return null;
   }
+  if (hint.includes('mac') || hint.includes('darwin')) {
+    return { tab: 'macos', label: 'macOS (Experimental)' };
+  }
   if (hint.includes('win')) {
     return { tab: 'windows', label: 'Windows' };
   }
@@ -301,9 +304,6 @@ export function detectPlatform(
   }
   if (hint.includes('linux') || hint.includes('x11')) {
     return { tab: 'linux', label: 'Linux' };
-  }
-  if (hint.includes('mac') || hint.includes('darwin')) {
-    return { tab: 'source', label: 'macOS (build from source)' };
   }
   return null;
 }
@@ -332,24 +332,17 @@ export function getInstallMethods(
     {
       id: 'linux',
       label: 'Linux',
-      summary: 'Direct x86_64 binaries for Wayland and X11. AppImage is self-updating.',
-      downloads: [
-        asset(
-          `Shiv-${version}-x86_64.AppImage`,
-          `Download AppImage (v${version})`,
-          'Recommended — single executable, self-updating',
-          true,
-        ),
-        asset(
-          `Shiv-${version}-x86_64.flatpak`,
-          'Download Flatpak bundle',
-          'Sandboxed x86_64 bundle for Flathub runtime',
-        ),
-      ],
+      summary:
+        'One-line install/update script for Arch, Ubuntu, Fedora, Debian, SteamOS, Bazzite, and other Linux distros — sets up the app, desktop entry, and `shiv` CLI on PATH.',
       blocks: [
         {
+          id: 'linux-oneliner',
+          label: 'Install or update (recommended — AppImage + shiv CLI + desktop entry)',
+          code: 'curl -fsSL https://baxter-society.github.io/shiv/install.sh | sh',
+        },
+        {
           id: 'linux-appimage',
-          label: 'Run AppImage',
+          label: 'Or run AppImage manually',
           code: `chmod +x Shiv-${version}-x86_64.AppImage\n./Shiv-${version}-x86_64.AppImage`,
         },
         {
@@ -358,17 +351,38 @@ export function getInstallMethods(
           code: `flatpak install --user Shiv-${version}-x86_64.flatpak\nflatpak run io.github.baxter_society.shiv`,
         },
       ],
-      note: 'On NixOS? Switch to the NixOS / Nix tab for declarative flake setup. For Flatpak Steam libraries on another drive, see the Install guide.',
+      downloads: [
+        asset(
+          `Shiv-${version}-x86_64.AppImage`,
+          `Download AppImage (v${version})`,
+          'Single executable, self-updating (x86_64)',
+          true,
+        ),
+        asset(
+          `Shiv-${version}-x86_64.flatpak`,
+          'Download Flatpak bundle',
+          'Sandboxed x86_64 bundle for Flathub runtime',
+        ),
+      ],
+      note: 'Works on FUSE-less setups too (automatic extract-and-run fallback) while keeping in-app self-updates working. Re-run the one-liner anytime to update, or pass `sh -s -- --uninstall` to remove. On NixOS, the same script auto-detects NixOS.',
     },
     {
       id: 'windows',
       label: 'Windows',
-      summary: 'Download the per-user installer or standalone portable executable for Windows x64.',
+      summary:
+        'One-line PowerShell installer or direct per-user installer / portable executable for Windows x64 (adds `shiv` to PATH).',
+      blocks: [
+        {
+          id: 'windows-oneliner',
+          label: 'Install or update via PowerShell (recommended)',
+          code: 'irm https://baxter-society.github.io/shiv/install.ps1 | iex',
+        },
+      ],
       downloads: [
         asset(
           `Shiv-${version}-x64-setup.exe`,
           `Download Installer (v${version})`,
-          'Per-user Inno Setup installer — no admin rights needed',
+          'Per-user Inno Setup installer — no admin rights needed, adds shiv to PATH',
           true,
         ),
         asset(
@@ -380,11 +394,43 @@ export function getInstallMethods(
       note: 'Windows binaries are not Authenticode-signed yet, so SmartScreen may prompt (More info -> Run anyway). Every download ships with .sha256 and .minisig verification files.',
     },
     {
+      id: 'macos',
+      label: 'macOS (Experimental)',
+      summary:
+        'Experimental Apple Silicon (.app bundle) build with `shiv` CLI symlink. Less tested than Linux and Windows.',
+      blocks: [
+        {
+          id: 'macos-oneliner',
+          label: 'Install or update (Experimental — Apple Silicon)',
+          code: 'curl -fsSL https://baxter-society.github.io/shiv/install.sh | sh',
+        },
+        {
+          id: 'macos-quarantine',
+          label: 'If Gatekeeper blocks first launch (unsigned build)',
+          code: 'xattr -dr com.apple.quarantine /Applications/Shiv.app',
+        },
+      ],
+      downloads: [
+        asset(
+          `Shiv-${version}-macos.zip`,
+          `Download macOS .app (v${version} · Experimental)`,
+          'Apple Silicon (arm64) — ad-hoc signed, not notarized',
+          true,
+        ),
+      ],
+      note: 'macOS support is experimental. Release archives are built for Apple Silicon (arm64) and ad-hoc signed; Intel Macs can run via Rosetta 2 or build from source.',
+    },
+    {
       id: 'nixos',
       label: 'NixOS / Nix',
       summary:
-        'Try Shiv immediately or add the flake to your NixOS / Home Manager configuration with desktop entry, icon, and patched Wayland/Vulkan runtime paths included.',
+        'Use the one-line installer (auto-detects NixOS and pulls from baxter-society.cachix.org) or add the flake declaratively to your NixOS / Home Manager configuration.',
       blocks: [
+        {
+          id: 'nixos-oneliner',
+          label: 'One-line install or update (auto-detects NixOS)',
+          code: 'curl -fsSL https://baxter-society.github.io/shiv/install.sh | sh',
+        },
         {
           id: 'nixos-run',
           label: 'Try once without installing (uses baxter-society.cachix.org)',
@@ -463,17 +509,23 @@ export function getInstallMethods(
     {
       id: 'cli',
       label: 'CLI',
-      summary: 'Optional terminal commands for status, updates, repair, and profiles.',
+      summary:
+        'Terminal commands included with every install (on PATH automatically via install.sh, install.ps1, Windows installer, or Nix).',
       blocks: [
         {
           id: 'cli-status',
-          label: 'Check installed mods and game path',
-          code: 'shiv status',
+          label: 'Check status, installed mods, and conflicts',
+          code: 'shiv status\nshiv list --conflicts',
+        },
+        {
+          id: 'cli-manage',
+          label: 'Install, toggle, or remove mods from the terminal',
+          code: 'shiv install ./my-mod.vpk\nshiv disable "Mod Name"\nshiv remove "Mod Name"',
         },
         {
           id: 'cli-update',
-          label: 'Update installed mods and CompLock',
-          code: 'shiv update',
+          label: 'Update installed mods, CompLock, or Shiv itself',
+          code: 'shiv update\nshiv complock status\nshiv self-update',
         },
         {
           id: 'cli-repair',
@@ -482,11 +534,11 @@ export function getInstallMethods(
         },
         {
           id: 'cli-profiles',
-          label: 'List and share mod profiles',
+          label: 'List, switch, and share mod profiles',
           code: 'shiv profiles list\nshiv profile export-code Default',
         },
       ],
-      note: 'Once your mods and configs are applied, you can launch Deadlock directly from Steam.',
+      note: 'Run `shiv --help` for the full command list. Once your mods and configs are applied, you can launch Deadlock directly from Steam.',
     },
   ];
 }

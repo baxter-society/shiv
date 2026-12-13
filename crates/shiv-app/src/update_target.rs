@@ -11,6 +11,7 @@ pub enum ManagedChannel {
     Nix,
     Flatpak,
     Distro,
+    MacApp,
 }
 
 /// Where the running binary lives and how updates apply.
@@ -104,10 +105,32 @@ pub fn detect_target_from_env(
     if exe.parent().is_some_and(|dir| dir == Path::new("/usr/bin")) {
         return Target::Managed(ManagedChannel::Distro);
     }
+    if is_macos_app_bundle_exe(exe) {
+        return Target::Managed(ManagedChannel::MacApp);
+    }
     if sibling(exe, "unins000.exe").try_exists().unwrap_or(false) {
         return Target::Installer;
     }
     Target::Swap(exe.to_path_buf())
+}
+
+fn is_macos_app_bundle_exe(exe: &Path) -> bool {
+    let Some(macos_dir) = exe.parent() else {
+        return false;
+    };
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return false;
+    }
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return false;
+    }
+    contents_dir
+        .parent()
+        .and_then(|app| app.extension())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
 }
 
 fn sibling(path: &Path, name: &str) -> PathBuf {
@@ -194,6 +217,19 @@ pub fn launch_installer(staged: &Path, asset_name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Worker body: copies a verified Inno Setup installer into `temp_dir` and runs it silently.
+///
+/// # Errors
+/// Returns an I/O error if copying or spawning the installer fails.
+pub fn launch_installer_silent(staged: &Path, asset_name: &str) -> io::Result<()> {
+    let keep = std::env::temp_dir().join(asset_name);
+    fs::copy(staged, &keep)?;
+    std::process::Command::new(&keep)
+        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+        .spawn()?;
+    Ok(())
+}
+
 /// Worker body: spawns the newly swapped executable with `--after-update`.
 ///
 /// # Errors
@@ -261,6 +297,22 @@ mod tests {
             ),
             Target::Swap(PathBuf::from("/home/u/Applications/Shiv.AppImage"))
         );
+        assert_eq!(
+            detect_target_from(
+                Path::new("/Applications/Shiv.app/Contents/MacOS/shiv"),
+                None,
+                false
+            ),
+            Target::Managed(ManagedChannel::MacApp)
+        );
+        assert_eq!(
+            detect_target_from(
+                Path::new("/Users/alice/Applications/Shiv.app/Contents/MacOS/shiv"),
+                None,
+                false
+            ),
+            Target::Managed(ManagedChannel::MacApp)
+        );
     }
 
     #[test]
@@ -269,6 +321,7 @@ mod tests {
         assert_eq!(asset_for(&Target::Managed(ManagedChannel::Nix)), None);
         assert_eq!(asset_for(&Target::Managed(ManagedChannel::Flatpak)), None);
         assert_eq!(asset_for(&Target::Managed(ManagedChannel::Distro)), None);
+        assert_eq!(asset_for(&Target::Managed(ManagedChannel::MacApp)), None);
         assert_eq!(asset_for(&Target::Installer), Some(Asset::Setup));
         assert_eq!(
             Asset::Setup.file_name("0.13.0"),

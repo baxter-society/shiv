@@ -6,11 +6,11 @@
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-c9a84c?labelColor=121110"></a>
   <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-c9a84c?labelColor=121110">
   <img alt="UI: Rune" src="https://img.shields.io/badge/UI-Rune-c9a84c?labelColor=121110">
-  <img alt="Platform: Linux and Windows" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-c9a84c?labelColor=121110">
+  <img alt="Platform: Linux, Windows, and macOS (Experimental)" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS%20(Exp.)-c9a84c?labelColor=121110">
 </p>
 
 **Shiv** is a native Rust mod manager for
-[Deadlock](https://store.steampowered.com/app/1422450/Deadlock/) (Linux and Windows; best tested on Linux). No Electron or WebView — just a fast native GPU app focused on installing mods, built-in CompLock integration, and low resource usage.
+[Deadlock](https://store.steampowered.com/app/1422450/Deadlock/) (Linux, Windows, and experimental macOS; best tested on Linux). No Electron or WebView — just a fast native GPU app focused on installing mods, built-in CompLock integration, and low resource usage.
 
 > **Project maturity:** Shiv started in November 2026 and is much newer than Deadlock Mod Manager and Grimoire, so it can still have occasional bugs — though it ships with a comprehensive automated test suite and bugs get fixed quickly. There is no 3D model viewer or mature skin tooling (use Grimoire for skins), and the new Vault-backed profiles have less real-world field mileage than DMM and Grimoire. See [docs/comparison.md](docs/comparison.md) for an honest breakdown.
 
@@ -37,16 +37,43 @@ Median of 3 runs on the same machine (`lea`: Ryzen 7 9800X3D, RTX 4090, NixOS/Hy
 
 ## Install
 
-### Windows
+### Quick install / update (recommended)
+
+**Linux, NixOS, and macOS (Experimental):**
+
+```sh
+curl -fsSL https://baxter-society.github.io/shiv/install.sh | sh
+```
+
+- **Linux (Ubuntu, Arch, Fedora, Debian, SteamOS, Bazzite, etc.):** downloads and verifies the latest AppImage, installs it to `~/.local/share/shiv/Shiv.AppImage`, puts the `shiv` CLI on `~/.local/bin/shiv` (with automatic FUSE-less fallback and working in-app self-updates), and registers the desktop launcher icon and 1-click URI handlers.
+- **NixOS:** auto-detects `/etc/NIXOS` and installs/upgrades via `nix profile` using `baxter-society.cachix.org` (pass `sh -s -- --appimage` if you prefer the self-updating AppImage).
+- **macOS (Experimental):** installs `Shiv.app` (Apple Silicon, unsigned/ad-hoc signed) into `/Applications` (or `~/Applications`) and symlinks `~/.local/bin/shiv`.
+- Re-run the same command anytime to update, or pass `sh -s -- --uninstall` to remove Shiv.
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://baxter-society.github.io/shiv/install.ps1 | iex
+```
+
+Downloads, SHA-256 verifies, and runs the per-user installer silently with 1-click URI registration and `shiv` added to your `PATH` (so `shiv status` works in PowerShell and cmd).
+
+### Windows (manual download)
 
 Download from the [latest release](../../releases/latest):
 
-- `Shiv-<version>-x64-setup.exe` — per-user installer (no admin rights required).
+- `Shiv-<version>-x64-setup.exe` — per-user installer (no admin rights required; adds `shiv` to `PATH`).
 - `Shiv-<version>-x64-portable.exe` — standalone portable binary.
 
 Windows binaries are not Authenticode-signed yet, so SmartScreen may warn you (**More info → Run anyway**). Every release includes `.minisig` and `.sha256` verification files. See [CODE-SIGNING-POLICY.md](CODE-SIGNING-POLICY.md).
 
-### Linux: AppImage
+### macOS (Experimental — manual download)
+
+> **Experimental:** macOS support is early and less tested than Linux/Windows. Release bundles (`Shiv-<version>-macos.zip`) are built for Apple Silicon (`arm64`) and are ad-hoc signed (not Apple notarized).
+
+Use the one-line installer above, or download `Shiv-<version>-macos.zip` from the [latest release](../../releases/latest), unzip `Shiv.app` into `/Applications`, and if Gatekeeper blocks first launch run `xattr -dr com.apple.quarantine /Applications/Shiv.app`.
+
+### Linux: AppImage (manual download)
 
 ```sh
 chmod +x Shiv-*-x86_64.AppImage
@@ -125,7 +152,25 @@ Or run it once without modifying your config: `nix run nixpkgs#appimage-run -- .
 
 ### Arch Linux (AUR)
 
-Not published yet (AUR registration is paused). Use the AppImage above or build from `packaging/aur/`.
+Not published yet (AUR registration is paused). Use the one-line installer or AppImage above, or build from `packaging/aur/`.
+
+## CLI
+
+Every install method (`install.sh`, `install.ps1`, the Windows installer, or Nix) puts `shiv` on your `PATH`:
+
+```sh
+shiv status                              # Game path, active profile, mod/conflict counts, health
+shiv list --conflicts                    # List installed mods and overlapping VPK files
+shiv install ./my-mod.vpk                # Install a local archive/VPK or GameBanana / 1-click URL
+shiv enable "Mod Name"                   # Enable, disable, or remove installed mods
+shiv update                              # Update installed catalog mods and CompLock packs/config
+shiv complock status                     # Inspect or update CompLock packs and gameinfo.gi config
+shiv repair --apply                      # Scan and repair mods broken by a game patch
+shiv profiles list                       # List, switch, export, or import mod profiles
+shiv self-update                         # Check for and apply the latest Shiv release
+```
+
+Run `shiv --help` for all commands and flags.
 
 ## Development
 

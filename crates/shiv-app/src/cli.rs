@@ -15,10 +15,29 @@ pub enum CliCommand {
     },
     /// Print game path, active profile, mount health, and conflict counts.
     Status,
+    /// List installed mods (and optionally file conflict pairs).
+    List { conflicts: bool },
+    /// Enable an installed mod by id or name.
+    Enable { target: String },
+    /// Disable an installed mod by id or name.
+    Disable { target: String },
+    /// Uninstall an installed mod by id or name.
+    Remove { target: String },
+    /// Install a local mod archive/VPK or remote URL/1-click link.
+    Install {
+        source: String,
+        file: Option<String>,
+    },
     /// Scan (and optionally apply) mod repairs for the current Deadlock build.
     Repair { apply: bool },
-    /// Check installed mods with source sidecars for updates and download newer revisions.
+    /// Update installed catalog mods and CompLock packs/config.
     Update,
+    /// Check for and apply a new Shiv release.
+    SelfUpdate { check: bool },
+    /// Print CompLock pack status and config state.
+    ComplockStatus,
+    /// Refresh CompLock pack metadata and update installed CompLock packs/config.
+    ComplockUpdate,
     /// List available profiles.
     ProfilesList,
     /// Switch to a profile by id or exact name.
@@ -77,10 +96,24 @@ SUBCOMMANDS:
         Sync shard mounts, auto-repair if enabled, launch Deadlock, and exit
     status
         Print game root, active profile, health, and installed mod counts
+    list [--conflicts]
+        List installed mods and optionally show conflicting VPK file pairs
+    enable <mod>
+        Enable an installed mod by id or name
+    disable <mod>
+        Disable an installed mod by id or name
+    remove <mod>
+        Uninstall an installed mod by id or name
+    install <path|url> [--file <name|index>]
+        Install a local .vpk/.zip/.7z/.rar or a GameBanana / 1-click / direct URL
     repair [--apply]
         Scan installed mods for Valve-patch breakages (apply fixes with --apply)
     update
-        Update installed catalog mods to their latest published revisions
+        Update installed catalog mods and CompLock packs/config
+    complock status | update
+        Inspect or update installed CompLock packs and gameinfo.gi config
+    self-update [--check]
+        Check for and install the latest Shiv release
     profiles list
         List local mod profiles
     profiles switch <name|id>
@@ -132,6 +165,17 @@ where
                 Cli::Fail(format!("unexpected argument to `status`: {}", items[1]))
             }
         }
+        "list" => parse_list(&items[1..]),
+        "enable" => parse_mod_target("enable", &items[1..], |target| CliCommand::Enable {
+            target,
+        }),
+        "disable" => parse_mod_target("disable", &items[1..], |target| CliCommand::Disable {
+            target,
+        }),
+        "remove" | "uninstall" => parse_mod_target("remove", &items[1..], |target| {
+            CliCommand::Remove { target }
+        }),
+        "install" => parse_install(&items[1..]),
         "repair" => parse_repair(&items[1..]),
         "update" => {
             if items.len() == 1 {
@@ -140,6 +184,8 @@ where
                 Cli::Fail(format!("unexpected argument to `update`: {}", items[1]))
             }
         }
+        "self-update" => parse_self_update(&items[1..]),
+        "complock" => parse_complock(&items[1..]),
         "profile" | "profiles" => parse_profiles(&items[1..]),
         "rpc" | "--rpc" => {
             if items.len() == 1 {
@@ -201,6 +247,98 @@ fn parse_repair(args: &[String]) -> Cli {
         }
     }
     Cli::Command(CliCommand::Repair { apply })
+}
+
+fn parse_list(args: &[String]) -> Cli {
+    let mut conflicts = false;
+    for arg in args {
+        match arg.as_str() {
+            "--conflicts" => conflicts = true,
+            "-h" | "--help" => return Cli::Print(USAGE.to_owned()),
+            other => return Cli::Fail(format!("unknown option for `list`: {other}")),
+        }
+    }
+    Cli::Command(CliCommand::List { conflicts })
+}
+
+fn parse_mod_target<F>(verb: &str, args: &[String], build: F) -> Cli
+where
+    F: FnOnce(String) -> CliCommand,
+{
+    match args {
+        [flag] if flag == "-h" || flag == "--help" => Cli::Print(USAGE.to_owned()),
+        [target] if !target.trim().is_empty() && !target.starts_with('-') => {
+            Cli::Command(build(target.clone()))
+        }
+        [] => Cli::Fail(format!("`{verb}` requires a mod name or id")),
+        [other] => Cli::Fail(format!("invalid argument for `{verb}`: {other}")),
+        _ => Cli::Fail(format!("too many arguments for `{verb}`")),
+    }
+}
+
+fn parse_install(args: &[String]) -> Cli {
+    let mut source: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--file" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Cli::Fail("--file requires a value".to_owned());
+                };
+                if val.trim().is_empty() {
+                    return Cli::Fail("--file requires a non-empty value".to_owned());
+                }
+                file = Some(val.clone());
+            }
+            arg if arg.starts_with("--file=") => {
+                let val = &arg["--file=".len()..];
+                if val.trim().is_empty() {
+                    return Cli::Fail("--file requires a non-empty value".to_owned());
+                }
+                file = Some(val.to_owned());
+            }
+            "-h" | "--help" => return Cli::Print(USAGE.to_owned()),
+            other if other.starts_with('-') => {
+                return Cli::Fail(format!("unknown option for `install`: {other}"));
+            }
+            other if !other.trim().is_empty() && source.is_none() => {
+                source = Some(other.to_owned());
+            }
+            other => {
+                return Cli::Fail(format!("unexpected argument to `install`: {other}"));
+            }
+        }
+        idx += 1;
+    }
+    let Some(source) = source else {
+        return Cli::Fail("`install` requires a local path or URL".to_owned());
+    };
+    Cli::Command(CliCommand::Install { source, file })
+}
+
+fn parse_self_update(args: &[String]) -> Cli {
+    let mut check = false;
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check = true,
+            "-h" | "--help" => return Cli::Print(USAGE.to_owned()),
+            other => return Cli::Fail(format!("unknown option for `self-update`: {other}")),
+        }
+    }
+    Cli::Command(CliCommand::SelfUpdate { check })
+}
+
+fn parse_complock(args: &[String]) -> Cli {
+    match args {
+        [sub] if sub == "status" => Cli::Command(CliCommand::ComplockStatus),
+        [sub] if sub == "update" => Cli::Command(CliCommand::ComplockUpdate),
+        [flag] if flag == "-h" || flag == "--help" => Cli::Print(USAGE.to_owned()),
+        _ => Cli::Fail(format!(
+            "`complock` requires `status` or `update`\n\n{USAGE}"
+        )),
+    }
 }
 
 fn parse_profiles(args: &[String]) -> Cli {
@@ -505,6 +643,116 @@ mod tests {
         assert!(matches!(
             parse(["profile", "import", "mp1:abc", "--name"], "0.1.0"),
             Cli::Fail(_)
+        ));
+    }
+
+    #[test]
+    fn mod_management_self_update_and_complock_parse() {
+        assert_eq!(
+            parse(["list"], "0.1.0"),
+            Cli::Command(CliCommand::List { conflicts: false })
+        );
+        assert_eq!(
+            parse(["list", "--conflicts"], "0.1.0"),
+            Cli::Command(CliCommand::List { conflicts: true })
+        );
+        assert!(matches!(parse(["list", "--bogus"], "0.1.0"), Cli::Fail(_)));
+
+        assert_eq!(
+            parse(["enable", "hud-mod"], "0.1.0"),
+            Cli::Command(CliCommand::Enable {
+                target: "hud-mod".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse(["disable", "hud-mod"], "0.1.0"),
+            Cli::Command(CliCommand::Disable {
+                target: "hud-mod".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse(["remove", "hud-mod"], "0.1.0"),
+            Cli::Command(CliCommand::Remove {
+                target: "hud-mod".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse(["uninstall", "hud-mod"], "0.1.0"),
+            Cli::Command(CliCommand::Remove {
+                target: "hud-mod".to_owned(),
+            })
+        );
+        assert!(matches!(parse(["enable"], "0.1.0"), Cli::Fail(_)));
+        assert!(matches!(parse(["remove", "a", "b"], "0.1.0"), Cli::Fail(_)));
+
+        assert_eq!(
+            parse(["install", "./mod.vpk"], "0.1.0"),
+            Cli::Command(CliCommand::Install {
+                source: "./mod.vpk".to_owned(),
+                file: None,
+            })
+        );
+        assert_eq!(
+            parse(
+                [
+                    "install",
+                    "https://gamebanana.com/mods/12345",
+                    "--file",
+                    "2"
+                ],
+                "0.1.0"
+            ),
+            Cli::Command(CliCommand::Install {
+                source: "https://gamebanana.com/mods/12345".to_owned(),
+                file: Some("2".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse(
+                ["install", "https://example.com/a.zip", "--file=main.zip"],
+                "0.1.0"
+            ),
+            Cli::Command(CliCommand::Install {
+                source: "https://example.com/a.zip".to_owned(),
+                file: Some("main.zip".to_owned()),
+            })
+        );
+        assert!(matches!(parse(["install"], "0.1.0"), Cli::Fail(_)));
+        assert!(matches!(
+            parse(["install", "a.vpk", "--file"], "0.1.0"),
+            Cli::Fail(_)
+        ));
+
+        assert_eq!(
+            parse(["self-update"], "0.1.0"),
+            Cli::Command(CliCommand::SelfUpdate { check: false })
+        );
+        assert_eq!(
+            parse(["self-update", "--check"], "0.1.0"),
+            Cli::Command(CliCommand::SelfUpdate { check: true })
+        );
+        assert!(matches!(
+            parse(["self-update", "--bogus"], "0.1.0"),
+            Cli::Fail(_)
+        ));
+
+        assert_eq!(
+            parse(["complock", "status"], "0.1.0"),
+            Cli::Command(CliCommand::ComplockStatus)
+        );
+        assert_eq!(
+            parse(["complock", "update"], "0.1.0"),
+            Cli::Command(CliCommand::ComplockUpdate)
+        );
+        assert!(matches!(parse(["complock"], "0.1.0"), Cli::Fail(_)));
+        assert!(matches!(
+            parse(["complock", "bogus"], "0.1.0"),
+            Cli::Fail(_)
+        ));
+
+        assert!(matches!(
+            parse(["--help"], "0.1.0"),
+            Cli::Print(s) if s.contains("self-update") && s.contains("complock") && s.contains("install")
         ));
     }
 }
