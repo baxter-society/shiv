@@ -533,5 +533,12 @@
             : 'Copy F7 command'}
       </button>
     </div>
+    <span class="sr-only" aria-live="polite">
+      {copyState === 'copied'
+        ? 'Copied F7 console command to clipboard'
+        : copyState === 'failed'
+          ? 'Could not copy F7 console command'
+          : ''}
+    </span>
   </div>
 </div>

@@ -63,19 +63,19 @@
   </div>
 
   <div class={styles.tableWrap}>
-    <table class={styles.table}>
+    <table class={styles.table} aria-label="Mod manager feature comparison">
       <thead>
         <tr>
-          <th>Area</th>
-          <th>Deadlock Mod Manager</th>
-          <th>Grimoire</th>
-          <th class={styles.shivCol}>Shiv</th>
+          <th scope="col">Area</th>
+          <th scope="col">Deadlock Mod Manager</th>
+          <th scope="col">Grimoire</th>
+          <th scope="col" class={styles.shivCol}>Shiv</th>
         </tr>
       </thead>
       <tbody>
         {#each visibleRows as row (row.dimension)}
           <tr>
-            <td class={styles.dimCell}>{row.dimension}</td>
+            <th scope="row" class={styles.dimCell}>{row.dimension}</th>
             <td>{row.dmm}</td>
             <td>{row.grimoire}</td>
             <td class={styles.shivCell}>{row.shiv}</td>

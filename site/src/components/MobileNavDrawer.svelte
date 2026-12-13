@@ -16,6 +16,7 @@
 
   interface Props {
     links: NavLinkItem[];
+    currentPath?: string;
     releaseUrl: string;
     version: string;
     triggerLabel?: string;
@@ -24,6 +25,7 @@
 
   let {
     links,
+    currentPath = '',
     releaseUrl,
     version,
     triggerLabel = 'Menu',
@@ -52,6 +54,8 @@
       {#each links as link (link.href)}
         <a
           class={styles.link}
+          data-current={currentPath === link.href ? 'true' : undefined}
+          aria-current={currentPath === link.href ? 'page' : undefined}
           href={link.href}
           onclick={() => {
             open = false;

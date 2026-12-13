@@ -50,6 +50,7 @@
             <a
               class={styles.link}
               data-current={item.slug === currentSlug ? 'true' : undefined}
+              aria-current={item.slug === currentSlug ? 'page' : undefined}
               href={item.href}
               onclick={() => {
                 open = false;

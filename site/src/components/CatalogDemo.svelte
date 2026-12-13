@@ -71,13 +71,20 @@
     else next.add(id);
     favorites = next;
   }
+
+  function clearFilters() {
+    query = '';
+    category = 'All';
+    heroFilter = 'All Heroes';
+    favoritesOnly = false;
+  }
 </script>
 
 <div class={styles.viewHeader}>
   <div>
     <div class={styles.viewTitleRow}>
       <h3 class={styles.viewTitle}>Mod Catalog</h3>
-      <span class={styles.countPill}>{filteredMods.length} sample mods</span>
+      <span class={styles.countPill} aria-live="polite">{filteredMods.length} sample mods</span>
     </div>
     <p class={styles.viewSub}>
       Browse the sample catalog, test instant filtering, and stage mods into your active profile.
@@ -124,7 +131,10 @@
       aria-pressed={favoritesOnly}
       onclick={() => (favoritesOnly = !favoritesOnly)}
     >
-      ★ Favorites
+      <svg viewBox="0 0 16 16" width="13" height="13" fill={favoritesOnly ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+        <path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.8z" />
+      </svg>
+      <span>Favorites</span>
     </button>
   </div>
 
@@ -141,7 +151,7 @@
         aria-pressed={viewMode === 'grid'}
         onclick={() => (viewMode = 'grid')}
       >
-        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
           <rect x="2" y="2" width="5" height="5" rx="1" />
           <rect x="9" y="2" width="5" height="5" rx="1" />
           <rect x="2" y="9" width="5" height="5" rx="1" />
@@ -155,7 +165,7 @@
         aria-pressed={viewMode === 'list'}
         onclick={() => (viewMode = 'list')}
       >
-        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
           <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke-linecap="round" />
         </svg>
       </button>
@@ -165,11 +175,16 @@
 
 {#if filteredMods.length === 0}
   <div class={styles.emptyState}>
-    {#if query.trim()}
-      No sample mods match "{query.trim()}". Try clearing your search or filters.
-    {:else}
-      No sample mods match the selected filters.
-    {/if}
+    <p>
+      {#if query.trim()}
+        No sample mods match "{query.trim()}". Try clearing your search or filters.
+      {:else}
+        No sample mods match the selected filters.
+      {/if}
+    </p>
+    <button type="button" class={styles.smallBtn} style="margin-top: 0.75rem;" onclick={clearFilters}>
+      Clear filters
+    </button>
   </div>
 {:else if viewMode === 'list'}
   <div class={styles.listBody}>
@@ -205,8 +220,18 @@
 
         <div class={styles.modRowRight}>
           <div class={styles.rowStats}>
-            <span>↓ {formatCompact(mod.downloads)}</span>
-            <span>♡ {formatCompact(mod.likes)}</span>
+            <span>
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align: -1px; margin-right: 2px;">
+                <path d="M8 2.5v8.5m0 0-3-3m3 3 3-3" />
+              </svg>
+              <span class="sr-only">Downloads: </span>{formatCompact(mod.downloads)}
+            </span>
+            <span>
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true" style="vertical-align: -1px; margin-right: 2px;">
+                <path d="M8 13.3s-5-3.2-5-6.7A2.9 2.9 0 0 1 8 4.4a2.9 2.9 0 0 1 5 2.2c0 3.5-5 6.7-5 6.7z" />
+              </svg>
+              <span class="sr-only">Likes: </span>{formatCompact(mod.likes)}
+            </span>
             <span>{mod.updatedDaysAgo}d ago</span>
           </div>
           <button
@@ -216,7 +241,9 @@
             aria-pressed={isFav}
             onclick={() => toggleFavorite(mod.id)}
           >
-            {isFav ? '★' : '☆'}
+            <svg viewBox="0 0 16 16" width="14" height="14" fill={isFav ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.8z" />
+            </svg>
           </button>
           <button
             type="button"
@@ -264,7 +291,11 @@
             <span class={styles.chipTag}>{mod.category}</span>
           </div>
           <div class={styles.gridCardFoot}>
-            <span>↓ {formatCompact(mod.downloads)} · ♡ {formatCompact(mod.likes)}</span>
+            <span>
+              <span class="sr-only">Downloads: </span>{formatCompact(mod.downloads)}
+              <span aria-hidden="true"> · </span>
+              <span class="sr-only">Likes: </span>{formatCompact(mod.likes)} likes
+            </span>
             <div class={styles.cardActions}>
               <button
                 type="button"
@@ -273,7 +304,9 @@
                 aria-pressed={isFav}
                 onclick={() => toggleFavorite(mod.id)}
               >
-                {isFav ? '★' : '☆'}
+                <svg viewBox="0 0 16 16" width="14" height="14" fill={isFav ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.8z" />
+                </svg>
               </button>
               <button
                 type="button"
