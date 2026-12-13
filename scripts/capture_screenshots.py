@@ -135,15 +135,29 @@ def encode_webp(png_path: Path, webp_path: Path, quality: int) -> None:
             tmp_webp.unlink()
 
 
+def _is_allowed_archive_path(rel: Path) -> bool:
+    """Allow only canonical `shiv-*.webp` and `themes/<theme>-<mode>/shiv-*.webp`."""
+    if rel.is_absolute() or ".." in rel.parts:
+        return False
+    if not (rel.name.startswith("shiv-") and rel.name.endswith(".webp")):
+        return False
+    if len(rel.parts) == 1:
+        return True
+    return len(rel.parts) == 3 and rel.parts[0] == "themes"
+
+
 def pack_themes_archive(out_dir: Path, archive_path: Path) -> int:
-    """Pack `<out_dir>/themes/**/*.webp` into a deterministic `.tar.gz` with
-    relative `themes/<theme>-<mode>/<file>.webp` entries."""
+    """Pack canonical `<out_dir>/shiv-*.webp` (when present) and
+    `<out_dir>/themes/**/*.webp` into a deterministic `.tar.gz` so the website
+    receives default and themed screenshots from the same render run."""
     themes_dir = out_dir / "themes"
     if not themes_dir.is_dir():
         raise FileNotFoundError(f"themed screenshots directory not found: {themes_dir}")
-    files = sorted(p for p in themes_dir.rglob("*.webp") if p.is_file())
-    if not files:
+    themed_files = sorted(p for p in themes_dir.rglob("*.webp") if p.is_file())
+    if not themed_files:
         raise ValueError(f"no themed .webp screenshots found under {themes_dir}")
+    canonical_files = sorted(p for p in out_dir.glob("shiv-*.webp") if p.is_file())
+    files = canonical_files + themed_files
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_archive = archive_path.with_name(f"{archive_path.name}.tmp")
     try:
@@ -171,8 +185,9 @@ def pack_themes_archive(out_dir: Path, archive_path: Path) -> int:
 
 
 def unpack_themes_archive(archive_path: Path, dest_dir: Path) -> int:
-    """Safely extract `themes/<theme>-<mode>/*.webp` from a `.tar.gz` archive
-    into `dest_dir`, rejecting traversal, symlinks, or unexpected paths."""
+    """Safely extract canonical `shiv-*.webp` and `themes/<theme>-<mode>/shiv-*.webp`
+    from a `.tar.gz` archive into `dest_dir`, rejecting traversal, symlinks, or
+    unexpected paths."""
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
     count = 0
@@ -181,13 +196,7 @@ def unpack_themes_archive(archive_path: Path, dest_dir: Path) -> int:
             if not member.isfile():
                 raise ValueError(f"refusing non-regular archive member: {member.name}")
             rel = Path(member.name)
-            if (
-                rel.is_absolute()
-                or ".." in rel.parts
-                or len(rel.parts) != 3
-                or rel.parts[0] != "themes"
-                or not rel.name.endswith(".webp")
-            ):
+            if not _is_allowed_archive_path(rel):
                 raise ValueError(f"unexpected archive member path: {member.name}")
             target = (dest_root / rel).resolve()
             if not target.is_relative_to(dest_root):

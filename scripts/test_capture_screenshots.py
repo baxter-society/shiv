@@ -45,22 +45,40 @@ class CaptureScreenshotsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             src = root / "src"
+            canonical = src / "shiv-complock.webp"
             img = src / "themes" / "deadchaps-dark" / "shiv-complock.webp"
             img.parent.mkdir(parents=True)
+            canonical.write_bytes(b"RIFF\x01\x00\x00\x00WEBP")
             img.write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
 
             archive = root / "site-screenshots.tar.gz"
             archive2 = root / "site-screenshots-2.tar.gz"
-            self.assertEqual(capture_screenshots.pack_themes_archive(src, archive), 1)
-            self.assertEqual(capture_screenshots.pack_themes_archive(src, archive2), 1)
+            self.assertEqual(capture_screenshots.pack_themes_archive(src, archive), 2)
+            self.assertEqual(capture_screenshots.pack_themes_archive(src, archive2), 2)
             self.assertEqual(archive.read_bytes(), archive2.read_bytes())
 
             dest = root / "dest"
-            self.assertEqual(capture_screenshots.unpack_themes_archive(archive, dest), 1)
+            self.assertEqual(capture_screenshots.unpack_themes_archive(archive, dest), 2)
+            self.assertEqual(
+                (dest / "shiv-complock.webp").read_bytes(),
+                b"RIFF\x01\x00\x00\x00WEBP",
+            )
             self.assertEqual(
                 (dest / "themes" / "deadchaps-dark" / "shiv-complock.webp").read_bytes(),
                 b"RIFF\x00\x00\x00\x00WEBP",
             )
+
+    def test_unpack_themes_rejects_unexpected_top_level_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bad = root / "bad.tar.gz"
+            with tarfile.open(bad, "w:gz") as tf:
+                info = tarfile.TarInfo("evil.webp")
+                data = b"nope"
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            with self.assertRaises(ValueError):
+                capture_screenshots.unpack_themes_archive(bad, root / "out")
 
     def test_pack_themes_rejects_empty_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
