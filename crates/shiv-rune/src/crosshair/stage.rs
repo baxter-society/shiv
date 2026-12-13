@@ -2,7 +2,7 @@
 //! Panorama-exact device-pixel reticle rasterization, pointer aim tracking, and floating scene/zoom chips.
 
 use rune::tok::{TextStyle, radius};
-use rune::{Color, Cursor, El, Pixels, SurfaceFit, Tx, el, icon, row, text};
+use rune::{Color, Cursor, El, ImageFilter, Pixels, SurfaceFit, Tx, el, icon, row, text};
 use rune_kit::{Kit, SegmentedControl};
 use shiv_core::crosshair::{crosshair_reach, render_rgba};
 
@@ -16,7 +16,6 @@ const SANDBOX_BACKDROP_WEBP: &[u8] = include_bytes!("../../assets/crosshair/sand
 
 const STAGE_CAPTURE_W: f32 = 2560.0;
 const STAGE_CAPTURE_H: f32 = 1440.0;
-const RETICLE_DPR: f32 = 2.0;
 
 const HINT_FONT: TextStyle = TextStyle::new(11.0, 500.0);
 const PLAIN_TILE_FONT: TextStyle = TextStyle::new(9.0, 700.0).tracking(0.6);
@@ -84,44 +83,56 @@ fn picker_thumbnail(state: &CrosshairState, bg: StageBackground) -> Option<Pixel
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "canvas size is explicitly clamped to [120, 1400] and forced even"
+    clippy::cast_precision_loss,
+    reason = "canvas size is explicitly clamped to [120, 1400] and rounded to a multiple of 4"
 )]
-fn reticle_canvas_pixels(state: &CrosshairState, scale: f32, device_to_css: f32) -> (u32, Pixels) {
+fn reticle_canvas_pixels(
+    state: &CrosshairState,
+    scale: f32,
+    device_to_css: f32,
+    dpr: f32,
+) -> (u32, bool, Pixels) {
     let reach = crosshair_reach(&state.config);
     let raw = (2.0 * (reach * scale * device_to_css).ceil()).clamp(120.0, 1400.0) as u32;
-    let canvas_size = raw + (raw % 2);
-    let key = ReticleCacheKey::from(&state.config, state.resolution, state.zoom, canvas_size);
+    // Multiple of 4 keeps canvas_size * dpr exact on 1.25x, 1.5x, and 1.75x displays.
+    let canvas_size = ((raw + 3) & !3).min(1400);
+    let key = ReticleCacheKey::from(
+        &state.config,
+        state.resolution,
+        state.zoom,
+        canvas_size,
+        dpr,
+    );
+    let expected_px = (canvas_size as f32) * dpr;
+    let exact_1to1 = (expected_px - expected_px.round()).abs() < 1e-3 && expected_px <= 2800.0;
 
     let mut cache = state.pixels.borrow_mut();
     if let Some((cached_key, ref px)) = cache.reticle
         && cached_key == key
     {
-        return (canvas_size, px.clone());
+        return (canvas_size, exact_1to1, px.clone());
     }
-    let (w, h, rgba) = render_rgba(
-        &state.config,
-        canvas_size,
-        scale,
-        device_to_css,
-        RETICLE_DPR,
-    );
+    let (w, h, rgba) = render_rgba(&state.config, canvas_size, scale, device_to_css, dpr);
     let px = Pixels::from_rgba(w, h, rgba);
     cache.reticle = Some((key, px.clone()));
-    (canvas_size, px)
+    (canvas_size, exact_1to1, px)
 }
 
 pub(super) fn view<S: 'static>(
     state: &CrosshairState,
+    display_scale: f32,
     p: &Palette,
     kit: &Kit,
     write: fn(&mut S) -> &mut CrosshairState,
 ) -> El {
     let scale = state.resolution.scale();
     let zoom = state.zoom.factor();
+    let dpr = super::clamped_dpr(display_scale);
     // Same formula as Grimoire CrosshairStage: the simulated capture screen is
     // 1440 capture px tall shown at `zoom` logical px each, regardless of selected resolution.
     let device_to_css = (STAGE_CAPTURE_H * zoom) / (1080.0 * scale);
-    let (canvas_size, reticle_px) = reticle_canvas_pixels(state, scale, device_to_css);
+    let (canvas_size, exact_1to1, reticle_px) =
+        reticle_canvas_pixels(state, scale, device_to_css, dpr);
     #[allow(
         clippy::cast_precision_loss,
         reason = "canvas_size <= 1400 fits exact precision in f32"
@@ -140,12 +151,18 @@ pub(super) fn view<S: 'static>(
                 .pixels_fit(&bg_px, SurfaceFit::Stretch),
         );
     }
+    let reticle_filter = if exact_1to1 {
+        ImageFilter::Nearest
+    } else {
+        ImageFilter::Linear
+    };
     center_anchor = center_anchor.child(
         el().key("xh-reticle-img")
             .absolute(-cs * 0.5, -cs * 0.5)
             .size(cs, cs)
             .live_offset(&state.pointer_offset)
-            .pixels_fit(&reticle_px, SurfaceFit::Stretch),
+            .pixels_fit(&reticle_px, SurfaceFit::Stretch)
+            .image_filter(reticle_filter),
     );
 
     let follow_hint = row()

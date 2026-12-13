@@ -323,7 +323,7 @@ pub fn from_convar_map(map: &BTreeMap<String, String>) -> Option<CrosshairConfig
     for (k, v) in map {
         let value = v.trim().trim_matches('"');
         let canonical = k.strip_prefix("citadel_").unwrap_or(k);
-        if canonical == "crosshair_pip_outline_border" {
+        if canonical == "crosshair_pip_outline_border" && number(value).is_some() {
             has_explicit_outline_border = true;
         }
         if canonical == "crosshair_pip_border" {
@@ -437,6 +437,8 @@ fn set_clamped(slot: &mut f32, value: Option<f32>, (min, max): (f32, f32)) {
 }
 
 /// Parse `citadel_crosshair_*` convars from `machine_convars.vcfg` text.
+/// Missing keys inherit Deadlock's [`GAME_DEFAULTS`] (the values `client.dll`
+/// uses when a convar has not been overridden).
 /// Returns `None` if no recognized crosshair convar appears in `content`.
 #[must_use]
 pub fn parse_machine_convars(content: &str) -> Option<CrosshairConfig> {
@@ -444,11 +446,21 @@ pub fn parse_machine_convars(content: &str) -> Option<CrosshairConfig> {
     let re = RE
         .get_or_init(|| Regex::new(r#""(citadel_crosshair_[a-z_]+)"\s*"([^"]*)""#).ok())
         .as_ref()?;
-    let mut cfg = CrosshairConfig::default();
+    let mut cfg = GAME_DEFAULTS;
     let mut found = false;
+    let mut has_explicit_outline_border = false;
+    let mut legacy_pip_border: Option<bool> = None;
     for cap in re.captures_iter(content) {
         let key = &cap[1];
         let raw = cap[2].trim();
+        if key == "citadel_crosshair_pip_outline_border" && number(raw).is_some() {
+            has_explicit_outline_border = true;
+        }
+        if key == "citadel_crosshair_pip_border" {
+            legacy_pip_border = Some(truthy(raw));
+            found = true;
+            continue;
+        }
         let before = cfg;
         if apply_convar_kv(&mut cfg, key, raw) {
             found = true;
@@ -507,6 +519,9 @@ pub fn parse_machine_convars(content: &str) -> Option<CrosshairConfig> {
                 // Non-numeric invalid string still counted as recognized key in file
             }
         }
+    }
+    if !has_explicit_outline_border && let Some(border_on) = legacy_pip_border {
+        cfg.pip_outline_border = if border_on { 1.0 } else { 0.0 };
     }
     found.then_some(cfg)
 }
@@ -588,10 +603,11 @@ pub fn from_share_code_values(
 }
 
 /// The crosshair and `crosshair_themed` flag in a parsed settings file,
-/// starting from the defaults for keys it lacks.
+/// starting from Deadlock's [`GAME_DEFAULTS`] for keys it lacks.
 fn read_crosshair_state(s: &HeroSettings<'_>) -> Result<LoadedCrosshair, ()> {
-    let mut c = CrosshairConfig::default();
+    let mut c = GAME_DEFAULTS;
     let mut found = false;
+    let mut has_explicit_outline_border = false;
     for key in settings(&c).keys() {
         let Some(raw) = s.get(key).map_err(|_| ())? else {
             continue;
@@ -600,9 +616,22 @@ fn read_crosshair_state(s: &HeroSettings<'_>) -> Result<LoadedCrosshair, ()> {
         if key == "crosshair_themed" {
             continue;
         }
+        if key == "crosshair_pip_outline_border" && number(value).is_some() {
+            has_explicit_outline_border = true;
+        }
         if apply_convar_kv(&mut c, key, value) {
             found = true;
         }
+    }
+    if !has_explicit_outline_border
+        && let Some(raw) = s.get("crosshair_pip_border").map_err(|_| ())?
+    {
+        c.pip_outline_border = if truthy(raw.trim_matches('"')) {
+            1.0
+        } else {
+            0.0
+        };
+        found = true;
     }
     let themed_enabled = s
         .get("crosshair_themed")
@@ -1127,8 +1156,52 @@ mod tests {
         );
         assert_eq!(parsed.outline_color.r, 12);
         assert!(parsed.disable_hero_specific_crosshairs);
+        // Omitted keys inherit Deadlock's client.dll GAME_DEFAULTS, not editor defaults.
+        assert_eq!(parsed.height, GAME_DEFAULTS.height);
+        assert_eq!(parsed.pip_opacity, GAME_DEFAULTS.pip_opacity);
+        assert_eq!(parsed.dot_opacity, GAME_DEFAULTS.dot_opacity);
+        assert_eq!(parsed.pip_outline_gap, GAME_DEFAULTS.pip_outline_gap);
+        assert_eq!(parsed.dot_outline_gap, GAME_DEFAULTS.dot_outline_gap);
+
+        let legacy_vcfg = "\"convars\" { \"citadel_crosshair_pip_border\" \"false\" }";
+        let legacy = parse_machine_convars(legacy_vcfg).unwrap();
+        assert_eq!(legacy.pip_outline_border, 0.0);
+        assert_eq!(legacy.color, GAME_DEFAULTS.color);
+
+        // Explicit pip_outline_border takes precedence over legacy pip_border in either order,
+        // while a malformed pip_outline_border still allows legacy pip_border to apply.
+        let both_vcfg = "\"convars\" { \"citadel_crosshair_pip_border\" \"false\" \"citadel_crosshair_pip_outline_border\" \"3\" }";
+        assert_eq!(
+            parse_machine_convars(both_vcfg).unwrap().pip_outline_border,
+            3.0
+        );
+        let malformed_vcfg = "\"convars\" { \"citadel_crosshair_pip_outline_border\" \"bad\" \"citadel_crosshair_pip_border\" \"false\" }";
+        assert_eq!(
+            parse_machine_convars(malformed_vcfg)
+                .unwrap()
+                .pip_outline_border,
+            0.0
+        );
 
         assert_eq!(parse_machine_convars("\"convars\" {}"), None);
+    }
+
+    #[test]
+    fn hero_settings_inherits_game_defaults_and_legacy_pip_border() {
+        let kv3 = EMPTY_SETTINGS.replace(
+            "base = {}",
+            "base = { crosshair_color_r = \"10\" crosshair_pip_border = \"false\" }",
+        );
+        let parsed = HeroSettings::parse(&kv3).unwrap();
+        let loaded = read_crosshair_state(&parsed).unwrap();
+        let cfg = loaded.config.unwrap();
+        assert_eq!(cfg.color.r, 10);
+        assert_eq!(cfg.color.g, GAME_DEFAULTS.color.g);
+        assert_eq!(cfg.color.b, GAME_DEFAULTS.color.b);
+        assert_eq!(cfg.height, GAME_DEFAULTS.height);
+        assert_eq!(cfg.dot_size, GAME_DEFAULTS.dot_size);
+        assert_eq!(cfg.dot_opacity, GAME_DEFAULTS.dot_opacity);
+        assert_eq!(cfg.pip_outline_border, 0.0);
     }
 
     #[test]
