@@ -66,7 +66,7 @@ export const MAIN_FEATURES: MainFeature[] = [
   {
     title: 'Install and update mods from anywhere',
     detail:
-      'Browse and search over 13,000 Deadlock mods with local caching and a direct GameBanana fallback. Install from the catalog, drop local .zip/.rar/.7z/.vpk files onto the window, or paste GameBanana, 1-click, or direct download links. Check for updates in place, catch file conflicts, and go past Source 2\'s 99-pak limit.',
+      'Browse and search over 14,000 Deadlock mods with <2.2 ms keystroke filtering, local caching, and a direct GameBanana fallback. Install from the catalog, drop local .zip/.rar/.7z/.vpk files onto the window, or paste GameBanana, 1-click, or direct download links. Check for updates in place, catch file conflicts, and go past Source 2\'s 99-pak limit.',
   },
   {
     title: 'CompLock built right in',
@@ -76,7 +76,7 @@ export const MAIN_FEATURES: MainFeature[] = [
   {
     title: 'Much faster and lighter than the competition',
     detail:
-      'Built as a native Rust GPU app instead of Electron or a WebView, Shiv beats both Deadlock Mod Manager and Grimoire by a wide margin on startup speed, memory, and background CPU. It opens in 45 ms, scrolls smoothly across the full catalog, trims idle heap and VRAM down to 156 MB PSS / 63 MiB, and sits at ~0.008% CPU if you leave it open in the background. Runs on Linux, Windows, and experimental macOS, with Linux best tested today.',
+      'Built as a native Rust GPU app instead of Electron or a WebView, Shiv beats both Deadlock Mod Manager and Grimoire by a wide margin on startup speed, memory, and background CPU. It opens in 45 ms, scrolls the full catalog at 1.16 ms median frame time, trims idle heap and VRAM down to 156 MB PSS / 55–63 MiB, and sits at ~0.008% CPU if you leave it open in the background. Runs on Linux, Windows, and experimental macOS, with Linux best tested today.',
     href: '#benchmarks',
     linkLabel: 'See the 3-way benchmarks',
   },
@@ -106,7 +106,7 @@ export const EXTRA_TOOLS: ExtraTool[] = [
   {
     name: 'Crosshair Studio',
     detail:
-      'Live-preview crosshair builder with 1x–6x zoom, backdrop toggles, and direct Steam config or console command export.',
+      'Live-preview crosshair builder with 1:1 Panorama-matched rendering, 1x–6x zoom, backdrop toggles, and direct Steam config or console command export.',
   },
 ];
 
@@ -117,7 +117,7 @@ export const BENCHMARK_META = {
   environment:
     'Measured on NixOS Linux (Wayland/Hyprland, Ryzen 7 9800X3D, RTX 4090, 60 GiB RAM), median of 3 runs per app (DMM & Grimoire on 2026-12-10; Shiv v0.28.0 re-measured on 2026-12-11).',
   methodology:
-    'Each app ran with an isolated copy of its warm catalog cache (Shiv on Browse, DMM on Dashboard, Grimoire on Installed). Full process trees including Electron and WebKit subprocesses were measured via systemd cgroups while left open in the background for 60 seconds.',
+    'Each app ran with an isolated copy of its warm catalog cache (Shiv on Browse, DMM on Dashboard, Grimoire on Installed). Full process trees including Electron and WebKit subprocesses were measured via systemd cgroups while left open in the background for 60 seconds. Follow-up v0.31.0 hot-path passes on the same host cut catalog search rebuilds to 0.28–2.15 ms (0 frames > 16 ms), 60 s scroll median to 1.16 ms, idle VRAM to 55 MiB, and stripped Linux ELF size to 43.8 MiB.',
 };
 
 export const BENCHMARK_ROWS: BenchmarkRow[] = [

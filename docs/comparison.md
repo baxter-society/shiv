@@ -24,11 +24,11 @@ DMM and Grimoire were measured on `2026-12-10` and Shiv `0.28.0` on `2026-12-11`
 | **Processes / threads (BG)** | `3` procs / `103` threads | `8` procs / `88` threads | **`1` proc / `11` threads** |
 | **Package / Nix runtime closure** | `76 MB` / `1.2 GiB` | `163 MB` / `1.6 GiB` | **`48 MB` / `148 MiB`** |
 
-Full run-by-run logs, methodology, and Shiv's scroll/search probes are in [Benchmarks](perf-results.md).
+Full run-by-run logs, methodology, and Shiv's scroll/search probes are in [Benchmarks](perf-results.md). Follow-up `v0.31.0` memory and catalog hot-path passes on the same host measured `~140 MiB` BG PSS with warm shader cache, `55 MiB` VRAM, `0.28–2.15 ms` full-catalog keystroke search (`0` frames > 16 ms), `1.16 ms` median 60 s scroll frame time, and `43.8 MiB` stripped Linux ELF size.
 
 ## Feature comparison
 
-| Area | Deadlock Mod Manager | Grimoire | Shiv (`v0.30.0`) |
+| Area | Deadlock Mod Manager | Grimoire | Shiv (`v0.31.0`) |
 | --- | --- | --- | --- |
 | **UI stack** | Tauri + React (WebKitGTK / WebView2) | Electron + Chromium | Native Rust GPU UI (`rune`) |
 | **Installing mods** | DMM store, 1-click links, local files, custom sources | GameBanana browse, collections, 1-click links, local files | Catalog + GameBanana fallback, drag-and-drop archives, pasted links, custom sources |
