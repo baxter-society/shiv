@@ -10,8 +10,8 @@ name: Refresh Screenshots
 #    canonical shots alongside the 72 themed variants guarantees the website
 #    always renders default and themed screenshots with identical fonts and UI.
 #    Completion triggers `Deploy Docs` (`docs.yml`) via `workflow_run` to unpack them.
-# 3. Commits and pushes updated canonical `docs/assets/shiv-*.webp` files directly
-#    to `main` if any changed.
+# 3. Commits updated canonical `docs/assets/shiv-*.webp` files via an
+#    auto-merged PR (`protect-main` requires PRs rather than direct pushes).
 on:
   workflow_run:
     workflows: ["Release"]
@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
   group: "refresh-screenshots"
@@ -28,6 +29,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  SCREENSHOTS_BRANCH: "chore/refresh-screenshots"
   ROLLING_RELEASE_TAG: "site-screenshots"
 
 jobs:
@@ -42,10 +44,20 @@ jobs:
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
+      - name: Mint GitHub App token (optional)
+        id: app-token
+        if: vars.RELEASE_PLZ_CLIENT_ID != ''
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
           fetch-depth: 0
+          persist-credentials: true
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
       - name: Validate screenshot manifest
         run: python3 scripts/capture_screenshots.py --check-manifest
@@ -92,8 +104,9 @@ jobs:
               --repo "$GITHUB_REPOSITORY"
           fi
 
-      - name: Commit and push canonical screenshots to main
+      - name: Auto-merge canonical screenshots into main
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           RELEASE_TAG: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || '' }}
         run: |
           set -euo pipefail
@@ -104,9 +117,10 @@ jobs:
 
           label="${RELEASE_TAG:-$(git rev-parse --short HEAD)}"
           subject="docs(screenshots): refresh UI screenshots (${label})"
+          body="Automated refresh of the 8 canonical \`docs/assets/shiv-*.webp\` screenshots for \`${label}\`."
 
           git fetch origin main
-          git checkout -B main origin/main
+          git checkout -B "$SCREENSHOTS_BRANCH" origin/main
           cp "$staged"/shiv-*.webp docs/assets/
 
           if [ -z "$(git status --porcelain -- docs/assets/shiv-*.webp)" ]; then
@@ -118,4 +132,13 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/assets/shiv-*.webp
           git commit -m "$subject"
-          git push origin HEAD:refs/heads/main
+          git push --force origin "HEAD:refs/heads/${SCREENSHOTS_BRANCH}"
+
+          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$SCREENSHOTS_BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -z "$pr" ]; then
+            pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$SCREENSHOTS_BRANCH" --title "$subject" --body "$body")
+            pr="${pr_url##*/}"
+          else
+            gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$subject" --body "$body"
+          fi
+          gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --squash --delete-branch
