@@ -284,67 +284,90 @@ fn handle_download_picker_key(
     }
 }
 
+fn handle_escape_key(st: &mut State, tx: &mut Tx) -> bool {
+    // Match `shell::active_overlay` stacking order so Escape always targets the visible modal.
+    if let Some(modal) = st.pending_builder_upload.as_ref() {
+        if !modal.busy {
+            st.cancel_builder_upload();
+        }
+        return true;
+    }
+    if st.settings_ui.active_source_update.is_some() {
+        if !st.settings_ui.add_source_busy {
+            st.settings_ui.active_source_update = None;
+        }
+        return true;
+    }
+    if st.installed.has_modal() {
+        let _ = st.installed.close_active_modal();
+        return true;
+    }
+    if st.profiles.has_modal() || st.profiles.picker_open {
+        st.profiles.close_modals();
+        return true;
+    }
+    if st.launch.overlay.is_menu() {
+        st.launch.overlay.close_menu();
+        return true;
+    }
+    if st.conflict.slot_prompt.is_some() {
+        st.conflict.answer_slot(None);
+        return true;
+    }
+    if !st.conflict.offers.is_empty() {
+        if !st.conflict.swapping {
+            st.conflict.offers.pop_front();
+        }
+        return true;
+    }
+    if st.launch.is_dialog_open() {
+        if !st.launch.overlay.is_fixing_mount() {
+            st.launch.overlay.close_dialog();
+        }
+        return true;
+    }
+    if st.repair.confirm.is_some() {
+        st.repair.confirm = None;
+        return true;
+    }
+    if st.config.has_modal() {
+        st.config.autoexec.clear_confirm_open = false;
+        return true;
+    }
+    if st.browse.has_modal() {
+        st.browse.close_modal();
+        return true;
+    }
+    if st.settings_ui.theme_picker.is_open() {
+        if st.settings_ui.theme_picker.query_empty() {
+            let _ = st.dispatch_theme_picker(ThemePickerEvent::Closed, tx);
+        } else {
+            st.theme_picker_clear_query(tx);
+        }
+        return true;
+    }
+    if st.settings_ui.open_popover.is_some() {
+        st.close_settings_popover();
+        return true;
+    }
+    if st.screen == Screen::Settings && !st.settings_ui.search.text.is_empty() {
+        st.settings_ui.search = TextEdit::new("");
+        return true;
+    }
+    if st.browse.open_menu.is_some() {
+        st.browse.close_menus();
+        return true;
+    }
+    if !tx.text_focused() && st.screen == Screen::Browse && st.browse.selected_id.is_some() {
+        st.close_browse_detail();
+        return true;
+    }
+    false
+}
+
 pub(crate) fn on_key_capture_event(st: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    if ev.key == Key::Escape {
-        if let Some(modal) = st.pending_builder_upload.as_ref() {
-            if !modal.busy {
-                st.cancel_builder_upload();
-            }
-            return true;
-        }
-        if st.settings_ui.active_source_update.is_some() {
-            if !st.settings_ui.add_source_busy {
-                st.settings_ui.active_source_update = None;
-            }
-            return true;
-        }
-        if st.browse.has_modal() {
-            st.browse.close_modal();
-            return true;
-        }
-        if st.settings_ui.theme_picker.is_open() {
-            if st.settings_ui.theme_picker.query_empty() {
-                let _ = st.dispatch_theme_picker(ThemePickerEvent::Closed, tx);
-            } else {
-                st.theme_picker_clear_query(tx);
-            }
-            return true;
-        }
-        if st.settings_ui.open_popover.is_some() {
-            st.close_settings_popover();
-            return true;
-        }
-        if st.screen == Screen::Settings && !st.settings_ui.search.text.is_empty() {
-            st.settings_ui.search = TextEdit::new("");
-            return true;
-        }
-        if st.browse.open_menu.is_some() {
-            st.browse.close_menus();
-            return true;
-        }
-        if st.launch.overlay.is_menu() {
-            st.launch.overlay.close_menu();
-            return true;
-        }
-        if st.profiles.picker_open || st.profiles.has_modal() {
-            st.profiles.close_modals();
-            return true;
-        }
-        if st.repair.confirm.is_some() {
-            st.repair.confirm = None;
-            return true;
-        }
-        if st.config.has_modal() {
-            st.config.autoexec.clear_confirm_open = false;
-            return true;
-        }
-        if st.installed.close_active_modal() {
-            return true;
-        }
-        if !tx.text_focused() && st.screen == Screen::Browse && st.browse.selected_id.is_some() {
-            st.close_browse_detail();
-            return true;
-        }
+    if ev.key == Key::Escape && handle_escape_key(st, tx) {
+        return true;
     }
     if st.settings_ui.theme_picker.is_open() && handle_theme_picker_key(st, ev, tx) {
         return true;

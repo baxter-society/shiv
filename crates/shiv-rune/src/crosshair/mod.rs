@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use rune::{AppHandle, El, Live, Pixels, ScrollSpec, TextEdit, Tx, col, el, row};
+use rune::{AppHandle, El, Live, Pixels, ScrollSpec, TextEdit, Tx, col, el, row, spacer};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar};
 use shiv_core::crosshair::{CrosshairConfig, CrosshairPreset, Rgb, to_commands};
 
@@ -446,20 +446,21 @@ pub(crate) fn view<S: 'static>(
         base_sub
     };
 
-    let actions = header_actions(state, kit, hooks);
+    let (primary_actions, utility_bar) = header_actions(state, kit, hooks);
 
     let mut page = col()
         .key("crosshair-root")
         .w_full()
         .h_full()
         .padding(20.0)
-        .gap(14.0)
+        .gap(12.0)
         .child(ui_kit::page_header(
             i18n::crosshair_title(),
             Some(&sub),
             p,
-            actions,
-        ));
+            primary_actions,
+        ))
+        .child(utility_bar);
 
     page = render_banners(state, game_running, p, kit, page, write);
 
@@ -570,7 +571,7 @@ fn share_code_buttons<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hook
     (paste_code_el, copy_code_el)
 }
 
-fn header_actions<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hooks<S>) -> El {
+fn header_actions<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hooks<S>) -> (El, El) {
     let write = hooks.write;
     let toggle_pin = hooks.toggle_always_on_top;
     let imported = state.is_flashed(CrosshairFlash::Imported);
@@ -646,17 +647,25 @@ fn header_actions<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hooks<S>
         apply_btn = apply_btn.state(rune_kit::State::Disabled);
     }
 
-    row()
+    let primary = row()
+        .gap(8.0)
+        .center_y()
+        .child(pin_el)
+        .child(el().key("xh-apply").child(apply_btn.build(kit)));
+
+    let utilities = row()
+        .w_full()
         .gap(6.0)
         .center_y()
         .wrap()
-        .child(reset_el)
         .child(import_el)
-        .child(pin_el)
         .child(copy_cmds_el)
         .child(paste_code_el)
         .child(copy_code_el)
-        .child(el().key("xh-apply").child(apply_btn.build(kit)))
+        .child(spacer())
+        .child(reset_el);
+
+    (primary, utilities)
 }
 
 fn render_banners<S: 'static>(

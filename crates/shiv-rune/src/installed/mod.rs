@@ -633,6 +633,7 @@ impl InstalledState {
     pub(crate) fn close_active_modal(&mut self) -> bool {
         if self.modal.is_none()
             || matches!(self.modal.as_deref(), Some(InstalledModal::UpdateFile(_)))
+            || matches!(self.modal.as_deref(), Some(InstalledModal::Reorder(m)) if m.busy)
         {
             return false;
         }

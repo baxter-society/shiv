@@ -9,6 +9,7 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, ScrollBar as _, ScrollBarStyle, TextInput,
 };
 
+use crate::i18n;
 use crate::icons;
 use crate::theme::Palette;
 
@@ -200,6 +201,16 @@ pub(crate) fn pill(label: &str, fill: Color, border: Color, fg: Color) -> El {
         .child(text(label.to_owned()).font(MICRO_MONO).color(fg))
 }
 
+/// Renders a high-contrast badge pill overlaid on mod cover art (opaque scrim matching palette polarity).
+pub(crate) fn overlay_pill(label: &str, border: Color, fg: Color, p: &Palette) -> El {
+    let scrim = if p.is_dark {
+        Color::BLACK.alpha(0.90)
+    } else {
+        p.surface_raised.alpha(0.98)
+    };
+    pill(label, scrim, border, fg)
+}
+
 /// Semantic tone for inline notification banners.
 #[derive(Clone, Copy)]
 pub(crate) enum Tone {
@@ -268,6 +279,7 @@ pub(crate) fn banner<S: 'static>(
     }
 
     if let Some(dismiss) = on_dismiss {
+        let dismiss_label = i18n::dismiss_label();
         content = content.child(
             el().key(format!("{key}-dismiss"))
                 .size(26.0, 26.0)
@@ -275,6 +287,8 @@ pub(crate) fn banner<S: 'static>(
                 .cursor(Cursor::Pointer)
                 .radius(radius::SM)
                 .hover_fill(p.pill_hover)
+                .label(dismiss_label)
+                .help(dismiss_label)
                 .child(icon(&icons::CLOSE, 14.0).color(p.text_muted))
                 .on_press(move |s: &mut S| dismiss(s)),
         );
