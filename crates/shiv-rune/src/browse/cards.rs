@@ -13,11 +13,11 @@ use shiv_app::format::fmt_count;
 use shiv_app::thumbs::thumb_url_cow;
 
 use super::worker::{start_add_files, start_install};
-use super::{BrowseState, CARD_TITLE, Hooks, InstallPhase, METRIC, RowMeta};
+use super::{BrowseState, Hooks, InstallPhase, METRIC, RowMeta};
 use crate::i18n;
 use crate::icons;
 use crate::mod_cards::{
-    GRID_CARD_HEIGHT, GRID_COVER_HEIGHT, GRID_ROW_GAP, LIST_ROW_GAP, LIST_ROW_PITCH,
+    CARD_TITLE, GRID_CARD_HEIGHT, GRID_COVER_HEIGHT, GRID_ROW_GAP, LIST_ROW_GAP, LIST_ROW_PITCH,
     LIST_THUMB_HEIGHT, LIST_THUMB_WIDTH, cover_box, grid_card_frame, hero_head_box, list_row_frame,
 };
 use crate::theme::Palette;

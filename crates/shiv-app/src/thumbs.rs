@@ -692,13 +692,13 @@ fn resize_rgba_region(
                 let xc = hx.counts[dx] as usize;
                 let ws = &hx.weights[h_offset..h_offset + xc];
                 h_offset += xc;
+                let px_slice = &src_row[xs * 4..(xs + xc) * 4];
                 let mut sum = [0.0f32; 4];
-                for (i, &w) in ws.iter().enumerate() {
-                    let p = (xs + i) * 4;
-                    sum[0] += f32::from(src_row[p]) * w;
-                    sum[1] += f32::from(src_row[p + 1]) * w;
-                    sum[2] += f32::from(src_row[p + 2]) * w;
-                    sum[3] += f32::from(src_row[p + 3]) * w;
+                for (px, &w) in px_slice.as_chunks::<4>().0.iter().zip(ws) {
+                    sum[0] += f32::from(px[0]) * w;
+                    sum[1] += f32::from(px[1]) * w;
+                    sum[2] += f32::from(px[2]) * w;
+                    sum[3] += f32::from(px[3]) * w;
                 }
                 hbuf[dx] = sum;
             }
@@ -711,11 +711,11 @@ fn resize_rgba_region(
             let sy = y_start + u32::try_from(i).unwrap_or(0);
             let cache_idx = (sy - base_cached_y) as usize;
             let hrow = &row_cache[cache_idx].1;
-            for dx in 0..out_width {
-                acc[dx][0] += hrow[dx][0] * vw;
-                acc[dx][1] += hrow[dx][1] * vw;
-                acc[dx][2] += hrow[dx][2] * vw;
-                acc[dx][3] += hrow[dx][3] * vw;
+            for (dst, src_px) in acc.iter_mut().zip(hrow.iter()) {
+                dst[0] += src_px[0] * vw;
+                dst[1] += src_px[1] * vw;
+                dst[2] += src_px[2] * vw;
+                dst[3] += src_px[3] * vw;
             }
         }
         for px in &acc {

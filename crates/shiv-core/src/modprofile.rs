@@ -132,7 +132,7 @@ impl ModProfileDoc {
     #[must_use]
     pub fn shiv_extension(&self) -> Option<ShivExtension> {
         let val = self.extensions.as_object()?.get("shiv")?;
-        serde_json::from_value(val.clone()).ok()
+        ShivExtension::deserialize(val).ok()
     }
 
     /// Set or clear `extensions.shiv` (omitting the key when `ext` is empty).
@@ -157,7 +157,7 @@ impl ModProfileDoc {
     #[must_use]
     pub fn grimoire_extension(&self) -> Option<GrimoireExtension> {
         let val = self.extensions.as_object()?.get("grimoire")?;
-        serde_json::from_value(val.clone()).ok()
+        GrimoireExtension::deserialize(val).ok()
     }
 
     /// Set or clear `extensions.grimoire` (omitting the key when `ext` is empty).

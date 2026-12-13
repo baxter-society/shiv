@@ -4,7 +4,7 @@
 //! finishes, and conditional `If-None-Match` refreshes (`304 Not Modified`).
 
 use std::fs;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -77,7 +77,7 @@ pub fn load_from(dir: &Path) -> Option<CachedCatalog> {
     }
     let hint = usize::try_from((meta.len() / 900).clamp(64, 32_768)).unwrap_or(2048);
     let limited = file.take(MAX_CACHE_BYTES);
-    let mods = parse_catalog_reader(BufReader::with_capacity(64 * 1024, limited), hint).ok()?;
+    let mods = parse_catalog_reader(limited, hint).ok()?;
     if mods.is_empty() {
         return None;
     }

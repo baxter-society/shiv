@@ -131,18 +131,22 @@ impl ThumbPool {
             if q.closed {
                 return;
             }
-            if blur {
-                q.need_blur.insert(url.to_owned());
-            }
             if q.in_flight.iter().any(|u| u == url) {
                 return;
             }
-            if let Some(pos) = q.pending.iter().position(|u| u == url) {
-                q.pending.remove(pos);
-            } else if q.pending.len() >= self.queue_cap {
-                q.pending.pop_front();
+            if blur && !q.need_blur.contains(url) {
+                q.need_blur.insert(url.to_owned());
             }
-            q.pending.push_back(url.to_owned());
+            if let Some(pos) = q.pending.iter().position(|u| u == url) {
+                if let Some(existing) = q.pending.remove(pos) {
+                    q.pending.push_back(existing);
+                }
+            } else {
+                if q.pending.len() >= self.queue_cap {
+                    q.pending.pop_front();
+                }
+                q.pending.push_back(url.to_owned());
+            }
             let spawn = q.active_workers < self.workers
                 && (q.active_workers == 0
                     || q.pending.len() + q.in_flight.len() > q.active_workers);
@@ -278,6 +282,10 @@ impl ThumbPixels {
             entries: FxHashMap::default(),
             tracked_bytes: 0,
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     fn tick_clock(&self) -> u64 {

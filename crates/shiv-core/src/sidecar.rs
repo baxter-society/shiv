@@ -626,7 +626,7 @@ fn read_all(addons: &Path) -> Vec<Sidecar> {
     let Ok(entries) = fs::read_dir(addons.join(DIR)) else {
         return Vec::new();
     };
-    let mut out = BTreeMap::new();
+    let mut out = Vec::new();
     for entry in entries.flatten() {
         let is_file = entry
             .file_type()
@@ -634,24 +634,22 @@ fn read_all(addons: &Path) -> Vec<Sidecar> {
         if !is_file {
             continue;
         }
-        let path = entry.path();
-        let Some(id) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_suffix(".json"))
-        else {
+        let raw_name = entry.file_name();
+        let Some(id) = raw_name.to_str().and_then(|n| n.strip_suffix(".json")) else {
             continue;
         };
         if validate(id).is_err() {
             continue;
         }
+        let path = entry.path();
         if let Ok(Some(s)) = read_file(&path)
             && s.mod_id == id
         {
-            out.insert(s.mod_id.clone(), s);
+            out.push(s);
         }
     }
-    out.into_values().collect()
+    out.sort_unstable_by(|a, b| a.mod_id.cmp(&b.mod_id));
+    out
 }
 
 /// Group installed VPKs by sidecar. Sidecar mods come first (by mod id), then
@@ -675,8 +673,17 @@ pub fn group(addons: &Path) -> Vec<InstalledMod> {
             }
         }
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(by_name.len());
     for s in read_all(addons) {
+        if s.vpks.len() == 1 && dupes.is_empty() {
+            if let Some((_, v)) = by_name.remove(&s.vpks[0]) {
+                out.push(InstalledMod {
+                    sidecar: Some(s),
+                    vpks: vec![v],
+                });
+            }
+            continue;
+        }
         let mut mine: Vec<(usize, InstalledVpk)> = Vec::new();
         for name in &s.vpks {
             if let Some(entry) = by_name.remove(name) {
@@ -695,7 +702,7 @@ pub fn group(addons: &Path) -> Vec<InstalledMod> {
         }
         if !mine.is_empty() {
             if mine.len() > 1 {
-                mine.sort_by_key(|(idx, _)| *idx);
+                mine.sort_unstable_by_key(|(idx, _)| *idx);
             }
             out.push(InstalledMod {
                 sidecar: Some(s),
@@ -708,7 +715,7 @@ pub fn group(addons: &Path) -> Vec<InstalledMod> {
         .map(|(name, (idx, v))| (name, idx, v))
         .chain(dupes)
         .collect();
-    leftover.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    leftover.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     out.extend(leftover.into_iter().map(|(_, _, v)| InstalledMod {
         sidecar: None,
         vpks: vec![v],
@@ -1237,37 +1244,37 @@ fn pak_of(v: &addons::InstalledVpk) -> u32 {
 struct SidecarRef<'a> {
     mod_id: &'a str,
     name: &'a str,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     version: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     version_label: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     thumbnail_url: &'a Option<String>,
-    vpks: &'a [String],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vpks: &'a [&'a str],
+    #[serde(skip_serializing_if = "Option::is_none")]
     nsfw: &'a Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     hero: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     category: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     notes: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     source: &'a Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     stamps: &'a Option<Vec<Stamp>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     unverified: &'a Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     files: &'a Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     position_locked: &'a Option<bool>,
 }
 
 fn write_with_vpks_buf(
     dir: &Path,
     s: &Sidecar,
-    vpks: &[String],
+    vpks: &[&str],
     json_buf: &mut Vec<u8>,
 ) -> Result<(), SidecarError> {
     validate(&s.mod_id)?;
@@ -1319,7 +1326,7 @@ fn apply_plan(
     let dir = addons.join(DIR);
     let mut dir_created = false;
     let mut json_buf = Vec::with_capacity(512);
-    let mut new_vpks: Vec<String> = Vec::new();
+    let mut new_vpks: Vec<&str> = Vec::new();
     let mut written: Vec<&Sidecar> = Vec::new();
     for s in order.iter().filter_map(|m| m.sidecar.as_ref()) {
         if !s
@@ -1339,11 +1346,13 @@ fn apply_plan(
         new_vpks.clear();
         for name in &s.vpks {
             let next = renames.get(name.as_str()).copied().unwrap_or(name.as_str());
-            new_vpks.push(next.to_owned());
+            new_vpks.push(next);
         }
         if let Err(e) = write_with_vpks_buf(&dir, s, &new_vpks, &mut json_buf) {
             for old in written {
-                let _ = write_with_vpks_buf(&dir, old, &old.vpks, &mut json_buf);
+                new_vpks.clear();
+                new_vpks.extend(old.vpks.iter().map(String::as_str));
+                let _ = write_with_vpks_buf(&dir, old, &new_vpks, &mut json_buf);
             }
             let undo: Vec<_> = plan
                 .moves

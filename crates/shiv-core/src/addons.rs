@@ -221,13 +221,14 @@ pub fn list(addons: &Path) -> Result<Vec<InstalledVpk>, AddonsError> {
     let mut chunks: Vec<(u32, InstalledVpk)> = Vec::new();
     for entry in entries {
         let entry = entry.map_err(io_err)?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
         if !entry.file_type().map_err(io_err)?.is_file() {
             continue;
         }
-        let Some((stem, enabled)) = split_name(&name) else {
+        let raw_name = entry.file_name();
+        let Some(name) = raw_name.to_str() else {
+            continue;
+        };
+        let Some((stem, enabled)) = split_name(name) else {
             continue;
         };
         let (pak, chunk_of) = match parse_pak(stem) {
@@ -246,7 +247,7 @@ pub fn list(addons: &Path) -> Result<Vec<InstalledVpk>, AddonsError> {
             None => out.push(vpk),
         }
     }
-    chunks.sort_by(|a, b| a.1.file.cmp(&b.1.file));
+    chunks.sort_unstable_by(|a, b| a.1.file.cmp(&b.1.file));
     for (n, chunk) in chunks {
         let owner = out
             .iter_mut()
@@ -291,10 +292,11 @@ pub fn set_enabled(vpk: &InstalledVpk, enabled: bool) -> Result<(), AddonsError>
         };
         for entry in fs::read_dir(&dir).map_err(io_err)? {
             let entry = entry.map_err(io_err)?;
-            let Some(n) = entry.file_name().to_str().map(str::to_owned) else {
+            let raw_name = entry.file_name();
+            let Some(n) = raw_name.to_str() else {
                 continue;
             };
-            if let Some((s, _)) = split_name(&n)
+            if let Some((s, _)) = split_name(n)
                 && matches!(parse_pak(s), Some((c, PakKind::Chunk(_))) if c == number)
                 && !stems.iter().any(|x| x == s)
             {

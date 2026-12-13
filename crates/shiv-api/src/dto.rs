@@ -561,9 +561,10 @@ impl<R: io::Read> ChunkReader<R> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) struct CatalogRows(pub Vec<ModDto>);
 
+#[cfg(test)]
 impl<'de> Deserialize<'de> for CatalogRows {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct RowsVisitor;
@@ -798,7 +799,7 @@ impl<'de> Deserialize<'de> for ModField {
                 })
             }
         }
-        deserializer.deserialize_str(V)
+        deserializer.deserialize_identifier(V)
     }
 }
 
@@ -867,7 +868,7 @@ impl<'de> Deserialize<'de> for MetadataField {
                 })
             }
         }
-        deserializer.deserialize_str(V)
+        deserializer.deserialize_identifier(V)
     }
 }
 
@@ -894,7 +895,7 @@ impl<'de> Deserialize<'de> for DonationLinkField {
                 })
             }
         }
-        deserializer.deserialize_str(V)
+        deserializer.deserialize_identifier(V)
     }
 }
 

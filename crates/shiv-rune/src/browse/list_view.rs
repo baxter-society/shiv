@@ -6,8 +6,7 @@ use std::sync::atomic::Ordering;
 
 use rune::tok::{radius, type_};
 use rune::{
-    Cursor, El, GrowthSpec, Pixels, ScrollPos, ScrollSpec, SurfaceFit, Tx, col, el, icon, row,
-    spacer, text,
+    Cursor, El, GrowthSpec, Pixels, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover,
@@ -24,6 +23,7 @@ use super::{
 };
 use crate::i18n;
 use crate::icons;
+use crate::mod_cards::hero_head_box;
 use crate::theme::Palette;
 use crate::ui_kit::{self, MICRO_MONO, PAGE_TITLE};
 
@@ -86,28 +86,28 @@ fn source_selector<S: 'static>(
     let write = hooks.write;
     let select_source = hooks.select_source;
     let opts = &state.cached_source_options;
-    let mut entries: Vec<(String, SourceKey)> = Vec::with_capacity(opts.keys.len());
-    for (key, fallback_label) in opts.keys.iter().zip(opts.labels.iter()) {
-        let label = match key {
-            SourceKey::All => format!(
-                "{} ({})",
-                i18n::source_all(),
-                fmt_count(state.cached_source_total as u64)
-            ),
-            SourceKey::Catalog => format!(
-                "{} ({})",
-                i18n::source_gamebanana(),
-                fmt_count(state.bundle.catalog_len as u64)
-            ),
-            SourceKey::Added { .. } => fallback_label.clone(),
-        };
-        entries.push((label, key.clone()));
-    }
-
-    let current_label = entries
+    let label_for = |key: &SourceKey, fallback_label: &str| match key {
+        SourceKey::All => format!(
+            "{} ({})",
+            i18n::source_all(),
+            fmt_count(state.cached_source_total as u64)
+        ),
+        SourceKey::Catalog => format!(
+            "{} ({})",
+            i18n::source_gamebanana(),
+            fmt_count(state.bundle.catalog_len as u64)
+        ),
+        SourceKey::Added { .. } => fallback_label.to_owned(),
+    };
+    let current_label = opts
+        .keys
         .iter()
-        .find(|(_, k)| *k == state.active_source)
-        .map_or_else(|| i18n::source_all().to_owned(), |(lbl, _)| lbl.clone());
+        .zip(opts.labels.iter())
+        .find(|(k, _)| **k == state.active_source)
+        .map_or_else(
+            || i18n::source_all().to_owned(),
+            |(k, lbl)| label_for(k, lbl),
+        );
 
     let sel = ui_kit::popup_button(
         "browse-source-select",
@@ -117,6 +117,12 @@ fn source_selector<S: 'static>(
         move |s: &mut S| write(s).toggle_menu(BrowseMenu::Source),
     );
     if state.open_menu == Some(BrowseMenu::Source) {
+        let entries: Vec<(String, SourceKey)> = opts
+            .keys
+            .iter()
+            .zip(opts.labels.iter())
+            .map(|(key, fallback_label)| (label_for(key, fallback_label), key.clone()))
+            .collect();
         overlay_layer.push(ui_kit::choice_popover(
             "browse-source-popover",
             "browse-source-select",
@@ -230,20 +236,6 @@ fn content_tabs_row<S: 'static>(
         .child(el().w_full().h(1.0).fill(p.border))
 }
 
-fn hero_head_icon(key: impl Into<String>, edge: f32, pixels: Option<&Pixels>, p: &Palette) -> El {
-    let mut box_el = el()
-        .key(key.into())
-        .size(edge, edge)
-        .radius(radius::SM)
-        .clip_rounded(radius::SM);
-    if let Some(px) = pixels {
-        box_el = box_el.pixels_fit(px, SurfaceFit::Fit);
-    } else {
-        box_el = box_el.fill(p.sunken).border(1.0, p.border);
-    }
-    box_el
-}
-
 fn check_row_with_leading<S: 'static>(
     key: String,
     leading: Option<El>,
@@ -343,7 +335,7 @@ fn hero_popover_rows<S: 'static>(
             if px.is_none() {
                 state.hero_icons.request(url);
             }
-            Some(hero_head_icon(format!("hero-opt-icon-{hero}"), 20.0, px, p))
+            Some(hero_head_box(format!("hero-opt-icon-{hero}"), 20.0, px, p))
         } else {
             None
         };
@@ -407,7 +399,7 @@ fn hero_popover_trigger<S: 'static>(
 
     let mut content = row().gap(6.0).center_y();
     for (hero, px) in selected_heads {
-        content = content.child(hero_head_icon(
+        content = content.child(hero_head_box(
             format!("browse-hero-trigger-icon-{hero}"),
             18.0,
             Some(px),

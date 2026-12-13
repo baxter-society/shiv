@@ -17,7 +17,7 @@ use std::time::Instant;
 use rune::tok::TextStyle;
 use rune::{AppHandle, El, Pixels, TextEdit, col};
 use rune_kit::Kit;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use shiv_api::{
     CatalogIndex, DownloadFile, HeroIconEntry, ModDto, ModQueryRef, NativeListing, SortKey,
 };
@@ -40,7 +40,6 @@ pub(crate) use taxonomy::{CanonicalCategory, DEADLOCK_HEROES, HERO_NONE, ShortDa
 
 pub(super) const SCROLL_SETTLE_MS: u64 = 140;
 
-pub(super) const CARD_TITLE: TextStyle = TextStyle::new(13.5, 650.0);
 pub(super) const DETAIL_TITLE: TextStyle = TextStyle::new(20.0, 700.0);
 pub(super) const METRIC: TextStyle = TextStyle::new(12.0, 650.0).mono();
 
@@ -294,8 +293,7 @@ fn build_id_order(mods: &[ModDto]) -> Arc<[u32]> {
     Arc::from(order)
 }
 
-/// Normalize a hero name or class name for fast case/punctuation-insensitive icon lookup.
-pub(crate) fn normalize_hero_lookup(raw: &str) -> Option<String> {
+fn normalize_hero_into<'a>(raw: &str, stack_buf: &'a mut [u8; 64]) -> Option<Cow<'a, str>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -304,13 +302,42 @@ pub(crate) fn normalize_hero_lookup(raw: &str) -> Option<String> {
         .get(..4)
         .filter(|p| p.eq_ignore_ascii_case("the "))
         .map_or(trimmed, |_| &trimmed[4..]);
-    let mut out = String::with_capacity(without_article.len());
+    let mut len = 0usize;
+    let mut overflow: Option<String> = None;
     for b in without_article.bytes() {
-        if b.is_ascii_alphanumeric() {
-            out.push(char::from(b.to_ascii_lowercase()));
+        if !b.is_ascii_alphanumeric() {
+            continue;
+        }
+        let lower = b.to_ascii_lowercase();
+        if let Some(buf) = overflow.as_mut() {
+            buf.push(char::from(lower));
+        } else if len < stack_buf.len() {
+            stack_buf[len] = lower;
+            len += 1;
+        } else {
+            let mut buf = String::with_capacity(without_article.len());
+            if let Ok(prefix) = std::str::from_utf8(&stack_buf[..len]) {
+                buf.push_str(prefix);
+            }
+            buf.push(char::from(lower));
+            overflow = Some(buf);
         }
     }
-    (!out.is_empty()).then_some(out)
+    if let Some(buf) = overflow {
+        return Some(Cow::Owned(buf));
+    }
+    if len == 0 {
+        return None;
+    }
+    std::str::from_utf8(&stack_buf[..len])
+        .ok()
+        .map(Cow::Borrowed)
+}
+
+/// Normalize a hero name or class name for fast case/punctuation-insensitive icon lookup.
+pub(crate) fn normalize_hero_lookup(raw: &str) -> Option<String> {
+    let mut stack_buf = [0u8; 64];
+    normalize_hero_into(raw, &mut stack_buf).map(Cow::into_owned)
 }
 
 fn compute_row_meta(m: &mut ModDto, is_native_source: bool) -> RowMeta {
@@ -781,7 +808,10 @@ impl BrowseState {
             heroes: &[],
             author_id: None,
         };
-        let mut hits = self.bundle.index.query_ref(&self.bundle.mods, &query);
+        let mut hits = std::mem::take(&mut self.filtered);
+        self.bundle
+            .index
+            .query_ref_into(&self.bundle.mods, &query, &mut hits);
         let all_gb_and_sources = self.gamebanana_enabled
             && matches!(self.active_source, SourceKey::All)
             && self.bundle.source_spans.iter().all(|s| s.source.enabled);
@@ -957,15 +987,30 @@ impl BrowseState {
         self.show_nsfw = on;
         if !on {
             self.nsfw_only = false;
-            let mods = &self.bundle.mods;
-            self.thumb_pixels.ensure_obscured_matching(|url| {
-                mods.iter()
-                    .any(|m| m.is_nsfw && thumb_url_cow(m).as_deref() == Some(url))
-            });
-            self.gallery_pixels.ensure_obscured_matching(|url| {
-                mods.iter()
-                    .any(|m| m.is_nsfw && m.images.iter().any(|img| img == url))
-            });
+            let need_thumbs = !self.thumb_pixels.is_empty();
+            let need_gallery = !self.gallery_pixels.is_empty();
+            if need_thumbs || need_gallery {
+                let mut nsfw_thumbs: FxHashSet<Cow<'_, str>> = FxHashSet::default();
+                let mut nsfw_gallery: FxHashSet<&str> = FxHashSet::default();
+                for m in self.bundle.mods.iter().filter(|m| m.is_nsfw) {
+                    if need_thumbs && let Some(u) = thumb_url_cow(m) {
+                        nsfw_thumbs.insert(u);
+                    }
+                    if need_gallery {
+                        for img in &m.images {
+                            nsfw_gallery.insert(img.as_str());
+                        }
+                    }
+                }
+                if need_thumbs {
+                    self.thumb_pixels
+                        .ensure_obscured_matching(|url| nsfw_thumbs.contains(url));
+                }
+                if need_gallery {
+                    self.gallery_pixels
+                        .ensure_obscured_matching(|url| nsfw_gallery.contains(url));
+                }
+            }
         }
         self.apply_filter();
     }
@@ -1012,8 +1057,9 @@ impl BrowseState {
 
     /// Resolve a hero head icon for a hero name (used by hero filter popover and mod cards).
     pub(crate) fn hero_icon_for_name(&self, name: &str) -> Option<(Option<&Pixels>, &str)> {
-        let key = normalize_hero_lookup(name)?;
-        let url = self.hero_icon_urls.get(&key)?.as_str();
+        let mut stack_buf = [0u8; 64];
+        let key = normalize_hero_into(name, &mut stack_buf)?;
+        let url = self.hero_icon_urls.get(key.as_ref())?.as_str();
         let px = self.hero_icon_pixels.get_display(url, false);
         Some((px, url))
     }
@@ -1159,7 +1205,7 @@ impl BrowseState {
         self.gallery_thumbs.clear();
         self.gallery_pixels.clear_and_trim();
         self.pending_cold_trim = true;
-        release_freed_memory();
+        let _ = rune::task::spawn_background("shiv-detail-trim", release_freed_memory);
     }
 
     pub(crate) fn take_cold_trim(&mut self) -> bool {

@@ -13,8 +13,8 @@ const STATLOCKER_PNG: &[u8] = include_bytes!("../assets/trackers/statlocker.png"
 const DEADLOCK_API_PNG: &[u8] = include_bytes!("../assets/trackers/deadlock-api.png");
 
 fn decode_embedded_png(bytes: &[u8]) -> Pixels {
-    if let Ok(img) = image::load_from_memory(bytes) {
-        let rgba = img.to_rgba8();
+    if let Ok(img) = image::load_from_memory_with_format(bytes, image::ImageFormat::Png) {
+        let rgba = img.into_rgba8();
         Pixels::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
     } else {
         Pixels::new()

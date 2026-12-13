@@ -94,9 +94,10 @@ in `docs/perf-results.md` before a release tag.
 ### Network
 
 - **The catalog is parsed in one pass.** Proof: `crates/shiv-api/benches/catalog.rs`
-  feeds a 10k-row catalog through `list_mods` using a streaming `SeqAccess`
-  deserializer (`CatalogRows`, no intermediate `serde_json::Value` or
-  `untagged` DOM buffering) and reports throughput, gated by the `perf` job in `ci.yml`.
+  feeds a 10k-row catalog through `list_mods` using the chunked streaming
+  `parse_catalog_reader` / `StreamingRow` deserializer (no intermediate
+  `serde_json::Value` or `untagged` DOM buffering) and reports throughput, gated
+  by the `perf` job in `ci.yml`.
 - **Thumbnails are decoded once, at display size.** Proof:
   `a_large_source_lands_in_the_cache_at_display_bytes` (`crates/shiv-app/src/thumbs.rs`)
   asserts cached RGBA bytes equal `width * height * 4` at display dimensions.
