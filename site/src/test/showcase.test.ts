@@ -1,8 +1,9 @@
-import { render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
 import { createAgent } from '@ui-sdk/svelte/agent';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import AppShowcase, { type ShowcaseScreen } from '../components/AppShowcase.svelte';
+import { applyColorMode, applyThemeId } from '../lib/theme';
 
 const agent = createAgent();
 
@@ -216,4 +217,48 @@ test('clicking indicators, next button, and play toggle updates carousel state c
   const before = playToggle.textContent?.trim();
   await user.click(playToggle);
   expect(playToggle.textContent?.trim()).not.toBe(before);
+});
+
+test('AppShowcase swaps screenshot URLs when the site theme or color mode changes', async () => {
+  applyThemeId('brass-noir');
+  applyColorMode('dark');
+  render(AppShowcase, { props: { screens: SAMPLE_SCREENS } });
+
+  const img = screen.getByAltText('CompLock Pack Studio in Shiv') as HTMLImageElement;
+  expect(img.getAttribute('src')).toBe('/shiv/assets/shiv-complock.webp');
+
+  applyThemeId('deadchaps');
+  await waitFor(() => {
+    expect(img.getAttribute('src')).toBe('/shiv/assets/themes/deadchaps-dark/shiv-complock.webp');
+  });
+
+  applyColorMode('light');
+  await waitFor(() => {
+    expect(img.getAttribute('src')).toBe('/shiv/assets/themes/deadchaps-light/shiv-complock.webp');
+  });
+
+  applyThemeId('brass-noir');
+  await waitFor(() => {
+    expect(img.getAttribute('src')).toBe('/shiv/assets/themes/brass-noir-light/shiv-complock.webp');
+  });
+
+  applyColorMode('dark');
+  await waitFor(() => {
+    expect(img.getAttribute('src')).toBe('/shiv/assets/shiv-complock.webp');
+  });
+
+  // Missing themed asset falls back cleanly to canonical Brass Noir dark,
+  // and switching to a different theme resets the fallback state.
+  applyThemeId('complock');
+  await waitFor(() => {
+    expect(img.getAttribute('src')).toBe('/shiv/assets/themes/complock-dark/shiv-complock.webp');
+  });
+  await fireEvent.error(img);
+  await waitFor(() => {
+    expect(img.getAttribute('src')).toBe('/shiv/assets/shiv-complock.webp');
+  });
+  applyThemeId('cursed-jade');
+  await waitFor(() => {
+    expect(img.getAttribute('src')).toBe('/shiv/assets/themes/cursed-jade-dark/shiv-complock.webp');
+  });
 });

@@ -48,6 +48,11 @@ test *args:
         fi
     fi
 
+# Refresh canonical Brass Noir showcase screenshots (pass `--all-themes` for local theme variants)
+screenshots *args:
+    cargo build --locked --profile dev-fast -p shiv-rune
+    python3 scripts/capture_screenshots.py --bin target/dev-fast/shiv {{args}}
+
 # Run the desktop app in release mode
 run *args:
     cargo run --release -p shiv-rune -- {{args}}

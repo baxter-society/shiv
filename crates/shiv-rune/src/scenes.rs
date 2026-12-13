@@ -30,6 +30,7 @@ pub(crate) fn scene_table() -> &'static [SceneEntry] {
         ("browse-detail-light", load_browse_detail_light),
         ("installed", load_installed_scene),
         ("crosshair", load_crosshair_scene),
+        ("complock-brass", load_complock_brass),
         ("complock-dark", load_complock_dark),
         ("complock-light", load_complock_light),
         ("complock-compare", load_complock_compare),
@@ -54,7 +55,32 @@ pub(crate) fn scene_table() -> &'static [SceneEntry] {
     ]
 }
 
-pub(crate) fn seed_all_showcase_base(s: &mut State, prefs: UiPrefs, screen: Screen) {
+fn env_scene_theme() -> Option<ThemeId> {
+    match std::env::var("SHIV_SCENE_THEME").ok()?.as_str() {
+        "brass-noir" => Some(ThemeId::BrassNoir),
+        "complock" => Some(ThemeId::CompLock),
+        "cursed-jade" => Some(ThemeId::CursedJade),
+        "statlocker" => Some(ThemeId::Statlocker),
+        "deadchaps" => Some(ThemeId::Deadchaps),
+        _ => None,
+    }
+}
+
+fn env_scene_mode() -> Option<ColorMode> {
+    match std::env::var("SHIV_SCENE_MODE").ok()?.as_str() {
+        "dark" => Some(ColorMode::Dark),
+        "light" => Some(ColorMode::Light),
+        _ => None,
+    }
+}
+
+pub(crate) fn seed_all_showcase_base(s: &mut State, mut prefs: UiPrefs, screen: Screen) {
+    if let Some(theme) = env_scene_theme() {
+        prefs.theme = theme;
+    }
+    if let Some(mode) = env_scene_mode() {
+        prefs.mode = mode;
+    }
     s.boot = BootPhase::Sample;
     s.screen = screen;
     s.apply_scene_prefs(prefs);
@@ -134,6 +160,23 @@ pub(crate) fn load_crosshair_scene(s: &mut State) {
         Screen::Crosshair,
     );
     s.crosshair.seed_showcase();
+}
+
+pub(crate) fn load_complock_brass(s: &mut State) {
+    seed_all_showcase_base(
+        s,
+        UiPrefs {
+            theme: ThemeId::BrassNoir,
+            mode: ColorMode::Dark,
+            font: FontChoice::System,
+            lang: LangPref::Fixed("en"),
+            sidebar_collapsed: false,
+            browse_list_view: false,
+        },
+        Screen::CompLock,
+    );
+    s.complock
+        .seed_showcase(CompLockSection::All, "2.15", Some("particles"), false, 0.50);
 }
 
 pub(crate) fn load_complock_dark(s: &mut State) {
