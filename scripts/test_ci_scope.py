@@ -417,6 +417,84 @@ class CiScopeTests(unittest.TestCase):
             self.assertTrue(cs.release_pending(root, latest_tag="v0.19.0"))
             self.assertFalse(cs.release_pending(root, latest_tag="v0.20.0"))
 
+    def test_touches_rust_cache_inputs(self) -> None:
+        for path in [
+            "Cargo.lock",
+            "Cargo.toml",
+            "crates/shiv-core/Cargo.toml",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            ".github/workflows/ci.yml",
+        ]:
+            self.assertTrue(cs.touches_rust_cache_inputs([path]), path)
+
+        for path in [
+            "crates/shiv-rune/src/main.rs",
+            "crates/a/b/Cargo.toml",
+            "README.md",
+            "CHANGELOG.md",
+        ]:
+            self.assertFalse(cs.touches_rust_cache_inputs([path]), path)
+
+    def test_decide_scope_refreshes_cache_on_rust_cache_input_push(self) -> None:
+        got = cs.decide_scope(
+            event="push",
+            usable_base=True,
+            paths=["Cargo.lock"],
+            deps=DEPS,
+            version_changed=False,
+            pending_release=False,
+            labels=set(),
+            file_contents=lambda _: "",
+            diff_text=lambda _: "",
+            release_metadata_only=False,
+        )
+        self.assertEqual(
+            got,
+            {
+                "full": "true",
+                "run_check": "true",
+                "run_rust": "true",
+                "test_all": "true",
+                "test_args": "",
+                "run_windows": "true",
+                "run_perf": "false",
+                "perf_base": "",
+            },
+        )
+
+    def test_decide_scope_non_release_metadata_push_does_not_refresh_cache(self) -> None:
+        got = cs.decide_scope(
+            event="push",
+            usable_base=True,
+            paths=[
+                "Cargo.lock",
+                "CHANGELOG.md",
+                "crates/shiv-rune/Cargo.toml",
+                "packaging/flatpak/io.github.baxter_society.shiv.metainfo.xml",
+            ],
+            deps=DEPS,
+            version_changed=False,
+            pending_release=False,
+            labels=set(),
+            file_contents=lambda _: "",
+            diff_text=lambda _: "",
+            release_metadata_only=True,
+        )
+        self.assertEqual(
+            got,
+            {
+                "full": "false",
+                "run_check": "false",
+                "run_rust": "false",
+                "test_all": "false",
+                "test_args": "",
+                "run_windows": "false",
+                "run_perf": "false",
+                "perf_base": "",
+            },
+        )
+
     def test_format_summary_reports_scoped_and_skipped_jobs(self) -> None:
         summary = cs.format_summary(
             {

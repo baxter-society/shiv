@@ -1,6 +1,15 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/*/Cargo.toml"
+      - "rust-toolchain.toml"
+      - ".cargo/config.toml"
+      - ".github/workflows/ci.yml"
   pull_request:
     paths-ignore: ["**.md", "docs/**"]
   # Manual full run (including Windows and perf) on any branch or main.
@@ -21,10 +30,11 @@ env:
 
 jobs:
   # Decides which jobs and crates have to run (scripts/ci_scope.py). Normal
-  # post-merge pushes to main skip duplicate work; pure release metadata bumps
-  # skip Windows & Rust recompile and run perf against the previous tag only
-  # when shiv-core/shiv-api changed; PRs run affected crates plus Windows/perf
-  # whenever relevant or labeled.
+  # post-merge pushes to main skip duplicate work, while pushes touching
+  # Cargo manifests/lockfile/toolchain/CI refresh main's rust-cache; pure
+  # release metadata bumps skip Windows & Rust recompile and run perf against
+  # the previous tag only when shiv-core/shiv-api changed; PRs run affected
+  # crates plus Windows/perf whenever relevant or labeled.
   scope:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -89,9 +99,12 @@ jobs:
         if: needs.scope.outputs.run_rust == 'true'
         with:
           shared-key: "linux-ci"
-          # A red run still caches its build; the next round of a fix
-          # starts warm instead of compiling every dependency again.
+          # Only main saves caches so PRs restore from main without filling the
+          # 10 GB repo cap with per-PR caches; cache-on-failure still warms main
+          # on a red run.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+          cache-bin: false
       - name: Clippy
         if: needs.scope.outputs.run_rust == 'true'
         env:
@@ -150,7 +163,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "windows-check"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+          cache-bin: false
       - name: Clippy
         env:
           TEST_ALL: ${{ needs.scope.outputs.test_all }}
@@ -189,7 +204,7 @@ jobs:
     # Release commits, manual runs, and PRs labeled `perf`.
     needs: scope
     if: needs.scope.outputs.run_perf == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -200,7 +215,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "linux-perf"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+          cache-bin: false
       - name: Resolve the bench comparison base
         env:
           SCOPE_PERF_BASE: ${{ needs.scope.outputs.perf_base }}
@@ -233,6 +250,7 @@ jobs:
           TMPDIR: /dev/shm
         run: |
           set -euo pipefail
+          trap 'git checkout --detach "$BENCH_HEAD" >/dev/null 2>&1 || true' EXIT
           git checkout --detach "$BENCH_BASE"
           cargo bench --locked -p shiv-core --bench reorder \
             -- --warm-up-time 2 --measurement-time 2 --save-baseline push \

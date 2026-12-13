@@ -8,11 +8,13 @@ is touched), plus the Windows job whenever Windows-sensitive files or
 `perf` via the `perf` PR label.
 
 Normal post-merge `push` runs to `main` are skipped once the PR checks already
-passed. Release pushes (a version-bump push or any push while
-`crates/shiv-rune/Cargo.toml` is ahead of the latest `v*` tag) skip Windows
-and Rust recompilation when only release metadata files changed, and run `perf`
-against the latest `v*` tag only when `shiv-core` or `shiv-api` (or their
-dependencies) changed since that tag.
+passed, except when the push touches `rust-cache` key inputs (Cargo manifests,
+`Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`, or `ci.yml`), which
+runs full Linux + Windows checks to refresh `main`'s cache. Release pushes (a
+version-bump push or any push while `crates/shiv-rune/Cargo.toml` is ahead of
+the latest `v*` tag) skip Windows and Rust recompilation when only release
+metadata files changed, and run `perf` against the latest `v*` tag only when
+`shiv-core` or `shiv-api` (or their dependencies) changed since that tag.
 """
 
 from __future__ import annotations
@@ -59,6 +61,13 @@ RELEASE_METADATA_FILES = {
     "Cargo.lock",
     "CHANGELOG.md",
     "packaging/flatpak/io.github.baxter_society.shiv.metainfo.xml",
+}
+RUST_CACHE_KEY_FILES = {
+    "Cargo.lock",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    ".cargo/config.toml",
+    ".github/workflows/ci.yml",
 }
 PERF_CRATES = {"shiv-core", "shiv-api"}
 VERSION_LINE_RE = re.compile(r'^[+-]version\s*=\s*"\d+\.\d+\.\d+"$')
@@ -174,6 +183,19 @@ def is_release_metadata_only(
     return True
 
 
+def touches_rust_cache_inputs(paths: list[str]) -> bool:
+    """True when `paths` includes a file hashed into `rust-cache`'s key."""
+    return any(
+        path in RUST_CACHE_KEY_FILES
+        or (
+            path.startswith(f"{CRATES_DIR}/")
+            and path.endswith("/Cargo.toml")
+            and path.count("/") == 2
+        )
+        for path in paths
+    )
+
+
 def needs_perf_for_release(
     paths_since_tag: list[str] | None,
     deps: dict[str, set[str]],
@@ -242,7 +264,8 @@ def decide_scope(
         }
 
     if event == "push":
-        if not pending_release and not version_changed:
+        cache_refresh = (not release_metadata_only) and touches_rust_cache_inputs(paths)
+        if not pending_release and not version_changed and not cache_refresh:
             return {
                 "full": "false",
                 "run_check": "false",
@@ -264,7 +287,7 @@ def decide_scope(
                 "run_perf": "false",
                 "perf_base": "",
             }
-        run_perf = perf_needed_for_release
+        run_perf = (pending_release or version_changed) and perf_needed_for_release
         perf_base = (latest_tag or "") if run_perf else ""
         return {
             "full": "true",
