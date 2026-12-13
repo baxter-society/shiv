@@ -56,6 +56,7 @@ pub(crate) struct StartupLaunch {
 struct CollectedArgs {
     after_update: bool,
     is_probe_or_scene: bool,
+    prepare_scene_cache: Option<PathBuf>,
     utf8_args: Vec<String>,
 }
 
@@ -84,6 +85,7 @@ fn match_rune_tooling_flag(arg: &str) -> Option<rune::tooling::FlagValue> {
 fn collect_cli_args() -> CollectedArgs {
     let mut after_update = false;
     let mut is_scene_arg = false;
+    let mut prepare_scene_cache = None;
     let mut after_double_dash = false;
     let mut utf8_args = Vec::new();
     let mut raw_iter = std::env::args_os().skip(1).peekable();
@@ -115,6 +117,24 @@ fn collect_cli_args() -> CollectedArgs {
             is_scene_arg = true;
             continue;
         }
+        if s == "--prepare-scene-cache" {
+            let Some(next) = raw_iter.next() else {
+                attach_parent_console();
+                eprintln!("error: --prepare-scene-cache requires a directory path");
+                process::exit(2);
+            };
+            prepare_scene_cache = Some(PathBuf::from(next));
+            continue;
+        }
+        if let Some(dir) = s.strip_prefix("--prepare-scene-cache=") {
+            if dir.is_empty() {
+                attach_parent_console();
+                eprintln!("error: --prepare-scene-cache requires a directory path");
+                process::exit(2);
+            }
+            prepare_scene_cache = Some(PathBuf::from(dir));
+            continue;
+        }
         #[cfg(debug_assertions)]
         if let Some(val_kind) = match_rune_tooling_flag(&s) {
             is_scene_arg = true;
@@ -143,6 +163,7 @@ fn collect_cli_args() -> CollectedArgs {
     CollectedArgs {
         after_update,
         is_probe_or_scene,
+        prepare_scene_cache,
         utf8_args,
     }
 }
@@ -155,8 +176,23 @@ pub(crate) fn dispatch_before_gui(api_url: &str) -> StartupLaunch {
     let CollectedArgs {
         after_update,
         is_probe_or_scene,
+        prepare_scene_cache,
         utf8_args,
     } = collect_cli_args();
+
+    if let Some(dir) = prepare_scene_cache {
+        attach_parent_console();
+        match crate::scenes::prepare_live_cache(&dir, api_url) {
+            Ok(summary) => {
+                println!("{summary}");
+                process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("error: failed to prepare scene cache: {err}");
+                process::exit(1);
+            }
+        }
+    }
 
     match parse(utf8_args, env!("CARGO_PKG_VERSION")) {
         Cli::Print(out) => {

@@ -761,6 +761,153 @@ impl InstalledState {
         self.rebuild_index();
         self.apply_filter();
     }
+
+    /// Populates Installed Mods showcase rows from real CompLock pack metadata and live
+    /// catalog entries (with real thumbnails and hero badges).
+    pub(crate) fn seed_showcase_live(
+        &mut self,
+        pack: &PackLoad,
+        mods: &[ModDto],
+        ordered_indices: &[usize],
+    ) {
+        self.load_phase = InstalledLoadPhase::Idle;
+        self.repair_stale = false;
+        self.status_filter = StatusFilter::All;
+        self.search.text.clear();
+        self.selected_ids.clear();
+        self.health_by_id.clear();
+
+        let mut rows = Vec::with_capacity(6);
+        rows.push(showcase_complock_hud_row(pack));
+        self.health_by_id
+            .insert("complock-hud".into(), (RepairStatus::Fixed, false));
+
+        let mut picked = 0_usize;
+        for &idx in ordered_indices {
+            if picked >= 5 {
+                break;
+            }
+            let Some(m) = mods.get(idx) else {
+                continue;
+            };
+            if m.is_nsfw {
+                continue;
+            }
+            let Some(thumb) = shiv_app::thumbs::thumb_url(m) else {
+                continue;
+            };
+            let pak_num = u32::try_from(picked + 2).unwrap_or(2);
+            let version = m
+                .remote_updated_at
+                .as_deref()
+                .or(m.remote_added_at.as_deref())
+                .and_then(|ts| ts.get(..10))
+                .map(str::to_owned);
+            let display_blurb = m
+                .description
+                .as_deref()
+                .and_then(|d| describe::compact_blurb(d, MAX_BLURB_CHARS))
+                .unwrap_or_default();
+            let has_update = picked == 0;
+            let enabled = picked != 4;
+            let drift = if has_update {
+                Drift::UpdateAvailable
+            } else {
+                Drift::Pristine
+            };
+            if picked == 0 {
+                self.health_by_id
+                    .insert(m.id.clone(), (RepairStatus::Fixable, false));
+            } else if picked == 1 {
+                self.health_by_id
+                    .insert(m.id.clone(), (RepairStatus::Fixed, false));
+            }
+            rows.push(RowItem {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                author: m.author.clone(),
+                hero: m.hero.clone(),
+                category: m.category.clone(),
+                is_audio: m.is_audio,
+                version,
+                notes: None,
+                display_blurb,
+                thumb_url: Some(thumb),
+                pak_label: Some(format!("pak{pak_num:02}")),
+                pak_numbers: vec![pak_num],
+                position_locked: false,
+                nsfw: false,
+                enabled,
+                source_kind: SourceKind::GameBanana,
+                source_label: "GameBanana".into(),
+                drift,
+                unverified: false,
+                can_restore: has_update,
+                managed: true,
+                vpks: Vec::new(),
+                has_update,
+                update_label: None,
+                builder_pak: None,
+            });
+            picked += 1;
+        }
+
+        self.rows = rows;
+        self.rebuild_index();
+        self.apply_filter();
+    }
+}
+
+fn showcase_complock_hud_row(pack: &PackLoad) -> RowItem {
+    let hud_thumb = pack.hud().and_then(|hud| {
+        hud.shots
+            .iter()
+            .find_map(|s| complock::site_url(&s.src))
+            .or_else(|| {
+                hud.choices
+                    .iter()
+                    .filter_map(|c| c.poster.as_deref())
+                    .find_map(complock::site_url)
+            })
+    });
+    let hud_blurb = pack
+        .hud()
+        .and_then(|h| h.text.as_deref())
+        .and_then(|t| describe::compact_blurb(t, MAX_BLURB_CHARS))
+        .unwrap_or_else(|| "Cumulative damage variant".to_owned());
+    let build_ver = if pack.game().trim().is_empty() {
+        "6860"
+    } else {
+        pack.game()
+    };
+
+    RowItem {
+        id: "complock-hud".into(),
+        name: "CompLock HUD++".into(),
+        author: Some("CompLock".into()),
+        hero: None,
+        category: Some("HUD".into()),
+        is_audio: false,
+        version: Some(i18n::complock_build_version(build_ver)),
+        notes: Some("Cumulative damage variant".into()),
+        display_blurb: hud_blurb,
+        thumb_url: hud_thumb,
+        pak_label: Some("pak01".into()),
+        pak_numbers: vec![1],
+        position_locked: true,
+        nsfw: false,
+        enabled: true,
+        source_kind: SourceKind::CompLock,
+        source_label: "CompLock".into(),
+        drift: Drift::Pristine,
+        unverified: false,
+        can_restore: false,
+        managed: true,
+        vpks: Vec::new(),
+        has_update: false,
+        update_label: None,
+        builder_pak: None,
+    }
 }
 
 fn row_matches_query(item: &RowItem, needle: &str) -> bool {

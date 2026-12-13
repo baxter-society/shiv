@@ -10,8 +10,8 @@ name: Refresh Screenshots
 #    canonical shots alongside the 72 themed variants guarantees the website
 #    always renders default and themed screenshots with identical fonts and UI.
 #    Completion triggers `Deploy Docs` (`docs.yml`) via `workflow_run` to unpack them.
-# 3. Opens or updates a PR on `chore/refresh-screenshots` only for the 8 canonical
-#    `docs/assets/shiv-*.webp` files if any changed.
+# 3. Commits and pushes updated canonical `docs/assets/shiv-*.webp` files directly
+#    to `main` if any changed.
 on:
   workflow_run:
     workflows: ["Release"]
@@ -20,7 +20,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
 
 concurrency:
   group: "refresh-screenshots"
@@ -29,7 +28,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  SCREENSHOTS_BRANCH: "chore/refresh-screenshots"
   ROLLING_RELEASE_TAG: "site-screenshots"
 
 jobs:
@@ -94,12 +92,23 @@ jobs:
               --repo "$GITHUB_REPOSITORY"
           fi
 
-      - name: Open or update canonical screenshots PR
+      - name: Commit and push canonical screenshots to main
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || '' }}
         run: |
           set -euo pipefail
+          staged="$RUNNER_TEMP/canonical-screenshots"
+          rm -rf "$staged"
+          mkdir -p "$staged"
+          cp docs/assets/shiv-*.webp "$staged/"
+
+          label="${RELEASE_TAG:-$(git rev-parse --short HEAD)}"
+          subject="docs(screenshots): refresh UI screenshots (${label})"
+
+          git fetch origin main
+          git checkout -B main origin/main
+          cp "$staged"/shiv-*.webp docs/assets/
+
           if [ -z "$(git status --porcelain -- docs/assets/shiv-*.webp)" ]; then
             echo "Canonical screenshots are already up to date."
             exit 0
@@ -107,33 +116,6 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          label="${RELEASE_TAG:-$(git rev-parse --short HEAD)}"
-          subject="docs(screenshots): refresh UI screenshots (${label})"
-          body=$(cat <<EOF
-          Automated refresh of the 8 canonical \`docs/assets/shiv-*.webp\` screenshots rendered headlessly from \`crates/shiv-rune/src/scenes.rs\` for \`${label}\` via \`scripts/capture_screenshots.py\`.
-
-          Themed dark/light variants were published separately to the rolling \`${ROLLING_RELEASE_TAG}\` release asset (\`site-screenshots.tar.gz\`) for GitHub Pages without adding binary bloat to git history.
-          EOF
-          )
-
-          git checkout -B "$SCREENSHOTS_BRANCH"
           git add docs/assets/shiv-*.webp
           git commit -m "$subject"
-
-          if git ls-remote --exit-code --heads origin "$SCREENSHOTS_BRANCH" >/dev/null 2>&1; then
-            git fetch origin "refs/heads/${SCREENSHOTS_BRANCH}:refs/remotes/origin/${SCREENSHOTS_BRANCH}"
-            if git diff --quiet "origin/${SCREENSHOTS_BRANCH}" HEAD -- docs/assets/shiv-*.webp; then
-              echo "PR branch ${SCREENSHOTS_BRANCH} already carries these exact screenshots."
-              exit 0
-            fi
-          fi
-
-          git push --force-with-lease origin "HEAD:refs/heads/${SCREENSHOTS_BRANCH}"
-
-          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$SCREENSHOTS_BRANCH" --base main --state open --json number --jq '.[0].number // empty')
-          if [ -n "$existing" ]; then
-            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --title "$subject" --body "$body"
-          else
-            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$SCREENSHOTS_BRANCH" --title "$subject" --body "$body"
-          fi
+          git push origin HEAD:refs/heads/main
