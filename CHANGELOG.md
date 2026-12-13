@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.31.0](https://github.com/baxter-society/shiv/compare/v0.30.0...v0.31.0) - 2026-12-13
+
+### Features
+- *(ui)* add modal/popover springs and reorder drag handle ([#108](https://github.com/baxter-society/shiv/pull/108))
+- *(launch)* manage -condebug via Steam LaunchOptions ([#110](https://github.com/baxter-society/shiv/pull/110))
+- *(screenshots,site)* automate release screenshots, themed showcase, and header theme picker
+- add one-line installers, experimental macOS support, and expanded shiv CLI
+
+### Fixes
+- *(launch,rpc)* RPC-aware Launch Options sync and Discord IPC discovery ([#111](https://github.com/baxter-society/shiv/pull/111))
+- *(ipc,linux)* focus existing window on second launch (closes #99) ([#114](https://github.com/baxter-society/shiv/pull/114))
+- *(crosshair)* match Grimoire/Panorama 1:1 rasterization and game defaults ([#115](https://github.com/baxter-society/shiv/pull/115))
+- *(ui)* improve contrast, accessibility, and hierarchy from UI/UX audit ([#126](https://github.com/baxter-society/shiv/pull/126))
+
+### Performance
+- *(memory)* trim catalog/thumbnail residency, wire Rune active trim, and expand Rust/memory guidelines ([#113](https://github.com/baxter-society/shiv/pull/113))
+- catalog query prefilter, streaming parse, and hot-path allocation cuts ([#129](https://github.com/baxter-society/shiv/pull/129))
 ## [0.30.0](https://github.com/baxter-society/shiv/compare/v0.29.1...v0.30.0) - 2026-12-12
 
 ### Features
