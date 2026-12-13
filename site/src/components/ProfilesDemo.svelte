@@ -211,7 +211,9 @@
             disabled={idx === 0}
             onclick={() => onMoveMod(idx, -1)}
           >
-            ↑
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 12.5V3.5m0 0-3.5 3.5M8 3.5l3.5 3.5" />
+            </svg>
           </button>
           <button
             type="button"
@@ -220,7 +222,9 @@
             disabled={idx === activeProfile.mods.length - 1}
             onclick={() => onMoveMod(idx, 1)}
           >
-            ↓
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 3.5v9m0 0-3.5-3.5M8 12.5l3.5-3.5" />
+            </svg>
           </button>
           <button
             type="button"
@@ -228,7 +232,9 @@
             aria-label={`Remove ${mod.name}`}
             onclick={() => onRemoveMod(mod.id)}
           >
-            ×
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" />
+            </svg>
           </button>
         </div>
       </div>
@@ -271,8 +277,19 @@
   </p>
 
   {#if importStatus}
-    <div class={importStatus.kind === 'err' ? styles.importError : styles.importOk}>
+    <div
+      class={importStatus.kind === 'err' ? styles.importError : styles.importOk}
+      role={importStatus.kind === 'err' ? 'alert' : 'status'}
+      aria-live="polite"
+    >
       {importStatus.text}
     </div>
   {/if}
+  <span class="sr-only" aria-live="polite">
+    {copyState === 'copied'
+      ? 'Copied mp1 share code to clipboard'
+      : copyState === 'failed'
+        ? 'Could not copy mp1 share code'
+        : ''}
+  </span>
 </div>

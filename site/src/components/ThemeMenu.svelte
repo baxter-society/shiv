@@ -19,6 +19,7 @@
   let mode = $state<ColorMode>('system');
   let rootEl: HTMLDivElement | undefined = $state();
   let triggerEl: HTMLButtonElement | undefined = $state();
+  let popoverEl: HTMLDivElement | undefined = $state();
 
   const activeThemeOption = $derived(
     THEME_OPTIONS.find((t) => t.id === (hoveredTheme ?? committedTheme)) ?? THEME_OPTIONS[0],
@@ -78,6 +79,17 @@
       closeMenu();
     } else {
       open = true;
+      queueMicrotask(() => {
+        popoverEl?.focus();
+      });
+    }
+  }
+
+  function handleFocusOut(event: FocusEvent) {
+    if (!open) return;
+    const nextTarget = event.relatedTarget as Node | null;
+    if (nextTarget && rootEl && !rootEl.contains(nextTarget)) {
+      closeMenu();
     }
   }
 
@@ -105,7 +117,7 @@
   }
 </script>
 
-<div class={styles.root} bind:this={rootEl}>
+<div class={styles.root} bind:this={rootEl} onfocusout={handleFocusOut}>
   <button
     type="button"
     bind:this={triggerEl}
@@ -132,6 +144,7 @@
 
   {#if open}
     <div
+      bind:this={popoverEl}
       class={styles.popover}
       role="dialog"
       tabindex="-1"

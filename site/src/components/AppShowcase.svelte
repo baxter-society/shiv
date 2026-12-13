@@ -145,8 +145,8 @@
                 class={styles.image}
                 src={resolveSrc(screen)}
                 alt={screen.alt}
-                width="1440"
-                height="810"
+                width="1892"
+                height="1026"
                 loading={index === 0 ? 'eager' : 'lazy'}
                 decoding="async"
                 draggable="false"

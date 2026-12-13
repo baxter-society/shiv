@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { Button } from '@ui-sdk/svelte/button';
   import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/svelte/tabs';
   import {
@@ -27,7 +27,15 @@
   let activeTab = $state<InstallMethod['id']>('linux');
   let detected = $state<DetectedPlatform | null>(null);
   let copiedId = $state<string | null>(null);
+  let copyFailedId = $state<string | null>(null);
+  let copyAnnouncement = $state('');
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  onDestroy(() => {
+    if (copyTimer) {
+      clearTimeout(copyTimer);
+    }
+  });
 
   onMount(() => {
     if (typeof navigator === 'undefined') {
@@ -45,23 +53,32 @@
   });
 
   async function copyBlock(block: CommandBlock) {
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(block.code);
-      }
-      copiedId = block.id;
-      if (copyTimer) {
-        clearTimeout(copyTimer);
-      }
-      copyTimer = setTimeout(() => {
-        if (copiedId === block.id) {
-          copiedId = null;
-        }
-        copyTimer = null;
-      }, 2000);
-    } catch {
-      copiedId = block.id;
+    if (copyTimer) {
+      clearTimeout(copyTimer);
     }
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        throw new Error('Clipboard unavailable');
+      }
+      await navigator.clipboard.writeText(block.code);
+      copiedId = block.id;
+      copyFailedId = null;
+      copyAnnouncement = `Copied ${block.label}`;
+    } catch {
+      copiedId = null;
+      copyFailedId = block.id;
+      copyAnnouncement = `Could not copy ${block.label}`;
+    }
+    copyTimer = setTimeout(() => {
+      if (copiedId === block.id) {
+        copiedId = null;
+      }
+      if (copyFailedId === block.id) {
+        copyFailedId = null;
+      }
+      copyAnnouncement = '';
+      copyTimer = null;
+    }, 2000);
   }
 </script>
 
@@ -117,8 +134,20 @@
                   <pre class={styles.codeBlock}><code>{block.code}</code></pre>
                   <Button
                     class={styles.copyIconBtn}
-                    aria-label={copiedId === block.id ? `Copied ${block.label}` : `Copy ${block.label}`}
-                    title={copiedId === block.id ? 'Copied' : 'Copy'}
+                    aria-label={
+                      copiedId === block.id
+                        ? `Copied ${block.label}`
+                        : copyFailedId === block.id
+                          ? `Copy unavailable for ${block.label}`
+                          : `Copy ${block.label}`
+                    }
+                    title={
+                      copiedId === block.id
+                        ? 'Copied'
+                        : copyFailedId === block.id
+                          ? 'Copy unavailable'
+                          : 'Copy'
+                    }
                     data-copied={copiedId === block.id ? 'true' : undefined}
                     onclick={() => copyBlock(block)}
                   >
@@ -172,4 +201,5 @@
       All release assets &amp; notes on GitHub
     </a>
   </div>
+  <span class="sr-only" aria-live="polite">{copyAnnouncement}</span>
 </div>
