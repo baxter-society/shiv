@@ -65,6 +65,8 @@ pub fn desktop_entry_contents(exe: &Path) -> io::Result<String> {
          Comment=Deadlock Mod Manager\n\
          Exec=\"{escaped}\" %u\n\
          Terminal=false\n\
+         StartupNotify=true\n\
+         StartupWMClass=shiv\n\
          NoDisplay=true\n\
          Categories=Game;Utility;\n\
          MimeType={mime_types}\n"
@@ -244,6 +246,8 @@ mod tests {
         let entry =
             desktop_entry_contents(Path::new(r#"/opt/shiv "dev"/$HOME/100%/shiv"#)).unwrap();
         assert!(entry.contains(r#"Exec="/opt/shiv \"dev\"/\$HOME/100%%/shiv" %u"#));
+        assert!(entry.contains("StartupNotify=true\n"));
+        assert!(entry.contains("StartupWMClass=shiv\n"));
         for scheme in SCHEMES {
             assert!(
                 entry.contains(&format!("x-scheme-handler/{scheme};")),

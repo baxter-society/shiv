@@ -16,11 +16,19 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_ENDPOINT_BYTES: usize = 4096;
 const MAX_REQUEST_BYTES: usize = 8192;
 const MAX_URI_BYTES: usize = 2048;
+const MAX_ACTIVATION_TOKEN_BYTES: usize = 1024;
+const ACTIVATION_TOKEN_HEADER: &str = "x-shiv-activation-token";
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 const TOKEN_HEX_LEN: usize = 64;
+#[cfg(target_os = "linux")]
+const COMPOSITOR_IO_TIMEOUT: Duration = Duration::from_millis(250);
+#[cfg(target_os = "linux")]
+const MAX_SWAY_RESPONSE_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const MAX_NIRI_RESPONSE_BYTES: usize = 256 * 1024;
 
-type UriCallback = Arc<dyn Fn(String) + Send + Sync + 'static>;
-type FocusCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+type UriCallback = Arc<dyn Fn(String, Option<String>) + Send + Sync + 'static>;
+type FocusCallback = Arc<dyn Fn(Option<String>) + Send + Sync + 'static>;
 
 /// Process-lifetime OS lock preventing multiple interactive Shiv windows at once.
 pub struct SingleInstanceGuard {
@@ -110,7 +118,7 @@ impl InstanceServer {
     ///
     /// Returns [`io::Error`] when no cache directory is available or binding fails.
     pub fn start(on_uri: UriCallback) -> io::Result<Arc<Self>> {
-        Self::start_with_focus(on_uri, Arc::new(|| {}))
+        Self::start_with_focus(on_uri, Arc::new(|_| {}))
     }
 
     /// Worker body: bind loopback single-instance IPC with both URI and focus handlers.
@@ -135,7 +143,7 @@ impl InstanceServer {
     /// Returns [`io::Error`] when creating the directory, writing the endpoint file,
     /// binding `127.0.0.1:0`, or spawning the listener thread fails.
     pub fn start_at(endpoint_path: PathBuf, on_uri: UriCallback) -> io::Result<Arc<Self>> {
-        Self::start_at_with_focus(endpoint_path, on_uri, Arc::new(|| {}))
+        Self::start_at_with_focus(endpoint_path, on_uri, Arc::new(|_| {}))
     }
 
     /// Worker body: bind loopback single-instance IPC with both URI and focus callbacks.
@@ -187,24 +195,62 @@ impl InstanceServer {
     }
 }
 
+fn sanitize_activation_token(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ACTIVATION_TOKEN_BYTES
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn current_activation_token() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+            .into_iter()
+            .find_map(|key| {
+                let raw = std::env::var(key).ok()?;
+                sanitize_activation_token(&raw).map(str::to_owned)
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Worker body: attempt to forward `uri` to a running Shiv instance via the default endpoint.
 #[must_use]
 pub fn try_forward_uri(uri: &str) -> bool {
     let Some(path) = default_endpoint_path() else {
         return false;
     };
-    try_forward_uri_at(&path, uri)
+    let token = current_activation_token();
+    try_forward_uri_at_with_token(&path, uri, token.as_deref())
 }
 
 /// Worker body: attempt to forward `uri` to an instance registered at `endpoint_path`.
 #[must_use]
 pub fn try_forward_uri_at(endpoint_path: &Path, uri: &str) -> bool {
+    try_forward_uri_at_with_token(endpoint_path, uri, None)
+}
+
+/// Worker body: attempt to forward `uri` with an optional Linux activation token to `endpoint_path`.
+#[must_use]
+pub fn try_forward_uri_at_with_token(
+    endpoint_path: &Path,
+    uri: &str,
+    activation_token: Option<&str>,
+) -> bool {
     let trimmed = uri.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_URI_BYTES || trimmed.chars().any(char::is_control)
     {
         return false;
     }
-    post_ipc_command(endpoint_path, "/uri", trimmed)
+    post_ipc_command(endpoint_path, "/uri", trimmed, activation_token)
 }
 
 /// Worker body: ask an already-running Shiv instance to focus its window.
@@ -213,17 +259,32 @@ pub fn try_focus_existing() -> bool {
     let Some(path) = default_endpoint_path() else {
         return false;
     };
-    try_focus_existing_at(&path)
+    let token = current_activation_token();
+    try_focus_existing_at_with_token(&path, token.as_deref())
 }
 
 /// Worker body: ask the Shiv instance registered at `endpoint_path` to focus its window.
 #[must_use]
 pub fn try_focus_existing_at(endpoint_path: &Path) -> bool {
-    post_ipc_command(endpoint_path, "/focus", "")
+    try_focus_existing_at_with_token(endpoint_path, None)
+}
+
+/// Worker body: ask the Shiv instance at `endpoint_path` to focus with an optional activation token.
+#[must_use]
+pub fn try_focus_existing_at_with_token(
+    endpoint_path: &Path,
+    activation_token: Option<&str>,
+) -> bool {
+    post_ipc_command(endpoint_path, "/focus", "", activation_token)
 }
 
 /// Worker body: send an authenticated `POST` command to an active IPC endpoint.
-fn post_ipc_command(endpoint_path: &Path, route: &str, body: &str) -> bool {
+fn post_ipc_command(
+    endpoint_path: &Path,
+    route: &str,
+    body: &str,
+    activation_token: Option<&str>,
+) -> bool {
     let Some((port, token)) = read_endpoint(endpoint_path) else {
         return false;
     };
@@ -233,8 +294,13 @@ fn post_ipc_command(endpoint_path: &Path, route: &str, body: &str) -> bool {
     };
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let token_line = activation_token
+        .and_then(sanitize_activation_token)
+        .map_or_else(String::new, |tok| {
+            format!("X-Shiv-Activation-Token: {tok}\r\n")
+        });
     let req = format!(
-        "POST {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Shiv-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Shiv-Token: {token}\r\n{token_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
@@ -405,9 +471,9 @@ fn handle_client(
                 let _ = write_http_response(stream, 400, "Invalid URI");
                 return;
             }
-            on_uri(uri);
+            on_uri(uri, req.activation_token);
         }
-        IpcAction::Focus => on_focus(),
+        IpcAction::Focus => on_focus(req.activation_token),
     }
     let _ = write_http_response(stream, 200, "OK");
 }
@@ -419,6 +485,7 @@ enum IpcAction {
 
 struct ParsedRequest {
     token: Option<String>,
+    activation_token: Option<String>,
     action: IpcAction,
 }
 
@@ -442,6 +509,7 @@ fn read_request<R: io::Read>(reader: &mut BufReader<R>) -> Option<ParsedRequest>
     };
 
     let mut token = None;
+    let mut activation_token = None;
     let mut content_len: Option<usize> = None;
     loop {
         line.clear();
@@ -455,9 +523,12 @@ fn read_request<R: io::Read>(reader: &mut BufReader<R>) -> Option<ParsedRequest>
             break;
         }
         if let Some((name, val)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("x-shiv-token") {
+            let header_name = name.trim();
+            if header_name.eq_ignore_ascii_case("x-shiv-token") {
                 token = Some(val.trim().to_owned());
-            } else if name.trim().eq_ignore_ascii_case("content-length") {
+            } else if header_name.eq_ignore_ascii_case(ACTIVATION_TOKEN_HEADER) {
+                activation_token = sanitize_activation_token(val).map(str::to_owned);
+            } else if header_name.eq_ignore_ascii_case("content-length") {
                 content_len = val.trim().parse().ok();
             }
         }
@@ -474,6 +545,7 @@ fn read_request<R: io::Read>(reader: &mut BufReader<R>) -> Option<ParsedRequest>
         }
         return Some(ParsedRequest {
             token,
+            activation_token,
             action: IpcAction::Focus,
         });
     }
@@ -487,6 +559,7 @@ fn read_request<R: io::Read>(reader: &mut BufReader<R>) -> Option<ParsedRequest>
     let uri = String::from_utf8(body).ok()?.trim().to_owned();
     Some(ParsedRequest {
         token,
+        activation_token,
         action: IpcAction::Uri(uri),
     })
 }
@@ -512,6 +585,178 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Worker body: ask a supported Linux Wayland compositor to focus the window owned by `pid`.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn try_raise_compositor_window(pid: u32) -> bool {
+    if pid == 0 || std::env::var_os("FLATPAK_ID").is_some() {
+        return false;
+    }
+
+    if let Some(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        for path in hyprland_socket_paths(runtime_dir.as_deref(), &sig) {
+            if focus_hyprland_at(&path, pid) {
+                return true;
+            }
+        }
+    }
+
+    if let Some(sock) = std::env::var_os("SWAYSOCK").map(PathBuf::from)
+        && sock.is_absolute()
+        && focus_sway_at(&sock, pid)
+    {
+        return true;
+    }
+
+    if let Some(sock) = std::env::var_os("NIRI_SOCKET").map(PathBuf::from)
+        && sock.is_absolute()
+        && focus_niri_at(&sock, pid)
+    {
+        return true;
+    }
+
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_socket_paths(runtime_dir: Option<&Path>, sig: &str) -> Vec<PathBuf> {
+    if sig.is_empty()
+        || sig == "."
+        || sig == ".."
+        || sig
+            .bytes()
+            .any(|b| b == b'/' || b == b'\\' || b < 0x20 || b == 0x7f)
+    {
+        return Vec::new();
+    }
+    let mut paths = Vec::with_capacity(2);
+    if let Some(dir) = runtime_dir.filter(|p| p.is_absolute()) {
+        paths.push(dir.join("hypr").join(sig).join(".socket.sock"));
+    }
+    paths.push(PathBuf::from("/tmp/hypr").join(sig).join(".socket.sock"));
+    paths
+}
+
+/// Worker body: ask Hyprland over its Unix command socket to focus the window for `pid`.
+#[cfg(target_os = "linux")]
+fn focus_hyprland_at(socket_path: &Path, pid: u32) -> bool {
+    use std::os::unix::net::UnixStream;
+
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(COMPOSITOR_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(COMPOSITOR_IO_TIMEOUT));
+    let cmd = format!("dispatch focuswindow pid:{pid}");
+    if stream.write_all(cmd.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut resp = [0_u8; 64];
+    let n = stream.read(&mut resp).unwrap_or(0);
+    resp[..n].starts_with(b"ok")
+}
+
+/// Worker body: ask Sway over its i3-IPC Unix socket to focus the window for `pid`.
+#[cfg(target_os = "linux")]
+fn focus_sway_at(socket_path: &Path, pid: u32) -> bool {
+    use std::os::unix::net::UnixStream;
+
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(COMPOSITOR_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(COMPOSITOR_IO_TIMEOUT));
+
+    let cmd = format!("[pid={pid}] focus");
+    let Ok(cmd_len) = u32::try_from(cmd.len()) else {
+        return false;
+    };
+    let mut frame = Vec::with_capacity(14 + cmd.len());
+    frame.extend_from_slice(b"i3-ipc");
+    frame.extend_from_slice(&cmd_len.to_ne_bytes());
+    frame.extend_from_slice(&0_u32.to_ne_bytes());
+    frame.extend_from_slice(cmd.as_bytes());
+    if stream.write_all(&frame).is_err() || stream.flush().is_err() {
+        return false;
+    }
+
+    let mut header = [0_u8; 14];
+    if stream.read_exact(&mut header).is_err() || &header[..6] != b"i3-ipc" {
+        return false;
+    }
+    let len_bytes: [u8; 4] = [header[6], header[7], header[8], header[9]];
+    let Ok(resp_len) = usize::try_from(u32::from_ne_bytes(len_bytes)) else {
+        return false;
+    };
+    if resp_len == 0 || resp_len > MAX_SWAY_RESPONSE_BYTES {
+        return false;
+    }
+    let mut payload = vec![0_u8; resp_len];
+    if stream.read_exact(&mut payload).is_err() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+        return false;
+    };
+    let Some(entries) = val.as_array() else {
+        return false;
+    };
+    !entries.is_empty()
+        && entries
+            .iter()
+            .all(|entry| entry.get("success").and_then(serde_json::Value::as_bool) == Some(true))
+}
+
+/// Worker body: send one newline-delimited JSON request to niri and parse its reply.
+#[cfg(target_os = "linux")]
+fn niri_request(socket_path: &Path, line: &str) -> Option<serde_json::Value> {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket_path).ok()?;
+    let _ = stream.set_read_timeout(Some(COMPOSITOR_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(COMPOSITOR_IO_TIMEOUT));
+    stream.write_all(line.as_bytes()).ok()?;
+    stream.flush().ok()?;
+
+    let max_wire = u64::try_from(MAX_NIRI_RESPONSE_BYTES).unwrap_or(u64::MAX) + 1;
+    let mut reader = BufReader::new(stream.take(max_wire));
+    let mut resp = String::new();
+    let n = reader.read_line(&mut resp).ok()?;
+    if n == 0 || resp.len() > MAX_NIRI_RESPONSE_BYTES {
+        return None;
+    }
+    serde_json::from_str(&resp).ok()
+}
+
+/// Worker body: ask niri over `$NIRI_SOCKET` to focus the window owned by `pid`.
+#[cfg(target_os = "linux")]
+fn focus_niri_at(socket_path: &Path, pid: u32) -> bool {
+    let Some(windows) = niri_request(socket_path, "\"Windows\"\n") else {
+        return false;
+    };
+    let target_pid = u64::from(pid);
+    let Some(window_id) = windows
+        .get("Ok")
+        .and_then(|ok| ok.get("Windows"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|list| {
+            list.iter().find_map(|w| {
+                (w.get("pid").and_then(serde_json::Value::as_u64) == Some(target_pid))
+                    .then(|| w.get("id").and_then(serde_json::Value::as_u64))
+                    .flatten()
+            })
+        })
+    else {
+        return false;
+    };
+    let req = format!("{{\"Action\":{{\"FocusWindow\":{{\"id\":{window_id}}}}}}}\n");
+    niri_request(socket_path, &req).is_some_and(|resp| resp.get("Ok").is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,15 +769,43 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let server = InstanceServer::start_at(
             endpoint.clone(),
-            Arc::new(move |uri| {
-                let _ = tx.send(uri);
+            Arc::new(move |uri, token| {
+                let _ = tx.send((uri, token));
             }),
         )
         .unwrap();
 
         let uri = "deadlock-mod-manager:https://gamebanana.com/dl/9,Mod,650634";
-        assert!(try_forward_uri_at(&endpoint, uri));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), uri);
+        assert!(try_forward_uri_at_with_token(
+            &endpoint,
+            uri,
+            Some("xdg-tok-1")
+        ));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (uri.to_owned(), Some("xdg-tok-1".to_owned()))
+        );
+
+        // Unsafe activation tokens (control bytes / oversized) are stripped, not injected.
+        assert!(try_forward_uri_at_with_token(
+            &endpoint,
+            uri,
+            Some("tok\r\nX-Injected: 1")
+        ));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (uri.to_owned(), None)
+        );
+        let oversized_tok = "x".repeat(MAX_ACTIVATION_TOKEN_BYTES + 1);
+        assert!(try_forward_uri_at_with_token(
+            &endpoint,
+            uri,
+            Some(&oversized_tok)
+        ));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (uri.to_owned(), None)
+        );
 
         // Wrong token is rejected with 403 and never invokes the callback.
         let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
@@ -587,17 +860,166 @@ mod tests {
         let (ftx, frx) = mpsc::channel();
         let _server = InstanceServer::start_at_with_focus(
             endpoint.clone(),
-            Arc::new(|_| {}),
-            Arc::new(move || {
-                let _ = ftx.send(());
+            Arc::new(|_, _| {}),
+            Arc::new(move |token| {
+                let _ = ftx.send(token);
             }),
         )
         .unwrap();
 
         assert!(try_focus_existing_at(&endpoint));
-        frx.recv_timeout(Duration::from_secs(2)).expect("focus");
+        assert_eq!(
+            frx.recv_timeout(Duration::from_secs(2)).expect("focus"),
+            None
+        );
+
+        assert!(try_focus_existing_at_with_token(
+            &endpoint,
+            Some("xdg-focus-token")
+        ));
+        assert_eq!(
+            frx.recv_timeout(Duration::from_secs(2))
+                .expect("focus token"),
+            Some("xdg-focus-token".to_owned())
+        );
 
         drop(guard);
         assert!(SingleInstanceGuard::acquire_at(lock_path).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyprland_socket_paths_validates_signature() {
+        let runtime = Path::new("/run/user/1000");
+        assert_eq!(
+            hyprland_socket_paths(Some(runtime), "abc_123"),
+            vec![
+                PathBuf::from("/run/user/1000/hypr/abc_123/.socket.sock"),
+                PathBuf::from("/tmp/hypr/abc_123/.socket.sock"),
+            ]
+        );
+        assert_eq!(
+            hyprland_socket_paths(Some(Path::new("relative/dir")), "abc"),
+            vec![PathBuf::from("/tmp/hypr/abc/.socket.sock")]
+        );
+        for bad in ["", ".", "..", "a/b", r"a\b", "bad\nline", "bad\0sig"] {
+            assert!(
+                hyprland_socket_paths(Some(runtime), bad).is_empty(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyprland_focus_round_trip() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("hypr.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            for reply in [b"ok\n".as_slice(), b"Window not found\n".as_slice()] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0_u8; 64];
+                let n = stream.read(&mut buf).unwrap();
+                assert_eq!(&buf[..n], b"dispatch focuswindow pid:4242");
+                stream.write_all(reply).unwrap();
+            }
+        });
+
+        assert!(focus_hyprland_at(&sock_path, 4242));
+        assert!(!focus_hyprland_at(&sock_path, 4242));
+        server.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sway_focus_round_trip() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("sway.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            for payload in [
+                br#"[{"success":true}]"#.as_slice(),
+                br#"[{"success":false,"error":"No match"}]"#.as_slice(),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hdr = [0_u8; 14];
+                stream.read_exact(&mut hdr).unwrap();
+                assert_eq!(&hdr[..6], b"i3-ipc");
+                let len = u32::from_ne_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+                let msg_type = u32::from_ne_bytes([hdr[10], hdr[11], hdr[12], hdr[13]]);
+                assert_eq!(msg_type, 0);
+                let mut body = vec![0_u8; len];
+                stream.read_exact(&mut body).unwrap();
+                assert_eq!(body, b"[pid=5150] focus");
+
+                let mut resp = Vec::new();
+                resp.extend_from_slice(b"i3-ipc");
+                resp.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_ne_bytes());
+                resp.extend_from_slice(&0_u32.to_ne_bytes());
+                resp.extend_from_slice(payload);
+                stream.write_all(&resp).unwrap();
+            }
+        });
+
+        assert!(focus_sway_at(&sock_path, 5150));
+        assert!(!focus_sway_at(&sock_path, 5150));
+        server.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn niri_focus_round_trip() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("niri.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            // 1. Windows query -> FocusWindow action for pid 7777
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req = String::new();
+                reader.read_line(&mut req).unwrap();
+                assert_eq!(req, "\"Windows\"\n");
+                stream
+                    .write_all(br#"{"Ok":{"Windows":[{"id":42,"pid":7777}]}}"#)
+                    .unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req = String::new();
+                reader.read_line(&mut req).unwrap();
+                assert_eq!(req, "{\"Action\":{\"FocusWindow\":{\"id\":42}}}\n");
+                stream.write_all(b"{\"Ok\":\"Handled\"}\n").unwrap();
+            }
+            // 2. Windows query for missing pid 9999 -> false without FocusWindow
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req = String::new();
+                reader.read_line(&mut req).unwrap();
+                assert_eq!(req, "\"Windows\"\n");
+                stream
+                    .write_all(br#"{"Ok":{"Windows":[{"id":42,"pid":7777}]}}"#)
+                    .unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+        });
+
+        assert!(focus_niri_at(&sock_path, 7777));
+        assert!(!focus_niri_at(&sock_path, 9999));
+        server.join().unwrap();
     }
 }
