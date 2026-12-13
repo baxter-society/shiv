@@ -1,6 +1,6 @@
 # Screenshots
 
-Real captures of Shiv (`v0.30.0`) running natively on Linux (Wayland) in the Brass Noir theme.
+Real captures of Shiv (`v0.31.0`) running natively on Linux (Wayland) in the Brass Noir theme.
 
 ## CompLock Pack Studio
 

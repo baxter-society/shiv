@@ -20,7 +20,7 @@ const SAMPLE_SCREENS: ShowcaseScreen[] = [
     label: 'Mod Catalog',
     src: '/shiv/assets/shiv-browse.webp',
     alt: 'Mod Catalog in Shiv',
-    caption: 'Browse and search 13,000+ Deadlock mods with instant filtering.',
+    caption: 'Browse and search 14,000+ Deadlock mods with instant filtering.',
   },
   {
     id: 'installed',

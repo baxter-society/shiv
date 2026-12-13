@@ -16,24 +16,26 @@
 
 ## Main features
 
-- **Install and update mods:** Browse and search 13,000+ Deadlock mods (with local cache, GameBanana fallback, and hero head icons in filters & mod cards), drag and drop `.zip`/`.rar`/`.7z`/`.vpk` files, or paste GameBanana / 1-click / direct download links. Update installed mods in place, catch file conflicts, and overflow past Source 2's 99-pak limit.
+- **Install and update mods:** Browse and search 14,000+ Deadlock mods (with local cache, GameBanana fallback, `<2.2 ms` keystroke filtering, and hero head icons in filters & mod cards), drag and drop `.zip`/`.rar`/`.7z`/`.vpk` files, or paste GameBanana / 1-click / direct download links. Update installed mods in place, catch file conflicts, and overflow past Source 2's 99-pak limit.
 - **CompLock built in ([deadlockconfig.com](https://deadlockconfig.com/)):** CompLock is Deadlock's competitive performance pack (~50% higher FPS). Shiv detects CompLock config and mod updates and updates them directly in place without replacing your `gameinfo.gi` or forcing manual pak file swaps, and loads custom HP Bar and Hitsound builds from the web builder straight into Shiv.
 - **Native Discord Rich Presence (opt-in, zero idle overhead):** Reads Deadlock's `-condebug` log to display your live hero portrait (5 art styles), game phase, match mode, party size, optional match timer, and a configurable tracker profile button (`Deadlock Labs`, `Deadchaps`, `Statlocker`, or `Deadlock API`). Runs automatically with zero background threads when off or out of game, or headlessly via Steam Launch Options (`shiv --launch-with-command -- %command%`).
-- **Much faster and lighter than the competition:** Native Rust GPU UI that beats both DMM and Grimoire on startup (`44 ms` vs `203 ms` / `529 ms`), RAM (`175 MB` PSS vs `752 MB` / `594 MB`), and background CPU (`0.008%` vs `6.04%` / `1.96%`). See [docs/perf-results.md](docs/perf-results.md). Once your mods are installed, you can launch Deadlock straight from Steam.
+- **Much faster and lighter than the competition:** Native Rust GPU UI that beats both DMM and Grimoire on startup (`45 ms` vs `203 ms` / `529 ms`), idle RAM (`156 MB` PSS vs `752 MB` / `594 MB`), background CPU (`0.008%` vs `6.04%` / `1.96%`), `0.28–2.15 ms` catalog search rebuilds, and `1.16 ms` median 60 s scroll frame time. See [docs/perf-results.md](docs/perf-results.md). Once your mods are installed, you can launch Deadlock straight from Steam.
 - **Mod profiles & portable sharing:** Content-addressed VPK Vault (`citadel/.shiv/blobs/`) with zero-copy reflink/hardlink deduplication and a plain `citadel/addons/` folder (no symlinks required), crash-recoverable switching, offline `.modprofile.json` and Discord-ready `mp1:` share codes (GUI & CLI, two-way compatible with Grimoire), DMM share IDs, and Interchange v1 bundles.
 - **Extra tools:** Searchable `gameinfo.gi` ConVar editor with built-in FPS presets (`Pretty`, `Balanced`, `Sweaty`, `Potato`), themes (including live OS/Omarchy accent sync) & 8 languages, post-patch mod repair with preview/undo, and crosshair editor.
 
 ## Benchmarks (Linux / Wayland, all 3 apps running)
 
-Median of 3 runs on the same machine (`lea`: Ryzen 7 9800X3D, RTX 4090, NixOS/Hyprland) via [`scripts/bench_compare.py`](scripts/bench_compare.py). Full details in [docs/perf-results.md](docs/perf-results.md).
+Median of 3 runs on the same machine (`lea`: Ryzen 7 9800X3D, RTX 4090, NixOS/Hyprland; DMM & Grimoire on `2026-12-10`, Shiv `0.28.0` on `2026-12-11`) via [`scripts/bench_compare.py`](scripts/bench_compare.py). Full details in [docs/perf-results.md](docs/perf-results.md).
 
-| Metric | DMM (`2.4.0`) | Grimoire (`1.35.1`) | **Shiv (`0.21.0`)** |
+| Metric | DMM (`2.4.0`) | Grimoire (`1.35.1`) | **Shiv (`0.28.0`)** |
 | --- | --- | --- | --- |
-| Startup to window mapped | `203 ms` | `529 ms` | **`44 ms`** |
-| Background RAM (PSS / RSS, 60 s) | `752 MB` / `1,049 MB` | `594 MB` / `1,099 MB` | **`175 MB` / `258 MB`** |
+| Startup to window mapped | `203 ms` | `529 ms` | **`45 ms`** |
+| Background RAM (PSS / RSS, 60 s) | `752 MB` / `1,049 MB` | `594 MB` / `1,099 MB` | **`156 MB` / `251 MB`** |
 | Background CPU (60 s idle) | `3.62 s` (`6.04%`) | `1.17 s` (`1.96%`) | **`0.005 s` (`0.008%`)** |
-| GPU VRAM (FG / BG) | `6 MiB` / `6 MiB` | `103 MiB` / `103 MiB` | **`65 MiB` / `49 MiB`** |
+| GPU VRAM (FG / BG) | `6 MiB` / `6 MiB` | `103 MiB` / `103 MiB` | **`85 MiB` / `63 MiB`** |
 | Package / Nix runtime closure | `76 MB` / `1.2 GiB` | `163 MB` / `1.6 GiB` | **`48 MB` / `148 MiB`** |
+
+Follow-up `v0.31.0` memory and catalog hot-path passes on the same host brought startup to `44.8 ms`, idle VRAM to `55 MiB`, keystroke catalog search rebuilds to `0.28–2.15 ms` (`0` frames > 16 ms), 60 s scroll median to `1.16 ms` (`0` encode frames > 16 ms), and stripped Linux ELF size to `43.8 MiB` (`45.95 MB`).
 
 ## Install
 
