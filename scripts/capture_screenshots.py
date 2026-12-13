@@ -230,10 +230,15 @@ def _capture_one(
     mode: str,
     filename: str,
     scene: str,
+    live_dir: Path | None = None,
 ) -> Path:
     env = os.environ.copy()
     env["SHIV_SCENE_THEME"] = theme
     env["SHIV_SCENE_MODE"] = mode
+    if live_dir is not None:
+        env["SHIV_SCENE_LIVE_DIR"] = str(live_dir)
+    else:
+        env.pop("SHIV_SCENE_LIVE_DIR", None)
     png_path = tmp_dir / f"{theme}-{mode}-{Path(filename).stem}.png"
     webp_path = output_path_for(out_dir, filename, theme, mode)
     subprocess.run(
@@ -267,6 +272,7 @@ def capture_all(
     modes: tuple[str, ...] = (DEFAULT_MODE,),
     only: set[str] | None = None,
     jobs: int | None = None,
+    live: bool = True,
 ) -> list[Path]:
     if not binary.is_file():
         raise FileNotFoundError(
@@ -285,6 +291,13 @@ def capture_all(
     written: list[Path] = []
     with tempfile.TemporaryDirectory(prefix="shiv-screenshots-") as tmp:
         tmp_dir = Path(tmp)
+        live_dir: Path | None = None
+        if live:
+            live_dir = tmp_dir / "live-cache"
+            subprocess.run(
+                [str(binary), "--prepare-scene-cache", str(live_dir)],
+                check=True,
+            )
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
                 pool.submit(
@@ -299,6 +312,7 @@ def capture_all(
                     mode,
                     filename,
                     scene,
+                    live_dir,
                 ): (theme, mode, filename, scene)
                 for theme, mode, filename, scene in tasks
             }
@@ -379,6 +393,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Parallel capture workers (default: min(cpu_count, 8))",
     )
     parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Use offline procedural scene fixtures instead of fetching live mods and preview images",
+    )
+    parser.add_argument(
         "--check-manifest",
         action="store_true",
         help="Validate manifest against scenes.rs, docs/screenshots.md, and site/src/pages/index.astro without rendering",
@@ -417,6 +436,7 @@ def main(argv: list[str] | None = None) -> int:
         modes=modes,
         only=only,
         jobs=args.jobs,
+        live=not args.offline,
     )
     print(f"captured {len(written)} screenshots into {args.out}")
 

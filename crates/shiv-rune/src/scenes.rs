@@ -1,5 +1,9 @@
 //! Offline showcase and screenshot fixture scene loaders (never executed on the live event loop).
 
+mod live_cache;
+
+pub(crate) use live_cache::prepare_live_cache;
+
 use shiv_api::ModDto;
 use shiv_app::source_filter::SourceKey;
 use shiv_app::thumbs::{DISPLAY_H, DISPLAY_W};
@@ -102,7 +106,9 @@ pub(crate) fn load_browse_dark(s: &mut State) {
         },
         Screen::Browse,
     );
-    seed_browse_samples(&mut s.browse);
+    if !live_cache::try_seed_browse_live(&mut s.browse) {
+        seed_browse_samples(&mut s.browse);
+    }
 }
 
 pub(crate) fn load_browse_light(s: &mut State) {
@@ -122,12 +128,24 @@ pub(crate) fn load_browse_statlocker(s: &mut State) {
 
 pub(crate) fn load_browse_detail(s: &mut State) {
     load_browse_dark(s);
-    s.browse.open_catalog_detail("mod-0");
+    let target = s
+        .browse
+        .filtered
+        .first()
+        .and_then(|&idx| s.browse.bundle.mods.get(idx))
+        .map_or_else(|| "mod-0".to_owned(), |m| m.id.clone());
+    s.browse.open_catalog_detail(&target);
 }
 
 pub(crate) fn load_browse_detail_light(s: &mut State) {
     load_browse_light(s);
-    s.browse.open_catalog_detail("mod-0");
+    let target = s
+        .browse
+        .filtered
+        .first()
+        .and_then(|&idx| s.browse.bundle.mods.get(idx))
+        .map_or_else(|| "mod-0".to_owned(), |m| m.id.clone());
+    s.browse.open_catalog_detail(&target);
 }
 
 pub(crate) fn load_installed_scene(s: &mut State) {
@@ -143,7 +161,12 @@ pub(crate) fn load_installed_scene(s: &mut State) {
         },
         Screen::Installed,
     );
-    s.installed.seed_showcase();
+    if live_cache::try_seed_browse_live(&mut s.browse) {
+        s.installed
+            .seed_showcase_live(&s.complock.pack, &s.browse.bundle.mods, &s.browse.filtered);
+    } else {
+        s.installed.seed_showcase();
+    }
 }
 
 pub(crate) fn load_crosshair_scene(s: &mut State) {
@@ -177,6 +200,7 @@ pub(crate) fn load_complock_brass(s: &mut State) {
     );
     s.complock
         .seed_showcase(CompLockSection::All, "2.15", Some("particles"), false, 0.50);
+    live_cache::apply_complock_previews(&mut s.complock.preview_pixels);
 }
 
 pub(crate) fn load_complock_dark(s: &mut State) {
@@ -194,6 +218,7 @@ pub(crate) fn load_complock_dark(s: &mut State) {
     );
     s.complock
         .seed_showcase(CompLockSection::All, "2.15", Some("particles"), false, 0.50);
+    live_cache::apply_complock_previews(&mut s.complock.preview_pixels);
 }
 
 pub(crate) fn load_complock_light(s: &mut State) {
@@ -211,6 +236,7 @@ pub(crate) fn load_complock_light(s: &mut State) {
     );
     s.complock
         .seed_showcase(CompLockSection::All, "2.45", Some("particles"), false, 0.62);
+    live_cache::apply_complock_previews(&mut s.complock.preview_pixels);
 }
 
 pub(crate) fn load_complock_compare(s: &mut State) {
@@ -233,6 +259,7 @@ pub(crate) fn load_complock_compare(s: &mut State) {
         false,
         0.54,
     );
+    live_cache::apply_complock_previews(&mut s.complock.preview_pixels);
 }
 
 pub(crate) fn load_gameinfo_scene(s: &mut State) {
@@ -331,6 +358,7 @@ pub(crate) fn load_sidebar_collapsed(s: &mut State) {
     s.launch.can_launch_vanilla = true;
     s.complock
         .seed_showcase(CompLockSection::All, "2.15", Some("particles"), false, 0.50);
+    live_cache::apply_complock_previews(&mut s.complock.preview_pixels);
 }
 
 pub(crate) fn load_topbar(s: &mut State) {
@@ -386,6 +414,7 @@ fn load_complock_locale(
     );
     s.complock
         .seed_showcase(CompLockSection::All, "2.15", None, hud_gallery, 0.50);
+    live_cache::apply_complock_previews(&mut s.complock.preview_pixels);
 }
 
 pub(crate) fn load_settings_dark(s: &mut State) {
