@@ -10,7 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use shiv_api::{Client, GameBananaClient, HeroIconEntry, ModDto, fetch_hero_icons};
+use shiv_api::{
+    Client, GameBananaClient, HeroIconEntry, ModDto, fetch_hero_icons, merge_gamebanana_wips,
+};
 use shiv_app::catalog_cache;
 use shiv_app::pack_store::PackStore;
 use shiv_app::thumbs::{Cache, DISPLAY_H, DISPLAY_W, PixelBuffer, RgbaImage, Shape, thumb_url};
@@ -198,21 +200,31 @@ pub(super) fn complock_hud_thumb_url(pack: &PackLoad) -> Option<String> {
 fn fetch_live_catalog(api_url: &str) -> Result<Vec<ModDto>, String> {
     let client = Client::new(api_url);
     let allow_gb_fallback = api_url == crate::DEFAULT_API_URL;
-    match client.list_mods() {
-        Ok(mods) if !mods.is_empty() => Ok(mods),
+    let wips = if allow_gb_fallback {
+        GameBananaClient::default()
+            .list_deadlock_wips(20)
+            .ok()
+            .filter(|w| !w.is_empty())
+    } else {
+        None
+    };
+    let mut mods = match client.list_mods() {
+        Ok(mods) if !mods.is_empty() => mods,
         Ok(_) if allow_gb_fallback => GameBananaClient::default()
             .list_deadlock_mods(4)
-            .map_err(|e| format!("GameBanana catalog fallback failed: {e}")),
-        Ok(_) => Err("catalog API returned zero mods".to_owned()),
-        Err(err) if allow_gb_fallback => {
-            GameBananaClient::default()
-                .list_deadlock_mods(4)
-                .map_err(|gb_err| {
-                    format!("catalog API failed ({err}); GameBanana fallback failed ({gb_err})")
-                })
-        }
-        Err(err) => Err(format!("catalog API failed: {err}")),
+            .map_err(|e| format!("GameBanana catalog fallback failed: {e}"))?,
+        Ok(_) => return Err("catalog API returned zero mods".to_owned()),
+        Err(err) if allow_gb_fallback => GameBananaClient::default()
+            .list_deadlock_mods(4)
+            .map_err(|gb_err| {
+                format!("catalog API failed ({err}); GameBanana fallback failed ({gb_err})")
+            })?,
+        Err(err) => return Err(format!("catalog API failed: {err}")),
+    };
+    if let Some(wips) = wips {
+        merge_gamebanana_wips(&mut mods, wips);
     }
+    Ok(mods)
 }
 
 fn collect_complock_preview_urls(pack: &PackLoad) -> Vec<String> {

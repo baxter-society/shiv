@@ -152,7 +152,7 @@ impl crate::State {
         match link_target::classify(&uri) {
             Ok(Some(LinkTarget::ManagerInstall {
                 archive_url,
-                audio,
+                kind,
                 mod_id,
             })) => {
                 if let Some(ref remote_id) = mod_id
@@ -161,7 +161,7 @@ impl crate::State {
                         .bundle
                         .mods
                         .iter()
-                        .find(|m| m.remote_id == *remote_id && m.is_audio == audio)
+                        .find(|m| m.remote_id == *remote_id && m.submission_kind() == kind)
                         .map(|m| m.id.clone())
                 {
                     self.open_browse_mod(&id);
@@ -171,9 +171,9 @@ impl crate::State {
                 self.installed.open_local_modal(&archive_url, "");
                 self.set_screen(Screen::Installed);
             }
-            Ok(Some(LinkTarget::GameBananaPage { audio, remote_id })) => {
+            Ok(Some(LinkTarget::GameBananaPage { kind, remote_id })) => {
                 self.open_clipboard_target(ResolvedClipboard {
-                    target: ClipboardTarget::GameBananaPage { audio, remote_id },
+                    target: ClipboardTarget::GameBananaPage { kind, remote_id },
                     local_suggested_name: None,
                 });
             }
@@ -213,24 +213,23 @@ impl crate::State {
             local_suggested_name,
         } = resolved;
         match target {
-            ClipboardTarget::GameBananaPage { audio, remote_id } => {
+            ClipboardTarget::GameBananaPage { kind, remote_id } => {
                 if let Some(id) = self
                     .browse
                     .bundle
                     .mods
                     .iter()
-                    .find(|m| m.remote_id == remote_id && m.is_audio == audio)
+                    .find(|m| m.remote_id == remote_id && m.submission_kind() == kind)
                     .map(|m| m.id.clone())
                 {
                     self.open_browse_mod(&id);
                 } else if !self.boot.is_sample() && self.browse.status == LoadStatus::Loading {
                     self.pending_clipboard = Some(ResolvedClipboard {
-                        target: ClipboardTarget::GameBananaPage { audio, remote_id },
+                        target: ClipboardTarget::GameBananaPage { kind, remote_id },
                         local_suggested_name,
                     });
                 } else {
-                    let seg = if audio { "sounds" } else { "mods" };
-                    let url = format!("https://gamebanana.com/{seg}/{remote_id}");
+                    let url = format!("https://gamebanana.com/{}/{remote_id}", kind.url_segment());
                     self.installed
                         .open_local_modal(&url, i18n::installed_clipboard_linked_mod());
                     self.set_screen(Screen::Installed);

@@ -989,6 +989,10 @@ pub(crate) fn browse_tab_maps() -> &'static str {
     tr(k!("browse.tab.maps"))
 }
 
+pub(crate) fn browse_tab_wips() -> &'static str {
+    tr(k!("browse.tab.wips"))
+}
+
 pub(crate) fn browse_all_heroes() -> &'static str {
     tr(k!("browse.all_heroes"))
 }
@@ -1100,6 +1104,10 @@ pub(crate) fn browse_refresh() -> &'static str {
 
 pub(crate) fn browse_map_badge() -> &'static str {
     tr(k!("browse.map_badge"))
+}
+
+pub(crate) fn browse_wip_badge() -> &'static str {
+    tr(k!("browse.wip_badge"))
 }
 
 pub(crate) fn browse_cat_skins() -> &'static str {

@@ -16,6 +16,10 @@ use crate::http::deserialize_null_default;
 /// row invalid (`list_mods` skips such rows). Dates are kept as the ISO-8601 strings the API
 /// sends: they sort correctly as text and avoid a date dependency.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "wire schema flags (downloadable, is_audio, is_wip, is_nsfw)"
+)]
 #[serde(rename_all = "camelCase")]
 pub struct ModDto {
     /// Remote (`GameBanana`) id; this is what `/v2/mods/{id}/downloads` takes.
@@ -44,6 +48,8 @@ pub struct ModDto {
     pub hero: Option<String>,
     #[serde(default)]
     pub is_audio: bool,
+    #[serde(default)]
+    pub is_wip: bool,
     #[serde(default, rename = "isNSFW")]
     pub is_nsfw: bool,
     #[serde(default)]
@@ -110,6 +116,39 @@ pub fn is_donation_url(url: &str) -> bool {
     DONATION_HOSTS
         .iter()
         .any(|known| host.eq_ignore_ascii_case(known))
+}
+
+/// True when `url` points to a `gamebanana.com/wips/...` submission page.
+#[must_use]
+pub fn is_gamebanana_wip_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let rest = if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        &trimmed[7..]
+    } else {
+        return false;
+    };
+    let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, tail) = rest.split_at(cut);
+    if host.is_empty() || host.contains(['@', ':', '\\']) {
+        return false;
+    }
+    let path = match tail.find(['?', '#']) {
+        Some(i) => &tail[..i],
+        None => tail,
+    };
+    let is_gb_host = host.eq_ignore_ascii_case("gamebanana.com")
+        || (host.len() > "gamebanana.com".len() + 1
+            && host.as_bytes()[host.len() - "gamebanana.com".len()..]
+                .eq_ignore_ascii_case(b"gamebanana.com")
+            && host.as_bytes()[host.len() - "gamebanana.com".len() - 1] == b'.');
+    is_gb_host
+        && path.len() > "/wips/".len()
+        && path.as_bytes()[.."/wips/".len()].eq_ignore_ascii_case(b"/wips/")
 }
 
 fn non_empty(s: Option<&str>) -> Option<&str> {
@@ -215,6 +254,29 @@ impl ModDto {
     pub fn last_updated(&self) -> Option<&str> {
         non_empty(self.remote_updated_at.as_deref())
             .or_else(|| non_empty(self.files_updated_at.as_deref()))
+    }
+
+    /// True when this catalog entry represents a `GameBanana` WIP submission,
+    /// either via `is_wip` or via a `gamebanana.com/wips/...` `remote_url`.
+    #[must_use]
+    pub fn is_wip_submission(&self) -> bool {
+        self.is_wip
+            || self
+                .remote_url
+                .as_deref()
+                .is_some_and(is_gamebanana_wip_url)
+    }
+
+    /// Canonical `GameBanana` submission namespace (`Mod`, `Sound`, or `Wip`).
+    #[must_use]
+    pub fn submission_kind(&self) -> crate::SubmissionKind {
+        if self.is_wip_submission() {
+            crate::SubmissionKind::Wip
+        } else if self.is_audio {
+            crate::SubmissionKind::Sound
+        } else {
+            crate::SubmissionKind::Mod
+        }
     }
 }
 
@@ -788,6 +850,7 @@ enum ModField {
     ThumbnailUrl,
     Hero,
     IsAudio,
+    IsWip,
     IsNsfw,
     RemoteAddedAt,
     RemoteUpdatedAt,
@@ -821,6 +884,7 @@ impl<'de> Deserialize<'de> for ModField {
                     "thumbnailUrl" => ModField::ThumbnailUrl,
                     "hero" => ModField::Hero,
                     "isAudio" => ModField::IsAudio,
+                    "isWip" => ModField::IsWip,
                     "isNSFW" => ModField::IsNsfw,
                     "remoteAddedAt" => ModField::RemoteAddedAt,
                     "remoteUpdatedAt" => ModField::RemoteUpdatedAt,
@@ -859,6 +923,7 @@ fn apply_mod_field<'de, A: MapAccess<'de>>(
         ModField::ThumbnailUrl => set_opt_str(map, &mut dto.thumbnail_url),
         ModField::Hero => set_opt_str(map, &mut dto.hero),
         ModField::IsAudio => set_bool(map, &mut dto.is_audio),
+        ModField::IsWip => set_bool(map, &mut dto.is_wip),
         ModField::IsNsfw => set_bool(map, &mut dto.is_nsfw),
         ModField::RemoteAddedAt => set_opt_str(map, &mut dto.remote_added_at),
         ModField::RemoteUpdatedAt => set_opt_str(map, &mut dto.remote_updated_at),
@@ -1347,154 +1412,4 @@ impl<'de> Deserialize<'de> for StrictDonationLink {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn donation_urls_need_https_and_a_known_host() {
-        assert!(is_donation_url("https://ko-fi.com/lilotty"));
-        assert!(is_donation_url("https://www.patreon.com/x"));
-        assert!(is_donation_url("https://PayPal.me/x"));
-        assert!(!is_donation_url("http://ko-fi.com/x"));
-        assert!(!is_donation_url("https://evil.test/ko-fi.com"));
-        assert!(!is_donation_url("https://ko-fi.com@evil.test/x"));
-        assert!(!is_donation_url("https://ko-fi.com.evil.test/x"));
-        assert!(!is_donation_url("https://ko-fi.com:444/x"));
-        assert!(!is_donation_url("https://ko-fi.com/x\nbar"));
-        assert!(!is_donation_url("https://ko-fi.com/x y"));
-        assert!(!is_donation_url("javascript:alert(1)"));
-        assert!(!is_donation_url(""));
-    }
-
-    #[test]
-    fn a_mod_offers_its_first_safe_donation_link() {
-        let m: ModDto = serde_json::from_str(
-            r#"{"id":"a","remoteId":"1","name":"n","modAuthorId":"auth",
-            "metadata":{"donationLinks":[{"url":"https://evil.test/x","platform":"Ko-fi"},
-            {"platform":"Patreon"},{"url":"https://ko-fi.com/me","platform":"Ko-fi"}]}}"#,
-        )
-        .unwrap();
-        assert_eq!(m.donation_link(), Some(("Ko-fi", "https://ko-fi.com/me")));
-        assert_eq!(m.mod_author_id.as_deref(), Some("auth"));
-        let none: ModDto = serde_json::from_str(
-            r#"{"id":"a","remoteId":"1","name":"n","metadata":{"donationLinks":null}}"#,
-        )
-        .unwrap();
-        assert_eq!(none.donation_link(), None);
-    }
-
-    #[test]
-    fn streaming_catalog_rows_skips_malformed_entries_without_failing() {
-        let rows: CatalogRows = serde_json::from_str(
-            r#"[
-                {"id":"ok","remoteId":"1","name":"Good","likes":5,"unknown":{"nested":[1,2]}},
-                {"id":"missing-name","remoteId":"2"},
-                {"id":"null-likes","remoteId":"3","name":"Bad","likes":null},
-                42,
-                null,
-                {"id":"ok2","remoteId":"4","name":"Good 2","tags":["a","b"]}
-            ]"#,
-        )
-        .unwrap();
-        assert_eq!(rows.0.len(), 2);
-        assert_eq!(rows.0[0].id, "ok");
-        assert_eq!(rows.0[1].id, "ok2");
-    }
-
-    #[test]
-    fn shrink_to_fit_trims_spare_capacity_without_altering_values() {
-        let mut s = String::with_capacity(256);
-        s.push_str("abc");
-        let mut dto = ModDto {
-            id: s.clone(),
-            remote_id: "1".into(),
-            name: "Mod".into(),
-            description: Some(s.clone()),
-            metadata: Some(Box::new(ModMetadata {
-                donation_links: Some({
-                    let mut v = Vec::with_capacity(8);
-                    let mut url = String::with_capacity(128);
-                    url.push_str("https://ko-fi.com/x");
-                    v.push(DonationLink {
-                        url: Some(url),
-                        platform: Some(String::with_capacity(32)),
-                    });
-                    v
-                }),
-            })),
-            ..ModDto::default()
-        };
-        dto.shrink_to_fit();
-        assert_eq!(dto.id, "abc");
-        assert_eq!(dto.id.capacity(), dto.id.len());
-        assert_eq!(dto.description.as_ref().unwrap().capacity(), 3);
-        let links = dto
-            .metadata
-            .as_ref()
-            .unwrap()
-            .donation_links
-            .as_ref()
-            .unwrap();
-        assert_eq!(links.capacity(), links.len());
-        assert_eq!(links[0].url.as_ref().unwrap().capacity(), 19);
-    }
-
-    #[test]
-    fn parse_catalog_reader_handles_chunk_boundaries_and_dedups_fields() {
-        struct TinyReader<'a> {
-            data: &'a [u8],
-            pos: usize,
-            step: usize,
-        }
-        impl io::Read for TinyReader<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                let n = (self.data.len() - self.pos).min(self.step).min(buf.len());
-                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-                self.pos += n;
-                Ok(n)
-            }
-        }
-
-        let empty = parse_catalog_reader(io::Cursor::new(b"  [] \n"), 4).unwrap();
-        assert!(empty.is_empty());
-
-        let payload = br#"[
-            {"id":"a","remoteId":"1","name":"One","description":"Line \\\"quoted\\\" \\\\ end","images":["https://cdn.example/1.webp"],"thumbnailUrl":"https://cdn.example/1.webp","metadata":{"donationLinks":[{"url":"https://evil.test/x"}]}},
-            {"id":"bad","name":"MissingRemote"},
-            {"id":"b","remoteId":"2","name":"Two","metadata":{}}
-        ]"#;
-        let mods = parse_catalog_reader(
-            TinyReader {
-                data: payload,
-                pos: 0,
-                step: 7,
-            },
-            2,
-        )
-        .unwrap();
-        assert_eq!(mods.len(), 2);
-        assert_eq!(mods[0].thumbnail_url, None);
-        assert_eq!(
-            mods[0].effective_thumbnail_url(),
-            Some("https://cdn.example/1.webp")
-        );
-        assert!(mods[0].metadata.is_none());
-        assert!(mods[1].metadata.is_none());
-
-        assert!(matches!(
-            parse_catalog_reader(
-                io::Cursor::new(br#"[{"id":"a","remoteId":"1","name":"A"},]"#),
-                1
-            ),
-            Err(ApiError::Parse(_))
-        ));
-        assert!(matches!(
-            parse_catalog_reader(io::Cursor::new(b"[] trailing"), 1),
-            Err(ApiError::Parse(_))
-        ));
-        assert!(matches!(
-            parse_catalog_reader(io::Cursor::new(br#"{"not":"an array"}"#), 1),
-            Err(ApiError::Parse(_))
-        ));
-    }
-}
+mod tests;

@@ -8,19 +8,98 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
-use crate::dto::{DownloadFile, ModDto};
+use crate::dto::{DownloadFile, ModDto, is_gamebanana_wip_url};
 use crate::error::ApiError;
 use crate::http::{deserialize_null_default, get_with_redirects, shared_api_agent};
 
 const DEFAULT_BASE: &str = "https://gamebanana.com/apiv11";
 /// GameBanana's game ID for Valve's Deadlock.
 pub const DEADLOCK_GAME_ID: u32 = 20_948;
+/// Synthetic catalog ID prefix for `GameBanana` WIP submissions fetched from `/Wip/Index`.
+pub const WIP_ID_PREFIX: &str = "gb-wip-";
 const PER_PAGE: u32 = 15;
 const BODY_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// GameBanana submission section namespace (`Mod`, `Sound`, or `Wip`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SubmissionKind {
+    #[default]
+    Mod,
+    Sound,
+    Wip,
+}
+
+impl SubmissionKind {
+    /// `GameBanana` API v11 model segment (`"Mod"`, `"Sound"`, or `"Wip"`).
+    #[must_use]
+    pub const fn api_model(self) -> &'static str {
+        match self {
+            Self::Mod => "Mod",
+            Self::Sound => "Sound",
+            Self::Wip => "Wip",
+        }
+    }
+
+    /// `GameBanana` web URL path segment (`"mods"`, `"sounds"`, or `"wips"`).
+    #[must_use]
+    pub const fn url_segment(self) -> &'static str {
+        match self {
+            Self::Mod => "mods",
+            Self::Sound => "sounds",
+            Self::Wip => "wips",
+        }
+    }
+
+    /// True when this submission is in the `Sound` section.
+    #[must_use]
+    pub const fn is_audio(self) -> bool {
+        matches!(self, Self::Sound)
+    }
+
+    /// True when this submission is in the `Wip` section.
+    #[must_use]
+    pub const fn is_wip(self) -> bool {
+        matches!(self, Self::Wip)
+    }
+
+    /// Construct from a legacy `is_audio` boolean (`Sound` vs `Mod`).
+    #[must_use]
+    pub const fn from_audio(audio: bool) -> Self {
+        if audio { Self::Sound } else { Self::Mod }
+    }
+
+    /// Parse a case-insensitive section/model name (`mod`/`mods`, `sound`/`sounds`, `wip`/`wips`).
+    #[must_use]
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("mod") || trimmed.eq_ignore_ascii_case("mods") {
+            Some(Self::Mod)
+        } else if trimmed.eq_ignore_ascii_case("sound") || trimmed.eq_ignore_ascii_case("sounds") {
+            Some(Self::Sound)
+        } else if trimmed.eq_ignore_ascii_case("wip") || trimmed.eq_ignore_ascii_case("wips") {
+            Some(Self::Wip)
+        } else {
+            None
+        }
+    }
+}
+
+/// Lazy profile fields hydrated from `GameBanana` `ProfilePage` for submissions lacking
+/// full catalog metadata (such as `/Wip/Index` rows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileHydration {
+    pub description: Option<String>,
+    pub download_count: Option<u64>,
+    pub images: Vec<String>,
+    pub files: Vec<ModFile>,
+}
 
 /// Client for GameBanana's public API v11 endpoints.
 pub struct GameBananaClient {
@@ -156,18 +235,26 @@ struct ProfileSummaryWire {
     like_count: Option<u64>,
     #[serde(rename = "_nDownloadCount", default)]
     download_count: Option<u64>,
+    #[serde(rename = "_sText", default)]
+    text: Option<String>,
+    #[serde(rename = "_sDescription", default)]
+    short_description: Option<String>,
     #[serde(
         rename = "_bIsNsfw",
         default,
         deserialize_with = "deserialize_null_default"
     )]
     is_nsfw: bool,
+    #[serde(rename = "_sInitialVisibility", default)]
+    initial_visibility: Option<String>,
     #[serde(rename = "_aPreviewMedia", default)]
     preview_media: Option<PreviewMediaWire>,
     #[serde(rename = "_tsDateAdded", default)]
     date_added: Option<i64>,
     #[serde(rename = "_tsDateModified", default)]
     date_modified: Option<i64>,
+    #[serde(rename = "_tsDateUpdated", default)]
+    date_updated: Option<i64>,
     #[serde(rename = "_aFiles", default)]
     files: Option<Vec<FileWire>>,
 }
@@ -238,6 +325,8 @@ struct SubfeedRecordWire {
     profile_url: Option<String>,
     #[serde(rename = "_aRootCategory", default)]
     root_category: Option<NamedWire>,
+    #[serde(rename = "_aSubCategory", default)]
+    sub_category: Option<NamedWire>,
     #[serde(rename = "_aSubmitter", default)]
     submitter: Option<NamedWire>,
     #[serde(rename = "_nLikeCount", default)]
@@ -254,12 +343,16 @@ struct SubfeedRecordWire {
         deserialize_with = "deserialize_null_default"
     )]
     is_nsfw: bool,
+    #[serde(rename = "_sInitialVisibility", default)]
+    initial_visibility: Option<String>,
     #[serde(rename = "_aPreviewMedia", default)]
     preview_media: Option<PreviewMediaWire>,
     #[serde(rename = "_tsDateAdded", default)]
     date_added: Option<i64>,
     #[serde(rename = "_tsDateModified", default)]
     date_modified: Option<i64>,
+    #[serde(rename = "_tsDateUpdated", default)]
+    date_updated: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -409,6 +502,54 @@ struct PosterWire {
     name: Option<String>,
 }
 
+fn is_nsfw_visibility(vis: Option<&str>) -> bool {
+    matches!(
+        vis.map(str::trim),
+        Some(v) if v.eq_ignore_ascii_case("hide") || v.eq_ignore_ascii_case("warn")
+    )
+}
+
+fn extract_preview_images(preview_media: Option<PreviewMediaWire>) -> Vec<String> {
+    preview_media
+        .and_then(|pm| pm.images)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|img| {
+            let base = img.base_url?;
+            let file = img.file?;
+            if base.is_empty() || file.is_empty() {
+                return None;
+            }
+            Some(format!("{}/{file}", base.trim_end_matches('/')))
+        })
+        .collect()
+}
+
+fn non_archived_files(files: Option<Vec<FileWire>>) -> Vec<ModFile> {
+    let mut out: Vec<ModFile> = files
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| !f.archived)
+        .filter_map(|f| {
+            Some(ModFile {
+                name: f.name.filter(|n| !n.is_empty())?,
+                size: f.size.unwrap_or(0),
+                added: f.added,
+                downloads: f.downloads.unwrap_or(0),
+            })
+        })
+        .collect();
+    out.sort_by_key(|f| std::cmp::Reverse(f.added));
+    out
+}
+
+fn check_envelope_error(error: Option<&str>) -> Result<(), ApiError> {
+    if let Some(code) = error.map(str::trim).filter(|c| !c.is_empty()) {
+        return Err(ApiError::Parse(format!("GameBanana error: {code}")));
+    }
+    Ok(())
+}
+
 impl GameBananaClient {
     /// Construct a client targeting `base_url`.
     #[must_use]
@@ -419,12 +560,11 @@ impl GameBananaClient {
         }
     }
 
-    fn item(&self, remote_id: &str, audio: bool) -> Result<String, ApiError> {
+    fn item_for(&self, remote_id: &str, kind: SubmissionKind) -> Result<String, ApiError> {
         if remote_id.is_empty() || !remote_id.bytes().all(|b| b.is_ascii_digit()) {
             return Err(ApiError::Parse(format!("invalid mod id {remote_id:?}")));
         }
-        let model = if audio { "Sound" } else { "Mod" };
-        Ok(format!("{}/{model}/{remote_id}", self.base))
+        Ok(format!("{}/{}/{remote_id}", self.base, kind.api_model()))
     }
 
     fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, ApiError> {
@@ -438,35 +578,33 @@ impl GameBananaClient {
         serde_json::from_slice(&bytes).map_err(|e| ApiError::Parse(e.to_string()))
     }
 
-    /// The mod's current files, newest first.
+    /// The submission's current files, newest first.
     ///
     /// # Errors
     ///
     /// [`ApiError::Http`] when `GameBanana` answers a non-2xx status,
     /// [`ApiError::Network`] on a transport failure, [`ApiError::Parse`]
     /// when the page is not the JSON shape expected.
-    pub fn files(&self, remote_id: &str, audio: bool) -> Result<Vec<ModFile>, ApiError> {
-        let url = format!("{}/ProfilePage", self.item(remote_id, audio)?);
+    pub fn files_for(
+        &self,
+        remote_id: &str,
+        kind: SubmissionKind,
+    ) -> Result<Vec<ModFile>, ApiError> {
+        let url = format!("{}/ProfilePage", self.item_for(remote_id, kind)?);
         let profile: ProfileWire = self.get(&url)?;
-        let mut files: Vec<ModFile> = profile
-            .files
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|f| !f.archived)
-            .filter_map(|f| {
-                Some(ModFile {
-                    name: f.name.filter(|n| !n.is_empty())?,
-                    size: f.size.unwrap_or(0),
-                    added: f.added,
-                    downloads: f.downloads.unwrap_or(0),
-                })
-            })
-            .collect();
-        files.sort_by_key(|f| std::cmp::Reverse(f.added));
-        Ok(files)
+        Ok(non_archived_files(profile.files))
     }
 
-    /// Fetch basic mod or sound metadata from GameBanana's `ProfilePage` endpoint
+    /// The mod's current files, newest first.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Http`], [`ApiError::Network`], or [`ApiError::Parse`].
+    pub fn files(&self, remote_id: &str, audio: bool) -> Result<Vec<ModFile>, ApiError> {
+        self.files_for(remote_id, SubmissionKind::from_audio(audio))
+    }
+
+    /// Fetch basic mod, sound, or WIP metadata from `GameBanana`'s `ProfilePage` endpoint
     /// (used when linking a local/unmanaged mod whose submission is not in the
     /// local catalog snapshot).
     ///
@@ -475,28 +613,19 @@ impl GameBananaClient {
     /// [`ApiError::Parse`] when `remote_id` is invalid or the response lacks a
     /// non-empty submission name; [`ApiError::Http`] or [`ApiError::Network`] on
     /// server or transport failures.
-    pub fn mod_summary(&self, remote_id: &str, audio: bool) -> Result<ModDto, ApiError> {
-        let url = format!("{}/ProfilePage", self.item(remote_id, audio)?);
+    pub fn mod_summary_for(
+        &self,
+        remote_id: &str,
+        kind: SubmissionKind,
+    ) -> Result<ModDto, ApiError> {
+        let url = format!("{}/ProfilePage", self.item_for(remote_id, kind)?);
         let wire: ProfileSummaryWire = self.get(&url)?;
         let name = wire
             .name
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty())
             .ok_or_else(|| ApiError::Parse("GameBanana profile is missing a mod name".into()))?;
-        let images: Vec<String> = wire
-            .preview_media
-            .and_then(|pm| pm.images)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|img| {
-                let base = img.base_url?;
-                let file = img.file?;
-                if base.is_empty() || file.is_empty() {
-                    return None;
-                }
-                Some(format!("{}/{file}", base.trim_end_matches('/')))
-            })
-            .collect();
+        let images = extract_preview_images(wire.preview_media);
         let thumbnail_url = images.first().cloned();
         let category = wire
             .category
@@ -506,13 +635,33 @@ impl GameBananaClient {
         let downloadable = wire
             .files
             .is_some_and(|fs| fs.iter().any(|f| !f.archived && f.download_url.is_some()));
+        let description = wire
+            .text
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| wire.short_description.filter(|s| !s.trim().is_empty()));
+        let is_nsfw = wire.is_nsfw || is_nsfw_visibility(wire.initial_visibility.as_deref());
         let remote_id_owned = remote_id.to_owned();
+        let id = if kind.is_wip() {
+            format!("{WIP_ID_PREFIX}{remote_id_owned}")
+        } else {
+            format!("gb-{remote_id_owned}")
+        };
+        let remote_url = wire
+            .profile_url
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| {
+                Some(format!(
+                    "https://gamebanana.com/{}/{remote_id_owned}",
+                    kind.url_segment()
+                ))
+            });
+        let updated_ts = wire.date_updated.or(wire.date_modified).or(wire.date_added);
         Ok(ModDto {
-            id: format!("gb-{remote_id_owned}"),
+            id,
             remote_id: remote_id_owned,
             name,
-            description: None,
-            remote_url: wire.profile_url,
+            description,
+            remote_url,
             category,
             author: wire
                 .submitter
@@ -524,27 +673,64 @@ impl GameBananaClient {
             images,
             thumbnail_url,
             hero: None,
-            is_audio: audio,
-            is_nsfw: wire.is_nsfw,
+            is_audio: kind.is_audio(),
+            is_wip: kind.is_wip(),
+            is_nsfw,
             remote_added_at: wire.date_added.and_then(unix_secs_to_iso8601),
-            remote_updated_at: wire.date_modified.and_then(unix_secs_to_iso8601),
+            remote_updated_at: updated_ts.and_then(unix_secs_to_iso8601),
             files_updated_at: None,
             mod_author_id: None,
             metadata: None,
         })
     }
 
-    /// Downloadable non-archived files with direct download URLs from GameBanana's `ProfilePage`.
+    /// Fetch basic mod or sound metadata from `GameBanana`'s `ProfilePage` endpoint.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Parse`], [`ApiError::Http`], or [`ApiError::Network`].
+    pub fn mod_summary(&self, remote_id: &str, audio: bool) -> Result<ModDto, ApiError> {
+        self.mod_summary_for(remote_id, SubmissionKind::from_audio(audio))
+    }
+
+    /// Hydrate description, download count, gallery images, and files from `ProfilePage`
+    /// in a single request (used when opening detail view for `/Wip/Index` rows).
     ///
     /// # Errors
     ///
     /// [`ApiError::Http`], [`ApiError::Network`], or [`ApiError::Parse`].
-    pub fn download_files(
+    pub fn profile_hydration(
         &self,
         remote_id: &str,
-        audio: bool,
+        kind: SubmissionKind,
+    ) -> Result<ProfileHydration, ApiError> {
+        let url = format!("{}/ProfilePage", self.item_for(remote_id, kind)?);
+        let wire: ProfileSummaryWire = self.get(&url)?;
+        let description = wire
+            .text
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| wire.short_description.filter(|s| !s.trim().is_empty()));
+        let images = extract_preview_images(wire.preview_media);
+        let files = non_archived_files(wire.files);
+        Ok(ProfileHydration {
+            description,
+            download_count: wire.download_count,
+            images,
+            files,
+        })
+    }
+
+    /// Downloadable non-archived files with direct download URLs from `GameBanana`'s `ProfilePage`.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Http`], [`ApiError::Network`], or [`ApiError::Parse`].
+    pub fn download_files_for(
+        &self,
+        remote_id: &str,
+        kind: SubmissionKind,
     ) -> Result<Vec<DownloadFile>, ApiError> {
-        let url = format!("{}/ProfilePage", self.item(remote_id, audio)?);
+        let url = format!("{}/ProfilePage", self.item_for(remote_id, kind)?);
         let profile: ProfileWire = self.get(&url)?;
         let mut raw: Vec<(Option<i64>, DownloadFile)> = profile
             .files
@@ -571,6 +757,115 @@ impl GameBananaClient {
         Ok(raw.into_iter().map(|(_, f)| f).collect())
     }
 
+    /// Downloadable non-archived files with direct download URLs from `GameBanana`'s `ProfilePage`.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Http`], [`ApiError::Network`], or [`ApiError::Parse`].
+    pub fn download_files(
+        &self,
+        remote_id: &str,
+        audio: bool,
+    ) -> Result<Vec<DownloadFile>, ApiError> {
+        self.download_files_for(remote_id, SubmissionKind::from_audio(audio))
+    }
+
+    /// Fetch Deadlock WIPs directly from `GameBanana`'s `/Wip/Index` API.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Http`], [`ApiError::Network`], or [`ApiError::Parse`].
+    pub fn list_deadlock_wips(&self, max_pages: u32) -> Result<Vec<ModDto>, ApiError> {
+        let pages = max_pages.clamp(1, 20);
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        for page in 1..=pages {
+            let url = format!(
+                "{}/Wip/Index?_nPerpage=50&_aFilters[Generic_Game]={DEADLOCK_GAME_ID}&_nPage={page}&_sSort=Generic_Oldest",
+                self.base
+            );
+            let env: Envelope<SubfeedRecordWire> = self.get(&url)?;
+            check_envelope_error(env.error.as_deref())?;
+            if env.records.is_empty() {
+                break;
+            }
+            for rec in env.records {
+                let Some(id_num) = rec.id_row else {
+                    continue;
+                };
+                if let Some(model) = rec.model_name.as_deref()
+                    && model != "Wip"
+                {
+                    continue;
+                }
+                let Some(name) = rec
+                    .name
+                    .map(|n| n.trim().to_owned())
+                    .filter(|n| !n.is_empty())
+                else {
+                    continue;
+                };
+                let remote_id = id_num.to_string();
+                if !seen.insert(remote_id.clone()) {
+                    continue;
+                }
+                let images = extract_preview_images(rec.preview_media);
+                let category = rec
+                    .sub_category
+                    .and_then(|c| c.name)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        rec.root_category
+                            .and_then(|c| c.name)
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                let remote_url = rec
+                    .profile_url
+                    .filter(|u| u.starts_with("https://") && is_gamebanana_wip_url(u))
+                    .unwrap_or_else(|| format!("https://gamebanana.com/wips/{remote_id}"));
+                let updated_ts = rec.date_updated.or(rec.date_modified).or(rec.date_added);
+                out.push(ModDto {
+                    id: format!("{WIP_ID_PREFIX}{remote_id}"),
+                    remote_id,
+                    name,
+                    description: None,
+                    remote_url: Some(remote_url),
+                    category,
+                    author: rec
+                        .submitter
+                        .and_then(|s| s.name)
+                        .filter(|s| !s.trim().is_empty()),
+                    likes: rec.like_count.unwrap_or(0),
+                    download_count: 0,
+                    downloadable: rec.has_files,
+                    images,
+                    thumbnail_url: None,
+                    hero: None,
+                    is_audio: false,
+                    is_wip: true,
+                    is_nsfw: rec.is_nsfw || is_nsfw_visibility(rec.initial_visibility.as_deref()),
+                    remote_added_at: rec.date_added.and_then(unix_secs_to_iso8601),
+                    remote_updated_at: updated_ts.and_then(unix_secs_to_iso8601),
+                    files_updated_at: None,
+                    mod_author_id: None,
+                    metadata: None,
+                });
+            }
+            if env.meta.complete {
+                break;
+            }
+        }
+        out.sort_by(|a, b| {
+            b.last_updated()
+                .cmp(&a.last_updated())
+                .then_with(|| b.remote_added_at.cmp(&a.remote_added_at))
+                .then_with(|| b.likes.cmp(&a.likes))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
+    }
+
     /// Fetch Deadlock mods directly from GameBanana's Subfeed API (fallback when
     /// the Deadlock Mods API is unreachable).
     ///
@@ -588,14 +883,7 @@ impl GameBananaClient {
                 self.base
             );
             let env: Envelope<SubfeedRecordWire> = self.get(&url)?;
-            if let Some(code) = env
-                .error
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-            {
-                return Err(ApiError::Parse(format!("GameBanana error: {code}")));
-            }
+            check_envelope_error(env.error.as_deref())?;
             if env.records.is_empty() {
                 break;
             }
@@ -604,38 +892,34 @@ impl GameBananaClient {
                     continue;
                 };
                 let model = rec.model_name.as_deref().unwrap_or("Mod");
-                if !matches!(model, "Mod" | "Sound") {
+                let Some(kind) = SubmissionKind::from_name(model) else {
                     continue;
-                }
+                };
                 let Some(name) = rec.name.filter(|n| !n.trim().is_empty()) else {
                     continue;
                 };
                 let remote_id = id_num.to_string();
-                if !seen.insert(remote_id.clone()) {
+                if !seen.insert((kind, remote_id.clone())) {
                     continue;
                 }
-                let images: Vec<String> = rec
-                    .preview_media
-                    .and_then(|pm| pm.images)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|img| {
-                        let base = img.base_url?;
-                        let file = img.file?;
-                        if base.is_empty() || file.is_empty() {
-                            return None;
-                        }
-                        Some(format!("{}/{file}", base.trim_end_matches('/')))
-                    })
-                    .collect();
+                let images = extract_preview_images(rec.preview_media);
                 let thumbnail_url = images.first().cloned();
+                let id = if kind.is_wip() {
+                    format!("{WIP_ID_PREFIX}{remote_id}")
+                } else {
+                    format!("gb-{remote_id}")
+                };
+                let updated_ts = rec.date_updated.or(rec.date_modified).or(rec.date_added);
                 out.push(ModDto {
-                    id: format!("gb-{remote_id}"),
+                    id,
                     remote_id,
                     name,
                     description: None,
                     remote_url: rec.profile_url,
-                    category: rec.root_category.and_then(|c| c.name),
+                    category: rec
+                        .sub_category
+                        .and_then(|c| c.name)
+                        .or_else(|| rec.root_category.and_then(|c| c.name)),
                     author: rec.submitter.and_then(|s| s.name),
                     likes: rec.like_count.unwrap_or(0),
                     download_count: 0,
@@ -643,10 +927,11 @@ impl GameBananaClient {
                     images,
                     thumbnail_url,
                     hero: None,
-                    is_audio: model == "Sound",
-                    is_nsfw: rec.is_nsfw,
+                    is_audio: kind.is_audio(),
+                    is_wip: kind.is_wip(),
+                    is_nsfw: rec.is_nsfw || is_nsfw_visibility(rec.initial_visibility.as_deref()),
                     remote_added_at: rec.date_added.and_then(unix_secs_to_iso8601),
-                    remote_updated_at: rec.date_modified.and_then(unix_secs_to_iso8601),
+                    remote_updated_at: updated_ts.and_then(unix_secs_to_iso8601),
                     files_updated_at: None,
                     mod_author_id: None,
                     metadata: None,
@@ -665,21 +950,19 @@ impl GameBananaClient {
     ///
     /// [`ApiError::Http`], [`ApiError::Network`] or [`ApiError::Parse`], as
     /// [`GameBananaClient::files`].
-    pub fn changelog(
+    pub fn changelog_for(
         &self,
         remote_id: &str,
-        audio: bool,
+        kind: SubmissionKind,
         page: u32,
     ) -> Result<Page<ChangelogEntry>, ApiError> {
         let url = format!(
             "{}/Updates?_nPage={}&_nPerpage={PER_PAGE}",
-            self.item(remote_id, audio)?,
+            self.item_for(remote_id, kind)?,
             page.max(1)
         );
         let env: Envelope<UpdateWire> = self.get(&url)?;
-        if let Some(code) = env.error.filter(|c| !c.trim().is_empty()) {
-            return Err(ApiError::Parse(format!("GameBanana error: {code}")));
-        }
+        check_envelope_error(env.error.as_deref())?;
         let items = env
             .records
             .into_iter()
@@ -706,6 +989,20 @@ impl GameBananaClient {
         })
     }
 
+    /// One page (1-based) of the changelog, newest first.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Http`], [`ApiError::Network`] or [`ApiError::Parse`].
+    pub fn changelog(
+        &self,
+        remote_id: &str,
+        audio: bool,
+        page: u32,
+    ) -> Result<Page<ChangelogEntry>, ApiError> {
+        self.changelog_for(remote_id, SubmissionKind::from_audio(audio), page)
+    }
+
     /// One page (1-based) of comments, or [`Comments::Hidden`] when the
     /// author turned them off.
     ///
@@ -713,10 +1010,15 @@ impl GameBananaClient {
     ///
     /// [`ApiError::Http`], [`ApiError::Network`] or [`ApiError::Parse`], as
     /// [`GameBananaClient::files`].
-    pub fn comments(&self, remote_id: &str, audio: bool, page: u32) -> Result<Comments, ApiError> {
+    pub fn comments_for(
+        &self,
+        remote_id: &str,
+        kind: SubmissionKind,
+        page: u32,
+    ) -> Result<Comments, ApiError> {
         let url = format!(
             "{}/Posts?_nPage={}&_nPerpage={PER_PAGE}",
-            self.item(remote_id, audio)?,
+            self.item_for(remote_id, kind)?,
             page.max(1)
         );
         let env: Envelope<CommentWire> = self.get(&url)?;
@@ -750,6 +1052,16 @@ impl GameBananaClient {
             total: env.meta.count,
             complete: env.meta.complete,
         }))
+    }
+
+    /// One page (1-based) of comments, or [`Comments::Hidden`] when the
+    /// author turned them off.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Http`], [`ApiError::Network`] or [`ApiError::Parse`].
+    pub fn comments(&self, remote_id: &str, audio: bool, page: u32) -> Result<Comments, ApiError> {
+        self.comments_for(remote_id, SubmissionKind::from_audio(audio), page)
     }
 
     /// Fetch a `GameBanana` collection (`/Collection/{id}/ProfilePage`) and
@@ -801,4 +1113,46 @@ impl GameBananaClient {
             items,
         })
     }
+}
+
+/// Normalize WIP flags on `mods` and replace synthetic `gb-wip-*` entries with
+/// `wips`, skipping any `remote_id` already present from the primary catalog API.
+/// Returns `true` when `mods` changed.
+pub fn merge_gamebanana_wips(mods: &mut Vec<ModDto>, wips: Vec<ModDto>) -> bool {
+    let mut changed = false;
+    for m in mods.iter_mut() {
+        if m.is_wip_submission() && !m.is_wip {
+            m.is_wip = true;
+            changed = true;
+        }
+    }
+
+    let prev_wips: Vec<ModDto> = mods
+        .iter()
+        .filter(|m| m.id.starts_with(WIP_ID_PREFIX))
+        .cloned()
+        .collect();
+    mods.retain(|m| !m.id.starts_with(WIP_ID_PREFIX));
+
+    let mut covered_remote_ids = BTreeSet::new();
+    for m in mods.iter() {
+        if m.is_wip && !m.remote_id.is_empty() {
+            covered_remote_ids.insert(m.remote_id.clone());
+        }
+    }
+
+    let base_len = mods.len();
+    for mut wip in wips {
+        if wip.remote_id.is_empty() || !covered_remote_ids.insert(wip.remote_id.clone()) {
+            continue;
+        }
+        wip.is_wip = true;
+        wip.is_audio = false;
+        if !wip.id.starts_with(WIP_ID_PREFIX) {
+            wip.id = format!("{WIP_ID_PREFIX}{}", wip.remote_id);
+        }
+        mods.push(wip);
+    }
+
+    changed || prev_wips.as_slice() != &mods[base_len..]
 }

@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use rune::AppHandle;
-use shiv_api::{Client, DeadlockerClient, GameBananaClient, ModDto};
+use shiv_api::{Client, DeadlockerClient, GameBananaClient, ModDto, SubmissionKind};
 use shiv_app::game_locator::locate_game;
 use shiv_app::link_target::{self, LinkTarget};
 use shiv_app::runtime::spawn_worker;
@@ -462,14 +462,19 @@ pub(super) fn apply_reorder_modal<S: 'static>(s: &mut S, hooks: Hooks<S>) {
 }
 
 enum LinkResolveInput {
-    GameBanana { audio: bool, remote_id: String },
-    Deadlocker { slug: String },
+    GameBanana {
+        kind: SubmissionKind,
+        remote_id: String,
+    },
+    Deadlocker {
+        slug: String,
+    },
 }
 
-/// Worker body: resolves a `GameBanana` submission via local catalog or `GameBananaClient::mod_summary`.
+/// Worker body: resolves a `GameBanana` submission via local catalog or `GameBananaClient::mod_summary_for`.
 fn resolve_link_meta(input: LinkResolveInput, catalog: &[ModDto]) -> Result<LinkMeta, String> {
-    let (audio, remote_id) = match input {
-        LinkResolveInput::GameBanana { audio, remote_id } => (audio, remote_id),
+    let (kind, remote_id) = match input {
+        LinkResolveInput::GameBanana { kind, remote_id } => (kind, remote_id),
         LinkResolveInput::Deadlocker { slug } => {
             let url = DeadlockerClient::default()
                 .mod_link(&slug)
@@ -479,13 +484,19 @@ fn resolve_link_meta(input: LinkResolveInput, catalog: &[ModDto]) -> Result<Link
     };
     let cat_match = catalog
         .iter()
-        .find(|m| m.remote_id == remote_id && m.is_audio == audio)
-        .or_else(|| catalog.iter().find(|m| m.remote_id == remote_id))
+        .find(|m| m.remote_id == remote_id && m.submission_kind() == kind)
+        .or_else(|| {
+            (!kind.is_wip()).then(|| {
+                catalog
+                    .iter()
+                    .find(|m| m.remote_id == remote_id && !m.is_wip_submission())
+            })?
+        })
         .cloned();
     let dto = match cat_match {
         Some(found) => found,
         None => GameBananaClient::default()
-            .mod_summary(&remote_id, audio)
+            .mod_summary_for(&remote_id, kind)
             .map_err(|e| e.to_string())?,
     };
     let thumb = dto.effective_thumbnail_url().map(ToOwned::to_owned);
@@ -521,13 +532,13 @@ pub(super) fn submit_link_gamebanana<S: 'static>(s: &mut S, hooks: Hooks<S>) {
     }
     let resolve_input = match link_target::classify(&raw) {
         Ok(Some(
-            LinkTarget::GameBananaPage { audio, remote_id }
+            LinkTarget::GameBananaPage { kind, remote_id }
             | LinkTarget::ManagerInstall {
-                audio,
+                kind,
                 mod_id: Some(remote_id),
                 ..
             },
-        )) => LinkResolveInput::GameBanana { audio, remote_id },
+        )) => LinkResolveInput::GameBanana { kind, remote_id },
         Ok(Some(LinkTarget::DeadlockerPage { slug })) => LinkResolveInput::Deadlocker { slug },
         Ok(_) => {
             modal.error = Some(i18n::installed_link_gb_err_not_gb().into());
@@ -957,9 +968,9 @@ fn resolve_deadlocker_link<S: 'static>(slug: String, handle: rune::AppHandle<S>,
         },
         move |res| {
             handle.update(move |app, _| match res {
-                Ok(Ok(LinkTarget::GameBananaPage { audio, remote_id })) => {
+                Ok(Ok(LinkTarget::GameBananaPage { kind, remote_id })) => {
                     write(app).close_modal();
-                    open_gb(app, audio, remote_id);
+                    open_gb(app, kind, remote_id);
                 }
                 Ok(Ok(_)) => {
                     if let Some(m) = write(app).local_modal_mut() {
@@ -999,9 +1010,9 @@ pub(super) fn submit_local_install<S: 'static>(s: &mut S, hooks: Hooks<S>) {
     }
 
     match link_target::classify(&raw) {
-        Ok(Some(LinkTarget::GameBananaPage { audio, remote_id })) => {
+        Ok(Some(LinkTarget::GameBananaPage { kind, remote_id })) => {
             st.close_modal();
-            (hooks.open_gb_link)(s, audio, remote_id);
+            (hooks.open_gb_link)(s, kind, remote_id);
             return;
         }
         Ok(Some(LinkTarget::GameBananaCollection { .. })) => {

@@ -317,7 +317,9 @@ fn list_mods_all_valid_unchanged() {
 
 mod gamebanana {
     use super::{json, stub};
-    use shiv_api::{Comments, GameBananaClient};
+    use shiv_api::{
+        Comments, GameBananaClient, ModDto, SubmissionKind, WIP_ID_PREFIX, merge_gamebanana_wips,
+    };
 
     #[test]
     fn files_skip_archived_and_sort_newest_first() {
@@ -444,6 +446,153 @@ mod gamebanana {
         assert_eq!(files[0].name, "hud.zip");
         assert_eq!(files[0].url, "https://gamebanana.com/dl/99");
         assert_eq!(files[0].md5_checksum.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn list_deadlock_wips_paginates_maps_visibility_and_sorts_newest_first() {
+        let url = stub(2, |req| match req.url() {
+            "/Wip/Index?_nPerpage=50&_aFilters[Generic_Game]=20948&_nPage=1&_sSort=Generic_Oldest" => {
+                json(
+                    r#"{"_aMetadata":{"_nRecordCount":3,"_bIsComplete":false},"_aRecords":[
+                    {"_idRow":101,"_sModelName":"Wip","_sName":"Older WIP",
+                     "_sProfileUrl":"https://gamebanana.com/wips/101",
+                     "_aRootCategory":{"_sName":"Skins"},
+                     "_aSubmitter":{"_sName":"Alice"},
+                     "_nLikeCount":4,"_bHasFiles":true,"_sInitialVisibility":"show",
+                     "_aPreviewMedia":{"_aImages":[{"_sBaseUrl":"https://images.gamebanana.com/img","_sFile":"old.jpg"}]},
+                     "_tsDateAdded":1700000000,"_tsDateModified":1700000100},
+                    {"_idRow":102,"_sModelName":"Wip","_sName":"Hidden NSFW WIP",
+                     "_aRootCategory":{"_sName":"Skins"},
+                     "_nLikeCount":2,"_bHasFiles":false,"_sInitialVisibility":"warn",
+                     "_tsDateAdded":1700000200,"_tsDateModified":1700000300}
+                    ]}"#,
+                )
+            }
+            "/Wip/Index?_nPerpage=50&_aFilters[Generic_Game]=20948&_nPage=2&_sSort=Generic_Oldest" => {
+                json(
+                    r#"{"_aMetadata":{"_nRecordCount":3,"_bIsComplete":true},"_aRecords":[
+                    {"_idRow":102,"_sModelName":"Wip","_sName":"Duplicate",
+                     "_tsDateAdded":1700000000},
+                    {"_idRow":103,"_sModelName":"Wip","_sName":"Newest WIP",
+                     "_sProfileUrl":"https://gamebanana.com/wips/103",
+                     "_aRootCategory":{"_sName":"Audio"},
+                     "_aSubCategory":{"_sName":"Voice Lines"},
+                     "_aSubmitter":{"_sName":"Bob"},
+                     "_nLikeCount":9,"_bHasFiles":true,"_sInitialVisibility":"hide",
+                     "_tsDateAdded":1700000500,"_tsDateUpdated":1700000900}
+                    ]}"#,
+                )
+            }
+            _ => super::Response::from_string("").with_status_code(404),
+        });
+        let gb = GameBananaClient::new(&url);
+        let wips = gb.list_deadlock_wips(5).unwrap();
+        assert_eq!(wips.len(), 3);
+        assert_eq!(wips[0].id, format!("{WIP_ID_PREFIX}103"));
+        assert_eq!(wips[0].category.as_deref(), Some("Voice Lines"));
+        assert!(wips[0].is_wip);
+        assert!(!wips[0].is_audio);
+        assert!(wips[0].is_nsfw);
+        assert!(wips[0].downloadable);
+
+        assert_eq!(wips[1].id, format!("{WIP_ID_PREFIX}102"));
+        assert!(wips[1].is_nsfw);
+        assert!(!wips[1].downloadable);
+        assert_eq!(
+            wips[1].remote_url.as_deref(),
+            Some("https://gamebanana.com/wips/102")
+        );
+
+        assert_eq!(wips[2].id, format!("{WIP_ID_PREFIX}101"));
+        assert!(!wips[2].is_nsfw);
+        assert_eq!(
+            wips[2].effective_thumbnail_url(),
+            Some("https://images.gamebanana.com/img/old.jpg")
+        );
+    }
+
+    #[test]
+    fn wip_endpoints_and_profile_hydration_hit_wip_model_routes() {
+        let url = stub(6, |req| match req.url() {
+            "/Wip/55/ProfilePage" => json(
+                r#"{"_sName":"Mina WIP","_sText":"<p>Full text</p>","_nDownloadCount":320,
+                 "_sInitialVisibility":"warn","_aCategory":{"_sName":"Skins"},
+                 "_aSubmitter":{"_sName":"Maker"},"_nLikeCount":17,
+                 "_aPreviewMedia":{"_aImages":[{"_sBaseUrl":"https://images.gamebanana.com/img","_sFile":"1.jpg"}]},
+                 "_aFiles":[{"_sFile":"wip.zip","_nFilesize":64,"_tsDateAdded":300,"_nDownloadCount":12,"_sDownloadUrl":"https://gamebanana.com/dl/555"}]}"#,
+            ),
+            "/Wip/55/Updates?_nPage=1&_nPerpage=15" => json(
+                r#"{"_aMetadata":{"_nRecordCount":1,"_bIsComplete":true},"_aRecords":[{"_sName":"v1","_sText":"init"}]}"#,
+            ),
+            "/Wip/55/Posts?_nPage=1&_nPerpage=15" => json(
+                r#"{"_aMetadata":{"_nRecordCount":1,"_bIsComplete":true},"_aRecords":[{"_nStatus":"0","_sText":"cool","_aPoster":{"_sName":"Fan"}}]}"#,
+            ),
+            _ => super::Response::from_string("").with_status_code(404),
+        });
+        let gb = GameBananaClient::new(&url);
+        let summary = gb.mod_summary_for("55", SubmissionKind::Wip).unwrap();
+        assert_eq!(summary.id, format!("{WIP_ID_PREFIX}55"));
+        assert!(summary.is_wip);
+        assert!(!summary.is_audio);
+        assert!(summary.is_nsfw);
+        assert_eq!(summary.download_count, 320);
+        assert_eq!(summary.description.as_deref(), Some("<p>Full text</p>"));
+
+        let hydration = gb.profile_hydration("55", SubmissionKind::Wip).unwrap();
+        assert_eq!(hydration.download_count, Some(320));
+        assert_eq!(hydration.description.as_deref(), Some("<p>Full text</p>"));
+        assert_eq!(
+            hydration.images,
+            ["https://images.gamebanana.com/img/1.jpg"]
+        );
+        assert_eq!(hydration.files.len(), 1);
+
+        let files = gb.files_for("55", SubmissionKind::Wip).unwrap();
+        assert_eq!(files[0].name, "wip.zip");
+
+        let dls = gb.download_files_for("55", SubmissionKind::Wip).unwrap();
+        assert_eq!(dls[0].url, "https://gamebanana.com/dl/555");
+
+        let log = gb.changelog_for("55", SubmissionKind::Wip, 1).unwrap();
+        assert_eq!(log.items.len(), 1);
+
+        let Comments::Page(posts) = gb.comments_for("55", SubmissionKind::Wip, 1).unwrap() else {
+            panic!("expected comments");
+        };
+        assert_eq!(posts.items.len(), 1);
+    }
+
+    #[test]
+    fn merge_gamebanana_wips_dedups_and_tracks_changes() {
+        let mut mods = vec![ModDto {
+            id: "mod_existing".into(),
+            remote_id: "97513".into(),
+            name: "Native WIP".into(),
+            remote_url: Some("https://gamebanana.com/wips/97513".into()),
+            ..ModDto::default()
+        }];
+        let incoming = vec![
+            ModDto {
+                id: format!("{WIP_ID_PREFIX}97513"),
+                remote_id: "97513".into(),
+                name: "Duplicate WIP".into(),
+                ..ModDto::default()
+            },
+            ModDto {
+                id: format!("{WIP_ID_PREFIX}105174"),
+                remote_id: "105174".into(),
+                name: "Fresh WIP".into(),
+                ..ModDto::default()
+            },
+        ];
+
+        assert!(merge_gamebanana_wips(&mut mods, incoming.clone()));
+        assert_eq!(mods.len(), 2);
+        assert!(mods[0].is_wip);
+        assert_eq!(mods[1].id, format!("{WIP_ID_PREFIX}105174"));
+
+        // Re-merging identical WIPs returns false.
+        assert!(!merge_gamebanana_wips(&mut mods, incoming));
     }
 }
 

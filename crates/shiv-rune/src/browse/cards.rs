@@ -12,7 +12,7 @@ use shiv_api::ModDto;
 use shiv_app::format::fmt_count;
 use shiv_app::thumbs::thumb_url_cow;
 
-use super::worker::{start_add_files, start_install};
+use super::worker::{open_catalog_detail, start_add_files, start_install};
 use super::{BrowseState, Hooks, InstallPhase, METRIC, RowMeta};
 use crate::i18n;
 use crate::icons;
@@ -98,6 +98,10 @@ pub(super) fn install_control<S: 'static>(
             p.border,
             p.text_subtle,
         ));
+    }
+
+    if mod_dto.is_wip_submission() && !mod_dto.downloadable {
+        return ui_kit::pill(i18n::browse_no_download(), p.pill, p.border, p.text_subtle);
     }
 
     let mid = mod_dto.id.clone();
@@ -202,6 +206,15 @@ fn compact_install_control<S: 'static>(
         ));
     }
 
+    if mod_dto.is_wip_submission() && !mod_dto.downloadable {
+        return el().help(i18n::browse_no_download()).child(ui_kit::pill(
+            i18n::browse_unavailable_short(),
+            p.pill,
+            p.border,
+            p.text_subtle,
+        ));
+    }
+
     let mid = mod_dto.id.clone();
     let mut btn = IconButton::new(&icons::DOWNLOAD)
         .variant(IconButtonVariant::Neutral)
@@ -284,6 +297,7 @@ fn card_cover<S: 'static>(
     let is_fav = state.favorites.contains(&mod_dto.id);
     let is_installed = state.installed_ids.contains(&mod_dto.id);
     let is_map = meta.is_some_and(|rm| rm.is_map);
+    let is_wip = meta.map_or_else(|| mod_dto.is_wip_submission(), |rm| rm.is_wip);
 
     let mut overlay_col = col().key("overlay").w_full().h_full().padding(8.0).child(
         row()
@@ -297,13 +311,21 @@ fn card_cover<S: 'static>(
             )),
     );
 
-    if is_installed || is_map || mod_dto.is_nsfw {
+    if is_installed || is_map || is_wip || mod_dto.is_nsfw {
         let mut overlay_badges = row().gap(4.0).center_y();
         if is_installed {
             overlay_badges = overlay_badges.child(ui_kit::overlay_pill(
                 i18n::installed_label(),
                 p.ok.alpha(0.55),
                 p.ok,
+                p,
+            ));
+        }
+        if is_wip {
+            overlay_badges = overlay_badges.child(ui_kit::overlay_pill(
+                i18n::browse_wip_badge(),
+                p.warn.alpha(0.55),
+                p.warn,
                 p,
             ));
         }
@@ -336,35 +358,33 @@ fn card_cover<S: 'static>(
     )
 }
 
-fn card_stats_col(mod_dto: &ModDto, date_label: Option<&str>, p: &Palette) -> El {
-    let mut stats_col = col().grow(1.0).min_w(0.0).gap(3.0).child(
+fn card_stats_col(mod_dto: &ModDto, is_wip: bool, date_label: Option<&str>, p: &Palette) -> El {
+    let mut metrics_row = row().w_full().gap(10.0).center_y();
+    if !(is_wip && mod_dto.download_count == 0) {
+        metrics_row = metrics_row.child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(icon(&icons::DOWNLOAD, 12.0).color(p.text_subtle))
+                .child(
+                    text(fmt_count(mod_dto.download_count))
+                        .font(METRIC)
+                        .color(p.text_muted),
+                ),
+        );
+    }
+    metrics_row = metrics_row.child(
         row()
-            .w_full()
-            .gap(10.0)
+            .gap(4.0)
             .center_y()
+            .child(icon(&icons::HEART, 12.0).color(p.text_subtle))
             .child(
-                row()
-                    .gap(4.0)
-                    .center_y()
-                    .child(icon(&icons::DOWNLOAD, 12.0).color(p.text_subtle))
-                    .child(
-                        text(fmt_count(mod_dto.download_count))
-                            .font(METRIC)
-                            .color(p.text_muted),
-                    ),
-            )
-            .child(
-                row()
-                    .gap(4.0)
-                    .center_y()
-                    .child(icon(&icons::HEART, 12.0).color(p.text_subtle))
-                    .child(
-                        text(fmt_count(mod_dto.likes))
-                            .font(METRIC)
-                            .color(p.text_muted),
-                    ),
+                text(fmt_count(mod_dto.likes))
+                    .font(METRIC)
+                    .color(p.text_muted),
             ),
     );
+    let mut stats_col = col().grow(1.0).min_w(0.0).gap(3.0).child(metrics_row);
     if let Some(dt) = date_label {
         stats_col = stats_col.child(
             row()
@@ -411,7 +431,7 @@ fn mod_card<S: 'static>(
     };
     let meta = state.bundle.row_meta.get(idx);
     let id = mod_dto.id.clone();
-    let write = hooks.write;
+    let is_wip = meta.map_or_else(|| mod_dto.is_wip_submission(), |rm| rm.is_wip);
     let hero_label = meta.and_then(|rm| rm.canonical_hero);
     let date_label = meta.and_then(|rm| rm.date_label.as_str());
     let author = mod_dto
@@ -439,7 +459,7 @@ fn mod_card<S: 'static>(
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(card_stats_col(mod_dto, date_label, p))
+        .child(card_stats_col(mod_dto, is_wip, date_label, p))
         .child(compact_install_control(
             state,
             mod_dto,
@@ -469,7 +489,9 @@ fn mod_card<S: 'static>(
                 .child(spacer())
                 .child(footer),
         )
-        .on_press(move |s: &mut S| write(s).open_catalog_detail(&id))
+        .on_press(move |s: &mut S| {
+            open_catalog_detail(s, &id, super::DetailOrigin::Browse, hooks);
+        })
 }
 
 pub(super) fn build_grid_row<S: 'static>(
@@ -502,6 +524,7 @@ fn list_row_center(
     p: &Palette,
 ) -> El {
     let is_map = meta.is_some_and(|rm| rm.is_map);
+    let is_wip = meta.map_or_else(|| mod_dto.is_wip_submission(), |rm| rm.is_wip);
     let hero_label = meta.and_then(|rm| rm.canonical_hero);
     let cat_label = meta.map(|rm| rm.canonical_category.label());
     let author = mod_dto
@@ -523,6 +546,14 @@ fn list_row_center(
             p.ok_soft,
             p.ok.alpha(0.45),
             p.ok,
+        ));
+    }
+    if is_wip {
+        title_line = title_line.child(ui_kit::pill(
+            i18n::browse_wip_badge(),
+            p.warn_soft,
+            p.warn.alpha(0.45),
+            p.warn,
         ));
     }
     if is_map {
@@ -568,38 +599,40 @@ fn list_row_center(
 fn append_list_row_metrics(
     mut row_el: El,
     mod_dto: &ModDto,
+    is_wip: bool,
     date_label: Option<&str>,
     stage_width: f32,
     p: &Palette,
 ) -> El {
     if stage_width >= 720.0 {
-        row_el = row_el
-            .child(
-                row()
-                    .w(76.0)
-                    .gap(5.0)
-                    .center_y()
-                    .child(icon(&icons::DOWNLOAD, 12.0).color(p.text_subtle))
-                    .child(
-                        text(fmt_count(mod_dto.download_count))
-                            .font(METRIC)
-                            .color(p.text_muted)
-                            .truncate(),
-                    ),
-            )
-            .child(
-                row()
-                    .w(60.0)
-                    .gap(5.0)
-                    .center_y()
-                    .child(icon(&icons::HEART, 12.0).color(p.text_subtle))
-                    .child(
-                        text(fmt_count(mod_dto.likes))
-                            .font(METRIC)
-                            .color(p.text_muted)
-                            .truncate(),
-                    ),
-            );
+        let dl_cell = if is_wip && mod_dto.download_count == 0 {
+            row().w(76.0)
+        } else {
+            row()
+                .w(76.0)
+                .gap(5.0)
+                .center_y()
+                .child(icon(&icons::DOWNLOAD, 12.0).color(p.text_subtle))
+                .child(
+                    text(fmt_count(mod_dto.download_count))
+                        .font(METRIC)
+                        .color(p.text_muted)
+                        .truncate(),
+                )
+        };
+        row_el = row_el.child(dl_cell).child(
+            row()
+                .w(60.0)
+                .gap(5.0)
+                .center_y()
+                .child(icon(&icons::HEART, 12.0).color(p.text_subtle))
+                .child(
+                    text(fmt_count(mod_dto.likes))
+                        .font(METRIC)
+                        .color(p.text_muted)
+                        .truncate(),
+                ),
+        );
     }
 
     if stage_width >= 960.0 {
@@ -641,7 +674,7 @@ pub(super) fn build_list_row<S: 'static>(
     let meta = state.bundle.row_meta.get(idx);
     let id = mod_dto.id.clone();
     let fav_id = mod_dto.id.clone();
-    let write = hooks.write;
+    let is_wip = meta.map_or_else(|| mod_dto.is_wip_submission(), |rm| rm.is_wip);
     let toggle_favorite = hooks.toggle_favorite;
     let is_fav = state.favorites.contains(&mod_dto.id);
     let is_installed = state.installed_ids.contains(&mod_dto.id);
@@ -659,7 +692,7 @@ pub(super) fn build_list_row<S: 'static>(
         .child(thumb)
         .child(list_row_center(state, mod_dto, meta, is_installed, p));
 
-    let row_el = append_list_row_metrics(row_el, mod_dto, date_label, stage_width, p);
+    let row_el = append_list_row_metrics(row_el, mod_dto, is_wip, date_label, stage_width, p);
 
     let fav_btn = IconButton::new(if is_fav {
         &icons::STAR_FILLED
@@ -685,6 +718,8 @@ pub(super) fn build_list_row<S: 'static>(
                 kit,
                 hooks,
             ))
-            .on_press(move |s: &mut S| write(s).open_catalog_detail(&id)),
+            .on_press(move |s: &mut S| {
+                open_catalog_detail(s, &id, super::DetailOrigin::Browse, hooks);
+            }),
     )
 }

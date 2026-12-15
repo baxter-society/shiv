@@ -392,7 +392,7 @@ impl State {
     }
 
     pub(crate) fn open_browse_mod_from(&mut self, mod_id: &str, origin: browse::DetailOrigin) {
-        self.browse.open_catalog_detail_from(mod_id, origin);
+        browse::open_catalog_detail(self, mod_id, origin, browse_hooks());
         self.set_screen(Screen::Browse);
     }
 

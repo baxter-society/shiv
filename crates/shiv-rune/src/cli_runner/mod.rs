@@ -11,7 +11,10 @@ use std::process;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use shiv_api::{Client, DownloadFile, GameBananaClient, ModDto};
+use shiv_api::{
+    Client, DownloadFile, GameBananaClient, ModDto, SubmissionKind, WIP_ID_PREFIX,
+    merge_gamebanana_wips,
+};
 use shiv_app::catalog_cache;
 use shiv_app::cli::{Cli, CliCommand, parse};
 use shiv_app::game_locator::{locate_game, set_game_root_override};
@@ -679,21 +682,33 @@ fn run_profile_import(source: &str, name: Option<&str>, api_url: &str) -> Result
 }
 
 fn fetch_catalog(client: &Client, allow_gb_fallback: bool) -> Result<Vec<ModDto>, String> {
-    match client.list_mods() {
-        Ok(mods) if !mods.is_empty() || !allow_gb_fallback => Ok(mods),
+    let wips = if allow_gb_fallback {
+        GameBananaClient::default()
+            .list_deadlock_wips(20)
+            .ok()
+            .filter(|w| !w.is_empty())
+    } else {
+        None
+    };
+    let mut mods = match client.list_mods() {
+        Ok(mods) if !mods.is_empty() || !allow_gb_fallback => mods,
         Ok(_) => GameBananaClient::default()
             .list_deadlock_mods(5)
-            .map_err(|e| e.to_string()),
+            .map_err(|e| e.to_string())?,
         Err(err) => {
             if allow_gb_fallback {
                 GameBananaClient::default()
                     .list_deadlock_mods(5)
-                    .map_err(|_| err.to_string())
+                    .map_err(|_| err.to_string())?
             } else {
-                Err(err.to_string())
+                return Err(err.to_string());
             }
         }
+    };
+    if let Some(wips) = wips {
+        merge_gamebanana_wips(&mut mods, wips);
     }
+    Ok(mods)
 }
 
 fn fetch_downloads(
@@ -701,15 +716,21 @@ fn fetch_downloads(
     dto: &ModDto,
     allow_gb_fallback: bool,
 ) -> Result<Vec<DownloadFile>, String> {
+    let kind = dto.submission_kind();
+    if kind == SubmissionKind::Wip && allow_gb_fallback {
+        return GameBananaClient::default()
+            .download_files_for(&dto.remote_id, SubmissionKind::Wip)
+            .map_err(|e| e.to_string());
+    }
     match client.downloads(&dto.remote_id) {
         Ok(files) if !files.is_empty() || !allow_gb_fallback => Ok(files),
         Ok(_) => GameBananaClient::default()
-            .download_files(&dto.remote_id, dto.is_audio)
+            .download_files_for(&dto.remote_id, kind)
             .map_err(|e| e.to_string()),
         Err(err) => {
             if allow_gb_fallback {
                 GameBananaClient::default()
-                    .download_files(&dto.remote_id, dto.is_audio)
+                    .download_files_for(&dto.remote_id, kind)
                     .map_err(|_| err.to_string())
             } else {
                 Err(err.to_string())
@@ -749,9 +770,9 @@ fn run_update(api_url: &str) -> Result<(), String> {
     let allow_gb_fallback = api_url == crate::DEFAULT_API_URL;
     let raw_catalog = fetch_catalog(&client, allow_gb_fallback)?;
     let by_id: BTreeMap<&str, &ModDto> = raw_catalog.iter().map(|m| (m.id.as_str(), m)).collect();
-    let by_remote: BTreeMap<&str, &ModDto> = raw_catalog
+    let by_remote: BTreeMap<(SubmissionKind, &str), &ModDto> = raw_catalog
         .iter()
-        .map(|m| (m.remote_id.as_str(), m))
+        .map(|m| ((m.submission_kind(), m.remote_id.as_str()), m))
         .collect();
 
     let mut updated = 0usize;
@@ -764,9 +785,16 @@ fn run_update(api_url: &str) -> Result<(), String> {
             continue;
         }
         let dto = by_id.get(sc.mod_id.as_str()).copied().or_else(|| {
-            sc.mod_id
-                .strip_prefix("gb-")
-                .and_then(|rid| by_remote.get(rid).copied())
+            if let Some(rid) = sc.mod_id.strip_prefix(WIP_ID_PREFIX) {
+                by_remote.get(&(SubmissionKind::Wip, rid)).copied()
+            } else {
+                sc.mod_id.strip_prefix("gb-").and_then(|rid| {
+                    by_remote
+                        .get(&(SubmissionKind::Mod, rid))
+                        .or_else(|| by_remote.get(&(SubmissionKind::Sound, rid)))
+                        .copied()
+                })
+            }
         });
         let Some(dto) = dto else {
             continue;

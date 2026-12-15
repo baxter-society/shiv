@@ -5,6 +5,8 @@
 //! hosts, ids and slugs are validated here, before any of it resolves or
 //! downloads, and every refusal carries the message the dialog shows.
 
+use shiv_api::SubmissionKind;
+
 /// The 1-click schemes GameBanana's buttons fire at the other managers:
 /// Deadlock Mod Manager's three, Grimoire's, and generic `gb1click:`.
 const MANAGER_SCHEMES: [&str; 5] = [
@@ -24,8 +26,7 @@ pub fn is_manager_uri(raw: &str) -> bool {
         .any(|scheme| after_scheme(trimmed, scheme).is_some())
 }
 
-const NOT_A_MOD_PAGE: &str =
-    "That is a GameBanana page, but not a mod or sound page. Paste the mod's page link.";
+const NOT_A_MOD_PAGE: &str = "That is a GameBanana page, but not a mod, sound, or WIP page. Paste the submission's page link.";
 const NOT_A_DEADLOCKER_MOD: &str =
     "That is a deadlocker.net page, but not a mod page. Paste the mod's link.";
 const NOT_AN_INSTALL_LINK: &str =
@@ -39,16 +40,19 @@ pub enum LinkTarget {
     /// Download the file and install it as a local mod.
     Download { url: String },
     /// Open the catalog page of this GameBanana submission.
-    GameBananaPage { audio: bool, remote_id: String },
+    GameBananaPage {
+        kind: SubmissionKind,
+        remote_id: String,
+    },
     /// Import a GameBanana mod collection in the Profiles importer.
     GameBananaCollection { id: String },
     /// Ask deadlocker.net which GameBanana submission its page names.
     DeadlockerPage { slug: String },
-    /// A DMM or Grimoire 1-click link: GameBanana's `archive,mod|sound,id`
+    /// A DMM or Grimoire 1-click link: GameBanana's `archive,mod|sound|wip,id`
     /// spec, the archive held to gamebanana.com as both managers check.
     ManagerInstall {
         archive_url: String,
-        audio: bool,
+        kind: SubmissionKind,
         mod_id: Option<String>,
     },
 }
@@ -61,7 +65,7 @@ pub enum LinkTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardTarget {
     GameBananaPage {
-        audio: bool,
+        kind: SubmissionKind,
         remote_id: String,
     },
     GameBananaCollection {
@@ -231,18 +235,18 @@ pub fn classify_clipboard(text: &str) -> Option<ClipboardTarget> {
         return Some(ClipboardTarget::GrimoireShareCode { code: t.to_owned() });
     }
     match classify(t).ok()?? {
-        LinkTarget::GameBananaPage { audio, remote_id } => {
-            Some(ClipboardTarget::GameBananaPage { audio, remote_id })
+        LinkTarget::GameBananaPage { kind, remote_id } => {
+            Some(ClipboardTarget::GameBananaPage { kind, remote_id })
         }
         LinkTarget::GameBananaCollection { id } => {
             Some(ClipboardTarget::GameBananaCollection { id })
         }
         LinkTarget::DeadlockerPage { slug } => Some(ClipboardTarget::DeadlockerPage { slug }),
         LinkTarget::ManagerInstall {
-            audio,
+            kind,
             mod_id: Some(remote_id),
             ..
-        } => Some(ClipboardTarget::GameBananaPage { audio, remote_id }),
+        } => Some(ClipboardTarget::GameBananaPage { kind, remote_id }),
         LinkTarget::Download { url } if shiv_api::is_https_or_loopback(&url) => {
             if is_registry_descriptor_url(&url) {
                 Some(ClipboardTarget::RegistryDescriptor { url })
@@ -275,14 +279,14 @@ pub fn classify(text: &str) -> Result<Option<LinkTarget>, String> {
     Ok(None)
 }
 
-/// The `(is a Sound, submission id)` the gamebanana.com URL `answer` names.
+/// The `(SubmissionKind, submission id)` the gamebanana.com URL `answer` names.
 /// The answer of another site is untrusted, so it is validated here before
 /// anything resolves it.
 ///
 /// # Errors
 /// Returns a user-facing refusal message when `answer` is not an `https://`
-/// `gamebanana.com` mod or sound page URL.
-pub fn gamebanana_submission(answer: &str) -> Result<(bool, String), String> {
+/// `gamebanana.com` mod, sound, or WIP page URL.
+pub fn gamebanana_submission(answer: &str) -> Result<(SubmissionKind, String), String> {
     let t = answer.trim();
     let rest = after_scheme(t, "https://").ok_or_else(|| NOT_A_MOD_PAGE.to_owned())?;
     let (host, path) = host_and_path(rest);
@@ -301,7 +305,7 @@ fn web_target(url: &str, rest: &str) -> Result<LinkTarget, String> {
             return Ok(LinkTarget::GameBananaCollection { id });
         }
         return match submission_of(path) {
-            Some((audio, remote_id)) => Ok(LinkTarget::GameBananaPage { audio, remote_id }),
+            Some((kind, remote_id)) => Ok(LinkTarget::GameBananaPage { kind, remote_id }),
             // A GameBanana file link (`/dl/<id>`) is a download like any other.
             None if path.starts_with("/dl/") => Ok(LinkTarget::Download {
                 url: url.to_owned(),
@@ -347,11 +351,9 @@ fn manager_target(payload: &str) -> Result<LinkTarget, String> {
     if !host_is(host, "gamebanana.com") {
         return Err(NOT_A_GAMEBANANA_DOWNLOAD.into());
     }
-    let audio = match parts.get(1).map(|p| p.trim()) {
-        None | Some("") => false,
-        Some(t) if t.eq_ignore_ascii_case("mod") => false,
-        Some(t) if t.eq_ignore_ascii_case("sound") => true,
-        Some(_) => return Err(NOT_AN_INSTALL_LINK.into()),
+    let kind = match parts.get(1).map(|p| p.trim()) {
+        None | Some("") => SubmissionKind::Mod,
+        Some(t) => SubmissionKind::from_name(t).ok_or_else(|| NOT_AN_INSTALL_LINK.to_owned())?,
     };
     let mod_id = match parts.get(2).map(|p| p.trim()) {
         None | Some("") => None,
@@ -360,7 +362,7 @@ fn manager_target(payload: &str) -> Result<LinkTarget, String> {
     };
     Ok(LinkTarget::ManagerInstall {
         archive_url: archive.to_owned(),
-        audio,
+        kind,
         mod_id,
     })
 }
@@ -398,21 +400,22 @@ fn host_is(host: &str, domain: &str) -> bool {
         && h[h.len() - d.len() - 1] == b'.'
 }
 
-/// The `(is a Sound, submission id)` of a gamebanana.com page path:
-/// `mods/<id>` or `sounds/<id>`, nothing deeper.
-fn submission_of(path: &str) -> Option<(bool, String)> {
+/// The `(SubmissionKind, submission id)` of a gamebanana.com page path:
+/// `mods/<id>`, `sounds/<id>`, or `wips/<id>`, nothing deeper.
+fn submission_of(path: &str) -> Option<(SubmissionKind, String)> {
     let mut parts = path.trim_start_matches('/').split('/');
-    let kind = parts.next()?;
+    let kind_seg = parts.next()?;
     let id = parts.next()?;
     if parts.next().is_some() {
         return None;
     }
-    let audio = match kind {
-        "mods" => false,
-        "sounds" => true,
+    let kind = match kind_seg {
+        "mods" => SubmissionKind::Mod,
+        "sounds" => SubmissionKind::Sound,
+        "wips" => SubmissionKind::Wip,
         _ => return None,
     };
-    valid_id(id).then(|| (audio, id.to_owned()))
+    valid_id(id).then(|| (kind, id.to_owned()))
 }
 
 /// Extract a numeric collection id from a `gamebanana.com/collections/<id>` path.
@@ -467,7 +470,7 @@ mod tests {
             classify("gb1click:https://gamebanana.com/dl/9,Mod,650634"),
             Ok(Some(LinkTarget::ManagerInstall {
                 archive_url: "https://gamebanana.com/dl/9".into(),
-                audio: false,
+                kind: SubmissionKind::Mod,
                 mod_id: Some("650634".into()),
             }))
         );
@@ -510,21 +513,28 @@ mod tests {
         assert_eq!(
             classify("https://gamebanana.com/mods/723598"),
             Ok(Some(LinkTarget::GameBananaPage {
-                audio: false,
+                kind: SubmissionKind::Mod,
                 remote_id: "723598".into()
             }))
         );
         assert_eq!(
             classify("https://www.gamebanana.com/sounds/95493?x=1#top"),
             Ok(Some(LinkTarget::GameBananaPage {
-                audio: true,
+                kind: SubmissionKind::Sound,
                 remote_id: "95493".into()
+            }))
+        );
+        assert_eq!(
+            classify("https://gamebanana.com/wips/105174"),
+            Ok(Some(LinkTarget::GameBananaPage {
+                kind: SubmissionKind::Wip,
+                remote_id: "105174".into()
             }))
         );
         assert_eq!(
             classify("https://GAMEBANANA.com/mods/1"),
             Ok(Some(LinkTarget::GameBananaPage {
-                audio: false,
+                kind: SubmissionKind::Mod,
                 remote_id: "1".into()
             }))
         );
@@ -618,7 +628,7 @@ mod tests {
                 classify(&link),
                 Ok(Some(LinkTarget::ManagerInstall {
                     archive_url: "https://gamebanana.com/dl/1234".into(),
-                    audio: false,
+                    kind: SubmissionKind::Mod,
                     mod_id: Some("723598".into())
                 })),
                 "{scheme}"
@@ -628,8 +638,16 @@ mod tests {
             classify("deadlock-mod-manager:https://www.gamebanana.com/dl/9,Sound,650634"),
             Ok(Some(LinkTarget::ManagerInstall {
                 archive_url: "https://www.gamebanana.com/dl/9".into(),
-                audio: true,
+                kind: SubmissionKind::Sound,
                 mod_id: Some("650634".into())
+            }))
+        );
+        assert_eq!(
+            classify("gb1click:https://gamebanana.com/dl/9,Wip,105174"),
+            Ok(Some(LinkTarget::ManagerInstall {
+                archive_url: "https://gamebanana.com/dl/9".into(),
+                kind: SubmissionKind::Wip,
+                mod_id: Some("105174".into())
             }))
         );
         // Grimoire accepts a bare archive; the id is then unknown.
@@ -637,7 +655,7 @@ mod tests {
             classify("grimoire:https://files.gamebanana.com/x.zip"),
             Ok(Some(LinkTarget::ManagerInstall {
                 archive_url: "https://files.gamebanana.com/x.zip".into(),
-                audio: false,
+                kind: SubmissionKind::Mod,
                 mod_id: None
             }))
         );
@@ -646,7 +664,7 @@ mod tests {
             classify("DLMM:https://gamebanana.com/dl/1,mod,2"),
             Ok(Some(LinkTarget::ManagerInstall {
                 archive_url: "https://gamebanana.com/dl/1".into(),
-                audio: false,
+                kind: SubmissionKind::Mod,
                 mod_id: Some("2".into())
             }))
         );
@@ -675,11 +693,15 @@ mod tests {
     fn submission_answers_are_validated_before_use() {
         assert_eq!(
             gamebanana_submission("https://gamebanana.com/mods/650634"),
-            Ok((false, "650634".into()))
+            Ok((SubmissionKind::Mod, "650634".into()))
         );
         assert_eq!(
             gamebanana_submission(" https://gamebanana.com/sounds/1 "),
-            Ok((true, "1".into()))
+            Ok((SubmissionKind::Sound, "1".into()))
+        );
+        assert_eq!(
+            gamebanana_submission("https://gamebanana.com/wips/105174"),
+            Ok((SubmissionKind::Wip, "105174".into()))
         );
         for refused in [
             "https://evil.test/mods/1",
@@ -700,15 +722,22 @@ mod tests {
         assert_eq!(
             classify_clipboard("  https://gamebanana.com/mods/723598  "),
             Some(ClipboardTarget::GameBananaPage {
-                audio: false,
+                kind: SubmissionKind::Mod,
                 remote_id: "723598".into(),
             })
         );
         assert_eq!(
             classify_clipboard("https://www.gamebanana.com/sounds/95493"),
             Some(ClipboardTarget::GameBananaPage {
-                audio: true,
+                kind: SubmissionKind::Sound,
                 remote_id: "95493".into(),
+            })
+        );
+        assert_eq!(
+            classify_clipboard("https://gamebanana.com/wips/105174"),
+            Some(ClipboardTarget::GameBananaPage {
+                kind: SubmissionKind::Wip,
+                remote_id: "105174".into(),
             })
         );
         assert_eq!(
@@ -720,7 +749,7 @@ mod tests {
         assert_eq!(
             classify_clipboard("dlmm:https://gamebanana.com/dl/9,mod,723598"),
             Some(ClipboardTarget::GameBananaPage {
-                audio: false,
+                kind: SubmissionKind::Mod,
                 remote_id: "723598".into(),
             })
         );
@@ -855,7 +884,7 @@ mod tests {
             classify("gb1click://https://files.gamebanana.com/mods/mod.zip,Mod,42"),
             Ok(Some(LinkTarget::ManagerInstall {
                 archive_url: "https://files.gamebanana.com/mods/mod.zip".into(),
-                audio: false,
+                kind: SubmissionKind::Mod,
                 mod_id: Some("42".into()),
             }))
         );
