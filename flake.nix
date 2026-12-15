@@ -60,7 +60,7 @@
       # winit dlopens the wayland client library at runtime, so it belongs
       # in buildInputs, not only in the build-time lookup path.
       cargoLock = {
-        lockFile = "${self}/Cargo.lock";
+        lockFile = ./Cargo.lock;
         outputHashes = {
           "rune-0.0.1" = "sha256-CYpPw5e0SeDuIui71F5nFNWSExe1z1jee6mUGosWj2s=";
         };
@@ -112,7 +112,22 @@
           pname = "shiv";
           version = (pkgs.lib.importTOML "${self}/crates/shiv-rune/Cargo.toml").package.version;
 
-          src = self;
+          src = nixpkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = nixpkgs.lib.fileset.unions [
+              ./.cargo
+              ./.github/workflows
+              ./Cargo.lock
+              ./Cargo.toml
+              # Bundled into the binary: crates/shiv-rune include_str!s it.
+              ./CHANGELOG.md
+              ./crates
+              # Windows resources (build.rs) and the Linux icon installed below.
+              ./packaging
+              # scripts/ and .github/workflows/ are read by the workspace tests.
+              ./scripts
+            ];
+          };
           inherit cargoLock;
 
           # The install must not hinge on a UI test's environment: the
@@ -171,7 +186,7 @@
           ];
 
           postInstall = ''
-            install -Dm644 ${self}/packaging/flatpak/io.github.baxter_society.shiv.128.png \
+            install -Dm644 ${./packaging/flatpak/io.github.baxter_society.shiv.128.png} \
               $out/share/icons/hicolor/128x128/apps/io.github.baxter_society.shiv.png
           '';
 
@@ -284,7 +299,22 @@
             pname = "shiv-tests";
             version = (pkgs.lib.importTOML "${self}/crates/shiv-rune/Cargo.toml").package.version;
 
-            src = self;
+            src = nixpkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = nixpkgs.lib.fileset.unions [
+                ./.cargo
+                ./.github/workflows
+                ./Cargo.lock
+                ./Cargo.toml
+                # Bundled into the binary: crates/shiv-rune include_str!s it.
+                ./CHANGELOG.md
+                ./crates
+                # Windows resources (build.rs) and the Linux icon installed below.
+                ./packaging
+                # scripts/ and .github/workflows/ are read by the workspace tests.
+                ./scripts
+              ];
+            };
             inherit cargoLock;
 
             env = nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
