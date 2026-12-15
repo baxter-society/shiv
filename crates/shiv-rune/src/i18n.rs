@@ -2261,6 +2261,7 @@ tr_fns! {
     profiles_hide_mods => "profiles.hide_mods",
     profiles_no_mods => "profiles.no_mods",
     profiles_open_folder => "profiles.open_folder",
+    installed_open_addons_folder => "installed.open_addons_folder",
     profiles_export => "profiles.export",
     profiles_sync => "profiles.sync",
     profiles_manage_link => "profiles.manage_link",

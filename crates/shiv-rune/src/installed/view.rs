@@ -12,9 +12,9 @@ use shiv_core::sidecar::Move;
 use super::cards::{CardTheme, build_grid_row, build_list_row};
 use super::reorder::reorder_dialog;
 use super::worker::{
-    browse_local_file, move_order, process_next_drop, reload, run_bulk_set_enabled,
-    run_delete_confirmed, run_edit_save, run_replace_local, run_restore, run_update_all,
-    submit_link_gamebanana, submit_local_install, toggle_mod,
+    browse_local_file, move_order, open_addons_folder, process_next_drop, reload,
+    run_bulk_set_enabled, run_delete_confirmed, run_edit_save, run_replace_local, run_restore,
+    run_update_all, submit_link_gamebanana, submit_local_install, toggle_mod,
 };
 use super::{
     DeleteConfirmModal, Hooks, InstalledModal, InstalledState, LinkGameBananaModal,
@@ -30,6 +30,7 @@ use crate::ui_kit::{self, KICKER, MICRO_MONO, Tone};
 fn installed_header_actions<S: 'static>(
     state: &InstalledState,
     game_running: bool,
+    stage_width: f32,
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
@@ -86,6 +87,25 @@ fn installed_header_actions<S: 'static>(
                 btn = btn.state(KitState::Disabled);
             }
             el().key("inst-conflicts-btn").child(btn.build(kit))
+        })
+        .child(if stage_width >= 1080.0 {
+            el().key("inst-open-addons").child(
+                Button::new(i18n::installed_open_addons_folder())
+                    .icon(&icons::FOLDER)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |s: &mut S| open_addons_folder(s, hooks))
+                    .build(kit),
+            )
+        } else {
+            IconButton::new(&icons::FOLDER)
+                .variant(IconButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .label(i18n::installed_open_addons_folder())
+                .help(i18n::installed_open_addons_folder())
+                .on_press(move |s: &mut S| open_addons_folder(s, hooks))
+                .build(kit)
+                .key("inst-open-addons")
         })
         .child(
             IconButton::new(&icons::REFRESH)
@@ -301,7 +321,7 @@ pub(crate) fn view<S: 'static>(
 ) -> El {
     let write = hooks.write;
     let open_repair = hooks.open_repair;
-    let actions = installed_header_actions(state, game_running, kit, hooks);
+    let actions = installed_header_actions(state, game_running, stage_width, kit, hooks);
 
     let sub = i18n::installed_subtitle_count(state.rows.len());
     let mut page = col()
