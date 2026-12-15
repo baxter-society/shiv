@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Decide which CI jobs and crates must run for a push, PR, or manual dispatch.
+"""Decide which CI jobs must run for a push, PR, or manual dispatch.
 
-Pull requests run the unified Linux check job (`check`), scoped to affected
-crates (or skipping Rust builds entirely when no crate or only release metadata
-is touched), plus the Windows job whenever Windows-sensitive files or
+Pull requests run the unified Linux check job (`check`), skipping Rust builds
+entirely when no crate or only release metadata is touched and running the
+full workspace whenever any crate is affected (matching `main`'s `rust-cache`
+feature unification), plus the Windows job whenever Windows-sensitive files or
 `cfg(windows)`/`cfg(unix)` code is touched (or via the `windows` PR label), and
 `perf` via the `perf` PR label.
 
@@ -32,7 +33,6 @@ import data_release
 CRATES_DIR = "crates"
 VERSION_FILE = "crates/shiv-rune/Cargo.toml"
 NULL_SHA = "0" * 40
-CRATE_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 # Paths that cannot change what the cargo tests exercise. Anything else that
 # is not inside a known crate (lockfile, toolchain, workflows, build config)
 # is treated as affecting every crate.
@@ -256,8 +256,6 @@ def decide_scope(
             "full": "true",
             "run_check": "true",
             "run_rust": "true",
-            "test_all": "true",
-            "test_args": "",
             "run_windows": "true",
             "run_perf": "true",
             "perf_base": "",
@@ -270,8 +268,6 @@ def decide_scope(
                 "full": "false",
                 "run_check": "false",
                 "run_rust": "false",
-                "test_all": "false",
-                "test_args": "",
                 "run_windows": "false",
                 "run_perf": "false",
                 "perf_base": "",
@@ -281,8 +277,6 @@ def decide_scope(
                 "full": "false",
                 "run_check": "true",
                 "run_rust": "false",
-                "test_all": "false",
-                "test_args": "",
                 "run_windows": "false",
                 "run_perf": "false",
                 "perf_base": "",
@@ -293,8 +287,6 @@ def decide_scope(
             "full": "true",
             "run_check": "true",
             "run_rust": "true",
-            "test_all": "true",
-            "test_args": "",
             "run_windows": "true",
             "run_perf": str(run_perf).lower(),
             "perf_base": perf_base,
@@ -306,21 +298,14 @@ def decide_scope(
             "full": "false",
             "run_check": "true",
             "run_rust": "false",
-            "test_all": "false",
-            "test_args": "",
             "run_windows": str("windows" in labels).lower(),
             "run_perf": str(run_perf).lower(),
             "perf_base": (latest_tag or "") if run_perf else "",
         }
 
     affected = affected_crates(paths, deps)
-    test_all = affected is None
-    crates = [] if test_all else sorted(affected)
-    for crate in crates:
-        if not CRATE_NAME.fullmatch(crate):
-            sys.exit(f"refusing crate name {crate!r}")
     run_check = True
-    run_rust = test_all or bool(crates)
+    run_rust = affected is None or bool(affected)
     run_windows = ("windows" in labels) or needs_windows(
         paths, affected, file_contents=file_contents, diff_text=diff_text
     )
@@ -329,8 +314,6 @@ def decide_scope(
         "full": "false",
         "run_check": str(run_check).lower(),
         "run_rust": str(run_rust).lower(),
-        "test_all": str(test_all).lower(),
-        "test_args": " ".join(f"-p {c}" for c in crates),
         "run_windows": str(run_windows).lower(),
         "run_perf": str(run_perf).lower(),
         "perf_base": "",
@@ -338,13 +321,7 @@ def decide_scope(
 
 
 def format_summary(scope: dict[str, str], *, event: str) -> str:
-    if scope["run_rust"] != "true":
-        rust_cell = "skipped"
-    elif scope["test_all"] == "true" or not scope["test_args"]:
-        rust_cell = "workspace"
-    else:
-        crates = scope["test_args"].replace("-p ", "").split()
-        rust_cell = ", ".join(f"`{c}`" for c in crates)
+    rust_cell = "workspace" if scope["run_rust"] == "true" else "skipped"
     win_cell = "run" if scope["run_windows"] == "true" else "skipped"
     if scope["run_perf"] == "true":
         base = scope["perf_base"] or "base"
