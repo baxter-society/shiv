@@ -1727,8 +1727,16 @@ fn enhanced_hud_parses_resolves_caches_and_integrates_with_pack_load() {
         .expect("cached enhanced");
     assert_eq!(loaded_cached, parsed);
 
-    // PackLoad integrates enhanced revisions into published() and release_for().
+    // PackLoad integrates enhanced revisions into published(), release_for(), and identify_hud_revision().
     let enh_rev = complock::revision(def_pak);
+    let enh_nodamage_pak = parsed
+        .pak_for_flags(hud, nodamage_idx, &[])
+        .expect("enhanced nodamage");
+    let enh_nodamage_rev = complock::revision(enh_nodamage_pak);
+    let std_def_rev = complock::revision(hud.pak_of_choice(1).expect("std default"));
+    let std_nodamage_rev =
+        complock::revision(hud.pak_of_choice(nodamage_idx).expect("std nodamage"));
+
     let pack_with_enh = pack.with_enhanced_hud(Some(parsed));
     match pack_with_enh.published("complock-hud") {
         shiv_core::drift::Published::Current(revs) => {
@@ -1742,6 +1750,43 @@ fn enhanced_hud_parses_resolves_caches_and_integrates_with_pack_load() {
             .map(|p| p.title.as_str()),
         Some("HUD++ (Enhanced)")
     );
+    assert_eq!(
+        pack_with_enh.identify_hud_revision(&enh_rev),
+        Some(complock::InstalledHudVariant {
+            choice_index: Some(1),
+            enhanced: true,
+        })
+    );
+    assert_eq!(
+        pack_with_enh.identify_hud_revision(&enh_nodamage_rev),
+        Some(complock::InstalledHudVariant {
+            choice_index: Some(nodamage_idx),
+            enhanced: true,
+        })
+    );
+    assert_eq!(
+        pack_with_enh.identify_hud_revision(&std_def_rev),
+        Some(complock::InstalledHudVariant {
+            choice_index: Some(1),
+            enhanced: false,
+        })
+    );
+    assert_eq!(
+        pack_with_enh.identify_hud_revision(&std_nodamage_rev),
+        Some(complock::InstalledHudVariant {
+            choice_index: Some(nodamage_idx),
+            enhanced: false,
+        })
+    );
+    assert_eq!(pack_with_enh.identify_hud_revision("crc32:deadbeef"), None);
+
+    // load_cached_pack loads cached enhanced.json without pack-data.json, and returns None when empty.
+    let empty_dir = tempfile::tempdir().expect("empty tempdir");
+    assert!(complock::load_cached_pack(empty_dir.path()).is_none());
+
+    let cached_only_enh = complock::load_cached_pack(dir.path()).expect("cached enhanced pack");
+    assert_eq!(cached_only_enh.origin(), complock::PackOrigin::Baked);
+    assert!(cached_only_enh.enhanced_hud().is_some());
 }
 
 #[test]

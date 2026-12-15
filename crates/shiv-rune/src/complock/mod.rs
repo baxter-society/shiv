@@ -124,6 +124,7 @@ pub(crate) struct CompLockState {
     pub(crate) fov_value: String,
     pub(crate) hud_choice: usize,
     pub(crate) hud_enhanced: bool,
+    hud_user_overridden: bool,
     pub(crate) enabled: BTreeSet<String>,
     pub(crate) option_choices: BTreeMap<String, String>,
     pub(crate) collapsed_groups: BTreeSet<String>,
@@ -161,6 +162,7 @@ impl CompLockState {
             fov_value: String::new(),
             hud_choice: 0,
             hud_enhanced: false,
+            hud_user_overridden: false,
             enabled: BTreeSet::new(),
             option_choices: BTreeMap::new(),
             collapsed_groups: BTreeSet::new(),
@@ -197,6 +199,7 @@ impl CompLockState {
             .and_then(|h| h.choices.iter().position(|c| c.default))
             .unwrap_or(0);
         self.hud_enhanced = false;
+        self.hud_user_overridden = false;
         self.manifest_open = false;
         self.enabled.clear();
         self.option_choices.clear();
@@ -228,6 +231,16 @@ impl CompLockState {
             .clone_from(&prefs.collapsed_previews);
         self.hud_gallery_open = !prefs.hud_gallery_collapsed;
         self.collapsed_groups.clone_from(&prefs.collapsed_groups);
+        self.hud_enhanced = prefs.hud_enhanced;
+        if let Some(choice_id) = prefs.hud_choice.as_deref()
+            && let Some(idx) = self
+                .pack
+                .hud()
+                .and_then(|h| h.choices.iter().position(|c| c.id == choice_id))
+        {
+            self.hud_choice = idx;
+        }
+        self.recompute_derived();
     }
 
     pub(crate) fn ui_prefs(&self) -> shiv_core::settings::CompLockPreferences {
@@ -235,6 +248,12 @@ impl CompLockState {
             collapsed_previews: self.collapsed_previews.clone(),
             hud_gallery_collapsed: !self.hud_gallery_open,
             collapsed_groups: self.collapsed_groups.clone(),
+            hud_enhanced: self.hud_enhanced,
+            hud_choice: self
+                .pack
+                .hud()
+                .and_then(|h| h.choices.get(self.hud_choice))
+                .map(|c| c.id.clone()),
         }
     }
 
@@ -411,6 +430,7 @@ impl CompLockState {
     }
 
     pub(crate) fn select_hud_choice(&mut self, idx: usize) {
+        self.hud_user_overridden = true;
         if self.hud_choice != idx {
             self.hud_choice = idx;
             self.recompute_derived();
@@ -418,8 +438,44 @@ impl CompLockState {
     }
 
     pub(crate) fn toggle_hud_enhanced(&mut self) {
+        self.hud_user_overridden = true;
         self.hud_enhanced = !self.hud_enhanced;
         self.recompute_derived();
+    }
+
+    pub(crate) fn mark_hud_user_overridden(&mut self) {
+        self.hud_user_overridden = true;
+    }
+
+    pub(crate) fn clear_hud_user_override(&mut self) {
+        self.hud_user_overridden = false;
+    }
+
+    pub(crate) fn sync_hud_from_installed(&mut self, installed_version: Option<&str>) -> bool {
+        if self.hud_user_overridden {
+            return false;
+        }
+        let Some(ver) = installed_version else {
+            return false;
+        };
+        let Some(variant) = self.pack.identify_hud_revision(ver) else {
+            return false;
+        };
+        let mut changed = false;
+        if self.hud_enhanced != variant.enhanced {
+            self.hud_enhanced = variant.enhanced;
+            changed = true;
+        }
+        if let Some(idx) = variant.choice_index
+            && self.hud_choice != idx
+        {
+            self.hud_choice = idx;
+            changed = true;
+        }
+        if changed {
+            self.recompute_derived();
+        }
+        changed
     }
 
     pub(crate) fn toggle_manifest_open(&mut self) {
@@ -708,7 +764,7 @@ pub(crate) fn view<S: 'static>(
     let lens = hooks.write;
     let header = cards::complock_header::<S>(state, p, kit, hooks);
     let summary_bar =
-        fov_receipt::pack_summary_bar(state, perf, game_running, p, kit, lens, perf_hooks);
+        fov_receipt::pack_summary_bar(state, perf, game_running, p, kit, hooks, perf_hooks);
     let sections = cards::section_bar(state.section, feed_w, p, kit, lens);
     let feed = build_feed(state, perf, game_running, layout, p, kit, hooks, perf_hooks);
 

@@ -227,13 +227,17 @@ pub(crate) fn refresh_disk_state<S: 'static>(s: &mut S, load_catalog: bool, hook
         st.catalog_phase = super::CatalogPhase::Loading;
     }
 
+    let on_disk_loaded = hooks.on_disk_loaded;
     let net_handle = handle.clone();
     spawn_worker(
         "shiv-rune-perf-load",
         move || {
             let disk = scan_disk_blocking(&pack);
             if !load_catalog {
-                handle.update(move |app, _| apply_disk_payload(write(app), disk));
+                handle.update(move |app, _| {
+                    apply_disk_payload(write(app), disk);
+                    on_disk_loaded(app);
+                });
                 return;
             }
             let cache = CatalogCache::default_dir().map(CatalogCache::new);
@@ -245,9 +249,13 @@ pub(crate) fn refresh_disk_state<S: 'static>(s: &mut S, load_catalog: bool, hook
                     let p = write(app);
                     apply_disk_payload(p, disk);
                     apply_catalog_to_state(p, cat);
+                    on_disk_loaded(app);
                 });
             } else {
-                handle.update(move |app, _| apply_disk_payload(write(app), disk));
+                handle.update(move |app, _| {
+                    apply_disk_payload(write(app), disk);
+                    on_disk_loaded(app);
+                });
             }
 
             let client = Client::new(API_BASE);

@@ -45,18 +45,20 @@ pub(crate) fn reload<S: 'static>(s: &mut S, refresh_pack: bool, hooks: Hooks<S>)
     let Some(handle) = (hooks.handle_of)(s) else {
         return;
     };
+    if refresh_pack {
+        (hooks.refresh_pack)(s, true);
+    }
     let catalog = (hooks.catalog_snapshot)(s);
     let pack_store = (hooks.pack_store)(s);
     let pack = pack_store.current();
     let st = write(s);
-    if st.load_phase.is_loading() {
+    if let super::InstalledLoadPhase::Loading { reload_pending } = &mut st.load_phase {
+        *reload_pending = true;
         return;
     }
-    st.load_phase = super::InstalledLoadPhase::Loading;
-
-    if refresh_pack {
-        (hooks.refresh_pack)(s, true);
-    }
+    st.load_phase = super::InstalledLoadPhase::Loading {
+        reload_pending: false,
+    };
 
     spawn_worker(
         "shiv-rune-installed-load",
@@ -77,6 +79,12 @@ pub(crate) fn reload<S: 'static>(s: &mut S, refresh_pack: bool, hooks: Hooks<S>)
         move |res| {
             handle.update(move |app, _| {
                 let st = write(app);
+                let needs_reload = matches!(
+                    st.load_phase,
+                    super::InstalledLoadPhase::Loading {
+                        reload_pending: true
+                    }
+                );
                 match res {
                     Ok(Ok((addons_dir, raw, rows, stale, conflicts))) => {
                         st.load_phase = super::InstalledLoadPhase::Idle;
@@ -87,6 +95,9 @@ pub(crate) fn reload<S: 'static>(s: &mut S, refresh_pack: bool, hooks: Hooks<S>)
                     Ok(Err(err)) | Err(err) => {
                         st.load_phase = super::InstalledLoadPhase::Error(err);
                     }
+                }
+                if needs_reload {
+                    reload(app, false, hooks);
                 }
             });
         },

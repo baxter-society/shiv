@@ -369,8 +369,20 @@ impl State {
         }
     }
 
+    pub(crate) fn on_perf_disk_loaded(&mut self) {
+        let ver = self
+            .perf
+            .installed_packs
+            .get("complock-hud")
+            .and_then(|info| info.version.as_deref());
+        if self.complock.sync_hud_from_installed(ver) {
+            self.save_complock_ui_prefs();
+        }
+    }
+
     fn on_pack_store_updated(&mut self) {
         let changed = self.complock.sync_from_store();
+        self.on_perf_disk_loaded();
         if changed || matches!(self.screen, Screen::CompLock | Screen::Performance) {
             performance::refresh_disk_state(self, false, perf_hooks());
         }
@@ -383,6 +395,7 @@ impl State {
         self.repair.invalidate_signature();
         self.repair.clear_review();
         self.perf.discard_all();
+        self.complock.clear_hud_user_override();
         self.on_mods_changed();
         performance::refresh_disk_state(self, false, perf_hooks());
         if self.screen != Screen::Repair {

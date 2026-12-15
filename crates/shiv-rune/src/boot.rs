@@ -239,9 +239,11 @@ impl State {
         self.boot = BootPhase::Booting;
         let ipc_enabled = matches!(self.probe, ActiveProbe::None);
         let ipc_handle = handle.clone();
+        let pack_store = Arc::clone(&self.pack_store);
         spawn_worker(
             "shiv-rune-boot",
             move || {
+                let _ = pack_store.warm_from_cache();
                 let prefs_path = prefs::default_path();
                 let prefs = prefs_path
                     .as_deref()
@@ -360,6 +362,7 @@ impl State {
         } else {
             BrowseViewMode::Grid
         };
+        self.complock.sync_from_store();
         self.complock.apply_ui_prefs(&boot.app_settings.complock);
         self.config.hydrate_from_settings(&boot.app_settings);
         let current_ver = env!("CARGO_PKG_VERSION");

@@ -30,13 +30,14 @@ mod watch;
 
 pub(crate) use inspect::inspect_vpk_paths_and_builder;
 pub use inspect::{
-    BuilderPak, Identity, VpkInspection, any_enabled, detect_builder_pak, hud_installed, identify,
-    inspect_vpk, is_enabled_mod, last_slot, published, published_for_title, release_for, revision,
-    slot_of, updated_date,
+    BuilderPak, Identity, InstalledHudVariant, VpkInspection, any_enabled, detect_builder_pak,
+    hud_installed, identify, inspect_vpk, is_enabled_mod, last_slot, published,
+    published_for_title, release_for, revision, slot_of, updated_date,
 };
 pub use pack::{
     PackLoad, PackOrigin, app_requires_newer_shiv, baked_pack, baked_pack_arc,
-    gameinfo_matches_pack, load_enhanced_hud, load_pack, pack_cache_dir, pack_refresh_due,
+    gameinfo_matches_pack, load_cached_pack, load_enhanced_hud, load_pack, pack_cache_dir,
+    pack_refresh_due,
 };
 pub use types::{
     Choice, EnhancedHud, EstScale, Fov, GameinfoCard, Group, Hud, HudEnhancement, PackOption, Pak,
