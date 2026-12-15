@@ -546,6 +546,11 @@ pub(crate) fn seed_browse_samples(browse: &mut BrowseState) {
             dto.hero = None;
             dto.download_count = u64::try_from(8_400 - j * 900).unwrap_or(0);
             dto.likes = u64::try_from(410 - j * 45).unwrap_or(0);
+            dto.remote_url = if j < 2 {
+                Some(format!("https://mods.example.com/mods/item-{j}"))
+            } else {
+                None
+            };
             dto
         })
         .collect();
