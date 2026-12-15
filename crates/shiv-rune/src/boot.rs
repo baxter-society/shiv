@@ -80,7 +80,13 @@ impl State {
                 } else {
                     let ev_handle = handle.clone();
                     let created = BuilderBridge::start(Arc::new(move |upload| {
-                        ev_handle.update(move |app, _| app.on_builder_upload_received(upload));
+                        let h = ev_handle.clone();
+                        ev_handle.update(move |app, _| {
+                            app.on_builder_upload_received(upload);
+                            raise_window(&h, None);
+                        });
+                        #[cfg(target_os = "linux")]
+                        let _ = shiv_app::ipc::try_raise_compositor_window(std::process::id());
                     }))
                     .map_err(|e| e.to_string())?;
                     *guard = Some(Arc::clone(&created));
