@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use shiv_api::{Client, DownloadFile, GameBananaClient, ModDto, SharedProfileMod};
+use shiv_api::{Client, DownloadFile, GameBananaClient, ModDto, SharedProfileMod, SubmissionKind};
 use shiv_app::game_locator::locate_game;
 use shiv_app::link_target::{self, LinkTarget};
 use shiv_app::runtime::spawn_worker;
@@ -193,11 +193,11 @@ pub(crate) fn index_vault_records(paths: &GamePaths) -> VaultIndex {
 fn find_catalog_dto<'a>(
     catalog: &'a [ModDto],
     remote_id: &str,
-    want_audio: Option<bool>,
+    want_kind: Option<SubmissionKind>,
 ) -> Option<&'a ModDto> {
     catalog
         .iter()
-        .find(|c| c.remote_id == remote_id && want_audio.is_none_or(|a| c.is_audio == a))
+        .find(|c| c.remote_id == remote_id && want_kind.is_none_or(|k| c.submission_kind() == k))
 }
 
 fn find_vault_record(
@@ -254,8 +254,8 @@ fn preview_from_modprofile_doc(
                 ..
             } if m.source.eq_ignore_ascii_case("gamebanana") => {
                 let remote_id = submission_id.to_string();
-                let want_audio = section.as_deref().map(|s| s.eq_ignore_ascii_case("sound"));
-                let dto = find_catalog_dto(catalog, &remote_id, want_audio).cloned();
+                let want_kind = section.as_deref().and_then(SubmissionKind::from_name);
+                let dto = find_catalog_dto(catalog, &remote_id, want_kind).cloned();
                 let file_id = (*file_id > 0).then_some(*file_id);
                 let expected_sha256 = shiv_ext.integrity.get(&remote_id).cloned();
                 let vault_rec = find_vault_record(
@@ -332,7 +332,12 @@ fn preview_from_legacy_mp1(
 ) -> SharePreview {
     let mut entries = Vec::with_capacity(prof.mods.len());
     for m in &prof.mods {
-        let dto = find_catalog_dto(catalog, &m.remote_id, Some(m.is_audio)).cloned();
+        let dto = find_catalog_dto(
+            catalog,
+            &m.remote_id,
+            Some(SubmissionKind::from_audio(m.is_audio)),
+        )
+        .cloned();
         let file_id = m.file_id.filter(|&fid| fid > 0);
         let vault_rec = find_vault_record(vault, None, file_id, dto.as_ref(), &m.remote_id);
         let hint_name = m
@@ -410,11 +415,11 @@ fn preview_from_shared_mods(
 
     let mut entries = Vec::with_capacity(ordered_refs.len());
     for shared in ordered_refs {
-        let want_audio = shared
+        let want_kind = shared
             .submission_type
             .as_deref()
-            .map(|t| t.eq_ignore_ascii_case("sound"));
-        let dto = find_catalog_dto(catalog, &shared.remote_id, want_audio).cloned();
+            .and_then(SubmissionKind::from_name);
+        let dto = find_catalog_dto(catalog, &shared.remote_id, want_kind).cloned();
         let has_pinned_dl = shared.selected_download.is_some()
             || shared
                 .selected_downloads
@@ -532,8 +537,7 @@ pub(crate) fn resolve_share_input(
             .items
             .iter()
             .filter(|item| {
-                (item.model_name.eq_ignore_ascii_case("mod")
-                    || item.model_name.eq_ignore_ascii_case("sound"))
+                SubmissionKind::from_name(&item.model_name).is_some()
                     && seen.insert((item.model_name.to_ascii_lowercase(), item.id.clone()))
             })
             .map(|item| SharedProfileMod {
@@ -680,11 +684,18 @@ fn install_resolved_mod_blocking(
     {
         (dl.url.clone(), safe_stage_filename(&dl.file, index))
     } else {
-        let downloads = match client.downloads(&dto.remote_id) {
-            Ok(list) if !list.is_empty() => list,
-            _ => GameBananaClient::default()
-                .download_files(&dto.remote_id, dto.is_audio)
-                .map_err(|e| e.to_string())?,
+        let kind = dto.submission_kind();
+        let downloads = if kind == SubmissionKind::Wip {
+            GameBananaClient::default()
+                .download_files_for(&dto.remote_id, SubmissionKind::Wip)
+                .map_err(|e| e.to_string())?
+        } else {
+            match client.downloads(&dto.remote_id) {
+                Ok(list) if !list.is_empty() => list,
+                _ => GameBananaClient::default()
+                    .download_files_for(&dto.remote_id, kind)
+                    .map_err(|e| e.to_string())?,
+            }
         };
         let picked = pick_download_file(downloads, item.file_id, item.file_label.as_deref())
             .ok_or_else(|| "No download URL returned".to_owned())?;

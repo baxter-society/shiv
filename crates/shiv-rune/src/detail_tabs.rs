@@ -10,7 +10,7 @@ use rune::{AppHandle, Cursor, El, ScrollSpec, TextEdit, col, el, icon, row, spac
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar};
 use shiv_api::{
     ChangelogEntry, Comment, Comments, GameBananaClient, ModFile, NativeListing,
-    NativeSourceClient, Page,
+    NativeSourceClient, Page, SubmissionKind,
 };
 use shiv_app::describe::{to_plain_text, to_plain_text_limited};
 use shiv_app::format::{fmt_count, fmt_size};
@@ -42,7 +42,7 @@ pub(crate) enum DetailTab {
 pub(crate) enum TabTarget {
     GameBanana {
         remote_id: String,
-        audio: bool,
+        kind: SubmissionKind,
     },
     Registry {
         source: Box<AddedSource>,
@@ -334,8 +334,8 @@ fn fetch_changelog_blocking(
     page: u32,
 ) -> Result<Page<ChangelogEntry>, String> {
     match target {
-        TabTarget::GameBanana { remote_id, audio } => client
-            .changelog(&remote_id, audio, page)
+        TabTarget::GameBanana { remote_id, kind } => client
+            .changelog_for(&remote_id, kind, page)
             .map_err(|e| e.to_string()),
         TabTarget::Registry { source, listing } => {
             let native = NativeSourceClient::default();
@@ -378,13 +378,17 @@ fn fetch_files_tab<S: 'static>(
     lens: fn(&mut S) -> &mut DetailTabsState,
     handle: AppHandle<S>,
 ) {
-    let TabTarget::GameBanana { remote_id, audio } = target else {
+    let TabTarget::GameBanana { remote_id, kind } = target else {
         return;
     };
     st.files_status = TabStatus::Loading;
     spawn_worker(
         "shiv-rune-tab-files",
-        move || client.files(&remote_id, audio).map_err(|e| e.to_string()),
+        move || {
+            client
+                .files_for(&remote_id, kind)
+                .map_err(|e| e.to_string())
+        },
         move |res| {
             handle.update(move |app, _| {
                 let t = lens(app);
@@ -458,7 +462,7 @@ fn fetch_comments_tab<S: 'static>(
     lens: fn(&mut S) -> &mut DetailTabsState,
     handle: AppHandle<S>,
 ) {
-    let TabTarget::GameBanana { remote_id, audio } = target else {
+    let TabTarget::GameBanana { remote_id, kind } = target else {
         return;
     };
     let page = if next_page { st.comments_page + 1 } else { 1 };
@@ -467,7 +471,7 @@ fn fetch_comments_tab<S: 'static>(
         "shiv-rune-tab-comments",
         move || {
             let mut comments = client
-                .comments(&remote_id, audio, page)
+                .comments_for(&remote_id, kind, page)
                 .map_err(|e| e.to_string())?;
             if let Comments::Page(pg) = &mut comments {
                 for c in &mut pg.items {

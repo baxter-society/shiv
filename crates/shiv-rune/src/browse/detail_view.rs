@@ -713,27 +713,28 @@ fn detail_hero_row(state: &BrowseState, raw_hero: Option<&str>, label: &str, p: 
         .child(val_row)
 }
 
-fn detail_meta_card<S: 'static>(
+fn detail_meta_pills<S: 'static>(
     state: &BrowseState,
     m: &ModDto,
+    detected_hero: Option<&str>,
     game_running: bool,
     p: &Palette,
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
-    let write = hooks.write;
-    let author = m
-        .author
-        .as_deref()
-        .unwrap_or_else(|| i18n::unknown_author());
-    let category = m.category.as_deref().unwrap_or_else(|| i18n::none_label());
-    let hero = m.hero.as_deref().unwrap_or_else(|| i18n::all_heroes());
-
     let mut pills = row().w_full().gap(6.0).center_y();
+    if m.is_wip_submission() {
+        pills = pills.child(ui_kit::pill(
+            i18n::browse_wip_badge(),
+            p.warn_soft,
+            p.warn.alpha(0.45),
+            p.warn,
+        ));
+    }
     if let Some(cat) = m.category.as_deref().filter(|s| !s.is_empty()) {
         pills = pills.child(ui_kit::pill(cat, p.pill, p.border, p.text_muted));
     }
-    if let Some(h) = m.hero.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(h) = detected_hero {
         let mut inner = row().gap(5.0).center_y();
         if let Some(hd) = detail_hero_head(state, "pill", h, 14.0, p) {
             inner = inner.child(hd);
@@ -749,7 +750,7 @@ fn detail_meta_card<S: 'static>(
         );
     }
     let is_fav = state.favorites.contains(&m.id);
-    pills = pills
+    pills
         .child(spacer())
         .child(detail_favorite_button(
             is_fav,
@@ -757,7 +758,31 @@ fn detail_meta_card<S: 'static>(
             p,
             hooks.toggle_favorite,
         ))
-        .child(install_control(state, m, game_running, p, kit, hooks));
+        .child(install_control(state, m, game_running, p, kit, hooks))
+}
+
+fn detail_meta_card<S: 'static>(
+    state: &BrowseState,
+    m: &ModDto,
+    game_running: bool,
+    p: &Palette,
+    kit: &Kit,
+    hooks: Hooks<S>,
+) -> El {
+    let write = hooks.write;
+    let author = m
+        .author
+        .as_deref()
+        .unwrap_or_else(|| i18n::unknown_author());
+    let category = m.category.as_deref().unwrap_or_else(|| i18n::none_label());
+    let detected_hero = m
+        .hero
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.find_row_meta(&m.id).and_then(|rm| rm.canonical_hero));
+    let hero = detected_hero.unwrap_or_else(|| i18n::all_heroes());
+
+    let pills = detail_meta_pills(state, m, detected_hero, game_running, p, kit, hooks);
 
     let mut card = col()
         .grow(1.0)
@@ -772,7 +797,7 @@ fn detail_meta_card<S: 'static>(
         .child(pills)
         .child(detail_author_row(m, author, p, write))
         .child(meta_pair(i18n::detail_category(), category, p))
-        .child(detail_hero_row(state, m.hero.as_deref(), hero, p));
+        .child(detail_hero_row(state, detected_hero, hero, p));
 
     if let Some(date) = m
         .remote_added_at
@@ -791,6 +816,14 @@ fn detail_meta_card<S: 'static>(
         ));
     }
 
+    let hydrated_dl = state.detail.as_ref().and_then(|d| d.hydrated_downloads);
+    let dl_count = hydrated_dl.unwrap_or(m.download_count);
+    let dl_label = if m.is_wip_submission() && dl_count == 0 && hydrated_dl.is_none() {
+        "\u{2014}".to_owned()
+    } else {
+        fmt_count(dl_count)
+    };
+
     card.child(
         row()
             .w_full()
@@ -798,7 +831,7 @@ fn detail_meta_card<S: 'static>(
             .pt(4.0)
             .child(detail_metric_tile(
                 &icons::DOWNLOAD,
-                fmt_count(m.download_count),
+                dl_label,
                 i18n::downloads_label(),
                 p.accent,
                 p,

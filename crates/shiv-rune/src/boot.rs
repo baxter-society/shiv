@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rune::{AppHandle, TextEdit, Tx};
-use shiv_api::{Client, GameBananaClient, fetch_hero_icons};
+use shiv_api::{Client, GameBananaClient, ModDto, fetch_hero_icons, merge_gamebanana_wips};
 use shiv_app::builder_bridge::{
     BuilderBridge, BuilderInstallAction, BuilderInstallEvent, BuilderKind, PendingBuilderUpload,
 };
@@ -28,6 +28,12 @@ use crate::{
     installed, installed_hooks, launch, launch_hooks, perf_hooks, performance, profiles,
     profiles_hooks, repair, repair_hooks, ui_kit, updater,
 };
+
+struct CachedBase {
+    mods: Arc<[ModDto]>,
+    meta: Arc<[crate::browse::RowMeta]>,
+    catalog_len: usize,
+}
 
 struct CatalogLoadData {
     bundle: Option<CatalogBundle>,
@@ -408,6 +414,37 @@ impl State {
         );
     }
 
+    /// Worker body: updates a cached base catalog with fresh WIPs or custom sources when needed.
+    fn merge_cached_with_wips_or_sources(
+        cached_base: Option<CachedBase>,
+        cached_etag: Option<&str>,
+        gb_wips: Option<Vec<ModDto>>,
+        loaded: Vec<(shiv_core::registry::AddedSource, Vec<ModDto>)>,
+    ) -> Option<CatalogBundle> {
+        let CachedBase {
+            mods: base_mods,
+            meta: base_meta,
+            catalog_len,
+        } = cached_base?;
+        if let Some(wips) = gb_wips {
+            let mut merged = base_mods[..catalog_len.min(base_mods.len())].to_vec();
+            if merge_gamebanana_wips(&mut merged, wips) {
+                let _ = catalog_cache::save(cached_etag, &merged);
+                return Some(build_catalog_bundle(merged, loaded));
+            }
+        }
+        if loaded.is_empty() {
+            None
+        } else {
+            Some(CatalogBundle::with_replaced_sources(
+                &base_mods,
+                &base_meta,
+                catalog_len,
+                loaded,
+            ))
+        }
+    }
+
     /// Worker body: pushes cached catalog immediately, then refreshes via conditional API or GameBanana fallback.
     fn load_catalog_blocking(
         api_url: &str,
@@ -419,11 +456,11 @@ impl State {
         if use_disk_cache && let Some(cached) = catalog_cache::load() {
             cached_etag = cached.etag;
             let cached_bundle = build_catalog_bundle(cached.mods, Vec::new());
-            cached_base = Some((
-                Arc::clone(&cached_bundle.mods),
-                Arc::clone(&cached_bundle.row_meta),
-                cached_bundle.catalog_len,
-            ));
+            cached_base = Some(CachedBase {
+                mods: Arc::clone(&cached_bundle.mods),
+                meta: Arc::clone(&cached_bundle.row_meta),
+                catalog_len: cached_bundle.catalog_len,
+            });
             catalog_handle.update(move |s, tx| {
                 s.browse.apply_loaded_bundle(cached_bundle, Vec::new());
                 s.flush_pending_clipboard();
@@ -436,6 +473,14 @@ impl State {
 
         let client = Client::new(api_url);
         let live_result = client.list_mods_conditional(cached_etag.as_deref());
+        let gb_wips = if use_disk_cache {
+            GameBananaClient::default()
+                .list_deadlock_wips(20)
+                .ok()
+                .filter(|w| !w.is_empty())
+        } else {
+            None
+        };
         let src = fetch_sources_blocking().ok();
         let (loaded, source_meta) = match src {
             Some(s) => (
@@ -452,8 +497,11 @@ impl State {
         };
 
         let bundle = match live_result {
-            Ok(Some(resp)) => {
+            Ok(Some(mut resp)) => {
                 drop(cached_base.take());
+                if let Some(wips) = gb_wips {
+                    merge_gamebanana_wips(&mut resp.mods, wips);
+                }
                 if use_disk_cache && !resp.mods.is_empty() {
                     let _ = catalog_cache::save(resp.etag.as_deref(), &resp.mods);
                 }
@@ -465,39 +513,31 @@ impl State {
                         "server returned 304 Not Modified without a local catalog cache".to_owned(),
                     );
                 }
-                if !loaded.is_empty()
-                    && let Some((base_mods, base_meta, catalog_len)) = cached_base.take()
-                {
-                    Some(CatalogBundle::with_replaced_sources(
-                        &base_mods,
-                        &base_meta,
-                        catalog_len,
-                        loaded,
-                    ))
-                } else {
-                    drop(cached_base.take());
-                    None
-                }
+                Self::merge_cached_with_wips_or_sources(
+                    cached_base.take(),
+                    cached_etag.as_deref(),
+                    gb_wips,
+                    loaded,
+                )
             }
             Err(err) => {
                 if had_cache {
-                    if !loaded.is_empty()
-                        && let Some((base_mods, base_meta, catalog_len)) = cached_base.take()
-                    {
-                        Some(CatalogBundle::with_replaced_sources(
-                            &base_mods,
-                            &base_meta,
-                            catalog_len,
-                            loaded,
-                        ))
-                    } else {
-                        drop(cached_base.take());
-                        None
+                    Self::merge_cached_with_wips_or_sources(
+                        cached_base.take(),
+                        cached_etag.as_deref(),
+                        gb_wips,
+                        loaded,
+                    )
+                } else if use_disk_cache {
+                    let mut gb_mods = GameBananaClient::default()
+                        .list_deadlock_mods(5)
+                        .unwrap_or_default();
+                    if let Some(wips) = gb_wips {
+                        merge_gamebanana_wips(&mut gb_mods, wips);
                     }
-                } else if use_disk_cache
-                    && let Ok(gb_mods) = GameBananaClient::default().list_deadlock_mods(5)
-                    && !gb_mods.is_empty()
-                {
+                    if gb_mods.is_empty() {
+                        return Err(err.to_string());
+                    }
                     let _ = catalog_cache::save(None, &gb_mods);
                     Some(build_catalog_bundle(gb_mods, loaded))
                 } else {

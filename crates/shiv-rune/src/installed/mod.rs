@@ -17,7 +17,7 @@ use std::sync::atomic::AtomicBool;
 use rune::{AppHandle, TextEdit};
 use rune_kit::SortableState;
 use rustc_hash::FxHashMap;
-use shiv_api::ModDto;
+use shiv_api::{ModDto, SubmissionKind};
 use shiv_app::builder_bridge::BuilderKind;
 use shiv_app::describe;
 use shiv_app::pack_store::PackStore;
@@ -951,7 +951,7 @@ pub(crate) struct Hooks<S: 'static> {
     pub(crate) catalog_snapshot: fn(&S) -> Arc<[ModDto]>,
     pub(crate) open_browse_mod: fn(&mut S, &str),
     pub(crate) open_local_detail: OpenLocalDetailFn<S>,
-    pub(crate) open_gb_link: fn(&mut S, bool, String),
+    pub(crate) open_gb_link: fn(&mut S, SubmissionKind, String),
     pub(crate) open_repair: fn(&mut S),
     pub(crate) refresh_pack: fn(&mut S, bool),
     pub(crate) update_browse_mod: fn(&mut S, String),

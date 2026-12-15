@@ -104,12 +104,55 @@ pub(crate) fn normalize_hero(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolve a mod's canonical hero, recovering hero names accidentally placed in `ModDto::category`.
+fn contains_ascii_word_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    for start in 0..=(h.len() - n.len()) {
+        if start > 0 && h[start - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let end = start + n.len();
+        if end < h.len() && h[end].is_ascii_alphanumeric() {
+            continue;
+        }
+        if h[start..end].eq_ignore_ascii_case(n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Infer a canonical hero name from a submission title (used for WIPs, which lack hero subcategories).
+pub(crate) fn hero_from_title(title: &str) -> Option<&'static str> {
+    for &hero in DEADLOCK_HEROES {
+        if contains_ascii_word_ci(title, hero) {
+            return Some(hero);
+        }
+    }
+    if contains_ascii_word_ci(title, "mo and krill") {
+        return Some("Mo & Krill");
+    }
+    if contains_ascii_word_ci(title, "viktor") {
+        return Some("Victor");
+    }
+    None
+}
+
+/// Resolve a mod's canonical hero, recovering hero names accidentally placed in `ModDto::category`
+/// and inferring heroes from titles for WIP submissions.
 pub(crate) fn effective_hero(m: &ModDto) -> Option<&'static str> {
     m.hero
         .as_deref()
         .and_then(normalize_hero)
         .or_else(|| m.category.as_deref().and_then(normalize_hero))
+        .or_else(|| {
+            m.is_wip_submission()
+                .then(|| hero_from_title(&m.name))
+                .flatten()
+        })
 }
 
 /// Curated Deadlock mod categories matching Deadlock Mod Manager's `MOD_CATEGORY_ORDER`.

@@ -32,12 +32,12 @@ pub use deadlocker::DeadlockerClient;
 pub use dto::{
     DonationLink, DownloadFile, ModDto, ModMetadata, SharedProfile, SharedProfileDownload,
     SharedProfileFileTree, SharedProfileMod, SharedProfileModFile, SharedProfilePayload,
-    is_donation_url, parse_catalog_reader, write_catalog_writer,
+    is_donation_url, is_gamebanana_wip_url, parse_catalog_reader, write_catalog_writer,
 };
 pub use error::ApiError;
 pub use gamebanana::{
     ChangelogEntry, CollectionItem, Comment, Comments, GameBananaClient, GameBananaCollection,
-    ModFile, Page,
+    ModFile, Page, ProfileHydration, SubmissionKind, WIP_ID_PREFIX, merge_gamebanana_wips,
 };
 pub use github::{
     API_ORIGIN, ASSET_ORIGINS, COMPLOCK_MIRROR_ORIGIN, REPAIR_DATA_TAG, Release, ReleaseAsset,

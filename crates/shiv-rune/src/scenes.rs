@@ -491,7 +491,7 @@ pub(crate) fn seed_browse_samples(browse: &mut BrowseState) {
     browse.status = LoadStatus::Ready;
     browse.gamebanana_enabled = true;
     browse.active_source = SourceKey::All;
-    let catalog: Vec<ModDto> = (0..40)
+    let mut catalog: Vec<ModDto> = (0..40)
         .map(|i| {
             let thumb = format!("sample://thumb/{i}");
             let rgba = render_mod_thumb(DISPLAY_W, DISPLAY_H, i);
@@ -502,6 +502,27 @@ pub(crate) fn seed_browse_samples(browse: &mut BrowseState) {
             sample_mod_dto(i, thumb)
         })
         .collect();
+    for j in 0..4 {
+        let thumb = format!("sample://thumb/{}", j + 2);
+        let mut wip = sample_mod_dto(40 + j, thumb);
+        wip.id = format!("gb-wip-{}", 9000 + j);
+        wip.remote_id = format!("{}", 9000 + j);
+        wip.name = match j {
+            0 => "Mina Sweet Tooth Prototype".into(),
+            1 => "Drifter Pursuer Concept".into(),
+            2 => "Viscous Sea Bunny WIP".into(),
+            _ => "Haze Trench Coat Early Pass".into(),
+        };
+        wip.category = Some("Skins".into());
+        wip.hero = None;
+        wip.is_audio = false;
+        wip.is_wip = true;
+        wip.download_count = 0;
+        wip.is_nsfw = false;
+        wip.description = None;
+        wip.remote_url = Some(format!("https://gamebanana.com/wips/{}", 9000 + j));
+        catalog.push(wip);
+    }
     let community_src = AddedSource {
         descriptor_url: "https://mods.example.com/dmm-source.json".into(),
         origin: "https://mods.example.com".into(),

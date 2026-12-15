@@ -189,6 +189,12 @@ fn content_tabs_row<S: 'static>(
             &icons::MAP,
             i18n::browse_tab_maps(),
         ),
+        (
+            "tab-wips",
+            BrowseContentTab::Wips,
+            &icons::WIP,
+            i18n::browse_tab_wips(),
+        ),
     ];
 
     let mut strip = row().key("browse-tabs").w_full().gap(4.0).center_y();

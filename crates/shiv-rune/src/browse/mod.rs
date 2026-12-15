@@ -20,6 +20,7 @@ use rune_kit::Kit;
 use rustc_hash::{FxHashMap, FxHashSet};
 use shiv_api::{
     CatalogIndex, DownloadFile, HeroIconEntry, ModDto, ModQueryRef, NativeListing, SortKey,
+    SubmissionKind,
 };
 use shiv_app::builder_bridge::BuilderKind;
 use shiv_app::runtime::release_freed_memory;
@@ -59,6 +60,7 @@ pub(crate) enum BrowseContentTab {
     Mods,
     Sounds,
     Maps,
+    Wips,
 }
 
 /// Grid vs. compact row presentation in Browse.
@@ -232,6 +234,7 @@ pub(crate) struct DetailSession {
     pub(crate) name: String,
     pub(crate) gallery: Vec<String>,
     pub(crate) gallery_idx: usize,
+    pub(crate) hydrated_downloads: Option<u64>,
     pub(crate) local_meta: Option<LocalDetailMeta>,
 }
 
@@ -243,12 +246,17 @@ pub(crate) struct SourceSpan {
 
 /// Precomputed per-mod display and normalized facet metadata so scroll frames allocate minimally.
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "precomputed bit-sized row flags (is_audio, is_map, is_wip, is_outdated)"
+)]
 pub(crate) struct RowMeta {
     pub(crate) canonical_hero: Option<&'static str>,
     pub(crate) date_label: ShortDate,
     pub(crate) canonical_category: CanonicalCategory,
     pub(crate) is_audio: bool,
     pub(crate) is_map: bool,
+    pub(crate) is_wip: bool,
     pub(crate) is_outdated: bool,
 }
 
@@ -262,6 +270,7 @@ pub(crate) struct CatalogBundle {
     pub(crate) row_meta: Arc<[RowMeta]>,
     id_order: Arc<[u32]>,
     pub(crate) catalog_len: usize,
+    pub(crate) has_wips: bool,
     pub(crate) source_spans: Vec<SourceSpan>,
     pub(crate) index: CatalogIndex,
 }
@@ -273,6 +282,7 @@ impl Default for CatalogBundle {
             row_meta: Arc::from([]),
             id_order: Arc::from([]),
             catalog_len: 0,
+            has_wips: false,
             source_spans: Vec::new(),
             index: CatalogIndex::default(),
         }
@@ -351,6 +361,7 @@ fn compute_row_meta(m: &mut ModDto, is_native_source: bool) -> RowMeta {
         canonical_category,
         is_audio: taxonomy::is_audio_mod(m),
         is_map: canonical_category == CanonicalCategory::Maps,
+        is_wip: m.is_wip_submission(),
         is_outdated: taxonomy::is_outdated_mod(m, is_native_source),
     }
 }
@@ -391,11 +402,13 @@ impl CatalogBundle {
         }
         let id_order = build_id_order(&catalog);
         let index = CatalogIndex::build(&catalog);
+        let has_wips = row_meta.iter().any(|rm| rm.is_wip);
         let bundle = Self {
             mods: Arc::from(catalog),
             row_meta: Arc::from(row_meta),
             id_order,
             catalog_len,
+            has_wips,
             source_spans,
             index,
         };
@@ -429,11 +442,13 @@ pub(crate) fn build_catalog_bundle(
     }
     let id_order = build_id_order(&catalog);
     let index = CatalogIndex::build(&catalog);
+    let has_wips = row_meta.iter().any(|rm| rm.is_wip);
     CatalogBundle {
         mods: Arc::from(catalog),
         row_meta: Arc::from(row_meta),
         id_order,
         catalog_len,
+        has_wips,
         source_spans,
         index,
     }
@@ -612,10 +627,11 @@ impl BrowseState {
 
     const fn matches_tab(tab: BrowseContentTab, rm: &RowMeta) -> bool {
         match tab {
-            BrowseContentTab::All => true,
-            BrowseContentTab::Mods => !rm.is_audio,
-            BrowseContentTab::Sounds => rm.is_audio,
-            BrowseContentTab::Maps => rm.is_map,
+            BrowseContentTab::All => !rm.is_wip,
+            BrowseContentTab::Mods => !rm.is_audio && !rm.is_wip,
+            BrowseContentTab::Sounds => rm.is_audio && !rm.is_wip,
+            BrowseContentTab::Maps => rm.is_map && !rm.is_wip,
+            BrowseContentTab::Wips => rm.is_wip,
         }
     }
 
@@ -826,6 +842,7 @@ impl BrowseState {
         let filter_nsfw_only = self.show_nsfw && self.nsfw_only;
 
         let needs_post_filter = !all_gb_and_sources
+            || self.bundle.has_wips
             || self.content_tab != BrowseContentTab::All
             || has_hero_filter
             || has_cat_filter
@@ -1117,6 +1134,12 @@ impl BrowseState {
             .and_then(|idx| self.bundle.mods.get(idx))
     }
 
+    pub(crate) fn find_row_meta(&self, id: &str) -> Option<&RowMeta> {
+        self.bundle
+            .index_of(id)
+            .and_then(|idx| self.bundle.row_meta.get(idx))
+    }
+
     pub(crate) fn find_thumb_url(&self, id: &str) -> Option<Cow<'_, str>> {
         self.find_mod(id).and_then(thumb_url_cow)
     }
@@ -1157,10 +1180,16 @@ impl BrowseState {
                 listing: Box::new(listing.clone()),
             }
         } else {
-            let audio = is_audio_mod(&m);
+            let kind = if m.is_wip_submission() {
+                SubmissionKind::Wip
+            } else if is_audio_mod(&m) {
+                SubmissionKind::Sound
+            } else {
+                SubmissionKind::Mod
+            };
             TabTarget::GameBanana {
                 remote_id: m.remote_id.clone(),
-                audio,
+                kind,
             }
         };
         let installed_id = self.installed_ids.contains(&m.id).then(|| m.id.clone());
@@ -1174,6 +1203,7 @@ impl BrowseState {
             name: m.name,
             gallery,
             gallery_idx: 0,
+            hydrated_downloads: None,
             local_meta: None,
         });
     }
@@ -1206,6 +1236,7 @@ impl BrowseState {
             name,
             gallery,
             gallery_idx: 0,
+            hydrated_downloads: None,
             local_meta: Some(meta),
         });
     }
@@ -1462,4 +1493,4 @@ pub(crate) fn view<S: 'static>(
 }
 
 pub(crate) use detail_view::{download_picker_modal, registries_modal};
-pub(crate) use worker::{refresh_installed_ids, start_install};
+pub(crate) use worker::{open_catalog_detail, refresh_installed_ids, start_install};

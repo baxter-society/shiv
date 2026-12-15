@@ -55,9 +55,8 @@ pub(crate) fn installed_hooks() -> installed::Hooks<State> {
         catalog_snapshot: |s| s.browse.mods_arc(),
         open_browse_mod: |s, id| s.open_browse_mod_from(id, browse::DetailOrigin::Installed),
         open_local_detail: State::open_installed_detail,
-        open_gb_link: |_, audio, id| {
-            let segment = if audio { "sounds" } else { "mods" };
-            let url = format!("https://gamebanana.com/{segment}/{id}");
+        open_gb_link: |_, kind, id| {
+            let url = format!("https://gamebanana.com/{}/{id}", kind.url_segment());
             spawn_open_link("shiv-gb-link", url, Arc::new(open_system_link), |_| {});
         },
         open_repair: |s| s.set_screen(Screen::Repair),

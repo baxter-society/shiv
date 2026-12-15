@@ -8,21 +8,25 @@ use std::time::{Duration, Instant};
 
 use rune::AppHandle;
 use shiv_api::{
-    Client, DownloadFile, GameBananaClient, ModDto, NativeListing, from_json_bytes,
+    Client, DownloadFile, GameBananaClient, ModDto, NativeListing, SubmissionKind, from_json_bytes,
     is_safe_basename, origin_allowed,
 };
 use shiv_app::game_locator::locate_game;
 use shiv_app::runtime::spawn_worker;
+use shiv_app::thumbs::is_raster_image_url;
 use shiv_core::game;
 use shiv_core::install::{InstallGuard, InstallMode, ModMeta, install_archives_with_cancel};
+use shiv_core::link::is_web_link;
 use shiv_core::registry::{AddedSource, DownloadTrust, check_download};
 use shiv_core::sidecar;
 
 use super::{
-    ActiveInstall, DownloadPickerEntry, DownloadPickerModal, Hooks, InstallPhase, PickerInstallMode,
+    ActiveInstall, DetailOrigin, DownloadPickerEntry, DownloadPickerModal, Hooks, InstallPhase,
+    PickerInstallMode,
 };
 use crate::activity::RetryTarget;
 use crate::conflict::ConflictOffer;
+use crate::detail_tabs::{TabStatus, TabTarget};
 use crate::i18n;
 use crate::ui_kit::Tone;
 
@@ -75,6 +79,90 @@ pub(crate) fn refresh_installed_ids<S: 'static>(s: &mut S, hooks: Hooks<S>) {
     );
 }
 
+/// Open Browse detail for `id` and lazily hydrate missing `GameBanana` profile data
+/// (used for `/Wip/Index` rows whose index payload omits description, files, and download count).
+pub(crate) fn open_catalog_detail<S: 'static>(
+    s: &mut S,
+    id: &str,
+    origin: DetailOrigin,
+    hooks: Hooks<S>,
+) {
+    let write = hooks.write;
+    let Some(handle) = (hooks.handle_of)(s) else {
+        write(s).open_catalog_detail_from(id, origin);
+        return;
+    };
+    let b = write(s);
+    b.open_catalog_detail_from(id, origin);
+    let generation = b.detail_tabs.generation;
+    let Some(TabTarget::GameBanana { remote_id, kind }) = b.detail_tabs.target.clone() else {
+        return;
+    };
+    if b.detail_tabs.description_plain.is_some() {
+        return;
+    }
+    let expected_id = id.to_owned();
+    spawn_worker(
+        "shiv-rune-tab-profile",
+        move || {
+            let hyd = GameBananaClient::default()
+                .profile_hydration(&remote_id, kind)
+                .map_err(|e| e.to_string())?;
+            let plain_desc = hyd
+                .description
+                .as_deref()
+                .map(shiv_app::describe::to_plain_text)
+                .filter(|t| !t.is_empty());
+            let mut gallery = Vec::new();
+            for raw in hyd.images {
+                if gallery.len() >= 24 {
+                    break;
+                }
+                if is_web_link(&raw)
+                    && is_raster_image_url(&raw)
+                    && !gallery.iter().any(|g| g == &raw)
+                {
+                    gallery.push(raw);
+                }
+            }
+            Ok::<_, String>((plain_desc, hyd.download_count, gallery, hyd.files))
+        },
+        move |res| {
+            let Ok(Ok((plain_desc, dl_count, gallery, files))) = res else {
+                return;
+            };
+            handle.update(move |app, _| {
+                let b = write(app);
+                if b.detail_tabs.generation != generation
+                    || b.selected_id.as_deref() != Some(expected_id.as_str())
+                {
+                    return;
+                }
+                if b.detail_tabs.description_plain.is_none() {
+                    b.detail_tabs.description_plain = plain_desc;
+                }
+                if b.detail_tabs.files_status == TabStatus::Idle && !files.is_empty() {
+                    b.detail_tabs.files = files;
+                    b.detail_tabs.files_status = TabStatus::Ready;
+                }
+                if let Some(detail) = b.detail.as_mut() {
+                    if let Some(cnt) = dl_count {
+                        detail.hydrated_downloads = Some(cnt);
+                    }
+                    for img in gallery {
+                        if detail.gallery.len() >= 24 {
+                            break;
+                        }
+                        if !detail.gallery.iter().any(|g| g == &img) {
+                            detail.gallery.push(img);
+                        }
+                    }
+                }
+            });
+        },
+    );
+}
+
 pub(crate) fn start_install<S: 'static>(s: &mut S, mod_id: String, hooks: Hooks<S>) {
     start_install_with_mode(s, mod_id, PickerInstallMode::Replace, hooks);
 }
@@ -83,23 +171,29 @@ pub(crate) fn start_add_files<S: 'static>(s: &mut S, mod_id: String, hooks: Hook
     start_install_with_mode(s, mod_id, PickerInstallMode::Add, hooks);
 }
 
-/// Worker body: fetches mod downloads from Deadlock Mods API with GameBanana fallback.
+/// Worker body: fetches mod downloads from Deadlock Mods API with `GameBanana` fallback.
+/// WIPs go straight to `GameBanana` `/Wip/{id}/ProfilePage` so numeric IDs never collide with Mods.
 fn fetch_downloads_with_fallback(
     api_base: &str,
     remote_id: &str,
-    is_audio: bool,
+    kind: SubmissionKind,
 ) -> Result<Vec<DownloadFile>, String> {
-    let client = Client::new(api_base);
     let allow_gb = api_base == crate::DEFAULT_API_URL;
+    if kind == SubmissionKind::Wip && allow_gb {
+        return GameBananaClient::default()
+            .download_files_for(remote_id, SubmissionKind::Wip)
+            .map_err(|e| e.to_string());
+    }
+    let client = Client::new(api_base);
     match client.downloads(remote_id) {
         Ok(files) if !files.is_empty() || !allow_gb => Ok(files),
         Ok(_) => GameBananaClient::default()
-            .download_files(remote_id, is_audio)
+            .download_files_for(remote_id, kind)
             .or(Ok(Vec::new())),
         Err(err) => {
             if allow_gb {
                 GameBananaClient::default()
-                    .download_files(remote_id, is_audio)
+                    .download_files_for(remote_id, kind)
                     .map_err(|_| err.to_string())
             } else {
                 Err(err.to_string())
@@ -147,11 +241,11 @@ fn start_install_with_mode<S: 'static>(
     let _ = write_act;
 
     let remote_id = mod_dto.remote_id.clone();
-    let is_audio = mod_dto.is_audio;
+    let kind = mod_dto.submission_kind();
     let empty_name = mod_dto.name.clone();
     spawn_worker(
         "shiv-rune-mod-downloads",
-        move || fetch_downloads_with_fallback(&api_base, &remote_id, is_audio),
+        move || fetch_downloads_with_fallback(&api_base, &remote_id, kind),
         move |res| {
             handle.update(move |app, tx| {
                 write(app).active_installs.remove(&mod_id);

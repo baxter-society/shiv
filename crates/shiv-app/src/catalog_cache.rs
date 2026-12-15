@@ -155,11 +155,15 @@ mod tests {
     #[test]
     fn round_trip_preserves_mods_and_etag() {
         let dir = tempfile::tempdir().unwrap();
-        let mods = vec![sample_mod("1", "Alpha"), sample_mod("2", "Beta")];
+        let mut wip = sample_mod("3", "Gamma");
+        wip.id = "gb-wip-3".to_owned();
+        wip.is_wip = true;
+        let mods = vec![sample_mod("1", "Alpha"), sample_mod("2", "Beta"), wip];
         save_to(dir.path(), Some("\"v42\""), &mods).unwrap();
         let loaded = load_from(dir.path()).unwrap();
         assert_eq!(loaded.etag.as_deref(), Some("\"v42\""));
         assert_eq!(loaded.mods, mods);
+        assert!(loaded.mods[2].is_wip);
 
         save_to(dir.path(), None, &mods).unwrap();
         let reloaded = load_from(dir.path()).unwrap();

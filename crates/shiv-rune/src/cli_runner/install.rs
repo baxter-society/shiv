@@ -3,7 +3,9 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use shiv_api::{Client, DeadlockerClient, DownloadFile, GameBananaClient};
+use shiv_api::{
+    Client, DeadlockerClient, DownloadFile, GameBananaClient, SubmissionKind, WIP_ID_PREFIX,
+};
 use shiv_app::link_target::{LinkTarget, classify};
 use shiv_core::game::{self, GamePaths};
 use shiv_core::install::{InstallGuard, ModMeta, install_local_with, install_with};
@@ -60,16 +62,21 @@ fn install_gamebanana_submission(
     paths: &GamePaths,
     api_url: &str,
     remote_id: &str,
-    audio: bool,
+    kind: SubmissionKind,
     file_selector: Option<&str>,
 ) -> Result<(), String> {
     let client = Client::new(api_url);
     let gb = GameBananaClient::default();
-    let files = match client.downloads(remote_id) {
-        Ok(list) if !list.is_empty() => list,
-        _ => gb
-            .download_files(remote_id, audio)
-            .map_err(|e| e.to_string())?,
+    let files = if kind == SubmissionKind::Wip {
+        gb.download_files_for(remote_id, SubmissionKind::Wip)
+            .map_err(|e| e.to_string())?
+    } else {
+        match client.downloads(remote_id) {
+            Ok(list) if !list.is_empty() => list,
+            _ => gb
+                .download_files_for(remote_id, kind)
+                .map_err(|e| e.to_string())?,
+        }
     };
     let label = format!("GameBanana submission {remote_id}");
     let chosen = select_remote_file(&files, file_selector, &label)?;
@@ -77,7 +84,7 @@ fn install_gamebanana_submission(
         return Err(format!("refused unsafe download URL for {}", chosen.name));
     }
 
-    let summary = gb.mod_summary(remote_id, audio).ok();
+    let summary = gb.mod_summary_for(remote_id, kind).ok();
     let name = summary
         .as_ref()
         .map(|p| p.name.clone())
@@ -94,9 +101,16 @@ fn install_gamebanana_submission(
         .map_err(|e| e.to_string())?;
 
     let meta = ModMeta {
-        mod_id: summary
-            .as_ref()
-            .map_or_else(|| format!("gb-{remote_id}"), |p| p.id.clone()),
+        mod_id: summary.as_ref().map_or_else(
+            || {
+                if kind.is_wip() {
+                    format!("{WIP_ID_PREFIX}{remote_id}")
+                } else {
+                    format!("gb-{remote_id}")
+                }
+            },
+            |p| p.id.clone(),
+        ),
         name: name.clone(),
         version: summary
             .as_ref()
@@ -214,12 +228,12 @@ pub(crate) fn run_install(
         LinkTarget::Download { url } => install_direct_download(&paths, api_url, &url, None),
         LinkTarget::ManagerInstall {
             archive_url,
-            audio,
+            kind,
             mod_id,
         } => {
             if let Some(rid) = mod_id.as_deref() {
                 let name = GameBananaClient::default()
-                    .mod_summary(rid, audio)
+                    .mod_summary_for(rid, kind)
                     .ok()
                     .map(|p| p.name);
                 install_direct_download(&paths, api_url, &archive_url, name.as_deref())
@@ -227,16 +241,16 @@ pub(crate) fn run_install(
                 install_direct_download(&paths, api_url, &archive_url, None)
             }
         }
-        LinkTarget::GameBananaPage { audio, remote_id } => {
-            install_gamebanana_submission(&paths, api_url, &remote_id, audio, file_selector)
+        LinkTarget::GameBananaPage { kind, remote_id } => {
+            install_gamebanana_submission(&paths, api_url, &remote_id, kind, file_selector)
         }
         LinkTarget::DeadlockerPage { slug } => {
             let resolved_url = DeadlockerClient::default()
                 .mod_link(&slug)
                 .map_err(|e| e.to_string())?;
             match classify(&resolved_url)? {
-                Some(LinkTarget::GameBananaPage { audio, remote_id }) => {
-                    install_gamebanana_submission(&paths, api_url, &remote_id, audio, file_selector)
+                Some(LinkTarget::GameBananaPage { kind, remote_id }) => {
+                    install_gamebanana_submission(&paths, api_url, &remote_id, kind, file_selector)
                 }
                 _ => Err(format!(
                     "deadlocker.net page did not resolve to a GameBanana mod page: {resolved_url}"

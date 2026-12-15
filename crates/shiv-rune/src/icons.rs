@@ -380,6 +380,13 @@ pub(crate) static MAP: Icon = Icon {
     body: r#"<path d="M2.25 3.75L6 2.5L10 3.75L13.75 2.5V12.25L10 13.5L6 12.25L2.25 13.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M6 2.5V12.25M10 3.75V13.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
 };
 
+/// Construction barricade icon for WIP submissions.
+pub(crate) static WIP: Icon = Icon {
+    name: "shiv-wip",
+    view: 16.0,
+    body: r#"<rect x="2" y="4.25" width="12" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M4.5 4.25L7 8.75M9 4.25L11.5 8.75M4.5 8.75V13.25M11.5 8.75V13.25M3 13.25H6M10 13.25H13" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 /// Closed padlock icon for locked load-order positions.
 pub(crate) static LOCK: Icon = Icon {
     name: "shiv-lock",
