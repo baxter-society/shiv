@@ -132,6 +132,15 @@ PREFIX_RULES: dict[str, tuple[tuple[str, ...], str]] = {
         FILE_RULE,
     ),
     "autoexec": (("read(", "save_commands("), FILE_RULE),
+    "danger": (
+        (
+            "peek(",
+            "delete_all_mods_with(",
+            "reset_all_configs(",
+            "reset_all_configs_with(",
+        ),
+        FILE_RULE,
+    ),
     "launch_options": (
         (
             "status(",

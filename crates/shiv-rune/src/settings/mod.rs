@@ -2,6 +2,7 @@
 //! and anchored frosted popovers (including the searchable theme selector).
 
 mod appearance;
+mod danger;
 mod discord;
 mod kit;
 mod sources;
@@ -48,15 +49,17 @@ pub(crate) enum SettingsSection {
     Game,
     Integrations,
     Updates,
+    DangerZone,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Appearance,
         Self::General,
         Self::Game,
         Self::Integrations,
         Self::Updates,
+        Self::DangerZone,
     ];
 
     const fn key(self) -> &'static str {
@@ -66,6 +69,7 @@ impl SettingsSection {
             Self::Game => "game",
             Self::Integrations => "integrations",
             Self::Updates => "updates",
+            Self::DangerZone => "danger",
         }
     }
 
@@ -76,6 +80,7 @@ impl SettingsSection {
             Self::Game => i18n::settings_nav_game(),
             Self::Integrations => i18n::settings_nav_integrations(),
             Self::Updates => i18n::settings_nav_updates(),
+            Self::DangerZone => i18n::settings_nav_danger(),
         }
     }
 
@@ -86,6 +91,7 @@ impl SettingsSection {
             Self::Game => i18n::settings_subtitle_game(),
             Self::Integrations => i18n::settings_subtitle_integrations(),
             Self::Updates => i18n::settings_subtitle_updates(),
+            Self::DangerZone => i18n::settings_subtitle_danger(),
         }
     }
 
@@ -96,6 +102,7 @@ impl SettingsSection {
             Self::Game => &icons::FOLDER,
             Self::Integrations => &icons::PLUG,
             Self::Updates => &icons::UPDATE_ARROW,
+            Self::DangerZone => &icons::ALERT,
         }
     }
 
@@ -104,8 +111,40 @@ impl SettingsSection {
             Self::Appearance => Some(i18n::settings_group_app()),
             Self::Game => Some(i18n::settings_group_deadlock()),
             Self::Updates => Some(i18n::settings_group_system()),
-            Self::General | Self::Integrations => None,
+            Self::General | Self::Integrations | Self::DangerZone => None,
         }
+    }
+}
+
+/// Explicit state machine for Settings Danger Zone confirmation modals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DangerZoneModal {
+    #[default]
+    Closed,
+    ConfirmDeleteAllMods {
+        mod_count: usize,
+        busy: bool,
+        error: Option<String>,
+    },
+    ConfirmResetAllConfigs {
+        has_gameinfo_backup: bool,
+        has_autoexec: bool,
+        busy: bool,
+        error: Option<String>,
+    },
+}
+
+impl DangerZoneModal {
+    pub(crate) const fn is_open(&self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+
+    pub(crate) const fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmDeleteAllMods { busy: true, .. }
+                | Self::ConfirmResetAllConfigs { busy: true, .. }
+        )
     }
 }
 
@@ -164,6 +203,9 @@ pub(crate) struct SettingsUiState {
     pub(crate) uri_error: Option<String>,
     pub(crate) changelog_expanded: bool,
     pub(crate) updated_from_version: Option<String>,
+    pub(crate) danger_modal: DangerZoneModal,
+    pub(crate) danger_peeking: bool,
+    pub(crate) danger_banner: Option<(ui_kit::Tone, String)>,
 }
 
 impl SettingsUiState {
@@ -199,6 +241,9 @@ impl SettingsUiState {
             uri_error: None,
             changelog_expanded: false,
             updated_from_version: None,
+            danger_modal: DangerZoneModal::Closed,
+            danger_peeking: false,
+            danger_banner: None,
         }
     }
 
@@ -206,6 +251,9 @@ impl SettingsUiState {
         self.active_section = SettingsSection::Appearance;
         self.changelog_expanded = false;
         self.updated_from_version = None;
+        self.danger_modal = DangerZoneModal::Closed;
+        self.danger_peeking = false;
+        self.danger_banner = None;
         self.search = TextEdit::new("");
         self.open_popover = None;
         self.theme_picker = theme_picker::ThemePickerState::Closed;
@@ -289,6 +337,11 @@ pub(crate) struct Hooks<S: 'static> {
     pub(crate) rpc_portrait_style: fn(&mut S, HeroPortraitStyle),
     pub(crate) rpc_profile_site: fn(&mut S, Option<TrackerSite>),
     pub(crate) copy_rpc_steam_cmd: fn(&mut S),
+    pub(crate) open_delete_all_mods: fn(&mut S),
+    pub(crate) open_reset_all_configs: fn(&mut S),
+    pub(crate) confirm_danger_action: fn(&mut S),
+    pub(crate) cancel_danger_modal: fn(&mut S),
+    pub(crate) dismiss_danger_banner: fn(&mut S),
 }
 
 impl<S: 'static> Clone for Hooks<S> {
@@ -334,6 +387,7 @@ pub(crate) struct ViewCtx<'a> {
     pub(crate) window_size: (f32, f32),
     pub(crate) registries_count: usize,
     pub(crate) cache_counts: (usize, usize),
+    pub(crate) game_running: bool,
 }
 
 struct SearchHit {
@@ -496,6 +550,24 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         "runtime memory renderer gpu textures cache",
         false,
     ),
+    entry(
+        SettingsSection::DangerZone,
+        i18n::settings_nav_danger,
+        "danger zone delete all mods reset configs gameinfo autoexec launch options",
+        true,
+    ),
+    entry(
+        SettingsSection::DangerZone,
+        i18n::settings_danger_delete_mods,
+        "delete all mods uninstall remove addons cleanup",
+        false,
+    ),
+    entry(
+        SettingsSection::DangerZone,
+        i18n::settings_danger_reset_configs,
+        "reset all configs restore original gameinfo.gi autoexec.cfg steam launch options",
+        false,
+    ),
 ];
 
 fn settings_search_hits(query: &str) -> Vec<SearchHit> {
@@ -530,7 +602,13 @@ fn settings_search_hits(query: &str) -> Vec<SearchHit> {
 }
 
 fn section_tile(sec: SettingsSection, active: bool, p: &Palette) -> El {
-    let (fill, fg) = if active {
+    let (fill, fg) = if sec == SettingsSection::DangerZone {
+        if active {
+            (p.danger_soft, p.danger)
+        } else {
+            (tint(p, 0.07), p.danger)
+        }
+    } else if active {
         (selection_colors(p).0, p.accent)
     } else {
         (tint(p, 0.07), p.text_muted)
@@ -707,9 +785,16 @@ fn search_results_list<S: 'static>(query: &str, ctx: &ViewCtx<'_>, hooks: &Hooks
 fn narrow_section_bar<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
     let p = ctx.p;
     let on_select = hooks.select_section;
-    let mut tabs = row().w_full().gap(4.0).center_y();
+    let mut tabs = row().w_full().gap(4.0).center_y().wrap();
     for sec in SettingsSection::ALL {
         let selected = ctx.ui.active_section == sec;
+        let icon_color = if sec == SettingsSection::DangerZone {
+            p.danger
+        } else if selected {
+            p.accent
+        } else {
+            p.text_muted
+        };
         let mut btn = row()
             .key(format!("settings-tab-{}", sec.key()))
             .role("tab")
@@ -722,7 +807,7 @@ fn narrow_section_bar<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
             .continuous_corners()
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut S| on_select(s, sec))
-            .child(icon(sec.icon(), 14.0).color(if selected { p.accent } else { p.text_muted }))
+            .child(icon(sec.icon(), 14.0).color(icon_color))
             .child(
                 text(sec.title())
                     .font(if selected { ROW_LABEL_MED } else { ROW_LABEL })
@@ -751,6 +836,7 @@ fn active_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>, select_layer: &m
         SettingsSection::Game => system::game_page(ctx, hooks),
         SettingsSection::Integrations => discord::integrations_page(ctx, hooks, select_layer),
         SettingsSection::Updates => system::updates_page(ctx, hooks),
+        SettingsSection::DangerZone => danger::danger_zone_page(ctx, hooks),
     }
 }
 
@@ -830,4 +916,5 @@ pub(crate) fn view<S: 'static>(
     }
 }
 
+pub(crate) use danger::danger_confirm_modal;
 pub(crate) use sources::{registries_manager_body, source_update_modal};
