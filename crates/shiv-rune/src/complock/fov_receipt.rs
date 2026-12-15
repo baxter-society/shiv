@@ -312,9 +312,10 @@ fn summary_actions<S: 'static>(
     game_running: bool,
     p: &Palette,
     kit: &Kit,
-    lens: fn(&mut S) -> &mut CompLockState,
+    hooks: super::Hooks<S>,
     perf_hooks: performance::Hooks<S>,
 ) -> El {
+    let lens = hooks.write;
     let pw = perf_hooks.write;
     let pack_stage = Arc::clone(&state.pack);
     let fov_stage = state.fov_value.clone();
@@ -401,7 +402,12 @@ fn summary_actions<S: 'static>(
             Button::new(i18n::reset_defaults())
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| lens(s).reset_defaults())
+                .on_press(move |s: &mut S| {
+                    let c = lens(s);
+                    c.reset_defaults();
+                    c.mark_hud_user_overridden();
+                    (hooks.save_ui_prefs)(s);
+                })
                 .build(kit),
         ),
     )
@@ -504,9 +510,10 @@ pub(super) fn pack_summary_bar<S: 'static>(
     game_running: bool,
     p: &Palette,
     kit: &Kit,
-    lens: fn(&mut S) -> &mut CompLockState,
+    hooks: super::Hooks<S>,
     perf_hooks: performance::Hooks<S>,
 ) -> El {
+    let lens = hooks.write;
     let (avg_gain, low_gain) = state.cached_fps_gain();
     let manifest = state.cached_manifest();
     let total_bytes = state.cached_total_bytes();
@@ -557,7 +564,7 @@ pub(super) fn pack_summary_bar<S: 'static>(
         .child(el().w(1.0).h(30.0).fill(p.border))
         .child(pack_meta_cluster);
 
-    let actions = summary_actions(state, perf, game_running, p, kit, lens, perf_hooks);
+    let actions = summary_actions(state, perf, game_running, p, kit, hooks, perf_hooks);
 
     let top_row = row()
         .w_full()

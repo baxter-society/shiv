@@ -135,6 +135,91 @@ pub fn slot_of(name: &str) -> Option<u32> {
     (digits.len() == 2).then(|| digits.parse().ok()).flatten()
 }
 
+/// Which HUD++ choice and Enhanced HUD++ toggle state match an installed revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstalledHudVariant {
+    pub choice_index: Option<usize>,
+    pub enhanced: bool,
+}
+
+fn choice_index_for_key(hud: &Hud, key: &str) -> Option<usize> {
+    if let Some(idx) = hud
+        .choices
+        .iter()
+        .position(|c| c.flag.as_deref() == Some(key))
+    {
+        return Some(idx);
+    }
+    for token in key.split('+') {
+        if let Some(idx) = hud
+            .choices
+            .iter()
+            .position(|c| c.flag.as_deref() == Some(token))
+        {
+            return Some(idx);
+        }
+    }
+    hud.choices.iter().position(|c| c.default)
+}
+
+pub(super) fn identify_hud_revision_in(
+    hud: Option<&Hud>,
+    enhanced: Option<&EnhancedHud>,
+    rev: &str,
+) -> Option<InstalledHudVariant> {
+    let default_choice = hud.and_then(|h| h.choices.iter().position(|c| c.default));
+    if let Some(enh) = enhanced {
+        if enh
+            .default_pak
+            .as_ref()
+            .is_some_and(|pak| revision(pak) == rev)
+        {
+            return Some(InstalledHudVariant {
+                choice_index: default_choice,
+                enhanced: true,
+            });
+        }
+        for (key, pak) in &enh.variants {
+            if revision(pak) == rev {
+                return Some(InstalledHudVariant {
+                    choice_index: hud
+                        .and_then(|h| choice_index_for_key(h, key))
+                        .or(default_choice),
+                    enhanced: true,
+                });
+            }
+        }
+    }
+    if let Some(h) = hud {
+        if h.default_pak
+            .as_ref()
+            .is_some_and(|pak| revision(pak) == rev)
+        {
+            return Some(InstalledHudVariant {
+                choice_index: default_choice,
+                enhanced: false,
+            });
+        }
+        for (key, pak) in &h.variants {
+            if revision(pak) == rev {
+                return Some(InstalledHudVariant {
+                    choice_index: choice_index_for_key(h, key),
+                    enhanced: false,
+                });
+            }
+        }
+        for (idx, choice) in h.choices.iter().enumerate() {
+            if choice.pak.as_ref().is_some_and(|pak| revision(pak) == rev) {
+                return Some(InstalledHudVariant {
+                    choice_index: Some(idx),
+                    enhanced: false,
+                });
+            }
+        }
+    }
+    None
+}
+
 fn releases_in<'a>(
     hud: Option<&'a Hud>,
     enhanced: Option<&'a EnhancedHud>,

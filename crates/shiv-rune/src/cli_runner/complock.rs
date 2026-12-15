@@ -207,6 +207,35 @@ pub(crate) fn run_complock_update() -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_release_pak<'a>(
+    pack: &'a PackLoad,
+    mod_id: &str,
+    prefs: &shiv_core::settings::CompLockPreferences,
+) -> Option<&'a Pak> {
+    if mod_id == format!("{}{}", complock::MOD_PREFIX, complock::HUD_ID)
+        && let Some(hud) = pack.hud()
+    {
+        let choice_idx = prefs
+            .hud_choice
+            .as_deref()
+            .and_then(|id| hud.choices.iter().position(|c| c.id == id))
+            .or_else(|| hud.choices.iter().position(|c| c.default))
+            .unwrap_or(0);
+        if let Some(pak) = prefs
+            .hud_enhanced
+            .then(|| {
+                pack.enhanced_hud()
+                    .and_then(|enh| enh.pak_for_flags(hud, choice_idx, &[]))
+            })
+            .flatten()
+            .or_else(|| hud.pak_for_flags(choice_idx, &[]))
+        {
+            return Some(pak);
+        }
+    }
+    pack.release_for(mod_id, None)
+}
+
 /// Updates any outdated installed CompLock packs and refreshes managed `gameinfo.gi`
 /// settings in place. Returns the number of items updated (packs + config).
 pub(crate) fn update_installed_complock(paths: &GamePaths) -> Result<usize, String> {
@@ -217,6 +246,7 @@ pub(crate) fn update_installed_complock(paths: &GamePaths) -> Result<usize, Stri
         );
     }
 
+    let settings = shiv_core::settings::load();
     let mut updated = 0usize;
     let installed = sidecar::group_all_shards(&paths.addons);
     let reserved_last = pack.last_slot();
@@ -237,7 +267,7 @@ pub(crate) fn update_installed_complock(paths: &GamePaths) -> Result<usize, Stri
         if game::running_at(&paths.root) {
             return Err("cannot update CompLock while Deadlock is running".to_owned());
         }
-        let Some(release_pak) = pack.release_for(&sc.mod_id, None) else {
+        let Some(release_pak) = resolve_release_pak(&pack, &sc.mod_id, &settings.complock) else {
             continue;
         };
         let pak_rev = revision(release_pak);

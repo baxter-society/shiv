@@ -198,13 +198,15 @@ pub(crate) struct ActiveTransferBar {
 pub(crate) enum InstalledLoadPhase {
     #[default]
     Idle,
-    Loading,
+    Loading {
+        reload_pending: bool,
+    },
     Error(String),
 }
 
 impl InstalledLoadPhase {
     pub(crate) const fn is_loading(&self) -> bool {
-        matches!(self, Self::Loading)
+        matches!(self, Self::Loading { .. })
     }
 }
 

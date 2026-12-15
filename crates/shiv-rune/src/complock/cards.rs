@@ -342,8 +342,9 @@ fn hud_choices_grid<S: 'static>(
     hud: &Hud,
     card_inner_w: f32,
     p: &Palette,
-    lens: fn(&mut S) -> &mut CompLockState,
+    hooks: Hooks<S>,
 ) -> El {
+    let lens = hooks.write;
     let mut choices_row = if card_inner_w < 460.0 {
         col().w_full().gap(8.0)
     } else {
@@ -356,7 +357,10 @@ fn hud_choices_grid<S: 'static>(
             choice,
             active,
             p,
-            move |s: &mut S| lens(s).select_hud_choice(idx),
+            move |s: &mut S| {
+                lens(s).select_hud_choice(idx);
+                (hooks.save_ui_prefs)(s);
+            },
         ));
     }
     choices_row
@@ -371,7 +375,7 @@ fn hud_bottom_bar<S: 'static>(
 ) -> El {
     let lens = hooks.write;
     let extra_flags = state.active_hud_flags();
-    let enhanced_el = hud_enhanced_row(state, hud, &extra_flags, p, kit, lens);
+    let enhanced_el = hud_enhanced_row(state, hud, &extra_flags, p, kit, hooks);
     let shots_open = state.hud_gallery_open;
     let mut bar = row()
         .w_full()
@@ -423,8 +427,7 @@ pub(super) fn hud_card<S: 'static>(
     hooks: Hooks<S>,
     perf_hooks: performance::Hooks<S>,
 ) -> El {
-    let lens = hooks.write;
-    let choices_row = hud_choices_grid(state, hud, layout.card_inner_w, p, lens);
+    let choices_row = hud_choices_grid(state, hud, layout.card_inner_w, p, hooks);
 
     let extra_flags = state.active_hud_flags();
     let hud_pak_action = state.selected_hud_pak().map_or_else(el, |pak| {
@@ -510,8 +513,9 @@ fn hud_enhanced_row<S: 'static>(
     extra_flags: &[String],
     p: &Palette,
     kit: &Kit,
-    lens: fn(&mut S) -> &mut CompLockState,
+    hooks: Hooks<S>,
 ) -> El {
+    let lens = hooks.write;
     let active = state.hud_enhanced;
     let refs: Vec<&str> = extra_flags.iter().map(String::as_str).collect();
     let enhanced_info = state.pack.enhanced_hud().and_then(|enh| {
@@ -522,7 +526,10 @@ fn hud_enhanced_row<S: 'static>(
     let mut toggle = Switch::new(active && available)
         .label(i18n::complock_hud_enhanced())
         .hide_label()
-        .on_toggle(move |s: &mut S| lens(s).toggle_hud_enhanced());
+        .on_toggle(move |s: &mut S| {
+            lens(s).toggle_hud_enhanced();
+            (hooks.save_ui_prefs)(s);
+        });
     if !available {
         toggle = toggle.state(rune_kit::State::Disabled);
     }

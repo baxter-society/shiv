@@ -194,13 +194,15 @@ impl Default for DiscordRpcSettings {
     }
 }
 
-/// Persisted UI collapse state for CompLock Studio previews and option groups.
+/// Persisted UI collapse state and HUD++ selection for CompLock Studio.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompLockPreferences {
     pub collapsed_previews: BTreeSet<String>,
     pub hud_gallery_collapsed: bool,
     pub collapsed_groups: BTreeSet<String>,
+    pub hud_enhanced: bool,
+    pub hud_choice: Option<String>,
 }
 
 /// Top-level application preferences saved in `settings.json`.
@@ -402,6 +404,8 @@ mod tests {
                 collapsed_previews: BTreeSet::from(["lowdetailmap".into(), "noparticles".into()]),
                 hud_gallery_collapsed: true,
                 collapsed_groups: BTreeSet::from(["effects".into()]),
+                hud_enhanced: true,
+                hud_choice: Some("hidden".into()),
             },
             show_nsfw_by_default: true,
             game_path_override: Some("/games/Deadlock".into()),
@@ -435,6 +439,8 @@ mod tests {
         assert_eq!(all_false.discord_rpc.profile_button_site, None);
         assert_eq!(all_false.steam_launch_options, "");
         assert!(!all_false.steam_launch_options_managed);
+        assert!(!all_false.complock.hud_enhanced);
+        assert_eq!(all_false.complock.hud_choice, None);
         save_to(&path, &all_false).unwrap();
         assert_eq!(load_from(&path), all_false);
 
@@ -449,6 +455,8 @@ mod tests {
         assert_eq!(legacy.nav_layout, NavLayout::Sidebar);
         assert_eq!(legacy.steam_launch_options, "");
         assert!(!legacy.steam_launch_options_managed);
+        assert!(!legacy.complock.hud_enhanced);
+        assert_eq!(legacy.complock.hud_choice, None);
     }
 
     #[test]

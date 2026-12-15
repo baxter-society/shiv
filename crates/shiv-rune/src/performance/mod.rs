@@ -529,6 +529,7 @@ pub(crate) struct Hooks<S: 'static> {
     pub(crate) handle_of: fn(&S) -> Option<AppHandle<S>>,
     pub(crate) pack_store: fn(&S) -> Arc<PackStore>,
     pub(crate) on_installed_changed: fn(&mut S),
+    pub(crate) on_disk_loaded: fn(&mut S),
 }
 
 impl<S: 'static> Clone for Hooks<S> {
