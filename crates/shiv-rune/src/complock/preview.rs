@@ -25,24 +25,11 @@ pub(super) fn web_configurators_card<S: 'static>(
     let open_builder = hooks.open_builder;
     let restore_builder = hooks.restore_builder;
     let installed = perf.builder_hitsound;
-    let mut header = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(i18n::complock_hitsound_title())
-                .font(CARD_TITLE)
-                .color(p.text),
-        )
-        .child(status_chip(
-            if installed {
-                i18n::enabled_badge()
-            } else {
-                i18n::off_badge()
-            },
-            installed,
-            p,
-        ));
+    let mut header = row().w_full().gap(8.0).center_y().child(
+        text(i18n::complock_hitsound_title())
+            .font(CARD_TITLE)
+            .color(p.text),
+    );
     if installed {
         header = header.child(status_chip(i18n::installed_label(), true, p));
     }
@@ -86,15 +73,8 @@ pub(super) fn web_configurators_card<S: 'static>(
                 .gap(6.0)
                 .radius(radius::MD)
                 .continuous_corners()
-                .fill(if installed {
-                    p.surface_raised
-                } else {
-                    p.surface
-                })
-                .border_sides(
-                    [1.0, 1.0, 1.0, if installed { 3.0 } else { 1.0 }],
-                    if installed { p.accent } else { p.border },
-                )
+                .fill(p.surface)
+                .border(1.0, p.border)
                 .child(header)
                 .child(
                     text(i18n::complock_hitsound_hint())
@@ -502,15 +482,12 @@ pub(super) fn choice_tile<S: 'static>(
         .padding(12.0)
         .gap(5.0)
         .radius(radius::SM)
-        .fill(if selected { p.accent_soft } else { p.pill })
-        .border(
-            if selected { 1.5 } else { 1.0 },
-            if selected { p.accent } else { p.border },
-        )
+        .fill(if selected { p.accent_soft } else { p.sunken })
+        .border(1.0, if selected { p.accent } else { p.border })
         .hover_fill(if selected {
             p.accent_soft
         } else {
-            p.pill_hover
+            p.surface_raised
         })
         .press_scale(0.99)
         .child(
