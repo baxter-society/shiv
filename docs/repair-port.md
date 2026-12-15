@@ -108,9 +108,8 @@ and app-data layout. Shiv's `analyze`/`apply` API (Task 9b) replaces it.
 ## Staying current
 
 `docs/upstream.json` records the upstream commit the copied code and assets
-were taken from and the upstream paths Shiv copied. The `Upstream watch`
-workflow compares them weekly and opens an issue when they change; after
-porting, set `commit` to the new upstream commit (and re-run
+were taken from and the upstream paths Shiv copied. After porting upstream
+changes, update `commit` to the new upstream commit (and re-run
 `scripts/pack_vdata_history.py` if `vdata-history.bin` changed; pushing the
 updated `vdata-history.bin.lzma2` to `main` triggers
 `.github/workflows/vdata-history.yml` to minisign and publish it to the
