@@ -297,6 +297,10 @@ fn handle_escape_key(st: &mut State, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if st.settings_ui.danger_modal.is_open() {
+        st.cancel_danger_modal();
+        return true;
+    }
     if st.installed.has_modal() {
         let _ = st.installed.close_active_modal();
         return true;

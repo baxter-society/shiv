@@ -630,6 +630,7 @@ tr_fns! {
     settings_nav_game => "settings.nav.game",
     settings_nav_integrations => "settings.nav.integrations",
     settings_nav_updates => "settings.nav.updates",
+    settings_nav_danger => "settings.nav.danger",
     settings_group_app => "settings.group.app",
     settings_group_deadlock => "settings.group.deadlock",
     settings_group_system => "settings.group.system",
@@ -638,6 +639,7 @@ tr_fns! {
     settings_subtitle_game => "settings.subtitle.game",
     settings_subtitle_integrations => "settings.subtitle.integrations",
     settings_subtitle_updates => "settings.subtitle.updates",
+    settings_subtitle_danger => "settings.subtitle.danger",
     settings_search_placeholder => "settings.search.placeholder",
     settings_search_no_hits => "settings.search.no_hits",
     settings_label_color_mode => "settings.label.color_mode",
@@ -686,6 +688,49 @@ tr_fns! {
     settings_state_not_found => "settings.state.not_found",
     settings_state_up_to_date => "settings.state.up_to_date",
     settings_state_update_available => "settings.state.update_available",
+    settings_danger_delete_mods => "settings.danger.delete_mods",
+    settings_danger_delete_mods_desc => "settings.danger.delete_mods_desc",
+    settings_danger_delete_mods_btn => "settings.danger.delete_mods_btn",
+    settings_danger_delete_mods_none => "settings.danger.delete_mods_none",
+    settings_danger_delete_mods_confirm_btn => "settings.danger.delete_mods_confirm_btn",
+    settings_danger_deleting_mods => "settings.danger.deleting_mods",
+    settings_danger_reset_configs => "settings.danger.reset_configs",
+    settings_danger_reset_configs_desc => "settings.danger.reset_configs_desc",
+    settings_danger_reset_configs_btn => "settings.danger.reset_configs_btn",
+    settings_danger_reset_configs_confirm_btn => "settings.danger.reset_configs_confirm_btn",
+    settings_danger_resetting_configs => "settings.danger.resetting_configs",
+    settings_danger_gameinfo_footnote => "settings.danger.gameinfo_footnote",
+    settings_danger_game_running => "settings.danger.game_running",
+    settings_danger_reset_gameinfo_restore => "settings.danger.reset_gameinfo_restore",
+    settings_danger_reset_gameinfo_stock => "settings.danger.reset_gameinfo_stock",
+    settings_danger_reset_autoexec_delete => "settings.danger.reset_autoexec_delete",
+    settings_danger_reset_autoexec_none => "settings.danger.reset_autoexec_none",
+    settings_danger_reset_launch_clear => "settings.danger.reset_launch_clear",
+    settings_danger_done_gameinfo_restored => "settings.danger.done_gameinfo_restored",
+    settings_danger_done_gameinfo_stock => "settings.danger.done_gameinfo_stock",
+    settings_danger_done_autoexec_removed => "settings.danger.done_autoexec_removed",
+    settings_danger_done_launch_cleared => "settings.danger.done_launch_cleared",
+    settings_danger_done_launch_steam_running => "settings.danger.done_launch_steam_running",
+    settings_danger_done_launch_not_found => "settings.danger.done_launch_not_found",
+}
+
+pub(crate) fn settings_danger_delete_mods_confirm_body(count: usize) -> String {
+    I18N.plural_format(
+        p_k!("settings.danger.delete_mods_confirm_body"),
+        count as u64,
+        &[],
+    )
+}
+
+pub(crate) fn settings_danger_deleted_mods_done(count: usize) -> String {
+    I18N.plural_format(p_k!("settings.danger.deleted_mods_done"), count as u64, &[])
+}
+
+pub(crate) fn settings_danger_deleted_mods_partial(removed: usize, failed: usize) -> String {
+    fmt(
+        k!("settings.danger.deleted_mods_partial"),
+        &[("removed", &removed), ("failed", &failed)],
+    )
 }
 
 pub(crate) fn settings_updates_changelog_show_all(count: usize) -> String {

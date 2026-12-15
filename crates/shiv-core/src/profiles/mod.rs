@@ -495,6 +495,15 @@ pub fn sync_active(paths: &GamePaths) -> Result<(), ProfileError> {
     Ok(())
 }
 
+pub(crate) fn sync_active_with_permit(
+    paths: &GamePaths,
+    permit: InstallPermit<'_>,
+) -> Result<(), ProfileError> {
+    let profiles = load_with_permit(paths, Some(permit))?;
+    materialize::capture_live_into_profile(paths, &profiles.active, permit)?;
+    Ok(())
+}
+
 /// Reconcile `citadel/addons` against the currently active profile's manifest.
 ///
 /// # Errors

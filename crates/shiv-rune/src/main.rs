@@ -271,6 +271,7 @@ impl State {
     pub(crate) fn has_active_modal(&self) -> bool {
         self.pending_builder_upload.is_some()
             || self.settings_ui.active_source_update.is_some()
+            || self.settings_ui.danger_modal.is_open()
             || self.launch.is_dialog_open()
             || self.config.has_modal()
             || self.conflict.has_modal()

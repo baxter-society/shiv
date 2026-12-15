@@ -49,6 +49,7 @@ pub(crate) fn scene_table() -> &'static [SceneEntry] {
         ("activity", load_activity_scene),
         ("settings-dark", load_settings_dark),
         ("settings-brass", load_settings_brass),
+        ("settings-danger", load_settings_danger),
         ("settings-system", load_settings_system),
         ("settings-theme-picker", load_settings_theme_picker),
         ("browse-registries", load_browse_registries),
@@ -454,6 +455,11 @@ pub(crate) fn load_settings_brass(s: &mut State) {
         Screen::Settings,
     );
     s.omarchy_theme = showcase_omarchy();
+}
+
+pub(crate) fn load_settings_danger(s: &mut State) {
+    load_settings_brass(s);
+    s.settings_ui.active_section = crate::settings::SettingsSection::DangerZone;
 }
 
 pub(crate) fn load_settings_system(s: &mut State) {

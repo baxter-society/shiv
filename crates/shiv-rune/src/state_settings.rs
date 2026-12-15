@@ -4,10 +4,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rune::{TextEdit, Tx};
-use shiv_app::game_locator::set_game_root_override;
+use shiv_app::game_locator::{locate_game, set_game_root_override};
 use shiv_app::rpc::{RpcConfig, RpcStatus};
 use shiv_app::runtime::spawn_worker;
 use shiv_app::source_filter::{self, SourceKey};
+use shiv_core::activity::ActivityKind;
+use shiv_core::danger::{
+    self, DangerPreview, DeleteAllModsReport, GameinfoResetOutcome, LaunchOptionsResetOutcome,
+    ResetConfigsReport,
+};
+use shiv_core::game;
+use shiv_core::install::InstallGuard;
 use shiv_core::settings::{HeroPortraitStyle, NavLayout, StartupScreen};
 use shiv_core::steam_user::{TrackerSite, discover_accounts, parse_account_id};
 
@@ -17,9 +24,13 @@ use crate::settings::theme_picker::{
     INPUT_KEY as THEME_PICKER_INPUT_KEY, ThemePickerEffect, ThemePickerEvent,
     option_key as theme_option_key,
 };
-use crate::settings::{HiddenSection, SettingsPopover, SettingsSection};
+use crate::settings::{DangerZoneModal, HiddenSection, SettingsPopover, SettingsSection};
 use crate::theme::{ColorMode, FontChoice, ThemeId, resolve_font_families};
-use crate::{Screen, State, clipboard, launch, launch_hooks, updater};
+use crate::ui_kit::Tone;
+use crate::{
+    Screen, State, clipboard, config, config_hooks, crosshair, crosshair_hooks, launch,
+    launch_hooks, perf_hooks, performance, profiles, profiles_hooks, updater,
+};
 
 /// Worker body: format the Steam Launch Options command pointing at this executable.
 pub(crate) fn format_steam_launch_cmd() -> String {
@@ -633,4 +644,250 @@ impl State {
         self.app_settings.complock = self.complock.ui_prefs();
         self.save_app_settings();
     }
+
+    pub(crate) fn open_delete_all_mods_confirm(&mut self) {
+        self.peek_danger_preview(false);
+    }
+
+    pub(crate) fn open_reset_all_configs_confirm(&mut self) {
+        self.peek_danger_preview(true);
+    }
+
+    fn peek_danger_preview(&mut self, for_configs: bool) {
+        if self.boot.is_sample()
+            || self.settings_ui.danger_peeking
+            || self.settings_ui.danger_modal.is_busy()
+            || self.launch.is_running()
+        {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.settings_ui.danger_peeking = true;
+        self.settings_ui.danger_banner = None;
+
+        spawn_worker(
+            "shiv-rune-danger-peek",
+            move || -> Result<DangerPreview, String> {
+                let paths = locate_game().map_err(|e| e.to_string())?;
+                Ok(danger::peek(&paths))
+            },
+            move |res| {
+                handle.update(move |s, _| {
+                    s.settings_ui.danger_peeking = false;
+                    match res {
+                        Ok(Ok(preview)) => {
+                            s.settings_ui.danger_modal = if for_configs {
+                                DangerZoneModal::ConfirmResetAllConfigs {
+                                    has_gameinfo_backup: preview.has_gameinfo_backup,
+                                    has_autoexec: preview.has_autoexec,
+                                    busy: false,
+                                    error: None,
+                                }
+                            } else {
+                                DangerZoneModal::ConfirmDeleteAllMods {
+                                    mod_count: preview.installed_mods,
+                                    busy: false,
+                                    error: None,
+                                }
+                            };
+                        }
+                        Ok(Err(err)) | Err(err) => {
+                            s.settings_ui.danger_banner = Some((Tone::Danger, err));
+                        }
+                    }
+                });
+            },
+        );
+    }
+
+    pub(crate) fn cancel_danger_modal(&mut self) {
+        if !self.settings_ui.danger_modal.is_busy() {
+            self.settings_ui.danger_modal = DangerZoneModal::Closed;
+        }
+    }
+
+    pub(crate) fn confirm_danger_action(&mut self) {
+        if self.boot.is_sample() || self.launch.is_running() {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        match &mut self.settings_ui.danger_modal {
+            DangerZoneModal::Closed => {}
+            DangerZoneModal::ConfirmDeleteAllMods { busy, error, .. } => {
+                if *busy {
+                    return;
+                }
+                *busy = true;
+                *error = None;
+                spawn_worker(
+                    "shiv-rune-danger-delete-mods",
+                    move || -> Result<DeleteAllModsReport, String> {
+                        let paths = locate_game().map_err(|e| e.to_string())?;
+                        let guard =
+                            InstallGuard::acquire(&paths.addons).map_err(|e| e.to_string())?;
+                        danger::delete_all_mods_with(
+                            &paths,
+                            || game::running_at(&paths.root),
+                            guard.permit(),
+                        )
+                        .map_err(|e| e.to_string())
+                    },
+                    move |res| {
+                        handle.update(move |s, _| s.finish_delete_all_mods(res));
+                    },
+                );
+            }
+            DangerZoneModal::ConfirmResetAllConfigs { busy, error, .. } => {
+                if *busy {
+                    return;
+                }
+                *busy = true;
+                *error = None;
+                let detected = self
+                    .settings_ui
+                    .steam_accounts
+                    .first()
+                    .map(|a| a.account_id);
+                let account_id = self.app_settings.resolved_account_id(detected);
+                spawn_worker(
+                    "shiv-rune-danger-reset-configs",
+                    move || -> Result<ResetConfigsReport, String> {
+                        let paths = locate_game().map_err(|e| e.to_string())?;
+                        danger::reset_all_configs(&paths, account_id).map_err(|e| e.to_string())
+                    },
+                    move |res| {
+                        handle.update(move |s, _| s.finish_reset_all_configs(res));
+                    },
+                );
+            }
+        }
+    }
+
+    fn finish_delete_all_mods(&mut self, res: Result<Result<DeleteAllModsReport, String>, String>) {
+        match res {
+            Ok(Ok(report)) => {
+                self.settings_ui.danger_modal = DangerZoneModal::Closed;
+                let (tone, msg) = if report.failures.is_empty() {
+                    (
+                        Tone::Ok,
+                        i18n::settings_danger_deleted_mods_done(report.removed),
+                    )
+                } else {
+                    (
+                        Tone::Warn,
+                        i18n::settings_danger_deleted_mods_partial(
+                            report.removed,
+                            report.failures.len(),
+                        ),
+                    )
+                };
+                self.settings_ui.danger_banner = Some((tone, msg.clone()));
+                if report.removed > 0 {
+                    self.activity.record_entry(
+                        ActivityKind::Removed,
+                        i18n::settings_danger_delete_mods(),
+                        msg,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                self.on_mods_changed();
+                if self.profiles.availability.is_set_up() {
+                    profiles::refresh(self, true, profiles_hooks());
+                }
+                performance::refresh_disk_state(self, false, perf_hooks());
+            }
+            Ok(Err(err)) | Err(err) => {
+                if let DangerZoneModal::ConfirmDeleteAllMods { busy, error, .. } =
+                    &mut self.settings_ui.danger_modal
+                {
+                    *busy = false;
+                    *error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn finish_reset_all_configs(
+        &mut self,
+        res: Result<Result<ResetConfigsReport, String>, String>,
+    ) {
+        match res {
+            Ok(Ok(report)) => {
+                self.settings_ui.danger_modal = DangerZoneModal::Closed;
+                self.app_settings.steam_launch_options.clear();
+                self.app_settings.steam_launch_options_managed = matches!(
+                    report.launch_options,
+                    LaunchOptionsResetOutcome::DeferredSteamRunning
+                );
+                self.save_app_settings();
+                self.config.hydrate_from_settings(&self.app_settings);
+                self.perf.discard_all();
+
+                let summary = format_reset_configs_summary(report);
+                let tone = if matches!(
+                    report.launch_options,
+                    LaunchOptionsResetOutcome::DeferredSteamRunning
+                ) {
+                    Tone::Warn
+                } else {
+                    Tone::Ok
+                };
+                self.settings_ui.danger_banner = Some((tone, summary.clone()));
+                self.activity.record_entry(
+                    ActivityKind::Restored,
+                    i18n::settings_danger_reset_configs(),
+                    summary,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+
+                performance::refresh_disk_state(self, true, perf_hooks());
+                config::reload_autoexec(self, true, config_hooks());
+                config::reload_launch_options(self, true, config_hooks());
+                crosshair::reload(self, true, crosshair_hooks());
+                self.on_mods_changed();
+                if self.profiles.availability.is_set_up() {
+                    profiles::refresh(self, true, profiles_hooks());
+                }
+            }
+            Ok(Err(err)) | Err(err) => {
+                if let DangerZoneModal::ConfirmResetAllConfigs { busy, error, .. } =
+                    &mut self.settings_ui.danger_modal
+                {
+                    *busy = false;
+                    *error = Some(err);
+                }
+            }
+        }
+    }
+}
+
+fn format_reset_configs_summary(report: ResetConfigsReport) -> String {
+    let mut parts = Vec::with_capacity(3);
+    parts.push(match report.gameinfo {
+        GameinfoResetOutcome::RestoredFromBackup => i18n::settings_danger_done_gameinfo_restored(),
+        GameinfoResetOutcome::AlreadyStockNoBackup => i18n::settings_danger_done_gameinfo_stock(),
+    });
+    if report.autoexec_removed {
+        parts.push(i18n::settings_danger_done_autoexec_removed());
+    }
+    parts.push(match report.launch_options {
+        LaunchOptionsResetOutcome::Cleared => i18n::settings_danger_done_launch_cleared(),
+        LaunchOptionsResetOutcome::DeferredSteamRunning => {
+            i18n::settings_danger_done_launch_steam_running()
+        }
+        LaunchOptionsResetOutcome::NotFound => i18n::settings_danger_done_launch_not_found(),
+    });
+    parts.join(" ")
 }
