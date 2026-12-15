@@ -366,18 +366,6 @@ pub(crate) fn section_physics() -> &'static str {
     tr(k!("complock.section.physics"))
 }
 
-pub(crate) fn always_included() -> &'static str {
-    tr(k!("complock.always_included"))
-}
-
-pub(crate) fn enabled_badge() -> &'static str {
-    tr(k!("complock.active"))
-}
-
-pub(crate) fn off_badge() -> &'static str {
-    tr(k!("complock.off"))
-}
-
 pub(crate) fn field_of_view() -> &'static str {
     tr(k!("complock.fov"))
 }
@@ -438,10 +426,6 @@ pub(crate) fn drag_to_compare(pct: &str) -> String {
     fmt(k!("complock.drag_compare"), &[("pct", &pct)])
 }
 
-pub(crate) fn your_pack() -> &'static str {
-    tr(k!("complock.your_pack"))
-}
-
 pub(crate) fn estimated_fps_gain() -> &'static str {
     tr(k!("complock.est_fps"))
 }
@@ -452,18 +436,6 @@ pub(crate) fn avg_metric() -> &'static str {
 
 pub(crate) fn low_metric() -> &'static str {
     tr(k!("complock.low"))
-}
-
-pub(crate) fn vs_vanilla() -> &'static str {
-    tr(k!("complock.vs_vanilla"))
-}
-
-pub(crate) fn pack_manifest() -> &'static str {
-    tr(k!("complock.manifest"))
-}
-
-pub(crate) fn total_download() -> &'static str {
-    tr(k!("complock.total_download"))
 }
 
 pub(crate) fn active_options_count(count: usize) -> String {
@@ -731,6 +703,10 @@ pub(crate) fn settings_danger_deleted_mods_partial(removed: usize, failed: usize
         k!("settings.danger.deleted_mods_partial"),
         &[("removed", &removed), ("failed", &failed)],
     )
+}
+
+pub(crate) fn complock_pack_contents_count(count: usize) -> String {
+    fmt(k!("complock.pack_contents_count"), &[("count", &count)])
 }
 
 pub(crate) fn settings_updates_changelog_show_all(count: usize) -> String {
@@ -1825,10 +1801,6 @@ pub(crate) fn installed_link_gb_linked_ok(name: &str) -> String {
 
 pub(crate) fn complock_restage_gameinfo() -> &'static str {
     tr(k!("complock.restage_gameinfo"))
-}
-
-pub(crate) fn complock_stage_gameinfo() -> &'static str {
-    tr(k!("complock.stage_gameinfo"))
 }
 
 pub(crate) fn complock_stage_gameinfo_profile() -> &'static str {

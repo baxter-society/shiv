@@ -31,22 +31,23 @@ use crate::theme::Palette;
 use crate::thumbs_pool::{ThumbPixels, ThumbPool};
 use crate::ui_kit::{self, Tone};
 
-pub(super) const PREVIEW_W: f32 = 512.0;
+pub(super) const FOV_SIDE_PREVIEW_W: f32 = 440.0;
+pub(super) const COMPARE_MAX_W: f32 = 500.0;
 const PREVIEW_CACHE_CAP: usize = 48;
 const PREVIEW_BUDGET: usize = 12 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct CompLockLayout {
     pub(super) card_inner_w: f32,
-    pub(super) preview_w: f32,
-    pub(super) preview_h: f32,
-    pub(super) stacked: bool,
+    pub(super) fov_preview_w: f32,
+    pub(super) fov_preview_h: f32,
+    pub(super) compare_w: f32,
+    pub(super) compare_h: f32,
 }
 
 pub(super) const KICKER: TextStyle = TextStyle::new(10.5, 700.0).mono().tracking(0.8);
 pub(super) const PAGE_TITLE: TextStyle = TextStyle::new(22.0, 700.0);
 pub(super) const CARD_TITLE: TextStyle = TextStyle::new(14.5, 650.0);
-pub(super) const BIG_METRIC: TextStyle = TextStyle::new(24.0, 700.0).mono();
 pub(super) const METRIC: TextStyle = TextStyle::new(12.5, 650.0).mono();
 pub(super) const MICRO_MONO: TextStyle = TextStyle::new(10.5, 600.0).mono();
 
@@ -128,6 +129,7 @@ pub(crate) struct CompLockState {
     pub(crate) collapsed_groups: BTreeSet<String>,
     pub(crate) collapsed_previews: BTreeSet<String>,
     pub(crate) hud_gallery_open: bool,
+    pub(crate) manifest_open: bool,
     pub(crate) compare_splits: BTreeMap<String, f32>,
     pub(crate) preview_pool: ThumbPool,
     pub(crate) preview_pixels: ThumbPixels,
@@ -164,6 +166,7 @@ impl CompLockState {
             collapsed_groups: BTreeSet::new(),
             collapsed_previews: BTreeSet::new(),
             hud_gallery_open: true,
+            manifest_open: false,
             compare_splits: BTreeMap::new(),
             preview_pool,
             preview_pixels: ThumbPixels::new(PREVIEW_CACHE_CAP),
@@ -194,6 +197,7 @@ impl CompLockState {
             .and_then(|h| h.choices.iter().position(|c| c.default))
             .unwrap_or(0);
         self.hud_enhanced = false;
+        self.manifest_open = false;
         self.enabled.clear();
         self.option_choices.clear();
         self.compare_splits.clear();
@@ -262,6 +266,7 @@ impl CompLockState {
         self.live = false;
         self.damage_anim.set_active(false);
         self.hud_gallery_open = hud_gallery;
+        self.manifest_open = false;
         self.recompute_derived();
         samples::seed_complock_previews(&mut self.preview_pixels, &self.pack);
     }
@@ -415,6 +420,10 @@ impl CompLockState {
     pub(crate) fn toggle_hud_enhanced(&mut self) {
         self.hud_enhanced = !self.hud_enhanced;
         self.recompute_derived();
+    }
+
+    pub(crate) fn toggle_manifest_open(&mut self) {
+        self.manifest_open = !self.manifest_open;
     }
 
     pub(crate) fn toggle_preview(&mut self, option_id: &str, default_split: u8) {
@@ -613,17 +622,7 @@ fn build_feed<S: 'static>(
     let mut feed = build_feed_banners(state, perf, p, kit, hooks, perf_hooks);
     if state.section.shows_base() {
         if let Some(gi) = pack.gameinfo_card() {
-            feed = feed.child(cards::gameinfo_card(
-                state,
-                perf,
-                gi,
-                game_running,
-                layout,
-                p,
-                kit,
-                lens,
-                perf_hooks,
-            ));
+            feed = feed.child(cards::gameinfo_card(state, gi, layout, p, kit, lens));
         }
         if let Some(hud) = pack.hud() {
             feed = feed.child(cards::hud_card(
@@ -672,18 +671,6 @@ fn build_feed<S: 'static>(
         kit,
         hooks,
     ));
-    if layout.stacked {
-        feed = feed.child(fov_receipt::receipt_rail(
-            state,
-            perf,
-            game_running,
-            true,
-            p,
-            kit,
-            lens,
-            perf_hooks,
-        ));
-    }
     feed
 }
 
@@ -699,24 +686,29 @@ pub(crate) fn view<S: 'static>(
     hooks: Hooks<S>,
     perf_hooks: performance::Hooks<S>,
 ) -> El {
-    let stacked = stage_width < 960.0;
-    let feed_w = if stacked {
-        (stage_width - 44.0).max(260.0)
+    let feed_w = (stage_width - 44.0).max(280.0);
+    let card_inner_w = (feed_w - 36.0).max(240.0);
+    let fov_preview_w = if card_inner_w >= 720.0 {
+        FOV_SIDE_PREVIEW_W
     } else {
-        (stage_width - 292.0 - 62.0).max(320.0)
+        card_inner_w.min(480.0)
     };
-    let card_inner_w = (feed_w - 36.0).max(220.0);
-    let preview_w = card_inner_w.min(PREVIEW_W);
-    let preview_h = (preview_w * 9.0 / 16.0).round().max(135.0);
+    let fov_preview_h = (fov_preview_w * 9.0 / 16.0).round().max(135.0);
+    let indent_w = if card_inner_w >= 520.0 { 44.0 } else { 0.0 };
+    let compare_w = (card_inner_w - indent_w).clamp(220.0, COMPARE_MAX_W);
+    let compare_h = (compare_w * 9.0 / 16.0).round().max(135.0);
     let layout = CompLockLayout {
         card_inner_w,
-        preview_w,
-        preview_h,
-        stacked,
+        fov_preview_w,
+        fov_preview_h,
+        compare_w,
+        compare_h,
     };
 
     let lens = hooks.write;
     let header = cards::complock_header::<S>(state, p, kit, hooks);
+    let summary_bar =
+        fov_receipt::pack_summary_bar(state, perf, game_running, p, kit, lens, perf_hooks);
     let sections = cards::section_bar(state.section, feed_w, p, kit, lens);
     let feed = build_feed(state, perf, game_running, layout, p, kit, hooks, perf_hooks);
 
@@ -729,35 +721,8 @@ pub(crate) fn view<S: 'static>(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(feed.pr(if stacked { 8.0 } else { 14.0 }).pb(20.0))
+        .child(feed.pr(12.0).pb(20.0))
         .scroll_bar_styled(ui_kit::scrollbar_style(p, kit));
-
-    let body = if stacked {
-        row()
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .child(scroll_pane)
-    } else {
-        row()
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .gap(18.0)
-            .child(scroll_pane)
-            .child(fov_receipt::receipt_rail(
-                state,
-                perf,
-                game_running,
-                false,
-                p,
-                kit,
-                lens,
-                perf_hooks,
-            ))
-    };
 
     let mut root = col().key("complock-root").w_full().h_full().child(
         col()
@@ -765,10 +730,18 @@ pub(crate) fn view<S: 'static>(
             .grow(1.0)
             .min_h(0.0)
             .padding(22.0)
-            .gap(14.0)
+            .gap(12.0)
             .child(header)
+            .child(summary_bar)
             .child(sections)
-            .child(body),
+            .child(
+                row()
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .child(scroll_pane),
+            ),
     );
     if let Some(footer) = performance::pending_footer(perf, game_running, p, kit, perf_hooks) {
         root = root.child(footer);
