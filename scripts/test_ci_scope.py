@@ -223,8 +223,6 @@ class CiScopeTests(unittest.TestCase):
                 "full": "false",
                 "run_check": "false",
                 "run_rust": "false",
-                "test_all": "false",
-                "test_args": "",
                 "run_windows": "false",
                 "run_perf": "false",
                 "perf_base": "",
@@ -258,8 +256,6 @@ class CiScopeTests(unittest.TestCase):
                 "full": "false",
                 "run_check": "true",
                 "run_rust": "false",
-                "test_all": "false",
-                "test_args": "",
                 "run_windows": "false",
                 "run_perf": "false",
                 "perf_base": "",
@@ -286,8 +282,6 @@ class CiScopeTests(unittest.TestCase):
                 "full": "false",
                 "run_check": "true",
                 "run_rust": "false",
-                "test_all": "false",
-                "test_args": "",
                 "run_windows": "false",
                 "run_perf": "true",
                 "perf_base": "v0.20.0",
@@ -332,8 +326,6 @@ class CiScopeTests(unittest.TestCase):
                 "full": "true",
                 "run_check": "true",
                 "run_rust": "true",
-                "test_all": "true",
-                "test_args": "",
                 "run_windows": "true",
                 "run_perf": "true",
                 "perf_base": "v0.20.0",
@@ -358,8 +350,6 @@ class CiScopeTests(unittest.TestCase):
                 "full": "false",
                 "run_check": "true",
                 "run_rust": "false",
-                "test_all": "false",
-                "test_args": "",
                 "run_windows": "false",
                 "run_perf": "false",
                 "perf_base": "",
@@ -384,8 +374,6 @@ class CiScopeTests(unittest.TestCase):
                 "full": "false",
                 "run_check": "true",
                 "run_rust": "true",
-                "test_all": "false",
-                "test_args": "-p shiv-api -p shiv-app -p shiv-rune",
                 "run_windows": "true",
                 "run_perf": "true",
                 "perf_base": "",
@@ -455,8 +443,6 @@ class CiScopeTests(unittest.TestCase):
                 "full": "true",
                 "run_check": "true",
                 "run_rust": "true",
-                "test_all": "true",
-                "test_args": "",
                 "run_windows": "true",
                 "run_perf": "false",
                 "perf_base": "",
@@ -487,29 +473,36 @@ class CiScopeTests(unittest.TestCase):
                 "full": "false",
                 "run_check": "false",
                 "run_rust": "false",
-                "test_all": "false",
-                "test_args": "",
                 "run_windows": "false",
                 "run_perf": "false",
                 "perf_base": "",
             },
         )
 
-    def test_format_summary_reports_scoped_and_skipped_jobs(self) -> None:
-        summary = cs.format_summary(
+    def test_format_summary_reports_workspace_and_skipped_jobs(self) -> None:
+        workspace_summary = cs.format_summary(
             {
                 "run_check": "true",
                 "run_rust": "true",
-                "test_all": "false",
-                "test_args": "-p shiv-api -p shiv-app",
                 "run_windows": "false",
                 "run_perf": "false",
                 "perf_base": "",
             },
             event="pull_request",
         )
-        self.assertIn("`shiv-api`, `shiv-app`", summary)
-        self.assertIn("| run | `shiv-api`, `shiv-app` | skipped | skipped |", summary)
+        self.assertIn("| run | workspace | skipped | skipped |", workspace_summary)
+
+        skipped_summary = cs.format_summary(
+            {
+                "run_check": "true",
+                "run_rust": "false",
+                "run_windows": "false",
+                "run_perf": "false",
+                "perf_base": "",
+            },
+            event="pull_request",
+        )
+        self.assertIn("| run | skipped | skipped | skipped |", skipped_summary)
 
 
 if __name__ == "__main__":

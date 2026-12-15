@@ -1,15 +1,22 @@
 name: Release
 
-# Pushing a tag like v0.1.0 builds the AppImage, Flatpak and Windows files
-# and publishes a GitHub release with a changelog generated from the
-# conventional commits between the last two tags (cliff.toml).
-# workflow_dispatch on a v* tag publishes the same way. The CompLock watch
-# does that, because a tag it pushes with GITHUB_TOKEN does not start this
-# workflow. Dispatch on a branch builds the artifacts and does not publish.
+# Dispatched on `main` by `release-plz` with `release_tag=vX.Y.Z` (keeping
+# `refs/heads/main` rust-cache warm across releases), or triggered directly by
+# pushing a `v*` tag: builds the AppImage, Flatpak and Windows files and
+# publishes a GitHub release with a changelog generated from the conventional
+# commits between the last two tags (cliff.toml). Manual `workflow_dispatch` on
+# a branch without `release_tag` builds artifacts (and warms caches on `main`)
+# without publishing.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional v* release tag (e.g. v0.32.0) to build and publish"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -34,6 +41,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -60,9 +69,12 @@ jobs:
         env:
           # The runner has no FUSE: let the tools unpack themselves instead.
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
+          tag="${RELEASE_TAG:-}"
+          if [[ -z "$tag" && "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"; fi
           version=""
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; fi
+          if [[ "$tag" == v* ]]; then version="${tag#v}"; fi
           packaging/build-appimage.sh "$version"
       - uses: actions/upload-artifact@v7
         with:
@@ -74,6 +86,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
       - name: Install flatpak tooling
         run: |
           sudo apt-get update
@@ -87,9 +101,13 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/flatpak-cargo-generator.py" "$FLATPAK_CARGO_GENERATOR_URL"
           echo "$FLATPAK_CARGO_GENERATOR_SHA256  $RUNNER_TEMP/flatpak-cargo-generator.py" | sha256sum -c -
       - name: Build the Flatpak
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
+          tag="${RELEASE_TAG:-}"
+          if [[ -z "$tag" && "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"; fi
           version=""
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; fi
+          if [[ "$tag" == v* ]]; then version="${tag#v}"; fi
           FLATPAK_CARGO_GENERATOR="$RUNNER_TEMP/flatpak-cargo-generator.py" packaging/build-flatpak.sh "$version"
       - uses: actions/upload-artifact@v7
         with:
@@ -104,6 +122,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
       - name: Rust toolchain
         run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -115,9 +135,13 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p shiv-rune
       - name: Package
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/shiv-rune/Cargo.toml | head -1)
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; fi
+          tag="${RELEASE_TAG:-}"
+          if [[ -z "$tag" && "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"; fi
+          if [[ "$tag" == v* ]]; then version="${tag#v}"; fi
           mkdir -p dist
           cp target/release/shiv.exe "dist/Shiv-$version-x64-portable.exe"
           if ! command -v iscc >/dev/null; then choco install innosetup -y --no-progress; fi
@@ -136,6 +160,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
       - name: Rust toolchain
         run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -145,9 +171,13 @@ jobs:
           cache-on-failure: true
           cache-bin: false
       - name: Build .app bundle
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/shiv-rune/Cargo.toml | head -1)
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; fi
+          tag="${RELEASE_TAG:-}"
+          if [[ -z "$tag" && "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"; fi
+          if [[ "$tag" == v* ]]; then version="${tag#v}"; fi
           packaging/build-macos-app.sh "$version"
           (cd dist && ditto -c -k --sequesterRsrc --keepParent Shiv.app "Shiv-$version-macos.zip" && sha256sum "Shiv-$version-macos.zip" > "Shiv-$version-macos.zip.sha256")
       - uses: actions/upload-artifact@v7
@@ -156,7 +186,7 @@ jobs:
           path: dist/Shiv-*.zip*
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.release_tag, 'v')
     needs: [appimage, flatpak, windows, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -167,6 +197,7 @@ jobs:
       # Full history: git-cliff reads the commits between the last two tags.
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.release_tag || github.ref }}
           fetch-depth: 0
       - name: Install git-cliff
         run: |
@@ -209,12 +240,18 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Shiv ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/release-notes.md"
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          tag="${RELEASE_TAG:-$GITHUB_REF_NAME}"
+          [[ "$tag" == v* ]] && git rev-parse --verify "refs/tags/${tag}^{commit}" >/dev/null
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --title "Shiv ${tag#v}" --notes-file "$RUNNER_TEMP/release-notes.md"
       - name: Trigger site deploy and screenshot refresh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           # GITHUB_TOKEN events do not fire `on: release` or `on: workflow_run`,
           # so dispatch the site deploy and screenshot refresh explicitly.
+          tag="${RELEASE_TAG:-$GITHUB_REF_NAME}"
           gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref main
-          gh workflow run screenshots.yml --repo "$GITHUB_REPOSITORY" --ref main -f release_tag="$GITHUB_REF_NAME"
+          gh workflow run screenshots.yml --repo "$GITHUB_REPOSITORY" --ref main -f release_tag="$tag"
