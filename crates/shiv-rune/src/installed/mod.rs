@@ -21,11 +21,12 @@ use shiv_api::{ModDto, SubmissionKind};
 use shiv_app::builder_bridge::BuilderKind;
 use shiv_app::describe;
 use shiv_app::pack_store::PackStore;
+use shiv_core::addons::InstalledVpk;
 use shiv_core::complock::{self, BuilderPak, PackLoad};
 use shiv_core::drift::{self, Drift, Published};
 use shiv_core::registry::{AddedSource, split_mod_id};
 use shiv_core::reset::{Backup, latest_backup};
-use shiv_core::sidecar::{self, InstalledMod};
+use shiv_core::sidecar::{self, InstalledMod, Sidecar};
 use shiv_core::vpk_inspect::ConflictReport;
 use shiv_repair::RepairStatus;
 
@@ -758,6 +759,8 @@ impl InstalledState {
                 builder_pak: None,
             },
         ];
+        self.addons_dir = PathBuf::from("addons");
+        self.raw_mods = showcase_raw_mods(&self.addons_dir, &self.rows);
         self.health_by_id.clear();
         self.health_by_id
             .insert("complock-hud".into(), (RepairStatus::Fixed, false));
@@ -857,10 +860,60 @@ impl InstalledState {
             picked += 1;
         }
 
+        self.addons_dir = PathBuf::from("addons");
         self.rows = rows;
+        self.raw_mods = showcase_raw_mods(&self.addons_dir, &self.rows);
         self.rebuild_index();
         self.apply_filter();
     }
+}
+
+fn showcase_raw_mods(addons_dir: &Path, rows: &[RowItem]) -> Vec<InstalledMod> {
+    rows.iter()
+        .map(|row| {
+            let vpks: Vec<InstalledVpk> = row
+                .pak_numbers
+                .iter()
+                .map(|&pak| {
+                    let base_name = format!("pak{pak:02}_dir.vpk");
+                    let file_name = if row.enabled {
+                        base_name
+                    } else {
+                        format!("{base_name}.disabled")
+                    };
+                    InstalledVpk {
+                        file: addons_dir.join(file_name),
+                        pak: Some(pak),
+                        enabled: row.enabled,
+                        chunks: Vec::new(),
+                    }
+                })
+                .collect();
+            let vpk_names: Vec<String> = row
+                .pak_numbers
+                .iter()
+                .map(|&pak| format!("pak{pak:02}_dir.vpk"))
+                .collect();
+            let sidecar = row.managed.then(|| Sidecar {
+                mod_id: row.id.clone(),
+                name: row.name.clone(),
+                version: row.version.clone(),
+                version_label: None,
+                thumbnail_url: row.thumb_url.clone(),
+                vpks: vpk_names,
+                nsfw: Some(row.nsfw),
+                hero: row.hero.clone(),
+                category: row.category.clone(),
+                notes: row.notes.clone(),
+                source: None,
+                stamps: None,
+                unverified: None,
+                files: None,
+                position_locked: Some(row.position_locked),
+            });
+            InstalledMod { sidecar, vpks }
+        })
+        .collect()
 }
 
 fn showcase_complock_hud_row(pack: &PackLoad) -> RowItem {
