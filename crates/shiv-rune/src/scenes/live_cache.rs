@@ -28,8 +28,19 @@ const THUMBS_INDEX_FILE: &str = "thumbs.tsv";
 const HERO_IMAGES_INDEX_FILE: &str = "hero-images.tsv";
 const COMPLOCK_INDEX_FILE: &str = "complock-previews.tsv";
 
-/// Number of top sorted Browse mods whose cover thumbnails are pre-fetched.
+/// Number of top sorted Browse mods whose cover thumbnails are pre-fetched by default.
 const BROWSE_THUMB_PREFETCH: usize = 24;
+const BROWSE_THUMB_PREFETCH_ENV: &str = "SHIV_SCENE_THUMB_PREFETCH";
+const BROWSE_THUMB_PREFETCH_MAX: usize = 120;
+
+fn browse_thumb_prefetch() -> usize {
+    std::env::var(BROWSE_THUMB_PREFETCH_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(BROWSE_THUMB_PREFETCH, |n| {
+            n.clamp(BROWSE_THUMB_PREFETCH, BROWSE_THUMB_PREFETCH_MAX)
+        })
+}
 /// Minimum thumbnails required for a live cache preparation to be considered healthy.
 const MIN_REQUIRED_THUMBS: usize = 8;
 /// Parallel worker threads used when fetching images into the cache directory.
@@ -66,7 +77,7 @@ pub(crate) fn prepare_live_cache(dir: &Path, api_url: &str) -> Result<String, St
         thumb_urls.push(hud_thumb);
     }
 
-    for &idx in browse.filtered.iter().take(BROWSE_THUMB_PREFETCH) {
+    for &idx in browse.filtered.iter().take(browse_thumb_prefetch()) {
         let Some(m) = browse.bundle.mods.get(idx) else {
             continue;
         };

@@ -391,13 +391,20 @@ fn reorder_row<S: 'static>(
         grip
     };
 
-    let mut meta_row = row().gap(6.0).center_y().child(
-        text(entry.name.clone())
-            .font(type_::LABEL)
-            .color(if entry.enabled { p.text } else { p.text_muted })
-            .shrink()
-            .truncate(),
-    );
+    let mut meta_row = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .shrink()
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(entry.name.clone())
+                .font(type_::LABEL)
+                .color(if entry.enabled { p.text } else { p.text_muted })
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
     if entry.source_kind == SourceKind::CompLock {
         meta_row = meta_row.child(ui_kit::pill(
             "CompLock",
@@ -443,7 +450,7 @@ fn reorder_row<S: 'static>(
                 .hover_fill(hover_col)
                 .child(handle.bind(grip_or_lock))
                 .child(pak_badge)
-                .child(el().grow(1.0).min_w(0.0).shrink().child(meta_row))
+                .child(meta_row)
                 .child(step_btns)
                 .child(lock_btn)
         },

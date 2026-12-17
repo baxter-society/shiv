@@ -53,6 +53,30 @@ screenshots *args:
     cargo build --locked --profile dev-fast -p shiv-rune
     python3 scripts/capture_screenshots.py --bin target/dev-fast/shiv {{args}}
 
+# Render an automated feature demo video into target/demos/ (requires uv + ffmpeg)
+demo *args:
+    cargo build --locked --profile dev-fast -p shiv-rune
+    LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${NIX_LD_LIBRARY_PATH:-}" uv run scripts/record_demos.py --bin target/dev-fast/shiv {{args}}
+
+# Capture seekable 2x HiDPI raw clips for the fframes showcase into showcase/media/
+capture-clips *args:
+    cargo build --locked --profile dev-fast -p shiv-rune
+    python3 scripts/capture_demo_clips.py --bin target/dev-fast/shiv {{args}}
+
+# Render the full 3D/Skia launch showcase (target/demos/shiv-showcase.mp4 + .webm)
+showcase *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f showcase/media/manifest.json ]; then
+        just capture-clips
+    fi
+    mkdir -p target/demos
+    nix-shell showcase/shell.nix --run "cargo run --release --manifest-path showcase/Cargo.toml -- render -o target/demos/shiv-showcase.mp4 {{args}}"
+    ffmpeg -hide_banner -loglevel error -y -i target/demos/shiv-showcase.mp4 \
+        -c:v libvpx-vp9 -crf 26 -b:v 0 -row-mt 1 -deadline good -cpu-used 2 \
+        -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 \
+        target/demos/shiv-showcase.webm
+
 # Run the desktop app in release mode
 run *args:
     cargo run --release -p shiv-rune -- {{args}}
