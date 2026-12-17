@@ -135,18 +135,18 @@ impl MacroReorder {
             clip: Clip::new("installed.mp4", 0.16..4.19),
             rig: MonitorRig::new(w, h, on_cpu, 0xC9A44C),
             dist: Arc::new(fframes::timeline!(
-                at 0.00 => 0.70, animate 2.55 => 2.10, Easing::EaseOut,
-                at 0.70 => 2.15, animate 2.10 => 0.96, Easing::EaseInOut,
-                at 2.15 => 4.00, animate 0.96 => 0.88, Easing::Linear,
+                at 0.00 => 0.70, animate 2.40 => 1.58, Easing::EaseOut,
+                at 0.70 => 2.15, animate 1.58 => 1.46, Easing::EaseInOut,
+                at 2.15 => 4.00, animate 1.46 => 1.38, Easing::Linear,
             )),
             az: Arc::new(fframes::timeline!(
-                at 0.00 => 0.70, animate -18.0 => -15.0, Easing::EaseOut,
-                at 0.70 => 2.30, animate -15.0 => -8.5, Easing::EaseInOut,
-                at 2.30 => 4.00, animate -8.5 => -6.5, Easing::Linear,
+                at 0.00 => 0.70, animate -15.0 => -11.0, Easing::EaseOut,
+                at 0.70 => 2.30, animate -11.0 => -6.5, Easing::EaseInOut,
+                at 2.30 => 4.00, animate -6.5 => -4.5, Easing::Linear,
             )),
             tx: Arc::new(fframes::timeline!(
-                at 0.00 => 0.70, animate 0.0 => 0.03, Easing::EaseOut,
-                at 0.70 => 2.15, animate 0.03 => 0.07, Easing::EaseInOut,
+                at 0.00 => 0.70, animate 0.0 => 0.01, Easing::EaseOut,
+                at 0.70 => 2.15, animate 0.01 => 0.02, Easing::EaseInOut,
             )),
             ty: Arc::new(fframes::timeline!(
                 at 0.00 => 0.70, animate -0.04 => -0.03, Easing::EaseOut,
@@ -331,21 +331,21 @@ impl MacroCompLock {
             clip: Clip::new("complock.mp4", 0.00..4.20),
             rig: MonitorRig::new(w, h, on_cpu, 0x5AC8FA),
             dist: Arc::new(fframes::timeline!(
-                at 0.00 => 1.35, animate 1.12 => 1.02, Easing::EaseOut,
-                at 1.35 => 2.35, animate 1.02 => 0.94, Easing::EaseInOut,
-                at 2.35 => 4.20, animate 0.94 => 0.88, Easing::Linear,
+                at 0.00 => 1.35, animate 1.56 => 1.42, Easing::EaseOut,
+                at 1.35 => 2.35, animate 1.42 => 1.32, Easing::EaseInOut,
+                at 2.35 => 4.20, animate 1.32 => 1.24, Easing::Linear,
             )),
             az: Arc::new(fframes::timeline!(
-                at 0.00 => 1.35, animate 16.0 => 12.0, Easing::EaseOut,
-                at 1.35 => 2.35, animate 12.0 => -8.0, Easing::EaseInOut,
+                at 0.00 => 1.35, animate 12.0 => 8.0, Easing::EaseOut,
+                at 1.35 => 2.35, animate 8.0 => -5.0, Easing::EaseInOut,
             )),
             tx: Arc::new(fframes::timeline!(
-                at 0.00 => 1.35, animate 0.50 => 0.44, Easing::EaseOut,
-                at 1.35 => 2.35, animate 0.44 => -0.06, Easing::EaseInOut,
+                at 0.00 => 1.35, animate 0.28 => 0.24, Easing::EaseOut,
+                at 1.35 => 2.35, animate 0.24 => -0.02, Easing::EaseInOut,
             )),
             ty: Arc::new(fframes::timeline!(
-                at 0.00 => 1.35, animate 0.16 => 0.12, Easing::EaseOut,
-                at 1.35 => 2.35, animate 0.12 => -0.04, Easing::EaseInOut,
+                at 0.00 => 1.35, animate 0.08 => 0.06, Easing::EaseOut,
+                at 1.35 => 2.35, animate 0.06 => -0.02, Easing::EaseInOut,
             )),
         }
     }
@@ -446,35 +446,35 @@ impl std::fmt::Debug for MacroThemes {
 impl MacroThemes {
     pub fn new(w: u32, h: u32, on_cpu: bool) -> Self {
         Self {
-            clip: Clip::new("themes.mp4", 0.15..5.39),
+            clip: Clip::new("themes.mp4", 0.05..5.39),
             rig: MonitorRig::new(w, h, on_cpu, 0xA855F7),
             dist: Arc::new(fframes::timeline!(
-                at 0.00 => 1.45, animate 1.56 => 1.24, Easing::EaseInOut,
-                at 2.10 => 3.15, animate 1.24 => 1.38, Easing::EaseInOut,
-                at 3.15 => 5.20, animate 1.38 => 1.32, Easing::Linear,
+                at 0.00 => 1.45, animate 1.62 => 1.48, Easing::EaseInOut,
+                at 2.00 => 3.00, animate 1.48 => 1.68, Easing::EaseInOut,
+                at 3.00 => 5.20, animate 1.68 => 1.62, Easing::Linear,
             )),
             az: Arc::new(fframes::timeline!(
-                at 0.00 => 1.45, animate -15.0 => -8.0, Easing::EaseInOut,
-                at 1.45 => 5.20, animate -8.0 => -4.0, Easing::Linear,
+                at 0.00 => 1.45, animate -12.0 => -6.0, Easing::EaseInOut,
+                at 1.45 => 5.20, animate -6.0 => -2.5, Easing::Linear,
             )),
             // Sync 3D rim light hue with live themes -> Statlocker mint -> Russian/Chinese typography
             rim_r: Arc::new(fframes::timeline!(
-                at 0.00 => 0.70, animate 0.35 => 0.66, Easing::EaseInOut,
-                at 0.70 => 1.30, animate 0.66 => 0.17, Easing::EaseInOut,
-                at 1.55 => 1.95, animate 0.17 => 0.92, Easing::EaseInOut,
-                at 2.00 => 2.40, animate 0.92 => 0.25, Easing::EaseInOut,
+                at 0.00 => 0.65, animate 0.35 => 0.66, Easing::EaseInOut,
+                at 0.65 => 1.25, animate 0.66 => 0.17, Easing::EaseInOut,
+                at 1.35 => 1.75, animate 0.17 => 0.86, Easing::EaseInOut,
+                at 1.75 => 2.15, animate 0.86 => 0.25, Easing::EaseInOut,
             )),
             rim_g: Arc::new(fframes::timeline!(
-                at 0.00 => 0.70, animate 0.78 => 0.33, Easing::EaseInOut,
-                at 0.70 => 1.30, animate 0.33 => 0.87, Easing::EaseInOut,
-                at 1.55 => 1.95, animate 0.87 => 0.84, Easing::EaseInOut,
-                at 2.00 => 2.40, animate 0.84 => 0.85, Easing::EaseInOut,
+                at 0.00 => 0.65, animate 0.78 => 0.33, Easing::EaseInOut,
+                at 0.65 => 1.25, animate 0.33 => 0.87, Easing::EaseInOut,
+                at 1.35 => 1.75, animate 0.87 => 0.82, Easing::EaseInOut,
+                at 1.75 => 2.15, animate 0.82 => 0.85, Easing::EaseInOut,
             )),
             rim_b: Arc::new(fframes::timeline!(
-                at 0.00 => 0.70, animate 0.98 => 0.97, Easing::EaseInOut,
-                at 0.70 => 1.30, animate 0.97 => 0.56, Easing::EaseInOut,
-                at 1.55 => 1.95, animate 0.56 => 0.68, Easing::EaseInOut,
-                at 2.00 => 2.40, animate 0.68 => 0.52, Easing::EaseInOut,
+                at 0.00 => 0.65, animate 0.98 => 0.97, Easing::EaseInOut,
+                at 0.65 => 1.25, animate 0.97 => 0.56, Easing::EaseInOut,
+                at 1.35 => 1.75, animate 0.56 => 0.70, Easing::EaseInOut,
+                at 1.75 => 2.15, animate 0.70 => 0.52, Easing::EaseInOut,
             )),
         }
     }
@@ -503,12 +503,12 @@ impl Scene for MacroThemes {
             frame.animate(&self.rim_b),
         );
         let pose = CameraPose {
-            target: vec3(0.20, 0.12, 0.031),
+            target: vec3(0.14, 0.05, 0.031),
             distance: frame.animate(&self.dist),
             azimuth_deg: frame.animate(&self.az),
             elevation_deg: 4.5,
             focus_blur: 5.5,
-            body_yaw_deg: 2.0,
+            body_yaw_deg: 1.5,
         };
         let shot = self.rig.render(&ui_img, pose, Some(accent));
 

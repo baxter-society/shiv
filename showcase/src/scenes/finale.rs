@@ -41,10 +41,10 @@ impl Scene for EverywhereFinale {
                 ))}>
                     <text
                         x="960"
-                        y="286"
+                        y="305"
                         text-anchor="middle"
                         font-family="JetBrainsMono NFM"
-                        font-size="26"
+                        font-size="28"
                         font-weight="700"
                         letter-spacing="4"
                         fill="#C9A44C"
@@ -68,7 +68,7 @@ impl Scene for EverywhereFinale {
                         <text x="204" y="608" font-family="Inter Variable" font-size="56" font-weight="900" letter-spacing="-2" fill="#C9A44C">"LINUX."</text>
                     </g>
 
-                    // Card 2: Even macOS works
+                    // Card 2: Even macOS works (clean Command symbol)
                     <g transform={frame.animate(fframes::timeline!(
                         at 0.65, animate Transform::translate(0, 36) => Transform::translate(0, 0), SPRING_SNAPPY,
                     ))}
@@ -76,8 +76,7 @@ impl Scene for EverywhereFinale {
                         at 0.65 => 0.90, animate 0.0 => 1.0, Easing::EaseOut,
                     ))}>
                         <rect x="710" y="360" width="500" height="310" rx="20" fill="#121110" stroke="#363128" stroke-width="1.5" />
-                        <rect x="756" y="424" width="44" height="40" rx="8" fill="none" stroke="#EDE6D6" stroke-width="3" />
-                        <path d="M778 424 C775 438 775 450 778 464 M767 450 C773 456 783 456 789 450" stroke="#EDE6D6" stroke-width="2.5" stroke-linecap="round" fill="none" />
+                        <text x="754" y="468" font-family="JetBrainsMono NFM" font-size="42" font-weight="700" fill="#EDE6D6">"⌘"</text>
                         <text x="754" y="544" font-family="Inter Variable" font-size="32" font-weight="700" fill="#A69F90">"EVEN macOS"</text>
                         <text x="754" y="608" font-family="Inter Variable" font-size="56" font-weight="900" letter-spacing="-2" fill="#EDE6D6">"WORKS."</text>
                     </g>
