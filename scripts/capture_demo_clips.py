@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Capture seekable 2x HiDPI raw clips and trace metadata from shiv-rune `--scene` fixtures.
 
-Decouples headless Rune GPU capture from downstream Remotion compositing so
-motion graphics, 2.5D camera moves, and kinetic typography can iterate rapidly
-against cached `video/public/captures/*.mp4` + `*.meta.json` artifacts.
+Decouples headless Rune GPU capture from downstream fframes 3D/Skia compositing so
+camera moves, 3D rigs, and kinetic typography can iterate rapidly against cached
+`showcase/media/*.mp4` + `*.meta.json` artifacts.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import tempfile
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_OUT = ROOT / "video" / "public" / "captures"
+DEFAULT_OUT = ROOT / "showcase" / "media"
 DEFAULT_SIZE = (1280, 720)
 DEFAULT_SCALE = 2
 DEFAULT_FPS = 60
@@ -96,54 +96,68 @@ CLIP_SPECS: tuple[ClipSpec, ...] = (
     ClipSpec(
         name="themes",
         scene="settings-brass",
-        duration=5.8,
+        duration=5.4,
         script_events=(
-            {"t": 0.25, "type": "tap", "key": "settings-theme-popup"},
+            {"t": 0.15, "type": "tap", "key": "settings-theme-popup"},
+            {"t": 0.55, "type": "key", "name": "ArrowDown"},
             {"t": 0.85, "type": "key", "name": "ArrowDown"},
-            {"t": 1.35, "type": "key", "name": "ArrowDown"},
-            {"t": 1.85, "type": "key", "name": "ArrowDown"},
-            {"t": 2.35, "type": "key", "name": "ArrowDown"},
-            {"t": 2.85, "type": "key", "name": "ArrowDown"},
-            {"t": 3.35, "type": "key", "name": "ArrowUp"},
-            {"t": 3.70, "type": "key", "name": "Enter"},
-            {"t": 4.25, "type": "tap", "key": "settings-modes-seg-2"},
-            {"t": 5.00, "type": "tap", "key": "settings-modes-seg-1"},
+            {"t": 1.15, "type": "key", "name": "ArrowDown"},
+            {"t": 1.45, "type": "key", "name": "Enter"},
+            {"t": 1.75, "type": "tap", "key": "settings-modes-seg-2"},
+            {"t": 2.15, "type": "tap", "key": "settings-modes-seg-1"},
+            {"t": 2.45, "type": "tap", "key": "settings-font-popup"},
+            {"t": 2.85, "type": "tap", "key": "settings-font-popover-opt-5"},
+            {"t": 3.30, "type": "tap", "key": "settings-section-general"},
+            {"t": 3.65, "type": "tap", "key": "settings-lang-popup"},
+            {"t": 4.05, "type": "tap", "key": "settings-lang-popover-opt-6"},
+            {"t": 4.55, "type": "tap", "key": "settings-lang-popup"},
+            {"t": 4.90, "type": "tap", "key": "settings-lang-popover-opt-7"},
         ),
-        track_keys=("settings-theme-popup", "settings-theme-popover", "settings-modes"),
+        track_keys=(
+            "settings-theme-popup",
+            "settings-theme-popover",
+            "settings-modes",
+            "settings-font-popup",
+            "settings-font-popover",
+            "settings-section-general",
+            "settings-lang-popup",
+            "settings-lang-popover",
+        ),
     ),
     ClipSpec(
         name="repair",
         scene="repair",
-        duration=2.0,
+        duration=3.2,
         script_events=(
-            {"t": 0.45, "type": "tap", "key": "repair-autofix-switch"},
-            {"t": 1.15, "type": "tap", "key": "filter-attn"},
+            {"t": 0.55, "type": "tap", "key": "repair-autofix-switch"},
+            {"t": 1.45, "type": "tap", "key": "filter-attn"},
+            {"t": 2.25, "type": "scroll", "x": 760, "y": 420, "dy": -360, "dur": 0.55, "fling": False},
         ),
         track_keys=("repair-root", "repair-autofix-switch", "repair-tabs"),
     ),
     ClipSpec(
         name="integrations",
         scene="settings-brass",
-        duration=3.6,
+        duration=4.2,
         script_events=(
             {"t": 0.05, "type": "tap", "key": "settings-section-integrations"},
-            {"t": 0.65, "type": "tap", "key": "tracker-toggle-statlocker"},
-            {"t": 1.10, "type": "tap", "key": "settings-rpc-enabled"},
-            {"t": 1.38, "type": "scroll", "x": 760, "y": 420, "dy": -440, "dur": 0.42, "fling": False},
+            {"t": 0.90, "type": "tap", "key": "tracker-toggle-statlocker"},
+            {"t": 1.55, "type": "tap", "key": "settings-rpc-enabled"},
+            {"t": 2.10, "type": "scroll", "x": 760, "y": 420, "dy": -440, "dur": 0.65, "fling": False},
         ),
         track_keys=("settings-section-integrations", "settings-show-trackers", "settings-rpc-enabled"),
     ),
     ClipSpec(
         name="visibility",
         scene="settings-brass",
-        duration=3.0,
+        duration=4.2,
         script_events=(
             {"t": 0.05, "type": "tap", "key": "settings-section-general"},
-            {"t": 0.25, "type": "scroll", "x": 760, "y": 420, "dy": -430, "dur": 0.35, "fling": False},
-            {"t": 0.80, "type": "tap", "key": "settings-show-crosshair"},
-            {"t": 1.25, "type": "tap", "key": "settings-show-repair"},
-            {"t": 1.70, "type": "tap", "key": "settings-show-activity"},
-            {"t": 2.25, "type": "tap", "key": "settings-show-repair"},
+            {"t": 0.30, "type": "scroll", "x": 760, "y": 420, "dy": -450, "dur": 0.45, "fling": False},
+            {"t": 1.15, "type": "tap", "key": "settings-show-crosshair"},
+            {"t": 1.85, "type": "tap", "key": "settings-show-repair"},
+            {"t": 2.55, "type": "tap", "key": "settings-show-activity"},
+            {"t": 3.35, "type": "tap", "key": "settings-show-repair"},
         ),
         track_keys=("settings-section-general", "settings-show-crosshair", "settings-show-repair"),
     ),
