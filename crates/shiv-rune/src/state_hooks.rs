@@ -87,6 +87,7 @@ pub(crate) fn perf_hooks() -> performance::Hooks<State> {
         handle_of: |s| s.handle.clone(),
         pack_store: |s| Arc::clone(&s.pack_store),
         on_installed_changed: State::on_mods_changed,
+        on_disk_loaded: State::on_perf_disk_loaded,
     }
 }
 
@@ -295,6 +296,10 @@ fn handle_escape_key(st: &mut State, tx: &mut Tx) -> bool {
         if !st.settings_ui.add_source_busy {
             st.settings_ui.active_source_update = None;
         }
+        return true;
+    }
+    if st.settings_ui.danger_modal.is_open() {
+        st.cancel_danger_modal();
         return true;
     }
     if st.installed.has_modal() {

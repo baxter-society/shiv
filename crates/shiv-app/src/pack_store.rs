@@ -105,6 +105,32 @@ impl PackStore {
         Arc::clone(guard.get_or_insert_with(complock::baked_pack_arc))
     }
 
+    /// Worker body: seeds the pack store from on-disk cache (`pack-data.json` +
+    /// `enhanced.json`) without network I/O. Returns `true` when cached data was installed.
+    #[must_use]
+    pub fn warm_from_cache(&self) -> bool {
+        let Some(dir) = self.cache_dir.as_deref() else {
+            return false;
+        };
+        let already_loaded = {
+            let guard = self.pack.read().unwrap_or_else(PoisonError::into_inner);
+            guard.is_some()
+        };
+        if already_loaded {
+            return false;
+        }
+        let Some(load) = complock::load_cached_pack(dir) else {
+            return false;
+        };
+        let mut guard = self.pack.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(Arc::new(load));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether a background artifact fetch is currently in flight.
     #[must_use]
     pub fn is_busy(&self) -> bool {
@@ -444,5 +470,67 @@ mod tests {
         assert!(!pack_needs_update(&load, None));
         assert!(!pack_needs_update(&load, Some("v98.9.9")));
         assert!(pack_needs_update(&load, Some("v99.0.0")));
+    }
+
+    #[test]
+    fn warm_from_cache_seeds_enhanced_hud_and_does_not_overwrite_live_pack() {
+        let temp = tempfile::tempdir().unwrap();
+        let enhanced_json = serde_json::json!({
+            "schema": complock::ARTIFACT_SCHEMA,
+            "game": "6860",
+            "fetched": "2026-12-15",
+            "release_tag": "packs-b6860-2ed68946",
+            "patches_sha256": "abc123",
+            "enhancements": [],
+            "hud": {
+                "default": {
+                    "title": "HUD++ (Enhanced)",
+                    "upstream_crc": 12345u32,
+                    "parts": [{
+                        "name": "pak01_dir.vpk",
+                        "size": 1000,
+                        "crc": 0x1122_3344_u32,
+                        "csize": 500,
+                        "url": "/dl/pack/hud_enhanced.1234567890.z"
+                    }]
+                },
+                "variants": {}
+            }
+        })
+        .to_string();
+        std::fs::write(
+            temp.path().join(complock::ENHANCED_CACHE_FILE),
+            enhanced_json.as_bytes(),
+        )
+        .unwrap();
+
+        let store = PackStore::new(
+            Arc::new(|_| Err("offline".into())),
+            Some(temp.path().to_path_buf()),
+        );
+        assert!(store.warm_from_cache());
+        assert!(store.current().enhanced_hud().is_some());
+        assert!(!store.warm_from_cache());
+
+        let (meta_json, pack_json) = live_meta_and_pack();
+        let live_store = Arc::new(PackStore::new(
+            Arc::new(move |url| {
+                if url == complock::MIRROR_META_URL {
+                    Ok(meta_json.clone())
+                } else if url == complock::MIRROR_PACK_URL {
+                    Ok(pack_json.clone())
+                } else {
+                    Err("no enhanced".into())
+                }
+            }),
+            Some(temp.path().to_path_buf()),
+        ));
+        let (tx, rx) = mpsc::channel();
+        PackStore::refresh(&live_store, move || {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(live_store.current().origin(), complock::PackOrigin::Live);
+        assert!(!live_store.warm_from_cache());
     }
 }

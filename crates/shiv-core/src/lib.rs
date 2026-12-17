@@ -12,6 +12,7 @@ pub mod alloc_count;
 pub mod autoexec;
 pub mod complock;
 pub mod crosshair;
+pub mod danger;
 pub mod drift;
 pub mod fs_util;
 pub mod game;

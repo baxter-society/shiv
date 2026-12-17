@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::perf::ConfigEntry;
 
 use super::inspect::{
-    last_slot_in, published_for_title_in, published_in, release_for_in, updated_date_in,
+    InstalledHudVariant, identify_hud_revision_in, last_slot_in, published_for_title_in,
+    published_in, release_for_in, updated_date_in,
 };
 use super::types::{
     Choice, EnhancedHud, EstScale, Fov, GameinfoCard, Group, Hud, PackOption, Pak, Part,
@@ -486,6 +487,12 @@ impl PackLoad {
         )
     }
 
+    /// Identify which HUD++ choice and Enhanced HUD++ toggle match an installed `complock-hud` revision.
+    #[must_use]
+    pub fn identify_hud_revision(&self, rev: &str) -> Option<InstalledHudVariant> {
+        identify_hud_revision_in(self.data.hud.as_ref(), self.enhanced_hud.as_ref(), rev)
+    }
+
     /// The last pak slot this pack names (`1..=last_slot()`).
     #[must_use]
     pub fn last_slot(&self) -> u32 {
@@ -619,6 +626,29 @@ pub fn load_pack(
     stale_cache.unwrap_or_else(|| load_fallback(cache_dir))
 }
 
+fn load_cached_enhanced(cache_dir: &Path) -> Option<EnhancedHud> {
+    let path = cache_dir.join(ENHANCED_CACHE_FILE);
+    let cached_text =
+        crate::fs_util::read_regular_string_limited(&path, MAX_ENHANCED_BYTES).ok()?;
+    EnhancedHud::parse(&cached_text)
+}
+
+/// Load any locally cached CompLock pack (`pack-data.json` + `enhanced.json`)
+/// without performing network I/O, returning `None` if neither cache exists.
+#[must_use]
+pub fn load_cached_pack(cache_dir: &Path) -> Option<PackLoad> {
+    let cached_pack = load_cached(cache_dir).map(|(_, load)| load);
+    let cached_enhanced = load_cached_enhanced(cache_dir);
+    if cached_pack.is_none() && cached_enhanced.is_none() {
+        return None;
+    }
+    Some(
+        cached_pack
+            .unwrap_or_else(baked_pack)
+            .with_enhanced_hud(cached_enhanced),
+    )
+}
+
 /// Fetch the side-by-side Enhanced HUD++ catalog from [`ENHANCED_HUD_URL`],
 /// falling back to [`ARTIFACT_ENHANCED_HUD_URL`] on [`MIRROR_REPO`] GitHub
 /// Releases, caching to `cache_dir/enhanced.json` on success and falling back
@@ -638,11 +668,7 @@ pub fn load_enhanced_hud(
             return Some(parsed);
         }
     }
-    let dir = cache_dir?;
-    let path = dir.join(ENHANCED_CACHE_FILE);
-    let cached_text =
-        crate::fs_util::read_regular_string_limited(&path, MAX_ENHANCED_BYTES).ok()?;
-    EnhancedHud::parse(&cached_text)
+    load_cached_enhanced(cache_dir?)
 }
 
 enum SourceOutcome {

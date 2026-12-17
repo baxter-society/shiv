@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use rune::tok::{radius, type_};
 use rune::{Cursor, El, Link, LinkPaint, Span, SurfaceFit, col, el, icon, rich, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Collapsible, ControlSize, Kit, SegmentedControl, Switch};
+use rune_kit::{
+    Button, ButtonVariant, Collapsible, ControlSize, Divider, Kit, SegmentedControl, Switch,
+};
 use shiv_app::runtime::{open_system_link, spawn_open_link};
 use shiv_core::complock::{
     Choice, DISCORD_URL, GameinfoCard, HOPPCX_URL, Hud, JCSTANI_URL, KOFI_URL, PackLoad,
@@ -222,15 +224,22 @@ pub(super) fn option_group<S: 'static>(
 
     let cards = if open {
         let desc = i18n::group_desc(&grp.id, &grp.text).into_owned();
-        let mut cards = col().w_full().gap(10.0).pt(6.0).child(
-            text(desc)
-                .font(type_::LABEL)
-                .color(p.text_muted)
-                .w_full()
-                .wrap(),
-        );
-        for opt in group_opts {
-            cards = cards.child(option_card(
+        let mut group_card = col()
+            .w_full()
+            .radius(radius::MD)
+            .continuous_corners()
+            .fill(p.surface)
+            .border(1.0, p.border);
+        for (idx, opt) in group_opts.iter().enumerate() {
+            if idx > 0 {
+                group_card = group_card.child(
+                    row()
+                        .w_full()
+                        .px(16.0)
+                        .child(Divider::horizontal().build(kit)),
+                );
+            }
+            group_card = group_card.child(option_card(
                 state,
                 perf,
                 Arc::clone(pack),
@@ -243,7 +252,18 @@ pub(super) fn option_group<S: 'static>(
                 perf_hooks,
             ));
         }
-        cards
+        col()
+            .w_full()
+            .gap(10.0)
+            .pt(6.0)
+            .child(
+                text(desc)
+                    .font(type_::LABEL)
+                    .color(p.text_muted)
+                    .w_full()
+                    .wrap(),
+            )
+            .child(group_card)
     } else {
         el()
     };
@@ -256,31 +276,13 @@ pub(super) fn option_group<S: 'static>(
                 .arrow_always()
                 .arrow_end()
                 .trailing(
-                    el().px(8.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(if active_in_group > 0 {
-                            p.accent_soft
+                    text(format!("{active_in_group}/{}", group_opts.len()))
+                        .font(MICRO_MONO)
+                        .color(if active_in_group > 0 {
+                            p.accent
                         } else {
-                            p.pill
-                        })
-                        .border(
-                            1.0,
-                            if active_in_group > 0 {
-                                p.accent.alpha(0.35)
-                            } else {
-                                p.border
-                            },
-                        )
-                        .child(
-                            text(format!("{active_in_group}/{}", group_opts.len()))
-                                .font(MICRO_MONO)
-                                .color(if active_in_group > 0 {
-                                    p.accent
-                                } else {
-                                    p.text_subtle
-                                }),
-                        ),
+                            p.text_subtle
+                        }),
                 )
                 .child(cards)
                 .on_toggle(move |s: &mut S| {
@@ -291,92 +293,41 @@ pub(super) fn option_group<S: 'static>(
         )
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "card builder passes studio state, perf state, theme, kit, and action hooks"
-)]
 pub(super) fn gameinfo_card<S: 'static>(
     state: &CompLockState,
-    perf: &PerfState,
     gi: &GameinfoCard,
-    game_running: bool,
     layout: CompLockLayout,
     p: &Palette,
     kit: &Kit,
     lens: fn(&mut S) -> &mut CompLockState,
-    perf_hooks: performance::Hooks<S>,
 ) -> El {
-    let pw = perf_hooks.write;
-    let pack_arc = Arc::clone(&state.pack);
-    let fov_val = state.fov_value.clone();
-    let stage_btn = el().key("cl-stage-gameinfo").child(
-        Button::new(if perf.complock_disk.is_active() {
-            i18n::complock_restage_gameinfo()
-        } else {
-            i18n::complock_stage_gameinfo()
-        })
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| pw(s).stage_complock_profile(&pack_arc, &fov_val))
-        .build(kit),
-    );
-    let mut undo_btn = Button::new(i18n::complock_undo_gameinfo())
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| performance::restore_gameinfo(s, perf_hooks));
-    if !perf.has_gameinfo_backup || game_running || perf.apply_phase.is_applying() {
-        undo_btn = undo_btn.state(rune_kit::State::Disabled);
-    }
-
-    let mut actions = row().gap(6.0).center_y().wrap();
-    if perf.complock_disk.is_outdated() {
-        actions = actions.child(ui_kit::pill(
-            i18n::installed_badge_update_available(),
-            p.warn_soft,
-            p.warn.alpha(0.45),
-            p.warn,
-        ));
-    }
-    actions = actions
-        .child(stage_btn)
-        .child(el().key("cl-undo-gameinfo").child(undo_btn.build(kit)));
-
     let hdr = card_header_row(
         &gi.title,
         gi.text.as_deref(),
         gi.avg.as_deref(),
         gi.low.as_deref(),
-        Some(i18n::always_included()),
+        None,
         p,
     );
-    let header_block = if layout.card_inner_w < 520.0 {
-        col().w_full().gap(10.0).child(hdr).child(actions)
-    } else {
-        row()
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(el().grow(1.0).min_w(0.0).child(hdr))
-            .child(actions)
-    };
 
     let mut card = col()
         .key("card-gameinfo")
         .w_full()
         .padding(18.0)
-        .gap(14.0)
+        .gap(12.0)
         .radius(radius::MD)
         .continuous_corners()
         .fill(p.surface)
         .border(1.0, p.border)
-        .child(header_block);
+        .child(hdr);
 
     if let Some(fov) = &gi.fov {
         card = card.child(fov_studio(
             state,
             fov,
-            layout.preview_w,
-            layout.preview_h,
+            layout.card_inner_w,
+            layout.fov_preview_w,
+            layout.fov_preview_h,
             p,
             kit,
             lens,
@@ -391,8 +342,9 @@ fn hud_choices_grid<S: 'static>(
     hud: &Hud,
     card_inner_w: f32,
     p: &Palette,
-    lens: fn(&mut S) -> &mut CompLockState,
+    hooks: Hooks<S>,
 ) -> El {
+    let lens = hooks.write;
     let mut choices_row = if card_inner_w < 460.0 {
         col().w_full().gap(8.0)
     } else {
@@ -405,10 +357,58 @@ fn hud_choices_grid<S: 'static>(
             choice,
             active,
             p,
-            move |s: &mut S| lens(s).select_hud_choice(idx),
+            move |s: &mut S| {
+                lens(s).select_hud_choice(idx);
+                (hooks.save_ui_prefs)(s);
+            },
         ));
     }
     choices_row
+}
+
+fn hud_bottom_bar<S: 'static>(
+    state: &CompLockState,
+    hud: &Hud,
+    p: &Palette,
+    kit: &Kit,
+    hooks: Hooks<S>,
+) -> El {
+    let lens = hooks.write;
+    let extra_flags = state.active_hud_flags();
+    let enhanced_el = hud_enhanced_row(state, hud, &extra_flags, p, kit, hooks);
+    let shots_open = state.hud_gallery_open;
+    let mut bar = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .wrap()
+        .child(el().grow(1.0).min_w(220.0).child(enhanced_el));
+    if !hud.shots.is_empty() {
+        let chevron = if shots_open {
+            &icons::CHEVRON_DOWN
+        } else {
+            &icons::CHEVRON_RIGHT
+        };
+        bar = bar.child(
+            el().key("hud-gallery-toggle").child(
+                Button::new(if shots_open {
+                    i18n::hud_shots_hide()
+                } else {
+                    i18n::hud_shots_show()
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .icon(chevron)
+                .on_press(move |s: &mut S| {
+                    let c = lens(s);
+                    c.hud_gallery_open = !c.hud_gallery_open;
+                    (hooks.save_ui_prefs)(s);
+                })
+                .build(kit),
+            ),
+        );
+    }
+    bar
 }
 
 #[allow(
@@ -427,11 +427,9 @@ pub(super) fn hud_card<S: 'static>(
     hooks: Hooks<S>,
     perf_hooks: performance::Hooks<S>,
 ) -> El {
-    let lens = hooks.write;
-    let choices_row = hud_choices_grid(state, hud, layout.card_inner_w, p, lens);
+    let choices_row = hud_choices_grid(state, hud, layout.card_inner_w, p, hooks);
 
     let extra_flags = state.active_hud_flags();
-    let enhanced_el = hud_enhanced_row(state, hud, &extra_flags, p, kit, lens);
     let hud_pak_action = state.selected_hud_pak().map_or_else(el, |pak| {
         let btn_title = if state.hud_enhanced {
             pak.title.as_str()
@@ -457,15 +455,13 @@ pub(super) fn hud_card<S: 'static>(
         )
     });
 
-    let shots_open = state.hud_gallery_open;
     let header_actions = row().gap(8.0).center_y().child(hud_pak_action);
-
     let hud_hdr = card_header_row(
         &hud.title,
         hud.text.as_deref(),
         hud.avg.as_deref(),
         hud.low.as_deref(),
-        Some(i18n::always_included()),
+        None,
         p,
     );
     let hud_header_block = if layout.card_inner_w < 520.0 {
@@ -499,28 +495,13 @@ pub(super) fn hud_card<S: 'static>(
                 .color(p.text_subtle),
         )
         .child(choices_row)
-        .child(enhanced_el);
+        .child(Divider::horizontal().build(kit))
+        .child(hud_bottom_bar(state, hud, p, kit, hooks));
 
-    if !hud.shots.is_empty() {
-        card = card.child(preview_toggle_bar(
-            "hud-gallery-toggle".to_owned(),
-            if shots_open {
-                i18n::hud_shots_hide()
-            } else {
-                i18n::hud_shots_show()
-            },
-            shots_open,
-            p,
-            move |s: &mut S| {
-                let c = lens(s);
-                c.hud_gallery_open = !c.hud_gallery_open;
-                (hooks.save_ui_prefs)(s);
-            },
-        ));
-    }
-
-    if shots_open && !hud.shots.is_empty() {
-        card = card.child(hud_shots_strip(state, hud, layout.card_inner_w, p));
+    if state.hud_gallery_open && !hud.shots.is_empty() {
+        card = card
+            .child(Divider::horizontal().build(kit))
+            .child(hud_shots_strip(state, hud, layout.card_inner_w, p));
     }
 
     card
@@ -532,8 +513,9 @@ fn hud_enhanced_row<S: 'static>(
     extra_flags: &[String],
     p: &Palette,
     kit: &Kit,
-    lens: fn(&mut S) -> &mut CompLockState,
+    hooks: Hooks<S>,
 ) -> El {
+    let lens = hooks.write;
     let active = state.hud_enhanced;
     let refs: Vec<&str> = extra_flags.iter().map(String::as_str).collect();
     let enhanced_info = state.pack.enhanced_hud().and_then(|enh| {
@@ -544,12 +526,15 @@ fn hud_enhanced_row<S: 'static>(
     let mut toggle = Switch::new(active && available)
         .label(i18n::complock_hud_enhanced())
         .hide_label()
-        .on_toggle(move |s: &mut S| lens(s).toggle_hud_enhanced());
+        .on_toggle(move |s: &mut S| {
+            lens(s).toggle_hud_enhanced();
+            (hooks.save_ui_prefs)(s);
+        });
     if !available {
         toggle = toggle.state(rune_kit::State::Disabled);
     }
 
-    let mut title_row = row().w_full().gap(8.0).center_y().child(
+    let mut title_row = row().w_full().gap(8.0).center_y().wrap().child(
         text(i18n::complock_hud_enhanced())
             .font(type_::LABEL)
             .color(if active && available {
@@ -581,23 +566,9 @@ fn hud_enhanced_row<S: 'static>(
     row()
         .key("hud-enhanced-row")
         .w_full()
-        .padding(12.0)
+        .py(2.0)
         .gap(12.0)
         .center_y()
-        .radius(radius::SM)
-        .fill(if active && available {
-            p.surface_raised
-        } else {
-            p.sunken
-        })
-        .border(
-            1.0,
-            if active && available {
-                p.accent
-            } else {
-                p.border
-            },
-        )
         .child(el().key("hud-enhanced-toggle").child(toggle.build(kit)))
         .child(
             col()
@@ -636,15 +607,13 @@ fn damage_choice_card<S: 'static>(
             state.preview_pool.request(&url);
         }
     }
-    let poster_box = ui_kit::framed_media(
-        radius::SM,
-        1.0,
-        if active { p.accent } else { p.border },
-        p.sunken,
-        poster_inner,
-    )
-    .w_full()
-    .h(116.0);
+    let poster_box = el()
+        .w_full()
+        .h(98.0)
+        .radius(radius::SM)
+        .clip_rounded(radius::SM)
+        .fill(p.sunken)
+        .child(poster_inner);
 
     let gain = match (choice.avg.as_deref(), choice.low.as_deref()) {
         (Some(a), Some(l)) => Some(format!(
@@ -699,12 +668,13 @@ fn damage_choice_card<S: 'static>(
         .gap(8.0)
         .cursor(rune::Cursor::Pointer)
         .radius(radius::SM)
-        .fill(if active { p.surface_raised } else { p.sunken })
-        .border(
-            if active { 1.5 } else { 1.0 },
-            if active { p.accent } else { p.border },
-        )
-        .hover_fill(p.surface_raised)
+        .fill(if active { p.accent_soft } else { p.sunken })
+        .border(1.0, if active { p.accent } else { p.border })
+        .hover_fill(if active {
+            p.accent_soft
+        } else {
+            p.surface_raised
+        })
         .child(poster_box)
         .child(title_row);
 
@@ -769,56 +739,6 @@ fn option_installed_on_disk(opt_id: &str, perf: &PerfState) -> bool {
         .is_some_and(|info| info.enabled)
 }
 
-fn preview_toggle_bar<S: 'static>(
-    key: String,
-    label: &'static str,
-    open: bool,
-    p: &Palette,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    let chevron = if open {
-        &icons::CHEVRON_DOWN
-    } else {
-        &icons::CHEVRON_RIGHT
-    };
-    row()
-        .key(key)
-        .w_full()
-        .gap(8.0)
-        .px(12.0)
-        .py(8.0)
-        .center_y()
-        .cursor(Cursor::Pointer)
-        .radius(radius::SM)
-        .fill(if open {
-            p.surface_raised
-        } else {
-            p.accent_soft
-        })
-        .border(
-            1.0,
-            if open {
-                p.border_strong
-            } else {
-                p.accent.alpha(0.55)
-            },
-        )
-        .hover_fill(if open {
-            p.pill_hover
-        } else {
-            p.accent.alpha(0.22)
-        })
-        .press_scale(0.995)
-        .child(icon(chevron, 13.0).color(p.accent))
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(if open { p.text } else { p.accent }),
-        )
-        .child(spacer())
-        .on_press(on_press)
-}
-
 fn option_choices_row<S: 'static>(
     state: &CompLockState,
     opt: &PackOption,
@@ -848,29 +768,22 @@ fn option_choices_row<S: 'static>(
     choice_row
 }
 
-fn option_card_info(opt: &PackOption, enabled: bool, p: &Palette) -> El {
+fn option_card_info(opt: &PackOption, installed: bool, p: &Palette) -> El {
+    let mut title_row = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .wrap()
+        .child(text(opt.title.clone()).font(CARD_TITLE).color(p.text));
+    if installed {
+        title_row = title_row.child(status_chip(i18n::installed_label(), true, p));
+    }
     col()
         .grow(1.0)
         .min_w(0.0)
         .shrink()
         .gap(3.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .wrap()
-                .child(text(opt.title.clone()).font(CARD_TITLE).color(p.text))
-                .child(status_chip(
-                    if enabled {
-                        i18n::enabled_badge()
-                    } else {
-                        i18n::off_badge()
-                    },
-                    enabled,
-                    p,
-                )),
-        )
+        .child(title_row)
         .child(
             text(opt.text.clone().unwrap_or_default())
                 .font(type_::BODY)
@@ -901,35 +814,44 @@ fn option_card<S: 'static>(
     let enabled = state.enabled.contains(&opt.id) || installed_on_disk;
     let has_preview = (opt.before.is_some() && opt.after.is_some()) || !opt.pics.is_empty();
     let preview_open = has_preview && !state.collapsed_previews.contains(&opt.id);
+    let flags = OptionRowFlags {
+        enabled,
+        installed_on_disk,
+        has_preview,
+        preview_open,
+        game_running,
+    };
 
-    let mut card = col()
+    let mut row_root = col()
         .key(format!("opt-{}", opt.id))
         .w_full()
-        .padding(16.0)
+        .px(16.0)
+        .py(14.0)
         .gap(10.0)
-        .radius(radius::MD)
-        .continuous_corners()
-        .fill(if enabled { p.surface_raised } else { p.surface })
-        .border_sides(
-            [1.0, 1.0, 1.0, if enabled { 3.0 } else { 1.0 }],
-            if enabled { p.accent } else { p.border },
-        )
         .child(option_card_top(
             state,
             perf,
             pack,
             opt,
-            enabled,
-            game_running,
+            flags,
             layout.card_inner_w,
             p,
             kit,
-            lens,
+            hooks,
             perf_hooks,
         ));
 
+    let indent = if layout.card_inner_w >= 520.0 {
+        44.0
+    } else {
+        0.0
+    };
+    let mut details = col().w_full().pl(indent).gap(10.0);
+    let mut has_details = false;
+
     if opt.id == "hpbars" {
-        card = card.child(hpbars_action_bar(
+        has_details = true;
+        details = details.child(hpbars_action_bar(
             perf,
             &opt.title,
             game_running,
@@ -940,7 +862,8 @@ fn option_card<S: 'static>(
     }
 
     if let Some(warn) = opt.warn.as_deref() {
-        card = card.child(
+        has_details = true;
+        details = details.child(
             el().w_full()
                 .px(10.0)
                 .py(7.0)
@@ -958,70 +881,101 @@ fn option_card<S: 'static>(
     }
 
     if !opt.choices.is_empty() {
-        card = card.child(option_choices_row(
+        has_details = true;
+        details = details.child(option_choices_row(
             state,
             opt,
             enabled,
-            layout.card_inner_w,
+            layout.card_inner_w - indent,
             p,
             lens,
         ));
     }
 
-    if has_preview {
-        let opt_id_prev = opt.id.clone();
-        let split_default = opt.split.unwrap_or(50);
-        card = card.child(preview_toggle_bar(
-            format!("opt-preview-btn-{}", opt.id),
-            if preview_open {
-                i18n::preview_hide()
-            } else {
-                i18n::preview_show()
-            },
-            preview_open,
-            p,
-            move |s: &mut S| {
-                lens(s).toggle_preview(&opt_id_prev, split_default);
-                (hooks.save_ui_prefs)(s);
-            },
-        ));
-    }
-
     if preview_open {
-        card = card.child(option_preview_drawer(
+        has_details = true;
+        details = details.child(option_preview_drawer(
             state,
             opt,
-            layout.preview_w,
-            layout.preview_h,
+            layout.compare_w,
+            layout.compare_h,
             p,
             kit,
             lens,
         ));
     }
 
-    card
+    if has_details {
+        row_root = row_root.child(details);
+    }
+
+    row_root
+}
+
+#[derive(Clone, Copy)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "per-row presentation and game-running lock flags"
+)]
+struct OptionRowFlags {
+    enabled: bool,
+    installed_on_disk: bool,
+    has_preview: bool,
+    preview_open: bool,
+    game_running: bool,
+}
+
+fn option_preview_toggle<S: 'static>(
+    opt: &PackOption,
+    preview_open: bool,
+    kit: &Kit,
+    hooks: Hooks<S>,
+) -> El {
+    let lens = hooks.write;
+    let opt_id_prev = opt.id.clone();
+    let split_default = opt.split.unwrap_or(50);
+    let chevron = if preview_open {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    };
+    el().key(format!("opt-preview-btn-{}", opt.id)).child(
+        Button::new(if preview_open {
+            i18n::preview_hide()
+        } else {
+            i18n::preview_show()
+        })
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .icon(chevron)
+        .on_press(move |s: &mut S| {
+            lens(s).toggle_preview(&opt_id_prev, split_default);
+            (hooks.save_ui_prefs)(s);
+        })
+        .build(kit),
+    )
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "card header builder passes studio state, perf state, width, theme, kit, and action hooks"
+    reason = "option row header builder passes studio state, perf state, width, theme, kit, and action hooks"
 )]
 fn option_card_top<S: 'static>(
     state: &CompLockState,
     perf: &PerfState,
     pack: Arc<PackLoad>,
     opt: &PackOption,
-    enabled: bool,
-    game_running: bool,
+    flags: OptionRowFlags,
     card_inner_w: f32,
     p: &Palette,
     kit: &Kit,
-    lens: fn(&mut S) -> &mut CompLockState,
+    hooks: Hooks<S>,
     perf_hooks: performance::Hooks<S>,
 ) -> El {
+    let lens = hooks.write;
     let opt_id = opt.id.clone();
     let toggle = el().key(format!("opt-toggle-{}", opt.id)).child(
-        Switch::new(enabled)
+        Switch::new(flags.enabled)
             .label(opt.title.clone())
             .hide_label()
             .on_toggle(move |s: &mut S| lens(s).toggle_option(&opt_id))
@@ -1038,7 +992,11 @@ fn option_card_top<S: 'static>(
         })
     });
 
-    let info_col = option_card_info(opt, enabled, p);
+    let info_col = option_card_info(opt, flags.installed_on_disk, p);
+    let preview_btn = flags
+        .has_preview
+        .then(|| option_preview_toggle(opt, flags.preview_open, kit, hooks));
+
     let action_btn = selected_pak.map(|pak| {
         let source = performance::PackSource::Option {
             opt_id: opt.id.clone(),
@@ -1056,15 +1014,18 @@ fn option_card_top<S: 'static>(
             source,
             &state.fov_value,
             pack,
-            game_running,
+            flags.game_running,
             p,
             kit,
             perf_hooks,
         )
     });
 
-    if card_inner_w < 460.0 {
-        let mut right_row = row().w_full().gap(10.0).center_y().pl(40.0);
+    if card_inner_w < 540.0 {
+        let mut right_row = row().w_full().gap(8.0).center_y().wrap().pl(40.0);
+        if let Some(pbtn) = preview_btn {
+            right_row = right_row.child(pbtn);
+        }
         if let Some(btn) = action_btn {
             right_row = right_row.child(btn);
         }
@@ -1094,6 +1055,9 @@ fn option_card_top<S: 'static>(
             .child(info_col)
             .child(metrics_column(opt.avg.as_deref(), opt.low.as_deref(), p));
 
+        if let Some(pbtn) = preview_btn {
+            top = top.child(pbtn);
+        }
         if let Some(btn) = action_btn {
             top = top.child(btn);
         }

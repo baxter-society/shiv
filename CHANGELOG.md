@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.32.2](https://github.com/baxter-society/shiv/compare/v0.32.1...v0.32.2) - 2026-12-15
+
+### Fixes
+- *(shiv-rune)* enable x11 feature ([#149](https://github.com/baxter-society/shiv/pull/149))
+## [0.32.1](https://github.com/baxter-society/shiv/compare/v0.32.0...v0.32.1) - 2026-12-15
+
+### Fixes
+- *(complock)* persist Enhanced HUD++ selection and detect installed variant ([#146](https://github.com/baxter-society/shiv/pull/146))
+## [0.32.0](https://github.com/baxter-society/shiv/compare/v0.31.0...v0.32.0) - 2026-12-15
+
+### Features
+- *(browse)* add WIPs section backed by GameBanana /Wip/Index ([#136](https://github.com/baxter-society/shiv/pull/136))
+- *(installed)* add Open addons folder button to Installed header
+- *(settings)* add Danger Zone to delete all mods or reset configs
+- *(complock)* declutter Pack Studio into a single-column layout
+
+### Fixes
+- *(complock)* focus Shiv window when a hitsound builder upload arrives
+- *(browse)* use generic "Open online" label for non-GameBanana mod links
 ## [0.31.0](https://github.com/baxter-society/shiv/compare/v0.30.0...v0.31.0) - 2026-12-13
 
 ### Features

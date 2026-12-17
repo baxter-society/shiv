@@ -11,7 +11,7 @@ use rune::AppHandle;
 use shiv_api::{Client, DeadlockerClient, GameBananaClient, ModDto, SubmissionKind};
 use shiv_app::game_locator::locate_game;
 use shiv_app::link_target::{self, LinkTarget};
-use shiv_app::runtime::spawn_worker;
+use shiv_app::runtime::{open_system_folder, spawn_worker};
 use shiv_core::addons;
 use shiv_core::complock;
 use shiv_core::game;
@@ -45,18 +45,20 @@ pub(crate) fn reload<S: 'static>(s: &mut S, refresh_pack: bool, hooks: Hooks<S>)
     let Some(handle) = (hooks.handle_of)(s) else {
         return;
     };
+    if refresh_pack {
+        (hooks.refresh_pack)(s, true);
+    }
     let catalog = (hooks.catalog_snapshot)(s);
     let pack_store = (hooks.pack_store)(s);
     let pack = pack_store.current();
     let st = write(s);
-    if st.load_phase.is_loading() {
+    if let super::InstalledLoadPhase::Loading { reload_pending } = &mut st.load_phase {
+        *reload_pending = true;
         return;
     }
-    st.load_phase = super::InstalledLoadPhase::Loading;
-
-    if refresh_pack {
-        (hooks.refresh_pack)(s, true);
-    }
+    st.load_phase = super::InstalledLoadPhase::Loading {
+        reload_pending: false,
+    };
 
     spawn_worker(
         "shiv-rune-installed-load",
@@ -77,6 +79,12 @@ pub(crate) fn reload<S: 'static>(s: &mut S, refresh_pack: bool, hooks: Hooks<S>)
         move |res| {
             handle.update(move |app, _| {
                 let st = write(app);
+                let needs_reload = matches!(
+                    st.load_phase,
+                    super::InstalledLoadPhase::Loading {
+                        reload_pending: true
+                    }
+                );
                 match res {
                     Ok(Ok((addons_dir, raw, rows, stale, conflicts))) => {
                         st.load_phase = super::InstalledLoadPhase::Idle;
@@ -87,6 +95,9 @@ pub(crate) fn reload<S: 'static>(s: &mut S, refresh_pack: bool, hooks: Hooks<S>)
                     Ok(Err(err)) | Err(err) => {
                         st.load_phase = super::InstalledLoadPhase::Error(err);
                     }
+                }
+                if needs_reload {
+                    reload(app, false, hooks);
                 }
             });
         },
@@ -1255,4 +1266,26 @@ pub(crate) fn pump_batch_queue<S: 'static>(s: &mut S, hooks: Hooks<S>) {
     } else {
         st.batch_queue = super::BatchQueueState::Idle;
     }
+}
+
+pub(super) fn open_addons_folder<S: 'static>(s: &mut S, hooks: Hooks<S>) {
+    let write = hooks.write;
+    let Some(handle) = (hooks.handle_of)(s) else {
+        return;
+    };
+    spawn_worker(
+        "shiv-rune-addons-folder",
+        move || -> Result<(), String> {
+            let paths = locate_game().map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&paths.addons).map_err(|e| e.to_string())?;
+            open_system_folder(&paths.addons)
+        },
+        move |res| {
+            if let Ok(Err(err)) | Err(err) = res {
+                handle.update(move |app, _| {
+                    write(app).banner = Some((Tone::Danger, err));
+                });
+            }
+        },
+    );
 }

@@ -127,6 +127,7 @@ fn active_screen_content(
                 window_size: vp.window_size,
                 registries_count: s.settings_ui.saved_sources.len(),
                 cache_counts: (s.browse.thumb_pixels.len(), s.complock.preview_pixels.len()),
+                game_running: s.launch.is_running(),
             },
             &settings_hooks(),
             overlay_layer,
@@ -187,6 +188,11 @@ const fn settings_hooks() -> settings::Hooks<State> {
         rpc_portrait_style: State::set_rpc_portrait_style,
         rpc_profile_site: State::set_rpc_profile_site,
         copy_rpc_steam_cmd: State::copy_rpc_steam_cmd,
+        open_delete_all_mods: State::open_delete_all_mods_confirm,
+        open_reset_all_configs: State::open_reset_all_configs_confirm,
+        confirm_danger_action: State::confirm_danger_action,
+        cancel_danger_modal: State::cancel_danger_modal,
+        dismiss_danger_banner: |st| st.settings_ui.danger_banner = None,
     }
 }
 
@@ -223,6 +229,15 @@ fn active_overlay(
         ));
     }
     if let Some(dlg) = settings::source_update_modal(&s.settings_ui, p, kit, sources_hooks()) {
+        return Some(dlg);
+    }
+    if let Some(dlg) = settings::danger_confirm_modal(
+        &s.settings_ui,
+        s.launch.is_running(),
+        p,
+        kit,
+        &settings_hooks(),
+    ) {
         return Some(dlg);
     }
     if let Some(ov) = installed::overlay_view(

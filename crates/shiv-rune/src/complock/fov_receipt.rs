@@ -1,25 +1,33 @@
-//! CompLock FOV studio preview widget and right-hand resolved manifest / receipt rail.
+//! CompLock FOV studio preview widget and compact pack summary & action bar.
 
 use std::sync::Arc;
 
-use rune::tok::{radius, type_};
-use rune::{Curve, Easing, El, SurfaceFit, col, el, row, spacer, text};
+use rune::tok::{TextStyle, radius, type_};
+use rune::{Cursor, Curve, Easing, El, SurfaceFit, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, RollingText, Slider};
 use shiv_app::format::fmt_size;
 use shiv_core::complock::{Fov, site_url};
 
 use super::{
-    BIG_METRIC, CompLockState, KICKER, METRIC, MICRO_MONO, ManifestEntry, format_signed_pct,
-    fov_degrees, fov_stock_box_ratio, fov_zoom_scale,
+    CompLockState, KICKER, METRIC, MICRO_MONO, ManifestEntry, format_signed_pct, fov_degrees,
+    fov_stock_box_ratio, fov_zoom_scale,
 };
 use crate::i18n;
+use crate::icons;
 use crate::performance::{self, PerfState};
 use crate::theme::Palette;
 use crate::ui_kit;
 
+const SUMMARY_METRIC: TextStyle = TextStyle::new(18.0, 700.0).mono();
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "FOV studio takes state, fov metadata, responsive dimensions, theme, kit, and lens"
+)]
 pub(super) fn fov_studio<S: 'static>(
     state: &CompLockState,
     fov: &Fov,
+    card_inner_w: f32,
     preview_w: f32,
     preview_h: f32,
     p: &Palette,
@@ -45,11 +53,18 @@ pub(super) fn fov_studio<S: 'static>(
     )]
     let cur_idx_f = cur_idx as f32;
 
+    let side_by_side = card_inner_w >= 720.0;
+    let controls_w = if side_by_side {
+        (card_inner_w - preview_w - 20.0).max(220.0)
+    } else {
+        preview_w
+    };
+
     let slider = el().key("fov-slider-box").child(
         Slider::new("fov-slider", cur_idx_f)
             .range(0.0..=max_idx.max(1.0))
             .step(1.0)
-            .width(preview_w)
+            .width(controls_w)
             .hide_label()
             .label(i18n::field_of_view())
             .value_text(format!("{deg}\u{00b0} ({current})"))
@@ -57,30 +72,61 @@ pub(super) fn fov_studio<S: 'static>(
             .build(kit),
     );
 
+    let controls_hdr = row()
+        .w(controls_w)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(i18n::field_of_view())
+                .font(KICKER)
+                .color(p.text_subtle),
+        )
+        .child(spacer())
+        .child(
+            RollingText::new("fov-deg-roll", format!("{deg}\u{00b0}"))
+                .value(f64::from(deg))
+                .font(METRIC)
+                .color(p.text)
+                .build(kit),
+        )
+        .child(
+            text(format!("{} {current}", fov.cvar))
+                .font(MICRO_MONO)
+                .color(p.accent),
+        );
+
+    let controls_col = col()
+        .w(controls_w)
+        .gap(12.0)
+        .child(controls_hdr)
+        .child(slider)
+        .child(fov_controls(stops, fov, current, controls_w, kit, lens))
+        .child(
+            text(i18n::complock_stage_hint())
+                .font(type_::LABEL)
+                .color(p.text_subtle)
+                .w_full()
+                .wrap(),
+        );
+
+    let viewport = fov_viewport(state, fov, current, preview_w, preview_h, p);
+    let body = if side_by_side {
+        row()
+            .w_full()
+            .gap(20.0)
+            .center_y()
+            .child(viewport)
+            .child(controls_col)
+    } else {
+        col().w_full().gap(10.0).child(viewport).child(controls_col)
+    };
+
     col()
         .w_full()
-        .gap(10.0)
-        .pt(8.0)
+        .gap(12.0)
+        .pt(6.0)
         .child(Divider::horizontal().build(kit))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text(i18n::field_of_view())
-                        .font(KICKER)
-                        .color(p.text_subtle),
-                )
-                .child(spacer())
-                .child(
-                    text(format!("{current} ({deg}\u{00b0})"))
-                        .font(MICRO_MONO)
-                        .color(p.text_muted),
-                ),
-        )
-        .child(fov_viewport(state, fov, current, preview_w, preview_h, p))
-        .child(slider)
-        .child(fov_controls(stops, fov, current, preview_w, p, kit, lens))
+        .child(body)
 }
 
 fn fov_viewport(
@@ -141,7 +187,7 @@ fn fov_viewport(
     }
 
     let telemetry = row()
-        .absolute(10.0, (inner_h - 36.0).max(8.0))
+        .absolute(10.0, (inner_h - 34.0).max(8.0))
         .max_w((inner_w - 20.0).max(120.0))
         .px(10.0)
         .py(4.0)
@@ -157,13 +203,6 @@ fn fov_viewport(
                 .color(if delta_deg > 0 { p.ok } else { p.text_muted })
                 .shrink()
                 .truncate(),
-        )
-        .child(
-            text(format!("{} {current}", fov.cvar))
-                .font(MICRO_MONO)
-                .color(p.accent)
-                .shrink()
-                .truncate(),
         );
     inner = inner.child(telemetry);
 
@@ -177,12 +216,10 @@ fn fov_controls<S: 'static>(
     stops: &[String],
     fov: &Fov,
     current: &str,
-    preview_w: f32,
-    p: &Palette,
+    controls_w: f32,
     kit: &Kit,
     lens: fn(&mut S) -> &mut CompLockState,
 ) -> El {
-    let deg = fov_degrees(current);
     let last_val = stops.last().map_or("2.60", String::as_str);
     let presets = row()
         .gap(6.0)
@@ -213,7 +250,7 @@ fn fov_controls<S: 'static>(
             lens,
         ));
     let stepper = row()
-        .gap(8.0)
+        .gap(6.0)
         .center_y()
         .child(
             el().key("fov-minus").child(
@@ -225,13 +262,6 @@ fn fov_controls<S: 'static>(
             ),
         )
         .child(
-            RollingText::new("fov-deg-roll", format!("{deg}\u{00b0}"))
-                .value(f64::from(deg))
-                .font(METRIC)
-                .color(p.text)
-                .build(kit),
-        )
-        .child(
             el().key("fov-plus").child(
                 Button::new("+")
                     .variant(ButtonVariant::Neutral)
@@ -240,11 +270,11 @@ fn fov_controls<S: 'static>(
                     .build(kit),
             ),
         );
-    if preview_w < 380.0 {
-        col().w(preview_w).gap(8.0).child(presets).child(stepper)
+    if controls_w < 320.0 {
+        col().w(controls_w).gap(8.0).child(presets).child(stepper)
     } else {
         row()
-            .w(preview_w)
+            .w(controls_w)
             .gap(8.0)
             .center_y()
             .child(presets)
@@ -276,50 +306,16 @@ fn fov_preset_btn<S: 'static>(
     )
 }
 
-fn receipt_manifest_column(manifest: &[ManifestEntry], p: &Palette) -> El {
-    let mut manifest_list = col().w_full().gap(6.0);
-    for item in manifest {
-        manifest_list = manifest_list.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(item.title.clone())
-                        .font(type_::LABEL)
-                        .color(p.text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(
-                    text(item.detail.clone())
-                        .font(MICRO_MONO)
-                        .color(p.text_muted),
-                ),
-        );
-    }
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(
-            text(i18n::pack_manifest())
-                .font(KICKER)
-                .color(p.text_subtle),
-        )
-        .child(manifest_list)
-}
-
-fn receipt_actions_column<S: 'static>(
+fn summary_actions<S: 'static>(
     state: &CompLockState,
     perf: &PerfState,
     game_running: bool,
     p: &Palette,
     kit: &Kit,
-    lens: fn(&mut S) -> &mut CompLockState,
+    hooks: super::Hooks<S>,
     perf_hooks: performance::Hooks<S>,
 ) -> El {
+    let lens = hooks.write;
     let pw = perf_hooks.write;
     let pack_stage = Arc::clone(&state.pack);
     let fov_stage = state.fov_value.clone();
@@ -330,13 +326,27 @@ fn receipt_actions_column<S: 'static>(
         || perf.complock_disk.is_active()
         || perf.has_gameinfo_backup;
 
-    let mut actions = col().w_full().gap(8.0).child(
-        el().key("complock-stage-all").w_full().child(
-            Button::new(i18n::complock_stage_gameinfo_profile())
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Large)
-                .on_press(move |s: &mut S| pw(s).stage_complock_profile(&pack_stage, &fov_stage))
-                .build(kit),
+    let mut actions = row().gap(8.0).center_y().wrap();
+    if perf.complock_disk.is_outdated() {
+        actions = actions.child(ui_kit::pill(
+            i18n::installed_badge_update_available(),
+            p.warn_soft,
+            p.warn.alpha(0.45),
+            p.warn,
+        ));
+    }
+
+    actions = actions.child(
+        el().key("complock-stage-all").child(
+            Button::new(if perf.complock_disk.is_active() {
+                i18n::complock_restage_gameinfo()
+            } else {
+                i18n::complock_stage_gameinfo_profile()
+            })
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .on_press(move |s: &mut S| pw(s).stage_complock_profile(&pack_stage, &fov_stage))
+            .build(kit),
         ),
     );
 
@@ -350,7 +360,6 @@ fn receipt_actions_column<S: 'static>(
         }
         actions = actions.child(
             el().key("complock-undo-gameinfo")
-                .w_full()
                 .child(undo_btn.build(kit)),
         );
     }
@@ -364,20 +373,18 @@ fn receipt_actions_column<S: 'static>(
             if game_running || applying {
                 confirm_btn = confirm_btn.state(rune_kit::State::Disabled);
             }
-            actions = actions.child(
-                row()
-                    .key("complock-remove-confirm")
-                    .w_full()
-                    .gap(6.0)
-                    .child(el().grow(1.0).child(confirm_btn.build(kit)))
-                    .child(
-                        Button::new(i18n::cancel())
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Regular)
-                            .on_press(move |s: &mut S| pw(s).remove_complock_confirm = false)
-                            .build(kit),
-                    ),
-            );
+            actions = actions
+                .child(
+                    el().key("complock-remove-confirm")
+                        .child(confirm_btn.build(kit)),
+                )
+                .child(
+                    Button::new(i18n::cancel())
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |s: &mut S| pw(s).remove_complock_confirm = false)
+                        .build(kit),
+                );
         } else {
             let mut rm_btn = Button::new(i18n::complock_remove_all())
                 .variant(ButtonVariant::Danger)
@@ -386,121 +393,71 @@ fn receipt_actions_column<S: 'static>(
             if game_running || applying {
                 rm_btn = rm_btn.state(rune_kit::State::Disabled);
             }
-            actions = actions.child(
-                el().key("complock-remove-all")
-                    .w_full()
-                    .child(rm_btn.build(kit)),
-            );
+            actions = actions.child(el().key("complock-remove-all").child(rm_btn.build(kit)));
         }
     }
 
-    actions
-        .child(
-            el().key("complock-reset").w_full().child(
-                Button::new(i18n::reset_defaults())
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| lens(s).reset_defaults())
-                    .build(kit),
-            ),
-        )
-        .child(
-            text(i18n::complock_stage_hint())
-                .font(type_::LABEL)
-                .color(p.text_subtle)
-                .w_full()
-                .wrap(),
-        )
+    actions.child(
+        el().key("complock-reset").child(
+            Button::new(i18n::reset_defaults())
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut S| {
+                    let c = lens(s);
+                    c.reset_defaults();
+                    c.mark_hud_user_overridden();
+                    (hooks.save_ui_prefs)(s);
+                })
+                .build(kit),
+        ),
+    )
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "receipt rail passes studio state, perf state, responsive stacked flag, theme, kit, and hooks"
-)]
-pub(super) fn receipt_rail<S: 'static>(
-    state: &CompLockState,
-    perf: &PerfState,
-    game_running: bool,
-    stacked: bool,
-    p: &Palette,
-    kit: &Kit,
-    lens: fn(&mut S) -> &mut CompLockState,
-    perf_hooks: performance::Hooks<S>,
-) -> El {
-    let (avg_gain, low_gain) = state.cached_fps_gain();
-    let manifest = state.cached_manifest();
-    let total_bytes = state.cached_total_bytes();
-    let deg = fov_degrees(&state.fov_value);
+fn manifest_drawer(manifest: &[ManifestEntry], p: &Palette, kit: &Kit) -> El {
+    let mut grid = col().w_full().gap(6.0);
+    for pair in manifest.chunks(2) {
+        let mut r = row().w_full().gap(20.0);
+        for item in pair {
+            r = r.child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(item.title.clone())
+                            .font(type_::LABEL)
+                            .color(p.text)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(item.detail.clone())
+                            .font(MICRO_MONO)
+                            .color(p.text_muted),
+                    ),
+            );
+        }
+        if pair.len() == 1 {
+            r = r.child(el().grow(1.0).min_w(0.0));
+        }
+        grid = grid.child(r);
+    }
 
-    let rail_body = col()
-        .w_full()
-        .padding(16.0)
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(text(i18n::your_pack()).font(KICKER).color(p.accent))
-                .child(spacer())
-                .child(
-                    text(format!("{deg}\u{00b0} FOV"))
-                        .font(MICRO_MONO)
-                        .color(p.text_muted),
-                ),
-        )
-        .child(receipt_fps_box(avg_gain, low_gain, p, kit))
-        .child(
-            text(i18n::active_options_count(state.enabled.len()))
-                .font(type_::LABEL)
-                .color(p.text_muted),
-        )
-        .child(Divider::horizontal().build(kit))
-        .child(receipt_manifest_column(manifest, p))
-        .child(Divider::horizontal().build(kit))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text(i18n::total_download())
-                        .font(type_::LABEL)
-                        .color(p.text_muted)
-                        .grow(1.0),
-                )
-                .child(text(fmt_size(Some(total_bytes))).font(METRIC).color(p.text)),
-        )
-        .child(receipt_actions_column(
-            state,
-            perf,
-            game_running,
-            p,
-            kit,
-            lens,
-            perf_hooks,
-        ));
-
-    let rail = col().key("complock-receipt");
-    let rail = if stacked {
-        rail.w_full()
-    } else {
-        rail.w(276.0)
-    };
-    rail.radius(radius::MD)
-        .clip_rounded(radius::MD)
-        .fill(p.surface_raised)
-        .border(1.0, p.border_strong)
-        .child(el().w_full().h(3.0).fill(p.accent))
-        .child(rail_body)
-}
-
-fn receipt_fps_box(avg_gain: f64, low_gain: f64, p: &Palette, kit: &Kit) -> El {
     col()
+        .key("complock-manifest-drawer")
         .w_full()
-        .padding(12.0)
-        .gap(6.0)
-        .radius(radius::SM)
-        .fill(p.sunken)
-        .border(1.0, p.border)
+        .gap(10.0)
+        .pt(4.0)
+        .child(Divider::horizontal().build(kit))
+        .child(grid)
+}
+
+fn fps_summary_cluster(avg_gain: f64, low_gain: f64, p: &Palette, kit: &Kit) -> El {
+    col()
+        .gap(2.0)
         .child(
             text(i18n::estimated_fps_gain())
                 .font(KICKER)
@@ -508,15 +465,16 @@ fn receipt_fps_box(avg_gain: f64, low_gain: f64, p: &Palette, kit: &Kit) -> El {
         )
         .child(
             row()
-                .w_full()
                 .gap(12.0)
                 .center_y()
                 .child(
-                    col()
+                    row()
+                        .gap(5.0)
+                        .center_y()
                         .child(
                             RollingText::new("receipt-avg", format_signed_pct(avg_gain))
                                 .value(avg_gain * 100.0)
-                                .font(BIG_METRIC)
+                                .font(SUMMARY_METRIC)
                                 .color(p.ok)
                                 .build(kit),
                         )
@@ -527,11 +485,13 @@ fn receipt_fps_box(avg_gain: f64, low_gain: f64, p: &Palette, kit: &Kit) -> El {
                         ),
                 )
                 .child(
-                    col()
+                    row()
+                        .gap(5.0)
+                        .center_y()
                         .child(
                             RollingText::new("receipt-low", format_signed_pct(low_gain))
                                 .value(low_gain * 100.0)
-                                .font(BIG_METRIC)
+                                .font(SUMMARY_METRIC)
                                 .color(p.ok)
                                 .build(kit),
                         )
@@ -542,9 +502,94 @@ fn receipt_fps_box(avg_gain: f64, low_gain: f64, p: &Palette, kit: &Kit) -> El {
                         ),
                 ),
         )
+}
+
+pub(super) fn pack_summary_bar<S: 'static>(
+    state: &CompLockState,
+    perf: &PerfState,
+    game_running: bool,
+    p: &Palette,
+    kit: &Kit,
+    hooks: super::Hooks<S>,
+    perf_hooks: performance::Hooks<S>,
+) -> El {
+    let lens = hooks.write;
+    let (avg_gain, low_gain) = state.cached_fps_gain();
+    let manifest = state.cached_manifest();
+    let total_bytes = state.cached_total_bytes();
+    let deg = fov_degrees(&state.fov_value);
+
+    let fps_cluster = fps_summary_cluster(avg_gain, low_gain, p, kit);
+
+    let chevron = if state.manifest_open {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    };
+    let stats_line = format!(
+        "{deg}\u{00b0} FOV \u{00b7} {} \u{00b7} {}",
+        i18n::active_options_count(state.enabled.len()),
+        fmt_size(Some(total_bytes))
+    );
+    let pack_meta_cluster = col()
+        .gap(4.0)
+        .child(text(stats_line).font(type_::LABEL).color(p.text_muted))
         .child(
-            text(i18n::vs_vanilla())
-                .font(MICRO_MONO)
-                .color(p.text_subtle),
-        )
+            row()
+                .key("complock-manifest-toggle")
+                .role("button")
+                .label(i18n::complock_pack_contents_count(manifest.len()))
+                .px(6.0)
+                .py(2.0)
+                .ml(-6.0)
+                .radius(4.0)
+                .gap(5.0)
+                .center_y()
+                .hover_fill(p.accent_soft)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut S| lens(s).toggle_manifest_open())
+                .child(icon(chevron, 12.0).color(p.accent))
+                .child(
+                    text(i18n::complock_pack_contents_count(manifest.len()))
+                        .font(type_::LABEL)
+                        .color(p.accent),
+                ),
+        );
+
+    let left = row()
+        .gap(16.0)
+        .center_y()
+        .wrap()
+        .child(fps_cluster)
+        .child(el().w(1.0).h(30.0).fill(p.border))
+        .child(pack_meta_cluster);
+
+    let actions = summary_actions(state, perf, game_running, p, kit, hooks, perf_hooks);
+
+    let top_row = row()
+        .w_full()
+        .gap(14.0)
+        .center_y()
+        .wrap()
+        .child(left)
+        .child(spacer())
+        .child(actions);
+
+    let mut card = col()
+        .key("complock-receipt")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(radius::MD)
+        .continuous_corners()
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .child(top_row);
+
+    if state.manifest_open && !manifest.is_empty() {
+        card = card.child(manifest_drawer(manifest, p, kit));
+    }
+
+    card
 }
