@@ -1,6 +1,7 @@
 {
   description = "Shiv — a small, native Deadlock mod manager";
 
+  # Pin github:baxter-society/shiv/release — it moves only after a Cachix push.
   # Binary caches: rust-overlay toolchains come from nix-community and
   # prebuilt Shiv packages come from baxter-society.
   nixConfig = {

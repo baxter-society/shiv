@@ -210,29 +210,82 @@ check_path_hint() {
   esac
 }
 
+# True when this flake URL follows the default branch or main. Those refs can
+# resolve to a commit before Cachix has it. `release` moves only after the push.
+nix_url_follows_uncached_tip() {
+  url="$1"
+  case "$url" in
+    flake:*) url="${url#flake:}" ;;
+  esac
+  url="${url%%#*}"
+  url="${url%%\?*}"
+  case "$url" in
+    "github:${REPO}"|"github:${REPO}/"|"github:${REPO}/main"|"github:${REPO}/main/")
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 install_nixos() {
   need_cmd nix
-  say "Detected NixOS — installing/updating Shiv via nix profile (using baxter-society.cachix.org)."
+  say "Detected NixOS — installing/updating Shiv via nix profile from the cached release branch (baxter-society.cachix.org)."
   say "(Pass --appimage if you prefer the self-updating AppImage instead.)"
-  flake_ref="github:${REPO}"
+  flake_ref="github:${REPO}/release"
   if [ -n "$VERSION" ]; then
     tag="$(resolve_version)"
     flake_ref="github:${REPO}/${tag}"
   fi
 
   existing=""
+  existing_url=""
   if nix profile list >/dev/null 2>&1; then
-    existing="$(nix profile list 2>/dev/null | awk '
-      /^Name:[[:space:]]+/ { name = $2; next }
-      /baxter-society\/shiv|packages\..*\.shiv/ {
-        if (name != "") { print name; exit }
-        if ($1 ~ /^[0-9]+$/) { print $1; exit }
+    parsed="$(nix profile list 2>/dev/null | awk -v repo="$REPO" '
+      BEGIN { done = 0; name = ""; url = "" }
+      function finish(n, u) {
+        if (done || n == "") return
+        if (index(u, repo) > 0 || index(n, "shiv") > 0) {
+          printf "%s|%s\n", n, u
+          done = 1
+        }
       }
-      /^$/ { name = "" }
+      /^Name:[[:space:]]+/ { name = $2; next }
+      /^Original flake URL:/ {
+        url = $0
+        sub(/^[^:]*:[[:space:]]+/, "", url)
+        next
+      }
+      /^$/ {
+        finish(name, url)
+        if (done) exit
+        name = ""
+        url = ""
+        next
+      }
+      $0 ~ repo || $0 ~ /packages\..*\.shiv/ {
+        if (name != "") next
+        if ($1 ~ /^[0-9]+$/) {
+          legacy = $2
+          sub(/^flake:/, "", legacy)
+          sub(/#.*$/, "", legacy)
+          finish($1, legacy)
+          if (done) exit
+        }
+      }
+      END { finish(name, url) }
     ')"
+    if [ -n "$parsed" ]; then
+      existing="${parsed%%|*}"
+      existing_url="${parsed#*|}"
+    fi
   fi
 
-  if [ -n "$existing" ] && [ -z "$VERSION" ]; then
+  # Upgrade in place when this entry already tracks release (or a tag the user
+  # did not ask to replace). Default-branch and main installs are reinstalled
+  # onto release so the next upgrade stays on the cached branch.
+  if [ -n "$existing" ] && [ -z "$VERSION" ] && ! nix_url_follows_uncached_tip "$existing_url"; then
     say "Upgrading existing Nix profile entry (${existing})..."
     nix profile upgrade --accept-flake-config "$existing" \
       || nix profile upgrade --accept-flake-config '.*shiv.*'
@@ -293,7 +346,7 @@ install_linux_appimage() {
   case "$arch" in
     x86_64|amd64) ;;
     aarch64|arm64)
-      die "Prebuilt Linux AppImages are x86_64 only. On aarch64 Linux, install via Nix (nix profile install --accept-flake-config github:${REPO}) or build from source."
+      die "Prebuilt Linux AppImages are x86_64 only. On aarch64 Linux, install via Nix (nix profile install --accept-flake-config github:${REPO}/release) or build from source."
       ;;
     *)
       die "Unsupported Linux architecture: ${arch}"

@@ -48,7 +48,7 @@ curl -fsSL https://baxter-society.github.io/shiv/install.sh | sh
 ```
 
 - **Linux (Ubuntu, Arch, Fedora, Debian, SteamOS, Bazzite, etc.):** downloads and verifies the latest AppImage, installs it to `~/.local/share/shiv/Shiv.AppImage`, puts the `shiv` CLI on `~/.local/bin/shiv` (with automatic FUSE-less fallback and working in-app self-updates), and registers the desktop launcher icon and 1-click URI handlers.
-- **NixOS:** auto-detects `/etc/NIXOS` and installs/upgrades via `nix profile` using `baxter-society.cachix.org` (pass `sh -s -- --appimage` if you prefer the self-updating AppImage).
+- **NixOS:** auto-detects `/etc/NIXOS` and installs/upgrades via `nix profile` from the cached `release` branch (`baxter-society.cachix.org`). Pass `sh -s -- --appimage` if you prefer the self-updating AppImage.
 - **macOS (Experimental):** installs `Shiv.app` (Apple Silicon, unsigned/ad-hoc signed) into `/Applications` (or `~/Applications`) and symlinks `~/.local/bin/shiv`.
 - Re-run the same command anytime to update, or pass `sh -s -- --uninstall` to remove Shiv.
 
@@ -94,16 +94,16 @@ Reaches the default Steam folders (native and Flatpak Steam). For a Steam librar
 
 ### NixOS & Nix (Flake)
 
-Prebuilt Linux binaries are cached at `https://baxter-society.cachix.org` (public key `baxter-society.cachix.org-1:le3uet/jxkgxY3mEnUgG3pr1R9f0UPQ+PmX+jaOsPA4=`). Pass `--accept-flake-config` to pull from it without editing your Nix config:
+Prebuilt Linux binaries are cached at `https://baxter-society.cachix.org` (public key `baxter-society.cachix.org-1:le3uet/jxkgxY3mEnUgG3pr1R9f0UPQ+PmX+jaOsPA4=`). Nix users should pin the [`release`](https://github.com/baxter-society/shiv/tree/release) branch: it moves only after that commit's binaries are in the cache, so `nix flake update shiv` keeps using it. Pass `--accept-flake-config` to pull from the cache without editing your Nix config:
 
 ```sh
-nix run --accept-flake-config github:baxter-society/shiv
+nix run --accept-flake-config github:baxter-society/shiv/release
 ```
 
 Or install it into your user profile:
 
 ```sh
-nix profile install --accept-flake-config github:baxter-society/shiv
+nix profile install --accept-flake-config github:baxter-society/shiv/release
 ```
 
 For a declarative NixOS or Home Manager setup, add Shiv as a flake input:
@@ -112,7 +112,7 @@ For a declarative NixOS or Home Manager setup, add Shiv as a flake input:
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    shiv.url = "github:baxter-society/shiv";
+    shiv.url = "github:baxter-society/shiv/release";
   };
 
   outputs = { self, nixpkgs, shiv, ... }: {
@@ -131,6 +131,8 @@ For a declarative NixOS or Home Manager setup, add Shiv as a flake input:
 ```
 
 The flake exports `packages.<system>.default` (alias `packages.<system>.shiv`) for `x86_64-linux` and `aarch64-linux`, including the `.desktop` entry, application icon, and patched runtime RPATH (`wayland`, `vulkan-loader`, `libxkbcommon`, `fontconfig`, `dbus`). For Home Manager, add the same package to `home.packages`. Update later with `nix flake update shiv`.
+
+To follow the latest unreleased commits on `main` instead, pin `github:baxter-society/shiv`. Those commits may not be cached yet, so you may rebuild.
 
 To trust the binary cache permanently on NixOS:
 

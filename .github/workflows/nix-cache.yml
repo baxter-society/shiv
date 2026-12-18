@@ -1,13 +1,19 @@
 name: Nix Cache
 
-# Builds the Linux flake package and devShell on release tags (and manual runs),
-# pushing newly built store paths to baxter-society.cachix.org.
+# Builds the Linux flake package and devShell, pushing store paths to
+# baxter-society.cachix.org. `release` is fast-forwarded only after a main
+# build's Cachix push succeeds, so Nix users pin
+# github:baxter-society/shiv/release and never get an uncached commit.
+# Tags stay cached too; they do not move `release`. Never force-push it.
 # Requires org or repository secret `CACHIX_AUTH_TOKEN`.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
+# One run per ref. A newer main push cancels the older build so a stale
+# job cannot finish after `release` has already moved past it.
 concurrency:
   group: nix-cache-${{ github.ref }}
   cancel-in-progress: true
@@ -46,3 +52,36 @@ jobs:
         run: |
           nix build --print-build-logs .#packages.${{ matrix.system }}.default
           nix build --print-build-logs --no-link .#devShells.${{ matrix.system }}.default
+
+  # `needs: build` waits until every matrix leg, including the Cachix post
+  # step, has succeeded. A failed or skipped push leaves `release` where it is.
+  advance-release:
+    needs: build
+    if: ${{ github.ref == 'refs/heads/main' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: nix-cache-advance-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fast-forward release to the cached commit
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --heads origin refs/heads/release >/dev/null 2>&1; then
+            git fetch origin '+refs/heads/release:refs/remotes/origin/release'
+            if git merge-base --is-ancestor "$GITHUB_SHA" origin/release; then
+              echo "release already contains ${GITHUB_SHA}; not moving backwards"
+              exit 0
+            fi
+            if ! git merge-base --is-ancestor origin/release "$GITHUB_SHA"; then
+              echo "release has diverged from ${GITHUB_SHA}; refusing to force-push" >&2
+              exit 1
+            fi
+          fi
+          git push origin "${GITHUB_SHA}:refs/heads/release"

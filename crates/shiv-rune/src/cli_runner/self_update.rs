@@ -34,7 +34,7 @@ pub(crate) fn run_self_update(check_only: bool) -> Result<(), String> {
     match &target {
         Target::Managed(ManagedChannel::Nix) => {
             println!(
-                "Managed by Nix. Update with:\n  nix profile upgrade --accept-flake-config '.*shiv.*'\nOr in a flake:\n  nix flake update shiv"
+                "Managed by Nix. Update with:\n  nix profile upgrade --accept-flake-config '.*shiv.*'\nOr in a flake pinned to github:baxter-society/shiv/release:\n  nix flake update shiv"
             );
             return Ok(());
         }

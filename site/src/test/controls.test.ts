@@ -84,6 +84,9 @@ test('InstallTabs auto-detects OS, links direct downloads, and copies NixOS/CLI 
   });
   expect(res.ok, res.error?.message).toBe(true);
   expect(writeText).toHaveBeenCalledWith(expect.stringContaining('shiv.packages.'));
+  expect(writeText).toHaveBeenCalledWith(
+    expect.stringContaining('github:baxter-society/shiv/release'),
+  );
   expect(writeText).toHaveBeenCalledWith(expect.stringContaining('baxter-society.cachix.org'));
   expect(writeText).toHaveBeenCalledWith('shiv repair --apply');
   expect(
