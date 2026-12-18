@@ -226,7 +226,7 @@ class InstallScriptTests(unittest.TestCase):
                 f"printf '%s\\n' \"$*\" >> \"{log_file}\"\n"
                 f"if [ \"$1\" = \"profile\" ] && [ \"$2\" = \"list\" ]; then\n"
                 f"  if [ -f \"{state_file}\" ]; then\n"
-                f"    printf 'Name:               shiv\\nFlake attribute:    packages.x86_64-linux.default\\nOriginal flake URL: github:baxter-society/shiv\\n\\n'\n"
+                f"    printf 'Name:               shiv\\nFlake attribute:    packages.x86_64-linux.default\\nOriginal flake URL: github:baxter-society/shiv/release\\n\\n'\n"
                 f"  fi\n"
                 f"  exit 0\n"
                 f"fi\n"
@@ -265,8 +265,114 @@ class InstallScriptTests(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, msg=res2.stderr)
 
             log = log_file.read_text(encoding="utf-8")
-            self.assertIn("profile install --accept-flake-config github:baxter-society/shiv", log)
+            self.assertIn(
+                "profile install --accept-flake-config github:baxter-society/shiv/release",
+                log,
+            )
+            self.assertNotIn("github:baxter-society/shiv\n", log)
+            self.assertNotIn("github:baxter-society/shiv ", log)
             self.assertIn("profile upgrade --accept-flake-config shiv", log)
+            self.assertNotIn("profile remove", log)
+
+    def test_nixos_reinstalls_uncached_branch_onto_release(self) -> None:
+        profiles = {
+            "default-branch": (
+                "Name:               shiv\n"
+                "Flake attribute:    packages.x86_64-linux.default\n"
+                "Original flake URL: github:baxter-society/shiv\n"
+                "\n"
+            ),
+            "main": (
+                "Name:               shiv\n"
+                "Flake attribute:    packages.x86_64-linux.default\n"
+                "Original flake URL: github:baxter-society/shiv/main\n"
+                "\n"
+            ),
+            "legacy-main": (
+                "0 github:baxter-society/shiv#packages.x86_64-linux.default "
+                "github:baxter-society/shiv/deadbeef\n"
+            ),
+        }
+        for label, profile_list in profiles.items():
+            with self.subTest(profile=label):
+                log = self._nixos_profile_log(profile_list)
+                self.assertIn(
+                    "profile install --accept-flake-config github:baxter-society/shiv/release",
+                    log,
+                )
+                self.assertIn("profile remove", log)
+                self.assertNotIn("profile upgrade", log)
+
+    def test_nixos_upgrades_release_and_tag_pins_in_place(self) -> None:
+        profiles = {
+            "release": (
+                "Name:               shiv\n"
+                "Flake attribute:    packages.x86_64-linux.default\n"
+                "Original flake URL: github:baxter-society/shiv/release\n"
+                "Locked flake URL:   github:baxter-society/shiv/deadbeef\n"
+                "\n"
+            ),
+            "legacy-release": (
+                "0 flake:github:baxter-society/shiv/release#packages.x86_64-linux.default "
+                "github:baxter-society/shiv/deadbeef\n"
+            ),
+            "tag": (
+                "Name:               shiv\n"
+                "Flake attribute:    packages.x86_64-linux.default\n"
+                "Original flake URL: github:baxter-society/shiv/v0.32.2\n"
+                "\n"
+            ),
+        }
+        for label, profile_list in profiles.items():
+            with self.subTest(profile=label):
+                log = self._nixos_profile_log(profile_list)
+                self.assertIn("profile upgrade", log)
+                self.assertNotIn("profile remove", log)
+                self.assertNotIn("profile install", log)
+
+    def _nixos_profile_log(self, profile_list: str) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "fakebin"
+            fake_bin.mkdir()
+            log_file = tmp_path / "nix.log"
+            state_file = tmp_path / "installed"
+            state_file.touch()
+            fake_nix = fake_bin / "nix"
+            fake_nix.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> \"{log_file}\"\n"
+                "if [ \"$1\" = \"profile\" ] && [ \"$2\" = \"list\" ]; then\n"
+                "  if [ -f \"$SHIV_TEST_PROFILE_STATE\" ]; then\n"
+                "    printf '%s' \"$SHIV_TEST_PROFILE_LIST\"\n"
+                "  fi\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_nix.chmod(0o755)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOME": str(tmp_path),
+                    "PATH": f"{fake_bin}:{env.get('PATH', '')}",
+                    "SHIV_INSTALL_OS": "Linux",
+                    "SHIV_INSTALL_NIXOS": "1",
+                    "SHIV_TEST_PROFILE_LIST": profile_list,
+                    "SHIV_TEST_PROFILE_STATE": str(state_file),
+                }
+            )
+            res = subprocess.run(
+                ["sh", str(INSTALL_SH)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+            return log_file.read_text(encoding="utf-8")
 
     def test_macos_experimental_install(self) -> None:
         fake_zip = b"fake-macos-zip-bytes"

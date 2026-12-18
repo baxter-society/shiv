@@ -424,7 +424,7 @@ export function getInstallMethods(
       id: 'nixos',
       label: 'NixOS / Nix',
       summary:
-        'Use the one-line installer (auto-detects NixOS and pulls from baxter-society.cachix.org) or add the flake declaratively to your NixOS / Home Manager configuration.',
+        'Use the one-line installer (auto-detects NixOS and installs the cached release branch from baxter-society.cachix.org) or pin github:baxter-society/shiv/release in your NixOS / Home Manager flake.',
       blocks: [
         {
           id: 'nixos-oneliner',
@@ -434,12 +434,12 @@ export function getInstallMethods(
         {
           id: 'nixos-run',
           label: 'Try once without installing (uses baxter-society.cachix.org)',
-          code: 'nix run --accept-flake-config github:baxter-society/shiv',
+          code: 'nix run --accept-flake-config github:baxter-society/shiv/release',
         },
         {
           id: 'nixos-profile',
           label: 'Install into your user profile',
-          code: 'nix profile install --accept-flake-config github:baxter-society/shiv',
+          code: 'nix profile install --accept-flake-config github:baxter-society/shiv/release',
         },
         {
           id: 'nixos-flake',
@@ -447,7 +447,7 @@ export function getInstallMethods(
           code: `{
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    shiv.url = "github:baxter-society/shiv";
+    shiv.url = "github:baxter-society/shiv/release";
   };
 
   outputs = { self, nixpkgs, shiv, ... }: {
@@ -481,7 +481,7 @@ export function getInstallMethods(
           code: `nix run nixpkgs#appimage-run -- ./Shiv-${version}-x86_64.AppImage`,
         },
       ],
-      note: 'Prebuilt Linux binaries are cached at baxter-society.cachix.org. The flake exports packages.<system>.default (and .shiv) for x86_64-linux / aarch64-linux, bundling the desktop entry, icon, and runtime RPATH (Wayland, Vulkan, fontconfig, libxkbcommon, dbus). For Home Manager, put the same package in home.packages and run nix flake update shiv to update. If you prefer the self-updating AppImage from the Linux tab, enabling programs.appimage.binfmt = true lets you run ./Shiv-...AppImage directly.',
+      note: 'Pin github:baxter-society/shiv/release. That branch moves only after the binaries are on baxter-society.cachix.org, so nix flake update shiv keeps using the cache. Pin github:baxter-society/shiv to follow main; those commits may rebuild. The flake exports packages.<system>.default (and .shiv) for x86_64-linux / aarch64-linux, bundling the desktop entry, icon, and runtime RPATH (Wayland, Vulkan, fontconfig, libxkbcommon, dbus). For Home Manager, put the same package in home.packages. If you prefer the self-updating AppImage from the Linux tab, enabling programs.appimage.binfmt = true lets you run ./Shiv-...AppImage directly.',
     },
     {
       id: 'source',
