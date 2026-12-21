@@ -260,6 +260,10 @@ fn fetch_artifact(url: &str, user_agent: &str) -> Result<String, String> {
         let cap = u64::try_from(complock::MAX_PACK_BYTES).unwrap_or(u64::MAX);
         return shiv_api::complock_mirror_text(url, user_agent, cap).map_err(|e| e.to_string());
     }
+    if url == complock::MIRROR_SIG_URL {
+        let cap = u64::try_from(complock::MAX_SIG_BYTES).unwrap_or(u64::MAX);
+        return shiv_api::complock_mirror_text(url, user_agent, cap).map_err(|e| e.to_string());
+    }
     if url == complock::ENHANCED_HUD_URL {
         let cap = u64::try_from(complock::MAX_ENHANCED_BYTES).unwrap_or(u64::MAX);
         return shiv_api::complock_mirror_text(url, user_agent, cap).map_err(|e| e.to_string());
@@ -270,6 +274,10 @@ fn fetch_artifact(url: &str, user_agent: &str) -> Result<String, String> {
     }
     if url == complock::ARTIFACT_PACK_URL {
         let cap = u64::try_from(complock::MAX_PACK_BYTES).unwrap_or(u64::MAX);
+        return shiv_api::release_asset_text(url, user_agent, cap).map_err(|e| e.to_string());
+    }
+    if url == complock::ARTIFACT_SIG_URL {
+        let cap = u64::try_from(complock::MAX_SIG_BYTES).unwrap_or(u64::MAX);
         return shiv_api::release_asset_text(url, user_agent, cap).map_err(|e| e.to_string());
     }
     if url == complock::ARTIFACT_ENHANCED_HUD_URL {

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::perf::ConfigEntry;
 
 use super::inspect::revision;
-use super::pack::is_safe_release_tag;
+use super::pack::{is_safe_release_tag, is_sha256_hex};
 use super::unpack::part_url_for_tag;
 use super::{ARTIFACT_SCHEMA, MAX_ENHANCED_BYTES, META, MODEL_LEVEL};
 
@@ -18,6 +18,8 @@ pub(super) struct BakedMeta {
     pub(super) schema: u64,
     #[serde(default = "default_model")]
     pub(super) model: u64,
+    #[serde(default)]
+    pub(super) revision: Option<u64>,
     pub(super) game: String,
     pub(super) fetched: String,
 }
@@ -39,7 +41,11 @@ pub(super) fn build_meta() -> Option<&'static BakedMeta> {
 
 fn parse_meta() -> Option<BakedMeta> {
     let meta: BakedMeta = serde_json::from_str(META).ok()?;
-    (meta.schema == ARTIFACT_SCHEMA && meta.model >= 1 && meta.model <= MODEL_LEVEL).then_some(meta)
+    (meta.schema == ARTIFACT_SCHEMA
+        && meta.model >= 1
+        && meta.model <= MODEL_LEVEL
+        && meta.revision != Some(0))
+    .then_some(meta)
 }
 
 pub(super) fn baked_model() -> u64 {
@@ -156,6 +162,8 @@ pub(super) struct RawEstScale {
 pub(super) struct RawArtifact {
     #[serde(default)]
     pub(super) app_min: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(super) revision: Option<u64>,
     pub(super) gameinfo: String,
     #[serde(default)]
     pub(super) est_scale: Option<RawEstScale>,
@@ -357,19 +365,23 @@ pub(super) struct RawPart {
     pub(super) crc: u32,
     #[serde(default)]
     pub(super) csize: u64,
+    #[serde(default)]
+    pub(super) sha256: Option<String>,
     #[serde(default, deserialize_with = "url_list")]
     pub(super) url: Vec<String>,
 }
 
 /// One VPK file of a pak: the raw-DEFLATE stream its `urls` download — a
 /// big pak arrives in numbered pieces that concatenate, in order, into the
-/// one stream — and the size and CRC the decompressed VPK must have.
+/// one stream — and the size, CRC, and optional SHA-256 the decompressed VPK
+/// must have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
     pub name: String,
     pub size: u64,
     pub crc: u32,
     pub csize: u64,
+    pub sha256: Option<String>,
     pub urls: Vec<String>,
 }
 
@@ -553,6 +565,8 @@ struct RawEnhancedPart {
     size: u64,
     crc: u32,
     csize: u64,
+    #[serde(default)]
+    uncompressed_sha256: Option<String>,
     #[serde(deserialize_with = "url_list")]
     url: Vec<String>,
 }
@@ -603,11 +617,22 @@ fn convert_enhanced_entry(
         for raw_url in part.url {
             urls.push(part_url_for_tag(&raw_url, release_tag)?);
         }
+        let sha256 = match part.uncompressed_sha256 {
+            Some(raw) => {
+                let normalized = raw.trim().to_ascii_lowercase();
+                if !is_sha256_hex(&normalized) {
+                    return None;
+                }
+                Some(normalized)
+            }
+            None => None,
+        };
         parts.push(Part {
             name: part.name,
             size: part.size,
             crc: part.crc,
             csize: part.csize,
+            sha256,
             urls,
         });
     }

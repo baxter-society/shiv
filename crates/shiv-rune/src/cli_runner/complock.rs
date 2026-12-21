@@ -25,11 +25,15 @@ const USER_AGENT: &str = concat!("shiv/", env!("CARGO_PKG_VERSION"));
 const MAX_COMPLOCK_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024;
 
 fn fetch_complock_artifact(url: &str) -> Result<String, String> {
-    if url.starts_with(MIRROR_SITE) {
-        complock_mirror_text(url, USER_AGENT, MAX_COMPLOCK_ARTIFACT_BYTES)
-            .map_err(|e| e.to_string())
+    let cap = if url == complock::MIRROR_SIG_URL || url == complock::ARTIFACT_SIG_URL {
+        u64::try_from(complock::MAX_SIG_BYTES).unwrap_or(u64::MAX)
     } else {
-        release_asset_text(url, USER_AGENT, MAX_COMPLOCK_ARTIFACT_BYTES).map_err(|e| e.to_string())
+        MAX_COMPLOCK_ARTIFACT_BYTES
+    };
+    if url.starts_with(MIRROR_SITE) {
+        complock_mirror_text(url, USER_AGENT, cap).map_err(|e| e.to_string())
+    } else {
+        release_asset_text(url, USER_AGENT, cap).map_err(|e| e.to_string())
     }
 }
 
@@ -129,6 +133,7 @@ fn download_and_unpack_pak(
             part.size,
             part.csize,
             part.urls.first().map_or("", String::as_str),
+            part.sha256.as_deref(),
         )?;
         final_paths.push(staged_vpk);
     }

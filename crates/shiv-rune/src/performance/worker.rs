@@ -517,6 +517,7 @@ fn download_pack_parts_blocking<S: 'static>(
             part.size,
             part.csize,
             part.urls.first().map_or("", String::as_str),
+            part.sha256.as_deref(),
         )?;
         final_paths.push(staged_vpk);
     }

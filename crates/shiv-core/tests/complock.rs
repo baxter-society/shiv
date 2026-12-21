@@ -38,6 +38,7 @@ fn split_at_half(bytes: &[u8]) -> (&[u8], &[u8]) {
 const SOUNDCAP_CSIZE: u64 = 7_611;
 const SOUNDCAP_SIZE: u64 = 24_989;
 const SOUNDCAP_CRC: u32 = 3_218_033_789;
+const SOUNDCAP_SHA256: &str = "af99a150bd456254ebb4edff9540a01033abc52325fba093d44224972d2b7936";
 
 #[test]
 fn options_carry_ids_groups_and_unique_pak_urls() {
@@ -250,6 +251,7 @@ fn the_soundcap_part_unpacks_to_the_declared_vpk() {
         SOUNDCAP_SIZE,
         SOUNDCAP_CSIZE,
         "/dl/pack/soundcap.af99a150bd.z",
+        Some(SOUNDCAP_SHA256),
     )
     .expect("the part unpacks");
     assert_eq!(std::fs::read(&dest).expect("the vpk"), unpacked);
@@ -276,6 +278,7 @@ fn unpack_pak_refuses_mismatched_parts_and_leaves_nothing_behind() {
         head.len() as u64,
         csize,
         "piece.z",
+        None,
     )
     .expect("a VPK-shaped part unpacks");
     assert_eq!(std::fs::read(&dest).expect("the vpk"), head);
@@ -287,7 +290,8 @@ fn unpack_pak_refuses_mismatched_parts_and_leaves_nothing_behind() {
                 crc,
                 size,
                 csize,
-                "piece.z"
+                "piece.z",
+                None,
             )
             .is_err(),
             "a wrong crc or size is refused"
@@ -307,6 +311,7 @@ fn unpack_pak_refuses_mismatched_parts_and_leaves_nothing_behind() {
             TINY_CONTENT.len() as u64,
             plain_csize,
             "piece.z",
+            None,
         )
         .is_err(),
         "content without the VPK signature is refused"
@@ -341,6 +346,7 @@ fn unpack_pak_stops_when_the_output_or_the_download_does_not_match() {
         size - 1,
         csize,
         "piece.z",
+        None,
     )
     .expect_err("output past size");
     assert!(too_big.contains("larger than the site says"), "{too_big}");
@@ -352,6 +358,7 @@ fn unpack_pak_stops_when_the_output_or_the_download_does_not_match() {
         size,
         csize + 1,
         "piece.z",
+        None,
     )
     .expect_err("compressed size");
     assert!(bad_csize.contains("compressed"), "{bad_csize}");
@@ -363,9 +370,44 @@ fn unpack_pak_stops_when_the_output_or_the_download_does_not_match() {
         size,
         csize,
         "part.0000000000.z",
+        None,
     )
     .expect_err("sha prefix");
     assert!(bad_sha.contains("SHA-256"), "{bad_sha}");
+    assert!(!dest.exists());
+    let full_sha = sha256_hex(&head);
+    let bad_full_sha = format!(
+        "{}{}{}",
+        &full_sha[..10],
+        if &full_sha[10..11] == "0" { "1" } else { "0" },
+        &full_sha[11..]
+    );
+    let err_full_sha = complock::unpack_pak(
+        std::slice::from_ref(&piece),
+        &dest,
+        crc,
+        size,
+        csize,
+        &format!("part.{}.z", &full_sha[..10]),
+        Some(&bad_full_sha),
+    )
+    .expect_err("full sha256 mismatch even with matching prefix");
+    assert!(err_full_sha.contains("SHA-256"), "{err_full_sha}");
+    assert!(!dest.exists());
+    let err_malformed_sha = complock::unpack_pak(
+        std::slice::from_ref(&piece),
+        &dest,
+        crc,
+        size,
+        csize,
+        "piece.z",
+        Some("not-a-sha256"),
+    )
+    .expect_err("malformed sha256");
+    assert!(
+        err_malformed_sha.contains("invalid SHA-256"),
+        "{err_malformed_sha}"
+    );
     assert!(!dest.exists());
     complock::unpack_pak(
         std::slice::from_ref(&piece),
@@ -374,8 +416,9 @@ fn unpack_pak_stops_when_the_output_or_the_download_does_not_match() {
         size,
         csize,
         "piece.z",
+        Some(&full_sha),
     )
-    .expect("a url without a hash suffix still unpacks");
+    .expect("a url without a hash suffix still unpacks when full sha256 matches");
     assert_eq!(std::fs::read(&dest).expect("kept"), head);
 }
 
@@ -463,6 +506,7 @@ fn live_parts_unpack_to_the_declared_vpks() {
                 part.size,
                 part.csize,
                 part.urls.first().map(String::as_str).unwrap_or(""),
+                part.sha256.as_deref(),
             )
             .unwrap_or_else(|e| panic!("{} ({:?}): {e}", pak.title, part.urls));
             println!(
@@ -1085,6 +1129,7 @@ fn a_pak_with_the_parts_bytes_is_reused_under_any_number() {
         size: bytes.len() as u64,
         crc: complock::crc32(bytes),
         csize: 1,
+        sha256: Some(sha256_hex(bytes)),
         urls: vec!["/x".into()],
     };
     std::fs::write(addons.join("pak12_dir.vpk"), bytes).expect("pak12");
@@ -1183,6 +1228,24 @@ fn a_pak_with_the_parts_bytes_is_reused_under_any_number() {
     );
     assert!(addons.join("pak03_dir.vpk").is_file());
     assert!(!addons.join(&part.name).exists());
+
+    // Wrong full SHA-256 prevents reuse even when size and CRC match.
+    let bad_sha = complock::Part {
+        sha256: Some("0".repeat(64)),
+        ..part.clone()
+    };
+    assert_eq!(
+        complock::locate_reusable(&addons, &bad_sha).expect("scan"),
+        None
+    );
+    let malformed_sha = complock::Part {
+        sha256: Some("bad-hex".into()),
+        ..part
+    };
+    assert_eq!(
+        complock::locate_reusable(&addons, &malformed_sha).expect("scan"),
+        None
+    );
 }
 
 fn manifest(rel: &str) -> PathBuf {
@@ -1685,12 +1748,27 @@ fn enhanced_hud_parses_resolves_caches_and_integrates_with_pack_load() {
         0x55667788
     );
 
-    // Reject path traversal and oversized payloads.
+    // Reject path traversal, malformed uncompressed_sha256, and oversized payloads.
     let traversal =
         enhanced_json.replace("/dl/pack/hud_enhanced.1234567890.z", "/dl/pack/../secret.z");
     assert!(complock::EnhancedHud::parse(&traversal).is_none());
     let oversized = " ".repeat(complock::MAX_ENHANCED_BYTES + 1);
     assert!(complock::EnhancedHud::parse(&oversized).is_none());
+
+    let valid_sha = "a".repeat(64);
+    let mut with_sha: serde_json::Value = serde_json::from_str(&enhanced_json).unwrap();
+    with_sha["hud"]["default"]["parts"][0]["uncompressed_sha256"] = serde_json::json!(valid_sha);
+    let parsed_with_sha =
+        complock::EnhancedHud::parse(&with_sha.to_string()).expect("parse enhanced with sha256");
+    assert_eq!(
+        parsed_with_sha.default_pak.as_ref().unwrap().parts[0]
+            .sha256
+            .as_deref(),
+        Some(valid_sha.as_str())
+    );
+    with_sha["hud"]["default"]["parts"][0]["uncompressed_sha256"] =
+        serde_json::json!("not-valid-sha");
+    assert!(complock::EnhancedHud::parse(&with_sha.to_string()).is_none());
 
     // Live load caches to disk (with GitHub Releases fallback), then offline fallback reads cache.
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1935,4 +2013,42 @@ fn check_gameinfo_unmapped_changes_flags_unmapped_rendering_edits() {
         complock::check_gameinfo_unmapped_changes("GameInfo { unclosed", GAMEINFO_ASSET).as_slice(),
         [complock::PackProblem::Unparsed(_)]
     ));
+}
+
+#[test]
+fn revision_and_part_sha256_are_optional_keys_and_malformed_part_sha256_fails() {
+    let mut with_new_fields = asset_value();
+    with_new_fields["revision"] = serde_json::json!(322_000_001u64);
+    let first_pak = with_new_fields["files"]
+        .as_object_mut()
+        .expect("files")
+        .values_mut()
+        .next()
+        .expect("first pak");
+    first_pak["parts"][0]["sha256"] = serde_json::json!(SOUNDCAP_SHA256);
+
+    let fresh = with_new_fields.to_string();
+    assert_eq!(
+        complock::check_pack(&fresh, GAMEINFO_ASSET, OPTIONS_ASSET),
+        []
+    );
+    assert_eq!(
+        complock::check_pack(OPTIONS_ASSET, GAMEINFO_ASSET, &fresh),
+        []
+    );
+
+    let mut bad_sha = asset_value();
+    let hud_pak = bad_sha["base"][0]["pak"]
+        .as_str()
+        .expect("hud pak")
+        .to_owned();
+    bad_sha["files"][&hud_pak]["parts"][0]["sha256"] = serde_json::json!("short");
+    let problems = complock::check_pack(&bad_sha.to_string(), GAMEINFO_ASSET, OPTIONS_ASSET);
+    assert!(
+        problems.iter().any(|p| matches!(
+            p,
+            complock::PackProblem::IncompletePart { pak, .. } if pak == &hud_pak
+        )),
+        "{problems:?}"
+    );
 }

@@ -36,8 +36,8 @@ pub use inspect::{
 };
 pub use pack::{
     PackLoad, PackOrigin, app_requires_newer_shiv, baked_pack, baked_pack_arc,
-    gameinfo_matches_pack, load_cached_pack, load_enhanced_hud, load_pack, pack_cache_dir,
-    pack_refresh_due,
+    gameinfo_matches_pack, load_cached_pack, load_enhanced_hud, load_pack, load_pack_with_key,
+    pack_cache_dir, pack_refresh_due, verify_pack_signature, verify_pack_signature_with_key,
 };
 pub use types::{
     Choice, EnhancedHud, EstScale, Fov, GameinfoCard, Group, Hud, HudEnhancement, PackOption, Pak,
@@ -71,6 +71,12 @@ pub const MIRROR_META_URL: &str = "https://baxter-society.github.io/complock/met
 
 /// Primary CompLock pack data (`pack-data.json`) on GitHub Pages.
 pub const MIRROR_PACK_URL: &str = "https://baxter-society.github.io/complock/pack-data.json";
+
+/// Primary detached Ed25519 signature (`pack-data.json.sig`) on GitHub Pages.
+pub const MIRROR_SIG_URL: &str = "https://baxter-society.github.io/complock/pack-data.json.sig";
+
+/// Pinned upstream Base64 Ed25519 public key from `deadlockconfig.com/docs/pack/public-key.txt`.
+pub const UPSTREAM_PUBLIC_KEY_B64: &str = "H39tHmpMMh5GnB4Kg0EgEs2BAKlSdC2yOrdskMBzTsU=";
 
 /// Mirror web HP Bar Builder page (`Send to Shiv` bridge supported).
 pub const MIRROR_HPBAR_BUILDER_URL: &str = "https://baxter-society.github.io/complock/hpbars/";
@@ -161,17 +167,27 @@ pub const ARTIFACT_META_URL: &str =
 pub const ARTIFACT_PACK_URL: &str =
     "https://github.com/baxter-society/complock/releases/latest/download/pack-data.json";
 
+/// Fallback detached Ed25519 signature (`pack-data.json.sig`) on [`MIRROR_REPO`] GitHub Releases.
+pub const ARTIFACT_SIG_URL: &str =
+    "https://github.com/baxter-society/complock/releases/latest/download/pack-data.json.sig";
+
 /// Hard byte cap on `meta.json` before parsing.
 pub const MAX_META_BYTES: usize = 16 * 1024;
 
 /// Hard byte cap on `pack-data.json` before parsing.
 pub const MAX_PACK_BYTES: usize = 2 * 1024 * 1024;
 
+/// Hard byte cap on `pack-data.json.sig` before decoding.
+pub const MAX_SIG_BYTES: usize = 4096;
+
 /// How long a successful look at the published artifact stays current while the screen is open.
 pub const PACK_REFRESH: Duration = Duration::from_mins(5);
 
 /// The cached pack-data file inside the shiv cache directory.
 pub const PACK_CACHE_FILE: &str = "pack-data.json";
+
+/// The cached detached Ed25519 signature file inside the shiv cache directory.
+pub const PACK_SIG_CACHE_FILE: &str = "pack-data.json.sig";
 
 /// The cached metadata file inside the shiv cache directory.
 pub const PACK_META_CACHE_FILE: &str = "pack-meta.json";
