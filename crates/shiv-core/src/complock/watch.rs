@@ -127,7 +127,11 @@ pub fn check_pack(fresh: &str, gameinfo: &str, last_good: &str) -> Vec<PackProbl
             None => problems.push(PackProblem::MissingPak { card, pak }),
             Some(found) => {
                 for part in &found.parts {
-                    if part.url.is_empty() || part.size == 0 || part.crc == 0 {
+                    let bad_sha = part
+                        .sha256
+                        .as_deref()
+                        .is_some_and(|h| !super::pack::is_sha256_hex(h));
+                    if part.url.is_empty() || part.size == 0 || part.crc == 0 || bad_sha {
                         problems.push(PackProblem::IncompletePart {
                             pak: pak.clone(),
                             part: part.name.clone(),
@@ -314,6 +318,7 @@ pub fn check_parts(fresh: &str, dir: &std::path::Path) -> Vec<PackProblem> {
                 part.size,
                 part.csize,
                 part.url.first().map_or("", String::as_str),
+                part.sha256.as_deref(),
             ) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&dest);
@@ -366,7 +371,12 @@ pub(super) fn named_paks_from(base: &[RawBase], option: &[RawOption]) -> Vec<(St
 /// comments nothing out. The site adds and drops them per card (build 6860
 /// dropped ragdolls' last `gameinfo_else`, #37), so their coming and going
 /// is not a schema change the watch should stop on.
-const OPTIONAL_KEYS: [(&str, &str); 2] = [("option", "gameinfo_else"), ("choice", "gameinfo_off")];
+const OPTIONAL_KEYS: [(&str, &str); 4] = [
+    ("option", "gameinfo_else"),
+    ("choice", "gameinfo_off"),
+    ("top", "revision"),
+    ("part", "sha256"),
+];
 
 /// The keys each section of a pack-data carries, unioned over its entries:
 /// the shape the watch compares against the last good data.

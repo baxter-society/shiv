@@ -22,10 +22,11 @@ use super::unpack::sha_hex;
 use super::watch::named_paks_from;
 use super::{
     ARTIFACT_ENHANCED_HUD_URL, ARTIFACT_META_URL, ARTIFACT_PACK_URL, ARTIFACT_SCHEMA,
-    ENHANCED_CACHE_FILE, ENHANCED_HUD_URL, GAMEINFO, HUD_ID, MAX_ENHANCED_BYTES, MAX_META_BYTES,
-    MAX_PACK_BYTES, MIRROR_META_URL, MIRROR_PACK_URL, MOD_PREFIX, MODEL_LEVEL, OPTIONS,
-    PACK_APP_VERSION, PACK_CACHE_FILE, PACK_META_CACHE_FILE, PACK_REFRESH, entries_of, fetched,
-    game,
+    ARTIFACT_SIG_URL, ENHANCED_CACHE_FILE, ENHANCED_HUD_URL, GAMEINFO, HUD_ID, MAX_ENHANCED_BYTES,
+    MAX_META_BYTES, MAX_PACK_BYTES, MAX_SIG_BYTES, MIRROR_META_URL, MIRROR_PACK_URL,
+    MIRROR_SIG_URL, MOD_PREFIX, MODEL_LEVEL, OPTIONS, PACK_APP_VERSION, PACK_CACHE_FILE,
+    PACK_META_CACHE_FILE, PACK_REFRESH, PACK_SIG_CACHE_FILE, UPSTREAM_PUBLIC_KEY_B64, entries_of,
+    fetched, game,
 };
 
 /// The pack data resolved: the paks an option, choice or base names are
@@ -96,6 +97,11 @@ fn build_pack_data(
                         size: part.size,
                         crc: part.crc,
                         csize: part.csize,
+                        sha256: part
+                            .sha256
+                            .as_deref()
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty()),
                         urls: part.url.clone(),
                     });
                 }
@@ -279,6 +285,8 @@ pub(super) struct ArtifactMeta {
     #[serde(default)]
     requires_shiv: Option<String>,
     game: String,
+    #[serde(default)]
+    revision: Option<u64>,
     fetched: String,
     #[serde(default)]
     source: String,
@@ -294,6 +302,7 @@ pub struct PackLoad {
     origin: PackOrigin,
     compat: Compatibility,
     game: String,
+    revision: Option<u64>,
     fetched: String,
     source_sha256: String,
     release_tag: Option<String>,
@@ -351,6 +360,12 @@ impl PackLoad {
     #[must_use]
     pub fn game(&self) -> &str {
         &self.game
+    }
+
+    /// Monotonic upstream feed revision, when carried by a signed pack.
+    #[must_use]
+    pub fn revision(&self) -> Option<u64> {
+        self.revision
     }
 
     /// When this copy was fetched, as `YYYY-MM-DD`.
@@ -548,6 +563,7 @@ fn baked_pack_cell() -> &'static Arc<PackLoad> {
             origin: PackOrigin::Baked,
             compat: Compatibility::Adopted,
             game: game().to_owned(),
+            revision: super::types::build_meta().and_then(|m| m.revision),
             fetched: fetched().to_owned(),
             source_sha256,
             release_tag: None,
@@ -586,34 +602,87 @@ pub fn pack_refresh_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|then| now.saturating_duration_since(then) >= PACK_REFRESH)
 }
 
+/// Verify a Base64 detached Ed25519 signature over raw `pack-data.json` bytes
+/// using [`UPSTREAM_PUBLIC_KEY_B64`].
+#[must_use]
+pub fn verify_pack_signature(pack_bytes: &[u8], sig_b64: &str) -> bool {
+    verify_pack_signature_with_key(pack_bytes, sig_b64, UPSTREAM_PUBLIC_KEY_B64)
+}
+
+/// Verify a Base64 detached Ed25519 signature over raw `pack-data.json` bytes
+/// using the supplied Base64 32-byte Ed25519 public key.
+#[must_use]
+pub fn verify_pack_signature_with_key(
+    pack_bytes: &[u8],
+    sig_b64: &str,
+    public_key_b64: &str,
+) -> bool {
+    use base64::Engine as _;
+    if sig_b64.len() > MAX_SIG_BYTES {
+        return false;
+    }
+    let Ok(pub_bytes) = base64::engine::general_purpose::STANDARD.decode(public_key_b64.trim())
+    else {
+        return false;
+    };
+    let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()) else {
+        return false;
+    };
+    if pub_bytes.len() != 32 || sig_bytes.len() != 64 {
+        return false;
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pub_bytes)
+        .verify(pack_bytes, &sig_bytes)
+        .is_ok()
+}
+
 /// Fetch live CompLock pack data from [`MIRROR_SITE`] (`meta.json` then
-/// `pack-data.json`), falling back to [`MIRROR_REPO`]'s GitHub Releases
-/// (`ARTIFACT_META_URL` then `ARTIFACT_PACK_URL`), then the cache in
-/// `cache_dir`, then [`baked_pack`].
+/// `pack-data.json`, plus `pack-data.json.sig` when signed), falling back to
+/// [`MIRROR_REPO`]'s GitHub Releases (`ARTIFACT_META_URL` / `ARTIFACT_PACK_URL`
+/// / `ARTIFACT_SIG_URL`), then the cache in `cache_dir`, then [`baked_pack`].
 ///
 /// Both mirror sources are gated on `schema`, `model <= MODEL_LEVEL`,
-/// `source_sha256`, `app_min <= PACK_APP_VERSION`, pak completeness, and a
+/// `source_sha256`, pinned Ed25519 signature verification (for revisioned
+/// packs), `app_min <= PACK_APP_VERSION`, pak completeness, and a monotonic
 /// no-downgrade check against any newer cached copy. Refused or waiting
 /// payloads never clobber the disk cache.
 #[must_use]
 pub fn load_pack(
-    mut fetch: impl FnMut(&str) -> Result<String, String>,
+    fetch: impl FnMut(&str) -> Result<String, String>,
     cache_dir: Option<&Path>,
 ) -> PackLoad {
+    load_pack_with_key(fetch, cache_dir, UPSTREAM_PUBLIC_KEY_B64)
+}
+
+/// Like [`load_pack`], verifying detached Ed25519 signatures against
+/// `public_key_b64`.
+#[must_use]
+pub fn load_pack_with_key(
+    mut fetch: impl FnMut(&str) -> Result<String, String>,
+    cache_dir: Option<&Path>,
+    public_key_b64: &str,
+) -> PackLoad {
     let mut stale_cache: Option<PackLoad> = None;
-    for (meta_url, pack_url) in [
-        (MIRROR_META_URL, MIRROR_PACK_URL),
-        (ARTIFACT_META_URL, ARTIFACT_PACK_URL),
+    for (meta_url, pack_url, sig_url) in [
+        (MIRROR_META_URL, MIRROR_PACK_URL, MIRROR_SIG_URL),
+        (ARTIFACT_META_URL, ARTIFACT_PACK_URL, ARTIFACT_SIG_URL),
     ] {
-        match try_load_from_source(meta_url, pack_url, &mut fetch, cache_dir) {
+        match try_load_from_source(
+            meta_url,
+            pack_url,
+            sig_url,
+            &mut fetch,
+            cache_dir,
+            public_key_b64,
+        ) {
             SourceOutcome::Loaded(load) => return *load,
             SourceOutcome::Waiting { requires_shiv } => {
-                let mut fallback = load_fallback(cache_dir);
+                let mut fallback = load_fallback(cache_dir, public_key_b64);
                 fallback.compat = Compatibility::Waiting { requires_shiv };
                 return fallback;
             }
             SourceOutcome::AppMinExceeded => {
-                let mut fallback = load_fallback(cache_dir);
+                let mut fallback = load_fallback(cache_dir, public_key_b64);
                 fallback.compat = Compatibility::AppMinExceeded;
                 return fallback;
             }
@@ -623,7 +692,7 @@ pub fn load_pack(
             SourceOutcome::Unavailable => {}
         }
     }
-    stale_cache.unwrap_or_else(|| load_fallback(cache_dir))
+    stale_cache.unwrap_or_else(|| load_fallback(cache_dir, public_key_b64))
 }
 
 fn load_cached_enhanced(cache_dir: &Path) -> Option<EnhancedHud> {
@@ -637,7 +706,7 @@ fn load_cached_enhanced(cache_dir: &Path) -> Option<EnhancedHud> {
 /// without performing network I/O, returning `None` if neither cache exists.
 #[must_use]
 pub fn load_cached_pack(cache_dir: &Path) -> Option<PackLoad> {
-    let cached_pack = load_cached(cache_dir).map(|(_, load)| load);
+    let cached_pack = load_cached_with_key(cache_dir, UPSTREAM_PUBLIC_KEY_B64).map(|(_, l)| l);
     let cached_enhanced = load_cached_enhanced(cache_dir);
     if cached_pack.is_none() && cached_enhanced.is_none() {
         return None;
@@ -682,13 +751,15 @@ enum SourceOutcome {
 fn try_load_from_source(
     meta_url: &str,
     pack_url: &str,
+    sig_url: &str,
     fetch: &mut impl FnMut(&str) -> Result<String, String>,
     cache_dir: Option<&Path>,
+    public_key_b64: &str,
 ) -> SourceOutcome {
     let Ok(meta_text) = fetch(meta_url) else {
         return SourceOutcome::Unavailable;
     };
-    let Some(meta) = parse_artifact_meta(&meta_text) else {
+    let Some(mut meta) = parse_artifact_meta(&meta_text) else {
         return SourceOutcome::Unavailable;
     };
     if meta.schema != ARTIFACT_SCHEMA || meta.model > MODEL_LEVEL {
@@ -699,9 +770,10 @@ fn try_load_from_source(
     if meta.model < baked_model() {
         return SourceOutcome::Unavailable;
     }
-    let cached = cache_dir.and_then(load_cached);
+    let cached = cache_dir.and_then(|dir| load_cached_with_key(dir, public_key_b64));
     if let Some((ref cached_meta, ref cached_load)) = cached {
-        if cached_meta.source_sha256 == meta.source_sha256 {
+        if cached_meta.source_sha256 == meta.source_sha256 && cached_meta.revision == meta.revision
+        {
             if let Some(dir) = cache_dir {
                 let meta_path = dir.join(PACK_META_CACHE_FILE);
                 if crate::fs_util::read_regular_string_limited(&meta_path, MAX_META_BYTES)
@@ -715,6 +787,7 @@ fn try_load_from_source(
             let mut live_from_cache = cached_load.clone();
             live_from_cache.origin = PackOrigin::Live;
             live_from_cache.game = meta.game;
+            live_from_cache.revision = meta.revision;
             live_from_cache.fetched = meta.fetched;
             live_from_cache.release_tag = meta.release_tag;
             return SourceOutcome::Loaded(Box::new(live_from_cache));
@@ -730,20 +803,68 @@ fn try_load_from_source(
     {
         return SourceOutcome::Unavailable;
     }
+    // Verify Ed25519 signature over exact raw bytes BEFORE parsing JSON whenever meta declares a revision.
+    let mut verified_sig: Option<String> = None;
+    if meta.revision.is_some() {
+        let Ok(sig_text) = fetch(sig_url) else {
+            return SourceOutcome::Unavailable;
+        };
+        if !verify_pack_signature_with_key(pack_text.as_bytes(), &sig_text, public_key_b64) {
+            return SourceOutcome::Unavailable;
+        }
+        verified_sig = Some(sig_text);
+    }
     let Some(artifact) = parse_artifact(&pack_text) else {
         return SourceOutcome::Unavailable;
     };
+    if artifact.revision == Some(0) {
+        return SourceOutcome::Unavailable;
+    }
+    let mut upgraded_meta = false;
+    if meta.revision.is_some() {
+        if artifact.revision != meta.revision {
+            return SourceOutcome::Unavailable;
+        }
+    } else if let Some(rev) = artifact.revision {
+        // Pack carries a revision even though meta omitted it: require a valid detached signature.
+        let Ok(sig_text) = fetch(sig_url) else {
+            return SourceOutcome::Unavailable;
+        };
+        if !verify_pack_signature_with_key(pack_text.as_bytes(), &sig_text, public_key_b64) {
+            return SourceOutcome::Unavailable;
+        }
+        meta.revision = Some(rev);
+        upgraded_meta = true;
+        verified_sig = Some(sig_text);
+        if let Some((ref cached_meta, ref cached_load)) = cached
+            && cached_is_newer(cached_meta, &meta)
+        {
+            return SourceOutcome::StaleVsCache(Box::new(cached_load.clone()));
+        }
+    }
     if artifact.app_min.as_ref().is_some_and(app_min_is_newer) {
         return SourceOutcome::AppMinExceeded;
     }
     if !all_named_paks_present(&artifact.files, &artifact.base, &artifact.option) {
         return SourceOutcome::Unavailable;
     }
+    let meta_to_store = if upgraded_meta {
+        serde_json::to_string(&meta).unwrap_or_else(|_| meta_text.clone())
+    } else {
+        meta_text
+    };
     let load = pack_from_artifact(artifact, meta, PackOrigin::Live, Compatibility::Adopted);
-    if let Some(dir) = cache_dir
-        && write_cache_file(dir, PACK_CACHE_FILE, &pack_text).is_ok()
-    {
-        let _ = write_cache_file(dir, PACK_META_CACHE_FILE, &meta_text);
+    if let Some(dir) = cache_dir {
+        if let Some(sig_text) = verified_sig.as_deref() {
+            if write_cache_file(dir, PACK_SIG_CACHE_FILE, sig_text).is_ok()
+                && write_cache_file(dir, PACK_CACHE_FILE, &pack_text).is_ok()
+            {
+                let _ = write_cache_file(dir, PACK_META_CACHE_FILE, &meta_to_store);
+            }
+        } else if write_cache_file(dir, PACK_CACHE_FILE, &pack_text).is_ok() {
+            let _ = std::fs::remove_file(dir.join(PACK_SIG_CACHE_FILE));
+            let _ = write_cache_file(dir, PACK_META_CACHE_FILE, &meta_to_store);
+        }
     }
     SourceOutcome::Loaded(Box::new(load))
 }
@@ -759,9 +880,18 @@ fn all_named_paks_present(
 }
 
 fn cached_is_newer(cached: &ArtifactMeta, remote: &ArtifactMeta) -> bool {
-    let cached_game = cached.game.parse::<u64>().unwrap_or(0);
-    let remote_game = remote.game.parse::<u64>().unwrap_or(0);
-    (cached_game, cached.fetched.as_str()) > (remote_game, remote.fetched.as_str())
+    match (cached.revision, remote.revision) {
+        (Some(c_rev), Some(r_rev)) => c_rev > r_rev,
+        // Never downgrade from a signed revisioned pack to an unsigned one.
+        (Some(_), None) => true,
+        // Allow upgrading a legacy unsigned cache to a signed revisioned feed.
+        (None, Some(_)) => false,
+        (None, None) => {
+            let cached_game = cached.game.parse::<u64>().unwrap_or(0);
+            let remote_game = remote.game.parse::<u64>().unwrap_or(0);
+            (cached_game, cached.fetched.as_str()) > (remote_game, remote.fetched.as_str())
+        }
+    }
 }
 
 /// Whether `current` (`gameinfo.gi` settings on disk) already matches every
@@ -809,16 +939,16 @@ pub fn app_requires_newer_shiv(pack_json: &str) -> bool {
     artifact.app_min.as_ref().is_some_and(app_min_is_newer)
 }
 
-fn load_fallback(cache_dir: Option<&Path>) -> PackLoad {
+fn load_fallback(cache_dir: Option<&Path>, public_key_b64: &str) -> PackLoad {
     cache_dir
-        .and_then(load_cached)
+        .and_then(|dir| load_cached_with_key(dir, public_key_b64))
         .map_or_else(baked_pack, |(_, load)| load)
 }
 
-fn load_cached(cache_dir: &Path) -> Option<(ArtifactMeta, PackLoad)> {
+fn load_cached_with_key(cache_dir: &Path, public_key_b64: &str) -> Option<(ArtifactMeta, PackLoad)> {
     let meta_path = cache_dir.join(PACK_META_CACHE_FILE);
     let meta_text = crate::fs_util::read_regular_string_limited(&meta_path, MAX_META_BYTES).ok()?;
-    let meta = parse_artifact_meta(&meta_text)?;
+    let mut meta = parse_artifact_meta(&meta_text)?;
     if meta.schema != ARTIFACT_SCHEMA || meta.model > MODEL_LEVEL || meta.model < baked_model() {
         return None;
     }
@@ -827,7 +957,34 @@ fn load_cached(cache_dir: &Path) -> Option<(ArtifactMeta, PackLoad)> {
     if sha256_hex_of(pack_text.as_bytes()) != meta.source_sha256 {
         return None;
     }
+    let mut sig_verified = false;
+    if meta.revision.is_some() {
+        let sig_path = cache_dir.join(PACK_SIG_CACHE_FILE);
+        let sig_text = crate::fs_util::read_regular_string_limited(&sig_path, MAX_SIG_BYTES).ok()?;
+        if !verify_pack_signature_with_key(pack_text.as_bytes(), &sig_text, public_key_b64) {
+            return None;
+        }
+        sig_verified = true;
+    }
     let artifact = parse_artifact(&pack_text)?;
+    if artifact.revision == Some(0) {
+        return None;
+    }
+    if meta.revision.is_some() {
+        if artifact.revision != meta.revision {
+            return None;
+        }
+    } else if let Some(rev) = artifact.revision {
+        if !sig_verified {
+            let sig_path = cache_dir.join(PACK_SIG_CACHE_FILE);
+            let sig_text =
+                crate::fs_util::read_regular_string_limited(&sig_path, MAX_SIG_BYTES).ok()?;
+            if !verify_pack_signature_with_key(pack_text.as_bytes(), &sig_text, public_key_b64) {
+                return None;
+            }
+        }
+        meta.revision = Some(rev);
+    }
     if artifact.app_min.as_ref().is_some_and(app_min_is_newer) {
         return None;
     }
@@ -847,6 +1004,7 @@ pub(super) fn parse_artifact_meta(text: &str) -> Option<ArtifactMeta> {
     let mut meta: ArtifactMeta = serde_json::from_str(text).ok()?;
     if meta.schema == 0
         || meta.model == 0
+        || meta.revision == Some(0)
         || meta.game.is_empty()
         || !meta.game.bytes().all(|b| b.is_ascii_digit())
         || !is_iso_date(&meta.fetched)
@@ -921,6 +1079,7 @@ pub(super) fn pack_from_artifact(
         origin,
         compat,
         game: meta.game,
+        revision: meta.revision,
         fetched: meta.fetched,
         source_sha256: meta.source_sha256,
         release_tag: meta.release_tag,

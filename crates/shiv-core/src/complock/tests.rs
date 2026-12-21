@@ -404,3 +404,188 @@ fn baked_pack_exposes_preview_metadata_and_est_scale() {
     let scale = pack.est_scale().expect("baked est_scale");
     assert!(scale.n > 1.0);
 }
+
+fn test_keypair(seed_byte: u8) -> (ring::signature::Ed25519KeyPair, String) {
+    use base64::Engine as _;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[seed_byte; 32]).expect("ed25519 keypair");
+    let pub_b64 = base64::engine::general_purpose::STANDARD.encode(pair.public_key().as_ref());
+    (pair, pub_b64)
+}
+
+fn sign_b64(pair: &ring::signature::Ed25519KeyPair, msg: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(pair.sign(msg).as_ref())
+}
+
+fn signed_pack_and_meta(
+    pair: &ring::signature::Ed25519KeyPair,
+    game: &str,
+    fetched: &str,
+    revision: Option<u64>,
+) -> (String, String, String) {
+    let mut doc: serde_json::Value = serde_json::from_str(OPTIONS).expect("options json");
+    doc["game"] = serde_json::json!(game);
+    doc["gameinfo"] = serde_json::Value::String(GAMEINFO.to_owned());
+    if let Some(rev) = revision {
+        doc["revision"] = serde_json::json!(rev);
+    }
+    let pack = doc.to_string();
+    let sig = sign_b64(pair, pack.as_bytes());
+    let mut meta_obj = serde_json::json!({
+        "schema": ARTIFACT_SCHEMA,
+        "model": MODEL_LEVEL,
+        "game": game,
+        "fetched": fetched,
+        "source": "https://deadlockconfig.com/docs/pack/pack-data.json",
+        "source_sha256": super::unpack::sha_hex(&{
+            use sha2::{Digest, Sha256};
+            Sha256::digest(pack.as_bytes())
+        }),
+        "mirror_repo": MIRROR_REPO,
+        "release_tag": format!("packs-b{game}-abcdef12"),
+    });
+    if let Some(rev) = revision {
+        meta_obj["revision"] = serde_json::json!(rev);
+    }
+    (meta_obj.to_string(), pack, sig)
+}
+
+#[test]
+fn verify_pack_signature_checks_rfc8032_and_rejects_bad_inputs() {
+    use base64::Engine as _;
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let pk = [
+        0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07,
+        0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07,
+        0x51, 0x1a,
+    ];
+    let sig = [
+        0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82,
+        0x8a, 0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49,
+        0x01, 0x55, 0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac, 0xc6, 0x1e, 0x39, 0x70, 0x1c,
+        0xf9, 0xb4, 0x6b, 0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24, 0x65, 0x51, 0x41, 0x43,
+        0x8e, 0x7a, 0x10, 0x0b,
+    ];
+    let pk_b64 = b64(&pk);
+    let sig_b64 = b64(&sig);
+    assert!(verify_pack_signature_with_key(b"", &sig_b64, &pk_b64));
+    assert!(!verify_pack_signature_with_key(b"x", &sig_b64, &pk_b64));
+    let mut bad_sig = sig;
+    bad_sig[0] ^= 1;
+    assert!(!verify_pack_signature_with_key(b"", &b64(&bad_sig), &pk_b64));
+    assert!(!verify_pack_signature_with_key(b"", "!!!invalid!!!", &pk_b64));
+    assert!(!verify_pack_signature_with_key(b"", &b64(&sig[..63]), &pk_b64));
+    assert!(!verify_pack_signature_with_key(b"", &"A".repeat(MAX_SIG_BYTES + 1), &pk_b64));
+}
+
+#[test]
+fn load_pack_with_key_enforces_ed25519_signatures_and_monotonic_revision() {
+    let (pair, pub_b64) = test_keypair(0x5a);
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Valid signed feed (revision 100) loads and caches pack, sig, and meta.
+    let (meta100, pack100, sig100) = signed_pack_and_meta(&pair, "6860", "2026-12-20", Some(100));
+    let mut seen = Vec::new();
+    let loaded = load_pack_with_key(
+        |url| {
+            seen.push(url.to_owned());
+            match url {
+                MIRROR_META_URL => Ok(meta100.clone()),
+                MIRROR_PACK_URL => Ok(pack100.clone()),
+                MIRROR_SIG_URL => Ok(sig100.clone()),
+                other => Err(format!("unexpected {other}")),
+            }
+        },
+        Some(dir.path()),
+        &pub_b64,
+    );
+    assert_eq!(seen, [MIRROR_META_URL, MIRROR_PACK_URL, MIRROR_SIG_URL]);
+    assert_eq!(loaded.origin(), PackOrigin::Live);
+    assert_eq!(loaded.revision(), Some(100));
+    assert!(dir.path().join(PACK_SIG_CACHE_FILE).is_file());
+
+    // 2. Tampered signature or missing signature is refused without clobbering cache.
+    let (meta101, pack101, sig101) = signed_pack_and_meta(&pair, "6860", "2026-12-21", Some(101));
+    let bad_sig_res = load_pack_with_key(
+        |url| match url {
+            MIRROR_META_URL => Ok(meta101.clone()),
+            MIRROR_PACK_URL => Ok(pack101.clone()),
+            MIRROR_SIG_URL => Ok(sig100.clone()),
+            other => Err(format!("unexpected {other}")),
+        },
+        Some(dir.path()),
+        &pub_b64,
+    );
+    assert_eq!(bad_sig_res.origin(), PackOrigin::Cache);
+    assert_eq!(bad_sig_res.revision(), Some(100));
+
+    let missing_sig_res = load_pack_with_key(
+        |url| match url {
+            MIRROR_META_URL => Ok(meta101.clone()),
+            MIRROR_PACK_URL => Ok(pack101.clone()),
+            other => Err(format!("missing {other}")),
+        },
+        Some(dir.path()),
+        &pub_b64,
+    );
+    assert_eq!(missing_sig_res.origin(), PackOrigin::Cache);
+    assert_eq!(missing_sig_res.revision(), Some(100));
+
+    // 3. Older signed revision is rejected even when game build and date are higher.
+    let (meta99, pack99, sig99) = signed_pack_and_meta(&pair, "6999", "2026-12-30", Some(99));
+    let rollback_res = load_pack_with_key(
+        |url| match url {
+            MIRROR_META_URL => Ok(meta99.clone()),
+            MIRROR_PACK_URL => Ok(pack99.clone()),
+            MIRROR_SIG_URL => Ok(sig99.clone()),
+            other => Err(format!("unexpected {other}")),
+        },
+        Some(dir.path()),
+        &pub_b64,
+    );
+    assert_eq!(rollback_res.origin(), PackOrigin::Cache);
+    assert_eq!(rollback_res.revision(), Some(100));
+
+    // 4. Unsigned remote feed cannot downgrade a cached signed pack even with higher game/date.
+    let (meta_unsigned, pack_unsigned, _) =
+        signed_pack_and_meta(&pair, "7000", "2026-12-31", None);
+    let downgrade_res = load_pack_with_key(
+        |url| match url {
+            MIRROR_META_URL => Ok(meta_unsigned.clone()),
+            MIRROR_PACK_URL => Ok(pack_unsigned.clone()),
+            other => Err(format!("unexpected {other}")),
+        },
+        Some(dir.path()),
+        &pub_b64,
+    );
+    assert_eq!(downgrade_res.origin(), PackOrigin::Cache);
+    assert_eq!(downgrade_res.revision(), Some(100));
+
+    // 5. Newer valid signed revision upgrades cleanly.
+    let upgraded = load_pack_with_key(
+        |url| match url {
+            MIRROR_META_URL => Ok(meta101.clone()),
+            MIRROR_PACK_URL => Ok(pack101.clone()),
+            MIRROR_SIG_URL => Ok(sig101.clone()),
+            other => Err(format!("unexpected {other}")),
+        },
+        Some(dir.path()),
+        &pub_b64,
+    );
+    assert_eq!(upgraded.origin(), PackOrigin::Live);
+    assert_eq!(upgraded.revision(), Some(101));
+
+    // 6. Offline cache re-verifies pack-data.json.sig and rejects tampered/deleted sig.
+    let offline_ok = load_pack_with_key(|_| Err("offline".into()), Some(dir.path()), &pub_b64);
+    assert_eq!(offline_ok.origin(), PackOrigin::Cache);
+    assert_eq!(offline_ok.revision(), Some(101));
+
+    std::fs::write(dir.path().join(PACK_SIG_CACHE_FILE), &sig100).expect("tamper sig");
+    let offline_bad = load_pack_with_key(|_| Err("offline".into()), Some(dir.path()), &pub_b64);
+    assert_eq!(offline_bad.origin(), PackOrigin::Baked);
+
+    std::fs::remove_file(dir.path().join(PACK_SIG_CACHE_FILE)).expect("remove sig");
+    let offline_missing = load_pack_with_key(|_| Err("offline".into()), Some(dir.path()), &pub_b64);
+    assert_eq!(offline_missing.origin(), PackOrigin::Baked);
+}

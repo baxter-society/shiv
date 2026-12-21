@@ -100,17 +100,18 @@ pub fn inflate(stream: &[u8]) -> Result<Vec<u8>, String> {
 
 /// The VPK a pak's downloaded piece files hold, written to `dest`: the
 /// pieces read as one stream (see [`assemble`]), inflated as it copies, and
-/// gated on the part's declared size, compressed size, CRC, the SHA-256
-/// prefix in `url`, and the VPK signature. A mismatch removes the partial
-/// `dest`. Output past `size` stops before that chunk is written. Memory
-/// stays at the copy buffer: the pieces are never held whole.
+/// gated on the part's declared size, compressed size, CRC, optional full
+/// 64-character SHA-256 (`expected_sha256`), the SHA-256 prefix in `url`,
+/// and the VPK signature. A mismatch removes the partial `dest`. Output past
+/// `size` stops before that chunk is written. Memory stays at the copy
+/// buffer: the pieces are never held whole.
 ///
 /// # Errors
 ///
-/// A piece file cannot be read; the concatenated stream is not valid
-/// DEFLATE ([`inflate`]'s refusal); the bytes are not the declared part
-/// (too large, wrong size, compressed size, CRC, SHA-256 prefix, or
-/// signature); `dest` cannot be written.
+/// A piece file cannot be read; `expected_sha256` is not 64 hex digits; the
+/// concatenated stream is not valid DEFLATE ([`inflate`]'s refusal); the bytes
+/// are not the declared part (too large, wrong size, compressed size, CRC,
+/// full SHA-256, SHA-256 prefix, or signature); `dest` cannot be written.
 pub fn unpack_pak(
     pieces: &[std::path::PathBuf],
     dest: &std::path::Path,
@@ -118,12 +119,24 @@ pub fn unpack_pak(
     size: u64,
     csize: u64,
     url: &str,
+    expected_sha256: Option<&str>,
 ) -> Result<(), String> {
     const COPY: usize = 256 * 1024;
     const VPK_SIGNATURE: [u8; 4] = [0x34, 0x12, 0xaa, 0x55];
     use sha2::{Digest, Sha256};
     use std::io::Read as _;
     let unpacked = (|| -> Result<(), String> {
+        let want_sha = match expected_sha256 {
+            Some(raw) => {
+                if !super::pack::is_sha256_hex(raw) {
+                    return Err(format!(
+                        "the pack data declares an invalid SHA-256 for this part: {raw:?}"
+                    ));
+                }
+                Some(raw)
+            }
+            None => None,
+        };
         let compressed = compressed_len(pieces)?;
         if compressed != csize {
             return Err(format!(
@@ -138,7 +151,7 @@ pub fn unpack_pak(
         let mut written = 0u64;
         let mut crc_hasher = crc32fast::Hasher::new();
         let want_prefix = url_sha_prefix(url);
-        let mut sha = want_prefix.map(|_| Sha256::new());
+        let mut sha = (want_sha.is_some() || want_prefix.is_some()).then(Sha256::new);
         let mut head = [0u8; 4];
         let mut head_len = 0usize;
         loop {
@@ -181,9 +194,18 @@ pub fn unpack_pak(
                 "the part's CRC is {crc:#x}, the pack data declares {crc_wanted:#x}"
             ));
         }
-        if let (Some(prefix), Some(h)) = (want_prefix, sha) {
+        if let Some(h) = sha {
             let hex = sha_hex(&h.finalize());
-            if !hex.starts_with(prefix) {
+            if let Some(expected) = want_sha
+                && !hex.eq_ignore_ascii_case(expected)
+            {
+                return Err(format!(
+                    "the part's SHA-256 ({hex}) does not match the declared SHA-256; nothing replaced"
+                ));
+            }
+            if let Some(prefix) = want_prefix
+                && !hex.starts_with(prefix)
+            {
                 return Err(format!(
                     "the part's SHA-256 does not start with {prefix}; nothing replaced"
                 ));
@@ -458,12 +480,43 @@ pub fn claim_reusable(
     }))
 }
 
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(sha_hex(&hasher.finalize()))
+}
+
+fn matches_part(path: &Path, part: &Part) -> std::io::Result<bool> {
+    if crc32_file(path)? != part.crc {
+        return Ok(false);
+    }
+    if let Some(want) = part.sha256.as_deref() {
+        return Ok(sha256_file(path)?.eq_ignore_ascii_case(want));
+    }
+    Ok(true)
+}
+
 fn find_reusable(addons: &Path, part: &Part) -> std::io::Result<Option<PathBuf>> {
+    if let Some(want) = part.sha256.as_deref()
+        && !super::pack::is_sha256_hex(want)
+    {
+        return Ok(None);
+    }
     let direct = addons.join(&part.name);
     if let Ok(meta) = std::fs::metadata(&direct)
         && meta.is_file()
         && meta.len() == part.size
-        && crc32_file(&direct)? == part.crc
+        && matches_part(&direct, part)?
     {
         return Ok(Some(direct));
     }
@@ -486,7 +539,7 @@ fn find_reusable(addons: &Path, part: &Part) -> std::io::Result<Option<PathBuf>>
         if !meta.is_file() || meta.len() != part.size {
             continue;
         }
-        if crc32_file(&path)? != part.crc {
+        if !matches_part(&path, part)? {
             continue;
         }
         if name.eq_ignore_ascii_case(&part.name) {
