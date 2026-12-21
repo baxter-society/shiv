@@ -1,11 +1,11 @@
 //! Modals for Profiles: Create/Clone/Edit, Delete confirmation, Import (Bundle / Share / Detect),
 //! and selective Share Code generation.
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone, Segmented};
 use rune::tok::{radius, type_};
 use rune::{Cursor, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Progress, ScrollBar,
-    SegmentedControl, State as KitState, Switch,
+    ControlSize, IconButton, IconButtonVariant, Kit, Progress, ScrollBar, State as KitState, Switch,
 };
 use shiv_app::format::fmt_bytes;
 
@@ -24,7 +24,7 @@ use super::{
 use crate::i18n;
 use crate::icons;
 use crate::mod_cards::selection_checkbox;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, KICKER, MICRO_MONO};
 
 fn clone_source_picker<S: 'static>(
@@ -101,15 +101,16 @@ fn create_mode_controls<S: 'static>(
         .active_row()
         .or_else(|| state.rows.first())
         .map(|r| r.profile.id.clone());
+    let paint = paint_from_palette(p);
     let mut section = col().w_full().gap(8.0).child(
-        SegmentedControl::new(&labels, Some(idx))
+        Segmented::new("profile-create-mode", &labels, Some(idx))
             .fit()
             .on_pick(move |s: &mut S, i, _tx| {
                 if let Some(m) = write(s).edit_modal_mut() {
                     m.clone_from_id = if i == 1 { default_clone.clone() } else { None };
                 }
             })
-            .build(kit),
+            .build(paint),
     );
     if modal.clone_from_id.is_some() {
         section = section.child(clone_source_picker(
@@ -166,17 +167,18 @@ fn edit_modal_view<S: 'static>(
     .on_submit(move |s: &mut S, _| submit_edit_modal(s, hooks))
     .build(p, kit);
 
-    let mut save_btn = Button::new(if is_edit {
+    let paint = paint_from_palette(p);
+    let save_btn = UiButton::new(if is_edit {
         i18n::save_label()
     } else {
         i18n::profiles_create()
     })
-    .variant(ButtonVariant::Submit)
-    .control_size(ControlSize::Regular)
-    .on_press(move |s: &mut S| submit_edit_modal(s, hooks));
-    if locked {
-        save_btn = save_btn.state(KitState::Disabled);
-    }
+    .key("profile-edit-submit")
+    .tone(ButtonTone::Primary)
+    .size(ButtonSize::Regular)
+    .disabled(locked)
+    .on_press(move |s: &mut S| submit_edit_modal(s, hooks))
+    .build(paint);
 
     let mut card = col()
         .w_full()
@@ -191,12 +193,12 @@ fn edit_modal_view<S: 'static>(
         card = card.child(text(err.clone()).font(type_::LABEL).color(p.danger).wrap());
     }
     card = card.child(ui_kit::modal_footer(vec![
-        Button::new(i18n::cancel())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+        UiButton::new(i18n::cancel())
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
             .on_press(move |s: &mut S| write(s).close_modal())
-            .build(kit),
-        el().key("profile-edit-submit").child(save_btn.build(kit)),
+            .build(paint),
+        save_btn,
     ]));
 
     ui_kit::modal_backdrop(
@@ -212,19 +214,20 @@ fn delete_modal_view<S: 'static>(
     modal: &DeleteProfileModal,
     locked: bool,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let id = modal.id.clone();
     let name = modal.name.clone();
-    let mut del_btn = Button::new(i18n::delete_label())
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| delete_profile(s, id.clone(), name.clone(), hooks));
-    if locked {
-        del_btn = del_btn.state(KitState::Disabled);
-    }
+    let del_btn = UiButton::new(i18n::delete_label())
+        .key("profile-delete-confirm")
+        .tone(ButtonTone::Danger)
+        .size(ButtonSize::Regular)
+        .disabled(locked)
+        .on_press(move |s: &mut S| delete_profile(s, id.clone(), name.clone(), hooks))
+        .build(paint);
 
     let card = col()
         .w_full()
@@ -257,12 +260,12 @@ fn delete_modal_view<S: 'static>(
                 ),
         )
         .child(ui_kit::modal_footer(vec![
-            Button::new(i18n::cancel())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+            UiButton::new(i18n::cancel())
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| write(s).close_modal())
-                .build(kit),
-            el().key("profile-delete-confirm").child(del_btn.build(kit)),
+                .build(paint),
+            del_btn,
         ]));
 
     ui_kit::modal_backdrop(
@@ -350,22 +353,18 @@ fn import_bundle_body<S: 'static>(
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
-    let mut pick_btn = Button::new(i18n::profiles_import_choose_folder())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
+    let pick_btn = UiButton::new(i18n::profiles_import_choose_folder())
+        .key("prof-import-pick-folder")
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Regular)
         .icon(&icons::FOLDER)
-        .on_press(move |s: &mut S| pick_interchange_bundle(s, hooks));
-    if locked {
-        pick_btn = pick_btn.state(KitState::Disabled);
-    }
+        .disabled(locked)
+        .on_press(move |s: &mut S| pick_interchange_bundle(s, hooks))
+        .build(paint);
 
-    let mut body = col().w_full().gap(10.0).child(
-        row().child(
-            el().key("prof-import-pick-folder")
-                .child(pick_btn.build(kit)),
-        ),
-    );
+    let mut body = col().w_full().gap(10.0).child(row().child(pick_btn));
     if let Some(summary) = &modal.bundle_preview {
         body = bundle_preview_card(body, modal, summary, p, kit, hooks);
     }
@@ -376,7 +375,7 @@ fn import_bundle_body<S: 'static>(
     ];
     let dest_idx = usize::from(modal.bundle_dest == BundleDest::ActiveProfile);
     body = body.child(
-        SegmentedControl::new(&dest_labels, Some(dest_idx))
+        Segmented::new("prof-import-bundle-dest", &dest_labels, Some(dest_idx))
             .fit()
             .on_pick(move |s: &mut S, i, _tx| {
                 if let Some(m) = write(s).import_modal_mut() {
@@ -387,7 +386,7 @@ fn import_bundle_body<S: 'static>(
                     };
                 }
             })
-            .build(kit),
+            .build(paint),
     );
 
     if modal.bundle_dest == BundleDest::NewProfile {
@@ -644,23 +643,26 @@ fn import_share_body<S: 'static>(
     .on_submit(move |s: &mut S, _| fetch_share_code(s, hooks))
     .build(p, kit);
 
-    let mut fetch_btn = Button::new(if modal.busy && modal.progress.is_none() {
+    let paint = paint_from_palette(p);
+    let fetch_btn = UiButton::new(if modal.busy && modal.progress.is_none() {
         i18n::profiles_share_fetching()
     } else {
         i18n::profiles_share_fetch()
     })
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Regular)
-    .on_press(move |s: &mut S| fetch_share_code(s, hooks));
-    let mut pick_file_btn = Button::new(i18n::profiles_import_choose_file())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
+    .key("prof-import-fetch-share")
+    .tone(ButtonTone::Neutral)
+    .size(ButtonSize::Regular)
+    .disabled(locked)
+    .on_press(move |s: &mut S| fetch_share_code(s, hooks))
+    .build(paint);
+    let pick_file_btn = UiButton::new(i18n::profiles_import_choose_file())
+        .key("prof-import-pick-modprofile")
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Regular)
         .icon(&icons::FOLDER)
-        .on_press(move |s: &mut S| pick_modprofile_file(s, hooks));
-    if locked {
-        fetch_btn = fetch_btn.state(KitState::Disabled);
-        pick_file_btn = pick_file_btn.state(KitState::Disabled);
-    }
+        .disabled(locked)
+        .on_press(move |s: &mut S| pick_modprofile_file(s, hooks))
+        .build(paint);
 
     let mut body = col()
         .w_full()
@@ -671,17 +673,9 @@ fn import_share_body<S: 'static>(
                 .gap(8.0)
                 .center_y()
                 .child(el().grow(1.0).min_w(0.0).child(code_in))
-                .child(
-                    el().key("prof-import-fetch-share")
-                        .child(fetch_btn.build(kit)),
-                ),
+                .child(fetch_btn),
         )
-        .child(
-            row().child(
-                el().key("prof-import-pick-modprofile")
-                    .child(pick_file_btn.build(kit)),
-            ),
-        );
+        .child(row().child(pick_file_btn));
 
     if let Some(prev) = &modal.share_preview {
         body = body.child(share_preview_panel(modal, prev, p, kit, write));
@@ -712,25 +706,22 @@ fn import_detect_body<S: 'static>(
     modal: &ImportModal,
     locked: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
-    let mut scan_btn = Button::new(if modal.busy {
+    let paint = paint_from_palette(p);
+    let scan_btn = UiButton::new(if modal.busy {
         i18n::profiles_detect_scanning()
     } else {
         i18n::profiles_detect_rescan()
     })
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Regular)
-    .on_press(move |s: &mut S| scan_detected_managers(s, hooks));
-    if locked {
-        scan_btn = scan_btn.state(KitState::Disabled);
-    }
+    .key("prof-detect-scan")
+    .tone(ButtonTone::Neutral)
+    .size(ButtonSize::Regular)
+    .disabled(locked)
+    .on_press(move |s: &mut S| scan_detected_managers(s, hooks))
+    .build(paint);
 
-    let mut body = col()
-        .w_full()
-        .gap(10.0)
-        .child(row().child(el().key("prof-detect-scan").child(scan_btn.build(kit))));
+    let mut body = col().w_full().gap(10.0).child(row().child(scan_btn));
 
     if modal.detect_ran && modal.detected_managers.is_empty() {
         return body.child(
@@ -765,19 +756,17 @@ fn import_detect_body<S: 'static>(
                 .font(type_::LABEL)
                 .color(p.text_muted),
             );
-        let mut actions = row().w_full().gap(6.0).wrap();
+        let mut actions = row().w_full().gap(6.0).flex_wrap();
         for (b_idx, bundle) in mgr.bundle_paths.iter().take(4).enumerate() {
             let bundle_clone = bundle.clone();
-            let mut bbtn = Button::new(i18n::profiles_detect_import_bundle())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S| load_detected_bundle(s, bundle_clone.clone(), hooks));
-            if locked {
-                bbtn = bbtn.state(KitState::Disabled);
-            }
             actions = actions.child(
-                el().key(format!("prof-detect-bundle-{idx}-{b_idx}"))
-                    .child(bbtn.build(kit)),
+                UiButton::new(i18n::profiles_detect_import_bundle())
+                    .key(format!("prof-detect-bundle-{idx}-{b_idx}"))
+                    .tone(ButtonTone::Neutral)
+                    .size(ButtonSize::Small)
+                    .disabled(locked)
+                    .on_press(move |s: &mut S| load_detected_bundle(s, bundle_clone.clone(), hooks))
+                    .build(paint),
             );
         }
         for (mp_idx, mp) in mgr.modprofile_paths.iter().take(4).enumerate() {
@@ -786,16 +775,14 @@ fn import_detect_body<S: 'static>(
                 || "profile".to_owned(),
                 |s| s.to_string_lossy().into_owned(),
             );
-            let mut mbtn = Button::new(i18n::profiles_detect_load_profile(&mp_name))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S| load_modprofile_file(s, mp_clone.clone(), hooks));
-            if locked {
-                mbtn = mbtn.state(KitState::Disabled);
-            }
             actions = actions.child(
-                el().key(format!("prof-detect-mp-{idx}-{mp_idx}"))
-                    .child(mbtn.build(kit)),
+                UiButton::new(i18n::profiles_detect_load_profile(&mp_name))
+                    .key(format!("prof-detect-mp-{idx}-{mp_idx}"))
+                    .tone(ButtonTone::Neutral)
+                    .size(ButtonSize::Small)
+                    .disabled(locked)
+                    .on_press(move |s: &mut S| load_modprofile_file(s, mp_clone.clone(), hooks))
+                    .build(paint),
             );
         }
         card = card.child(actions);
@@ -807,27 +794,29 @@ fn import_detect_body<S: 'static>(
 fn import_modal_footer<S: 'static>(
     modal: &ImportModal,
     locked: bool,
-    kit: &Kit,
+    p: &Palette,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let mut footer_btns = vec![
-        Button::new(i18n::cancel())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+        UiButton::new(i18n::cancel())
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
             .on_press(move |s: &mut S| write(s).close_modals())
-            .build(kit),
+            .build(paint),
     ];
     match modal.tab {
         ImportTab::Bundle => {
-            let mut btn = Button::new(i18n::profiles_import_run())
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| run_bundle_import(s, hooks));
-            if locked || modal.bundle_path.is_none() {
-                btn = btn.state(KitState::Disabled);
-            }
-            footer_btns.push(el().key("prof-import-submit").child(btn.build(kit)));
+            footer_btns.push(
+                UiButton::new(i18n::profiles_import_run())
+                    .key("prof-import-submit")
+                    .tone(ButtonTone::Primary)
+                    .size(ButtonSize::Regular)
+                    .disabled(locked || modal.bundle_path.is_none())
+                    .on_press(move |s: &mut S| run_bundle_import(s, hooks))
+                    .build(paint),
+            );
         }
         ImportTab::ShareCode => {
             if let Some(prev) = &modal.share_preview {
@@ -837,20 +826,21 @@ fn import_modal_footer<S: 'static>(
                 } else {
                     i18n::profiles_import_submit().to_owned()
                 };
-                let mut btn = Button::new(label)
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| run_share_import(s, hooks));
                 let can_import = prev.importable_count() > 0
                     || prev.has_opted_in_extensions(
                         modal.apply.gameinfo,
                         modal.apply.crosshair,
                         modal.apply.autoexec,
                     );
-                if locked || !can_import {
-                    btn = btn.state(KitState::Disabled);
-                }
-                footer_btns.push(el().key("prof-share-import-submit").child(btn.build(kit)));
+                footer_btns.push(
+                    UiButton::new(label)
+                        .key("prof-share-import-submit")
+                        .tone(ButtonTone::Primary)
+                        .size(ButtonSize::Regular)
+                        .disabled(locked || !can_import)
+                        .on_press(move |s: &mut S| run_share_import(s, hooks))
+                        .build(paint),
+                );
             }
         }
         ImportTab::Detect => {}
@@ -878,7 +868,8 @@ fn import_modal_view<S: 'static>(
         ImportTab::ShareCode => 1,
         ImportTab::Detect => 2,
     };
-    let switcher = SegmentedControl::new(&tabs, Some(tab_idx))
+    let paint = paint_from_palette(p);
+    let switcher = Segmented::new("profile-import-tabs", &tabs, Some(tab_idx))
         .fit()
         .on_pick(move |s: &mut S, i, _tx| {
             let mut scan = false;
@@ -899,12 +890,12 @@ fn import_modal_view<S: 'static>(
                 scan_detected_managers(s, hooks);
             }
         })
-        .build(kit);
+        .build(paint);
 
     let body = match modal.tab {
         ImportTab::Bundle => import_bundle_body(modal, locked, p, kit, hooks),
         ImportTab::ShareCode => import_share_body(modal, locked, p, kit, hooks),
-        ImportTab::Detect => import_detect_body(modal, locked, p, kit, hooks),
+        ImportTab::Detect => import_detect_body(modal, locked, p, hooks),
     };
 
     let mut card = col()
@@ -920,7 +911,7 @@ fn import_modal_view<S: 'static>(
     if let Some(err) = &modal.error {
         card = card.child(text(err.clone()).font(type_::LABEL).color(p.danger).wrap());
     }
-    card = card.child(import_modal_footer(modal, locked, kit, hooks));
+    card = card.child(import_modal_footer(modal, locked, p, hooks));
 
     ui_kit::modal_backdrop(
         "profile-import-modal",
@@ -1053,9 +1044,9 @@ fn share_outcome_view<S: 'static>(
     outcome: &ShareOutcome,
     copied: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     match outcome {
         ShareOutcome::Mp1Code { code, char_count } => {
             let discord_ok = *char_count <= 2000;
@@ -1088,16 +1079,16 @@ fn share_outcome_view<S: 'static>(
                         .child(discord_badge)
                         .child(el().grow(1.0))
                         .child(
-                            Button::new(if copied {
+                            UiButton::new(if copied {
                                 i18n::profiles_share_copied()
                             } else {
                                 i18n::profiles_share_copy()
                             })
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
+                            .tone(ButtonTone::Neutral)
+                            .size(ButtonSize::Small)
                             .icon(if copied { &icons::CHECK } else { &icons::COPY })
                             .on_press(move |s: &mut S| copy_share_code(s, hooks))
-                            .build(kit),
+                            .build(paint),
                         ),
                 )
                 .child(
@@ -1141,16 +1132,16 @@ fn share_outcome_view<S: 'static>(
                     .min_w(0.0),
             )
             .child(
-                Button::new(if copied {
+                UiButton::new(if copied {
                     i18n::profiles_share_copied()
                 } else {
                     i18n::profiles_share_copy()
                 })
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Small)
                 .icon(if copied { &icons::CHECK } else { &icons::COPY })
                 .on_press(move |s: &mut S| copy_share_code(s, hooks))
-                .build(kit),
+                .build(paint),
             ),
     }
 }
@@ -1218,65 +1209,69 @@ fn share_modal_toggles<S: 'static>(
     )
 }
 
-fn share_modal_footer<S: 'static>(modal: &ShareCodeModal, kit: &Kit, hooks: Hooks<S>) -> El {
+fn share_modal_footer<S: 'static>(modal: &ShareCodeModal, p: &Palette, hooks: Hooks<S>) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let mut actions = vec![
-        Button::new(i18n::close_label())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+        UiButton::new(i18n::close_label())
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
             .on_press(move |s: &mut S| write(s).close_modal())
-            .build(kit),
+            .build(paint),
     ];
     let has_portable_content =
         !modal.selected_indices.is_empty() || modal.include.gameinfo || modal.include.crosshair;
     match modal.format {
         ShareFormat::Mp1Code => {
             if modal.outcome.is_none() {
-                let mut gen_btn = Button::new(if modal.busy {
-                    i18n::profiles_share_generating()
-                } else {
-                    i18n::profiles_share_generate()
-                })
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::SHARE)
-                .on_press(move |s: &mut S| generate_share_output(s, hooks));
-                if modal.busy || !has_portable_content {
-                    gen_btn = gen_btn.state(KitState::Disabled);
-                }
-                actions.push(el().key("prof-share-generate").child(gen_btn.build(kit)));
+                actions.push(
+                    UiButton::new(if modal.busy {
+                        i18n::profiles_share_generating()
+                    } else {
+                        i18n::profiles_share_generate()
+                    })
+                    .key("prof-share-generate")
+                    .tone(ButtonTone::Primary)
+                    .size(ButtonSize::Regular)
+                    .icon(&icons::SHARE)
+                    .disabled(modal.busy || !has_portable_content)
+                    .on_press(move |s: &mut S| generate_share_output(s, hooks))
+                    .build(paint),
+                );
             }
         }
         ShareFormat::ModProfileFile => {
-            let mut save_btn = Button::new(if modal.busy {
-                i18n::profiles_share_saving()
-            } else {
-                i18n::profiles_share_save_file()
-            })
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
-            .icon(&icons::IMPORT)
-            .on_press(move |s: &mut S| generate_share_output(s, hooks));
-            if modal.busy || !has_portable_content {
-                save_btn = save_btn.state(KitState::Disabled);
-            }
-            actions.push(el().key("prof-share-save-file").child(save_btn.build(kit)));
+            actions.push(
+                UiButton::new(if modal.busy {
+                    i18n::profiles_share_saving()
+                } else {
+                    i18n::profiles_share_save_file()
+                })
+                .key("prof-share-save-file")
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Regular)
+                .icon(&icons::IMPORT)
+                .disabled(modal.busy || !has_portable_content)
+                .on_press(move |s: &mut S| generate_share_output(s, hooks))
+                .build(paint),
+            );
         }
         ShareFormat::DmmHosted => {
             if modal.outcome.is_none() {
-                let mut gen_btn = Button::new(if modal.busy {
-                    i18n::profiles_share_generating()
-                } else {
-                    i18n::profiles_share_upload_dmm()
-                })
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::SHARE)
-                .on_press(move |s: &mut S| generate_share_output(s, hooks));
-                if modal.busy || modal.selected_indices.is_empty() {
-                    gen_btn = gen_btn.state(KitState::Disabled);
-                }
-                actions.push(el().key("prof-share-upload-dmm").child(gen_btn.build(kit)));
+                actions.push(
+                    UiButton::new(if modal.busy {
+                        i18n::profiles_share_generating()
+                    } else {
+                        i18n::profiles_share_upload_dmm()
+                    })
+                    .key("prof-share-upload-dmm")
+                    .tone(ButtonTone::Primary)
+                    .size(ButtonSize::Regular)
+                    .icon(&icons::SHARE)
+                    .disabled(modal.busy || modal.selected_indices.is_empty())
+                    .on_press(move |s: &mut S| generate_share_output(s, hooks))
+                    .build(paint),
+                );
             }
         }
     }
@@ -1345,7 +1340,8 @@ fn share_modal_view<S: 'static>(
         ShareFormat::ModProfileFile => 1,
         ShareFormat::DmmHosted => 2,
     };
-    let format_switcher = SegmentedControl::new(&formats, Some(format_idx))
+    let paint = paint_from_palette(p);
+    let format_switcher = Segmented::new("profile-share-format", &formats, Some(format_idx))
         .fit()
         .on_pick(move |s: &mut S, i, _tx| {
             let mut auto_gen = false;
@@ -1368,7 +1364,7 @@ fn share_modal_view<S: 'static>(
                 generate_share_output(s, hooks);
             }
         })
-        .build(kit);
+        .build(paint);
 
     let mut card = col()
         .w_full()
@@ -1397,14 +1393,14 @@ fn share_modal_view<S: 'static>(
     }
 
     if let Some(outcome) = &modal.outcome {
-        card = card.child(share_outcome_view(outcome, modal.copied, p, kit, hooks));
+        card = card.child(share_outcome_view(outcome, modal.copied, p, hooks));
     }
 
     if let Some(err) = &modal.error {
         card = card.child(text(err.clone()).font(type_::LABEL).color(p.danger).wrap());
     }
 
-    card = card.child(share_modal_footer(modal, kit, hooks));
+    card = card.child(share_modal_footer(modal, p, hooks));
 
     ui_kit::modal_backdrop(
         "profile-share-modal",

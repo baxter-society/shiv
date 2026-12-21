@@ -289,7 +289,7 @@ impl State {
             self.browse.close_menus();
         }
         if self.screen == Screen::Settings && next != Screen::Settings {
-            self.settings_ui.open_popover = None;
+            self.settings_ui.close_all_pickers();
             let _ = self.settings_ui.theme_picker.step(ThemePickerEvent::Closed);
         }
         if !self.boot.is_sample() && self.screen == Screen::CompLock {
@@ -521,8 +521,9 @@ fn setup_state(s: &mut State, waker: Waker) {
     s.complock.preview_pool.set_waker(waker);
 }
 
-fn poll_state(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
+fn poll_state(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    changed |= s.settings_ui.copy_rpc_cmd.poll(now);
     let screen_trim = std::mem::replace(&mut s.cold_trim, ColdTrim::Idle) == ColdTrim::Requested;
     if screen_trim || s.browse.take_cold_trim() {
         tx.request_cold_trim();

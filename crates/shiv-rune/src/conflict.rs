@@ -3,9 +3,13 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 
-use rune::tok::{radius, type_};
-use rune::{AppHandle, El, col, el, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use anomaly_rune_ui::{
+    Button as UiButton, ButtonSize, ButtonTone, Callout, ModalPanel, ModalSheet, ModalWidth,
+    ScrimBounds, Tone as UiTone,
+};
+use rune::tok::radius;
+use rune::{AppHandle, El, el, text};
+use rune_kit::Kit;
 use shiv_app::game_locator::locate_game;
 use shiv_app::runtime::spawn_worker;
 use shiv_core::addons;
@@ -13,8 +17,8 @@ use shiv_core::install::{InstallGuard, SlotChoice, SlotOccupant};
 use shiv_core::sidecar::{self, Move};
 
 use crate::i18n;
-use crate::theme::Palette;
-use crate::ui_kit::{self, KICKER};
+use crate::icons;
+use crate::theme::{Palette, paint_from_palette};
 
 /// One queued same-hero conflict prompt.
 #[derive(Clone, Debug)]
@@ -185,90 +189,82 @@ pub(crate) fn modal_view<S: 'static>(
 fn slot_modal<S: 'static>(
     prompt: &SlotPrompt,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     write: fn(&mut S) -> &mut ConflictState,
 ) -> El {
-    let mut actions = vec![
-        el().key("slot-cancel").child(
-            Button::new(i18n::cancel())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| write(s).answer_slot(None))
-                .build(kit),
-        ),
-    ];
-    if prompt.look_alike {
-        actions.push(
-            el().key("slot-replace").child(
-                Button::new(i18n::conflict_replace())
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| write(s).answer_slot(Some(SlotChoice::Replace)))
-                    .build(kit),
+    let paint = paint_from_palette(p);
+    let mut panel = ModalPanel::new(
+        "slot-dialog-panel",
+        i18n::conflict_slot_title(),
+        ModalWidth::Medium,
+    )
+    .description(i18n::conflict_slot_body())
+    .icon(&icons::ALERT, UiTone::Warning)
+    .body(
+        el().w_full()
+            .padding(12.0)
+            .radius(radius::SM)
+            .fill(p.sunken)
+            .border(1.0, p.border)
+            .child(
+                text(prompt.text.clone())
+                    .font(paint.mono())
+                    .color(paint.muted())
+                    .w_full()
+                    .wrap(),
             ),
+    )
+    .button(
+        UiButton::new(i18n::cancel())
+            .key("slot-cancel")
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
+            .on_press(move |s: &mut S| write(s).answer_slot(None))
+            .build(paint),
+    );
+    if prompt.look_alike {
+        panel = panel.button(
+            UiButton::new(i18n::conflict_replace())
+                .key("slot-replace")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| write(s).answer_slot(Some(SlotChoice::Replace)))
+                .build(paint),
         );
     }
-    actions.push(
-        el().key("slot-move").child(
-            Button::new(if prompt.look_alike {
+    let built = panel
+        .button(
+            UiButton::new(if prompt.look_alike {
                 i18n::conflict_keep_both()
             } else {
                 i18n::conflict_move_existing()
             })
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
+            .key("slot-move")
+            .tone(ButtonTone::Primary)
+            .size(ButtonSize::Regular)
             .on_press(move |s: &mut S| write(s).answer_slot(Some(SlotChoice::Move)))
-            .build(kit),
-        ),
-    );
+            .build(paint),
+        )
+        .build(paint);
 
-    let card = col()
-        .w_full()
-        .gap(12.0)
-        .child(
-            text(i18n::conflict_slot_title())
-                .font(KICKER)
-                .color(p.text_subtle),
-        )
-        .child(
-            text(i18n::conflict_slot_body())
-                .font(type_::LABEL)
-                .color(p.text)
-                .w_full()
-                .wrap(),
-        )
-        .child(
-            el().w_full()
-                .padding(12.0)
-                .radius(radius::SM)
-                .fill(p.sunken)
-                .border(1.0, p.border)
-                .child(
-                    text(prompt.text.clone())
-                        .font(type_::LABEL.mono())
-                        .color(p.text_muted)
-                        .w_full()
-                        .wrap(),
-                ),
-        )
-        .child(ui_kit::modal_footer(actions));
-
-    ui_kit::modal_backdrop(
-        "slot-dialog",
-        ui_kit::DialogSize::Normal,
-        p,
-        card,
-        Some(Box::new(move |s: &mut S| write(s).answer_slot(None))),
-    )
+    let mut layer = Vec::with_capacity(2);
+    ModalSheet::new("slot-dialog", built)
+        .bounds(ScrimBounds::Window)
+        .on_close(move |s: &mut S| write(s).answer_slot(None))
+        .mount(paint, &mut layer);
+    el().key("slot-dialog")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .children(layer)
 }
 
 fn conflict_modal<S: 'static>(
     offer: &ConflictOffer,
     swapping: bool,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let conflict_names = offer
         .conflicts
         .iter()
@@ -277,81 +273,71 @@ fn conflict_modal<S: 'static>(
         .join("\n");
 
     let write = hooks.write;
-    let mut actions = Vec::new();
+    let mut panel = ModalPanel::alert(
+        "conflict-dialog-panel",
+        i18n::conflict_hero_title(),
+        ModalWidth::Medium,
+    )
+    .icon(&icons::ALERT, UiTone::Warning)
+    .body(
+        Callout::warning("conflict-body", i18n::conflict_hero_body(&offer.new_name))
+            .description(conflict_names)
+            .build(paint),
+    );
     if offer.enable_id.is_some() {
-        actions.push(
-            el().key("conflict-cancel").child(
-                Button::new(i18n::cancel())
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| {
-                        write(s).offers.pop_front();
-                    })
-                    .build(kit),
-            ),
+        panel = panel.button(
+            UiButton::new(i18n::cancel())
+                .key("conflict-cancel")
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| {
+                    write(s).offers.pop_front();
+                })
+                .build(paint),
         );
     }
 
-    actions.push(
-        el().key("conflict-keep-both").child(
-            Button::new(i18n::conflict_enable_both())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| resolve_offer(s, hooks, Resolution::KeepBoth))
-                .build(kit),
-        ),
-    );
-    actions.push(
-        el().key("conflict-load-first").child(
-            Button::new(i18n::conflict_both_new_first())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| resolve_offer(s, hooks, Resolution::NewFirst))
-                .build(kit),
-        ),
-    );
     let swap_label = if offer.enable_id.is_some() {
         i18n::conflict_swap()
     } else {
         i18n::conflict_swap_for_new()
     };
-    let mut swap_btn = Button::new(swap_label)
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| resolve_offer(s, hooks, Resolution::Swap));
-    if swapping {
-        swap_btn = swap_btn.state(rune_kit::State::Disabled);
-    }
-    actions.push(el().key("conflict-swap").child(swap_btn.build(kit)));
-
-    let card = col()
-        .w_full()
-        .gap(12.0)
-        .child(text(i18n::conflict_hero_title()).font(KICKER).color(p.warn))
-        .child(
-            text(i18n::conflict_hero_body(&offer.new_name))
-                .font(type_::LABEL)
-                .color(p.text)
-                .w_full()
-                .wrap(),
+    let built = panel
+        .button(
+            UiButton::new(i18n::conflict_enable_both())
+                .key("conflict-keep-both")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| resolve_offer(s, hooks, Resolution::KeepBoth))
+                .build(paint),
         )
-        .child(
-            el().w_full()
-                .padding(12.0)
-                .radius(radius::SM)
-                .fill(p.sunken)
-                .border(1.0, p.border)
-                .child(
-                    text(conflict_names)
-                        .font(type_::LABEL)
-                        .color(p.text_muted)
-                        .w_full()
-                        .wrap(),
-                ),
+        .button(
+            UiButton::new(i18n::conflict_both_new_first())
+                .key("conflict-load-first")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| resolve_offer(s, hooks, Resolution::NewFirst))
+                .build(paint),
         )
-        .child(ui_kit::modal_footer(actions));
+        .button(
+            UiButton::new(swap_label)
+                .key("conflict-swap")
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Regular)
+                .disabled(swapping)
+                .on_press(move |s: &mut S| resolve_offer(s, hooks, Resolution::Swap))
+                .build(paint),
+        )
+        .build(paint);
 
-    ui_kit::modal_backdrop::<S>("conflict-dialog", ui_kit::DialogSize::Normal, p, card, None)
+    let mut layer = Vec::with_capacity(2);
+    ModalSheet::new("conflict-dialog", built)
+        .bounds(ScrimBounds::Window)
+        .click_outside(false)
+        .mount(paint, &mut layer);
+    el().key("conflict-dialog")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .children(layer)
 }
 
 #[derive(Clone, Copy)]

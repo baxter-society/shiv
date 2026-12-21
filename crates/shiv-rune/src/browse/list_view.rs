@@ -4,13 +4,13 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone, EmptyState, Segmented};
 use rune::tok::{radius, type_};
 use rune::{
     Cursor, El, GrowthSpec, Pixels, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover,
-    ScrollBar, SegmentedControl, Switch,
+    ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, ScrollBar, Switch,
 };
 use shiv_app::format::fmt_count;
 use shiv_app::source_filter::SourceKey;
@@ -24,7 +24,7 @@ use super::{
 use crate::i18n;
 use crate::icons;
 use crate::mod_cards::hero_head_box;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, MICRO_MONO, PAGE_TITLE};
 
 fn filter_trigger_button<S: 'static>(
@@ -489,16 +489,17 @@ fn hero_popover<S: 'static>(
         );
 
     if active {
+        let paint = paint_from_palette(p);
         body = body.child(el().w_full().h(1.0).fill(p.border)).child(
             el().key("hero-clear-all").w_full().child(
-                Button::new(i18n::browse_clear_all())
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
+                UiButton::new(i18n::browse_clear_all())
+                    .tone(ButtonTone::Ghost)
+                    .size(ButtonSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
                         write(s).clear_heroes();
                         tx.scroll_to_y("browse-scroll", 0.0);
                     })
-                    .build(kit),
+                    .build(paint),
             ),
         );
     }
@@ -616,16 +617,17 @@ fn category_popover<S: 'static>(
         );
 
     if active {
+        let paint = paint_from_palette(p);
         body = body.child(el().w_full().h(1.0).fill(p.border)).child(
             el().key("cat-clear-all").w_full().child(
-                Button::new(i18n::browse_clear_all())
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
+                UiButton::new(i18n::browse_clear_all())
+                    .tone(ButtonTone::Ghost)
+                    .size(ButtonSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
                         write(s).clear_categories();
                         tx.scroll_to_y("browse-scroll", 0.0);
                     })
-                    .build(kit),
+                    .build(paint),
             ),
         );
     }
@@ -644,9 +646,9 @@ fn category_popover<S: 'static>(
 fn filters_match_section<S: 'static>(
     filter_mode: FilterMode,
     p: &Palette,
-    kit: &Kit,
     write: fn(&mut S) -> &mut BrowseState,
 ) -> El {
+    let paint = paint_from_palette(p);
     let mode_labels = [
         i18n::browse_filters_include(),
         i18n::browse_filters_exclude(),
@@ -669,7 +671,7 @@ fn filters_match_section<S: 'static>(
                 )
                 .child(spacer())
                 .child(
-                    SegmentedControl::new(&mode_labels, Some(mode_idx))
+                    Segmented::new("browse-filter-mode", &mode_labels, Some(mode_idx))
                         .fit()
                         .on_pick(move |s: &mut S, idx, tx| {
                             let mode = if idx == 1 {
@@ -680,7 +682,7 @@ fn filters_match_section<S: 'static>(
                             write(s).set_filter_mode(mode);
                             tx.scroll_to_y("browse-scroll", 0.0);
                         })
-                        .build(kit),
+                        .build(paint),
                 ),
         )
         .child(
@@ -732,6 +734,7 @@ fn filters_popover<S: 'static>(
     let nsfw_only_on = state.nsfw_only;
     let hide_outdated_on = state.hide_outdated;
 
+    let paint = paint_from_palette(p);
     let mut body = col()
         .w(284.0)
         .padding(12.0)
@@ -748,19 +751,19 @@ fn filters_popover<S: 'static>(
                 .child(spacer())
                 .child(
                     el().key("browse-filters-reset").child(
-                        Button::new(i18n::browse_filters_reset())
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
+                        UiButton::new(i18n::browse_filters_reset())
+                            .tone(ButtonTone::Ghost)
+                            .size(ButtonSize::Small)
                             .on_press(move |s: &mut S, tx: &mut Tx| {
                                 write(s).reset_secondary_filters();
                                 tx.scroll_to_y("browse-scroll", 0.0);
                             })
-                            .build(kit),
+                            .build(paint),
                     ),
                 ),
         )
         .child(el().w_full().h(1.0).fill(p.border))
-        .child(filters_match_section(state.filter_mode, p, kit, write))
+        .child(filters_match_section(state.filter_mode, p, write))
         .child(el().w_full().h(1.0).fill(p.border))
         .child(
             el().key("browse-nsfw-sw").w_full().child(
@@ -880,7 +883,6 @@ fn active_filter_chip<S: 'static>(
 fn active_chips_strip<S: 'static>(
     state: &BrowseState,
     p: &Palette,
-    kit: &Kit,
     write: fn(&mut S) -> &mut BrowseState,
 ) -> El {
     let prefix = if state.filter_mode == FilterMode::Include {
@@ -971,16 +973,17 @@ fn active_chips_strip<S: 'static>(
         ));
     }
 
+    let paint = paint_from_palette(p);
     chips.child(
         el().key("clear-filters").child(
-            Button::new(i18n::browse_clear_all())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            UiButton::new(i18n::browse_clear_all())
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     write(s).clear_filters();
                     tx.scroll_to_y("browse-scroll", 0.0);
                 })
-                .build(kit),
+                .build(paint),
         ),
     )
 }
@@ -1191,7 +1194,7 @@ pub(super) fn catalog_header<S: 'static>(
         ));
 
     if state.has_active_chips() {
-        hdr = hdr.child(active_chips_strip(state, p, kit, write));
+        hdr = hdr.child(active_chips_strip(state, p, write));
     }
 
     hdr
@@ -1279,60 +1282,50 @@ pub(super) fn catalog_body<S: 'static>(
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     match &state.status {
         LoadStatus::Loading => el().w_full().grow(1.0).center().child(
             text(i18n::loading_catalog())
                 .font(type_::BODY)
                 .color(p.text_muted),
         ),
-        LoadStatus::Error(err) => col()
-            .w_full()
-            .grow(1.0)
-            .center()
-            .gap(12.0)
-            .child(
-                text(i18n::catalog_error(err))
-                    .font(type_::BODY)
-                    .color(p.danger),
-            )
-            .child(
-                el().key("retry").child(
-                    Button::new(i18n::retry())
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Large)
+        LoadStatus::Error(err) => el().w_full().grow(1.0).center().child(
+            EmptyState::new("browse-error", &icons::ALERT, i18n::catalog_unavailable())
+                .description(i18n::catalog_error(err))
+                .action(
+                    UiButton::new(i18n::retry())
+                        .key("retry")
+                        .tone(ButtonTone::Primary)
+                        .size(ButtonSize::Regular)
                         .on_press(hooks.retry)
-                        .build(kit),
-                ),
-            ),
-        LoadStatus::Ready if !state.gamebanana_enabled && state.bundle.source_spans.is_empty() => {
-            col()
-                .w_full()
-                .grow(1.0)
-                .center()
-                .gap(12.0)
-                .child(
-                    text(i18n::browse_no_sources_enabled())
-                        .font(type_::BODY)
-                        .color(p.text_muted),
+                        .build(paint),
                 )
-                .child(
-                    Button::new(i18n::browse_manage_registries())
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
+                .build(paint),
+        ),
+        LoadStatus::Ready if !state.gamebanana_enabled && state.bundle.source_spans.is_empty() => {
+            el().w_full().grow(1.0).center().child(
+                EmptyState::new(
+                    "browse-no-sources",
+                    &icons::SETTINGS,
+                    i18n::browse_no_sources_enabled(),
+                )
+                .action(
+                    UiButton::new(i18n::browse_manage_registries())
+                        .tone(ButtonTone::Neutral)
+                        .size(ButtonSize::Regular)
                         .icon(&icons::SETTINGS)
                         .on_press(move |s: &mut S| {
                             (hooks.write)(s).open_registries();
                         })
-                        .build(kit),
+                        .build(paint),
                 )
-        }
-        LoadStatus::Ready if state.filtered.is_empty() => {
-            col().w_full().grow(1.0).center().gap(10.0).child(
-                text(i18n::empty_search())
-                    .font(type_::BODY)
-                    .color(p.text_muted),
+                .build(paint),
             )
         }
+        LoadStatus::Ready if state.filtered.is_empty() => el().w_full().grow(1.0).center().child(
+            EmptyState::new("browse-empty-search", &icons::SEARCH, i18n::empty_search())
+                .build(paint),
+        ),
         LoadStatus::Ready => catalog_scroll_view(state, game_running, stage_width, p, kit, hooks),
     }
 }

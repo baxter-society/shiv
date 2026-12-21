@@ -1,14 +1,15 @@
 //! Steam `Launch Options` tab view (ported from Grimoire's `LaunchOptionsCard`).
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{radius, type_};
 use rune::{El, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, State as KitState};
+use rune_kit::Kit;
 
 use super::worker::{save_launch_options, write_launch_options_now};
 use super::{ConfigState, Hooks};
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, CARD_TITLE, MICRO_MONO, Tone};
 
 fn out_of_sync_row<S: 'static>(
@@ -16,7 +17,6 @@ fn out_of_sync_row<S: 'static>(
     syncing: bool,
     steam_running: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
     let on_disk_display = if on_disk.is_empty() {
@@ -24,17 +24,17 @@ fn out_of_sync_row<S: 'static>(
     } else {
         on_disk.to_owned()
     };
-    let mut write_now = Button::new(if syncing {
+    let write_now = UiButton::new(if syncing {
         i18n::launch_options_writing()
     } else {
         i18n::launch_options_write_now()
     })
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Regular)
-    .on_press(move |s: &mut S| write_launch_options_now(s, hooks));
-    if syncing || steam_running {
-        write_now = write_now.state(KitState::Disabled);
-    }
+    .key("lo-write-now")
+    .tone(ButtonTone::Neutral)
+    .size(ButtonSize::Regular)
+    .disabled(syncing || steam_running)
+    .on_press(move |s: &mut S| write_launch_options_now(s, hooks))
+    .build(paint_from_palette(p));
 
     row()
         .w_full()
@@ -59,7 +59,7 @@ fn out_of_sync_row<S: 'static>(
                         .truncate(),
                 ),
         )
-        .child(el().key("lo-write-now").child(write_now.build(kit)))
+        .child(write_now)
 }
 
 fn steam_sync_panel<S: 'static>(
@@ -131,7 +131,6 @@ fn steam_sync_panel<S: 'static>(
             lo.syncing,
             status.steam_running,
             p,
-            kit,
             hooks,
         ));
         if lo.managed || !lo.saved_options.is_empty() {
@@ -164,18 +163,17 @@ fn quick_add_chip<S: 'static>(
     key: &'static str,
     label: &'static str,
     disabled: bool,
-    kit: &Kit,
+    p: &Palette,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let mut btn = Button::new(label)
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
+    UiButton::new(label)
+        .key(key)
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Regular)
         .icon(&icons::PLUS)
-        .on_press(on_press);
-    if disabled {
-        btn = btn.state(KitState::Disabled);
-    }
-    el().key(key).child(btn.build(kit))
+        .disabled(disabled)
+        .on_press(on_press)
+        .build(paint_from_palette(p))
 }
 
 fn card_header(p: &Palette) -> El {
@@ -212,27 +210,28 @@ pub(crate) fn view<S: 'static>(state: &ConfigState, p: &Palette, kit: &Kit, hook
     .on_submit(move |s: &mut S, _| save_launch_options(s, hooks))
     .build(p, kit);
 
-    let mut save_btn = Button::new(i18n::autoexec_save())
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
+    let paint = paint_from_palette(p);
+    let save_btn = UiButton::new(i18n::autoexec_save())
+        .key("lo-save")
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
         .icon(&icons::SAVE)
-        .on_press(move |s: &mut S| save_launch_options(s, hooks));
-    if lo.saving || !dirty {
-        save_btn = save_btn.state(KitState::Disabled);
-    }
+        .disabled(lo.saving || !dirty)
+        .on_press(move |s: &mut S| save_launch_options(s, hooks))
+        .build(paint);
 
     let exec_chip = quick_add_chip(
         "lo-exec-chip",
         i18n::launch_options_add_exec(),
         lo.has_exec_autoexec(),
-        kit,
+        p,
         move |s: &mut S| write(s).launch_opts.append_exec_autoexec(),
     );
     let condebug_chip = quick_add_chip(
         "lo-condebug-chip",
         i18n::launch_options_add_condebug(),
         lo.has_condebug(),
-        kit,
+        p,
         move |s: &mut S| write(s).launch_opts.append_condebug(),
     );
 
@@ -260,7 +259,7 @@ pub(crate) fn view<S: 'static>(state: &ConfigState, p: &Palette, kit: &Kit, hook
                 .child(el().grow(1.0).min_w(0.0).child(input))
                 .child(exec_chip)
                 .child(condebug_chip)
-                .child(el().key("lo-save").child(save_btn.build(kit))),
+                .child(save_btn),
         );
 
     if let Some((tone, msg)) = &lo.banner {

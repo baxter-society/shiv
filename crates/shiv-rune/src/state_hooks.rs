@@ -350,7 +350,7 @@ fn handle_escape_key(st: &mut State, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if st.settings_ui.open_popover.is_some() {
+    if st.settings_ui.has_open_picker() {
         st.close_settings_popover();
         return true;
     }

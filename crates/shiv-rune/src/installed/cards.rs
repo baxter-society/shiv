@@ -1,10 +1,10 @@
 //! Store-aligned Grid Card and compact List Row views for Installed Mods.
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::type_;
 use rune::{Color, Cursor, El, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Progress,
-    State as KitState, Switch,
+    ControlSize, IconButton, IconButtonVariant, Kit, Progress, State as KitState, Switch,
 };
 use shiv_app::builder_bridge::BuilderKind;
 use shiv_core::complock::BuilderPak;
@@ -21,7 +21,7 @@ use crate::mod_cards::{
     LIST_THUMB_HEIGHT, LIST_THUMB_WIDTH, cover_box, grid_card_frame, hero_head_box, list_row_frame,
     selection_checkbox,
 };
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, MICRO_MONO};
 
 fn installed_cover_surface(
@@ -166,7 +166,7 @@ fn update_action_button<S: 'static>(
     item: &RowItem,
     game_running: bool,
     bulk_busy: bool,
-    kit: &Kit,
+    p: &Palette,
     hooks: Hooks<S>,
 ) -> El {
     let upd_id = item.id.clone();
@@ -175,16 +175,15 @@ fn update_action_button<S: 'static>(
         || i18n::update_label().to_owned(),
         i18n::installed_update_to,
     );
-    let mut btn = Button::new(i18n::update_label())
+    UiButton::new(i18n::update_label())
+        .key(format!("inst-upd-{}", item.id))
         .icon(&icons::DOWNLOAD)
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Small)
+        .disabled(game_running || bulk_busy)
         .help(tip)
-        .on_press(move |s: &mut S| upd_cb(s, upd_id.clone()));
-    if game_running || bulk_busy {
-        btn = btn.state(KitState::Disabled);
-    }
-    btn.build(kit).key(format!("inst-upd-{}", item.id))
+        .on_press(move |s: &mut S| upd_cb(s, upd_id.clone()))
+        .build(paint_from_palette(p))
 }
 
 fn compact_actions<S: 'static>(
@@ -468,7 +467,7 @@ fn grid_mod_card<S: 'static>(
             item,
             game_running,
             state.bulk_busy,
-            kit,
+            p,
             hooks,
         ));
     }
@@ -734,7 +733,7 @@ pub(super) fn build_list_row<S: 'static>(
             item,
             game_running,
             state.bulk_busy,
-            kit,
+            p,
             hooks,
         ));
     }

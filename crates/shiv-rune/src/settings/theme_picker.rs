@@ -444,10 +444,11 @@ pub(super) fn popover<S: 'static>(
         search_input = search_input.on_submit(move |s: &mut S, tx| commit(s, target, tx));
     }
 
+    let paint = crate::theme::paint_from_palette(p);
     let search = search_box(
         "settings-theme-filter-box",
         32.0,
-        p,
+        paint,
         search_input.build(kit).key(INPUT_KEY),
     );
     let list = popover_list(&query.text, committed, active_row, mode, sys_theme, p, cb);
@@ -613,7 +614,13 @@ fn option_row<S: 'static>(
             .and_then(|o| o.name.as_deref())
             .filter(|n| !n.is_empty())
     {
-        r = r.child(state_chip("theme-omarchy-chip", name, ChipTone::Good, p));
+        let paint = crate::theme::paint_from_palette(p);
+        r = r.child(state_chip(
+            "theme-omarchy-chip",
+            name,
+            ChipTone::Good,
+            paint,
+        ));
     }
     r
 }

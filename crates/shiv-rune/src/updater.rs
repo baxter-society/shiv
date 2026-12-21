@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use anomaly_rune_ui::surface::{self, SurfaceLevel};
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::TextStyle;
 use rune::{
-    AppHandle, Color, Cursor, El, Shadow, Spring, SpringPair, Transition, col, el, icon, row, text,
+    AppHandle, Cursor, El, Shadow, Spring, SpringPair, Transition, col, el, icon, row, text,
 };
 use shiv_api::{
     ASSET_ORIGINS, Client, Release, ReleaseCheck, UPDATE_PUBLIC_KEY, asset_signature,
@@ -23,7 +25,7 @@ use shiv_app::update_target::{
 
 use crate::i18n;
 use crate::icons;
-use crate::theme::{Palette, mix_color};
+use crate::theme::{Palette, paint_from_palette};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USER_AGENT: &str = concat!("shiv/", env!("CARGO_PKG_VERSION"));
@@ -237,46 +239,16 @@ fn toast_header_row<S: 'static>(
 }
 
 fn toast_action_row<S: 'static>(notes_url: String, open_cb: fn(&mut S), p: &Palette) -> El {
-    let accent_hi = mix_color(p.accent, Color::WHITE, if p.is_dark { 0.16 } else { 0.08 });
+    let paint = paint_from_palette(p);
     row()
         .pl(17.0)
         .gap(8.0)
         .center_y()
         .child(
-            row()
+            UiButton::new(i18n::updates_toast_whats_new())
                 .key("toast-update-whats-new")
-                .role("button")
-                .label(i18n::updates_toast_whats_new())
-                .h(28.0)
-                .px(14.0)
-                .center()
-                .radius(14.0)
-                .continuous_corners()
-                .cursor(Cursor::Pointer)
-                .preserve_focus_on_press(true)
-                .linear_gradient(1.9, [(0.0, accent_hi), (1.0, p.accent)])
-                .hover_fill(accent_hi)
-                .box_shadow(Shadow {
-                    x: 0.0,
-                    y: 4.0,
-                    blur: 14.0,
-                    spread: 0.0,
-                    color: p.accent.alpha(0.30),
-                    inset: false,
-                })
-                .box_shadow(Shadow {
-                    x: 0.0,
-                    y: 1.0,
-                    blur: 0.0,
-                    spread: 0.0,
-                    color: Color::WHITE.alpha(0.28),
-                    inset: true,
-                })
-                .child(
-                    text(i18n::updates_toast_whats_new())
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(p.accent_fg),
-                )
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Small)
                 .on_press(move |_: &mut S| {
                     spawn_open_link(
                         "shiv-rune-whats-new",
@@ -284,33 +256,22 @@ fn toast_action_row<S: 'static>(notes_url: String, open_cb: fn(&mut S), p: &Pale
                         Arc::new(open_system_link),
                         |_| {},
                     );
-                }),
+                })
+                .build(paint)
+                .preserve_focus_on_press(true),
         )
         .child(
-            row()
+            UiButton::new(i18n::updates_toast_open_updates())
                 .key("toast-update-open")
-                .role("button")
-                .label(i18n::updates_toast_open_updates())
-                .h(28.0)
-                .px(14.0)
-                .center()
-                .radius(14.0)
-                .continuous_corners()
-                .cursor(Cursor::Pointer)
-                .preserve_focus_on_press(true)
-                .fill(p.pill)
-                .border(1.0, p.border_strong.alpha(0.75))
-                .hover_fill(p.pill_hover)
-                .child(
-                    text(i18n::updates_toast_open_updates())
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(p.text),
-                )
-                .on_press(move |s: &mut S| open_cb(s)),
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Small)
+                .on_press(move |s: &mut S| open_cb(s))
+                .build(paint)
+                .preserve_focus_on_press(true),
         )
 }
 
-/// Non-blocking floating update toast inspired by `rex-rune`, dismissed per release tag.
+/// Non-blocking floating update toast dressed as `anomaly_rune_ui::SurfaceLevel::Overlay`.
 pub(crate) fn toast_card<S: 'static>(
     updater: &UpdaterState,
     dismissed_tag: Option<&str>,
@@ -330,14 +291,10 @@ pub(crate) fn toast_card<S: 'static>(
         return None;
     }
 
+    let paint = paint_from_palette(p);
     let summary = updater.toast_summary(tag, *can_apply);
-    let (border_top, border_bottom) = if p.is_dark {
-        (Color::WHITE.alpha(0.14), Color::WHITE.alpha(0.05))
-    } else {
-        (p.border_strong.alpha(0.85), p.border.alpha(0.75))
-    };
 
-    Some(
+    Some(surface::apply(
         col()
             .key("toast-update")
             .role("status")
@@ -347,26 +304,6 @@ pub(crate) fn toast_card<S: 'static>(
             .pr(10.0)
             .py(12.0)
             .gap(10.0)
-            .radius(14.0)
-            .continuous_corners()
-            .fill(p.surface_raised.alpha(if p.is_dark { 0.96 } else { 0.98 }))
-            .border_gradient(1.0, border_top, border_bottom)
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 18.0,
-                blur: 44.0,
-                spread: 0.0,
-                color: Color::BLACK.alpha(if p.is_dark { 0.55 } else { 0.18 }),
-                inset: false,
-            })
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 2.0,
-                blur: 8.0,
-                spread: 0.0,
-                color: Color::BLACK.alpha(if p.is_dark { 0.32 } else { 0.08 }),
-                inset: false,
-            })
             .transition(Transition::scale(0.96).springs(SpringPair::new(
                 Spring::new(0.18, 0.12),
                 Spring::new(0.12, 0.0),
@@ -374,7 +311,10 @@ pub(crate) fn toast_card<S: 'static>(
             .preserve_focus_on_press(true)
             .child(toast_header_row(summary, tag.clone(), hooks.dismiss, p))
             .child(toast_action_row(url.clone(), hooks.open_updates, p)),
-    )
+        paint,
+        SurfaceLevel::Overlay,
+        paint.m.radii.xl,
+    ))
 }
 
 fn apply_release_result(

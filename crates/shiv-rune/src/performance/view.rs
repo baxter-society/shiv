@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{radius, type_};
 use rune::{Cursor, El, GrowthSpec, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar, Slider, Switch};
+use rune_kit::{Kit, ScrollBar, Slider, Switch};
 use shiv_app::format::fmt_size;
 use shiv_core::complock::{PackLoad, Pak, revision};
 use shiv_core::perf::{self, ConvarKind, ConvarMeta, Tier};
@@ -13,7 +14,7 @@ use super::worker::{PackInstallRequest, apply_pending, install_pack, refresh_dis
 use super::{CachedPending, Hooks, PerfState};
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, CARD_TITLE, KICKER, MICRO_MONO, Tone};
 
 const CONVAR_ROW_PITCH: f32 = 60.0;
@@ -79,9 +80,10 @@ pub(crate) fn pack_action_button<S: 'static>(
     pack: Arc<PackLoad>,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     if let Some(tr) = perf.pack_transfers.get(mod_id) {
         let cancel_id = mod_id.to_owned();
@@ -94,13 +96,12 @@ pub(crate) fn pack_action_button<S: 'static>(
                     .color(p.accent),
             )
             .child(
-                el().key(format!("pk-cancel-{mod_id}")).child(
-                    Button::new(i18n::cancel())
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .on_press(move |s: &mut S| write(s).cancel_pack(&cancel_id))
-                        .build(kit),
-                ),
+                UiButton::new(i18n::cancel())
+                    .key(format!("pk-cancel-{mod_id}"))
+                    .tone(ButtonTone::Neutral)
+                    .size(ButtonSize::Regular)
+                    .on_press(move |s: &mut S| write(s).cancel_pack(&cancel_id))
+                    .build(paint),
             );
     }
 
@@ -118,9 +119,11 @@ pub(crate) fn pack_action_button<S: 'static>(
 
     if installed_match {
         let src_cl = pak_source.clone();
-        let mut reinstall = Button::new(i18n::performance_reinstall())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+        let reinstall = UiButton::new(i18n::performance_reinstall())
+            .key(format!("pk-reinst-{mod_id}"))
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
+            .disabled(game_running)
             .on_press(move |s: &mut S| {
                 let Some(pak_cl) = src_cl.resolve(&pack).cloned() else {
                     return;
@@ -137,10 +140,8 @@ pub(crate) fn pack_action_button<S: 'static>(
                     Arc::clone(&pack),
                     hooks,
                 );
-            });
-        if game_running {
-            reinstall = reinstall.state(rune_kit::State::Disabled);
-        }
+            })
+            .build(paint);
         return row()
             .gap(6.0)
             .center_y()
@@ -150,10 +151,7 @@ pub(crate) fn pack_action_button<S: 'static>(
                 p.ok.alpha(0.45),
                 p.ok,
             ))
-            .child(
-                el().key(format!("pk-reinst-{mod_id}"))
-                    .child(reinstall.build(kit)),
-            );
+            .child(reinstall);
     }
 
     let label = if needs_update {
@@ -161,9 +159,11 @@ pub(crate) fn pack_action_button<S: 'static>(
     } else {
         i18n::performance_install_with_size(&size_str)
     };
-    let mut btn = Button::new(label)
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
+    UiButton::new(label)
+        .key(format!("pk-install-{mod_id}"))
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
+        .disabled(game_running)
         .on_press(move |s: &mut S| {
             let Some(pak_cl) = pak_source.resolve(&pack).cloned() else {
                 return;
@@ -180,12 +180,8 @@ pub(crate) fn pack_action_button<S: 'static>(
                 Arc::clone(&pack),
                 hooks,
             );
-        });
-    if game_running {
-        btn = btn.state(rune_kit::State::Disabled);
-    }
-    el().key(format!("pk-install-{mod_id}"))
-        .child(btn.build(kit))
+        })
+        .build(paint)
 }
 
 fn pending_review_list<S: 'static>(
@@ -231,11 +227,11 @@ fn pending_review_list<S: 'static>(
                         .truncate(),
                 )
                 .child(
-                    Button::new(i18n::undo_label())
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
+                    UiButton::new(i18n::undo_label())
+                        .tone(ButtonTone::Ghost)
+                        .size(ButtonSize::Regular)
                         .on_press(move |s: &mut S| write(s).revert_path(&path_undo))
-                        .build(kit),
+                        .build(paint_from_palette(p)),
                 ),
         );
     }
@@ -254,23 +250,23 @@ fn pending_actions_row<S: 'static>(
     state: &PerfState,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let count = state.pending.len();
     let applying = state.apply_phase.is_applying();
-    let mut apply_btn = Button::new(if applying {
+    let apply_btn = UiButton::new(if applying {
         i18n::performance_applying().to_owned()
     } else {
         i18n::performance_apply_changes(count)
     })
-    .variant(ButtonVariant::Submit)
-    .control_size(ControlSize::Regular)
-    .on_press(move |s: &mut S| apply_pending(s, hooks));
-    if game_running || applying {
-        apply_btn = apply_btn.state(rune_kit::State::Disabled);
-    }
+    .key("perf-apply-btn")
+    .tone(ButtonTone::Primary)
+    .size(ButtonSize::Regular)
+    .disabled(game_running || applying)
+    .on_press(move |s: &mut S| apply_pending(s, hooks))
+    .build(paint);
 
     row()
         .w_full()
@@ -293,31 +289,29 @@ fn pending_actions_row<S: 'static>(
         })
         .child(spacer())
         .child(
-            el().key("perf-review-toggle").child(
-                Button::new(if state.review_open {
-                    i18n::performance_hide_review()
-                } else {
-                    i18n::performance_review()
-                })
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| {
-                    let p = write(s);
-                    p.review_open = !p.review_open;
-                })
-                .build(kit),
-            ),
+            UiButton::new(if state.review_open {
+                i18n::performance_hide_review()
+            } else {
+                i18n::performance_review()
+            })
+            .key("perf-review-toggle")
+            .tone(ButtonTone::Neutral)
+            .size(ButtonSize::Regular)
+            .on_press(move |s: &mut S| {
+                let p = write(s);
+                p.review_open = !p.review_open;
+            })
+            .build(paint),
         )
         .child(
-            el().key("perf-discard").child(
-                Button::new(i18n::performance_discard_all())
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| write(s).discard_all())
-                    .build(kit),
-            ),
+            UiButton::new(i18n::performance_discard_all())
+                .key("perf-discard")
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| write(s).discard_all())
+                .build(paint),
         )
-        .child(el().key("perf-apply-btn").child(apply_btn.build(kit)))
+        .child(apply_btn)
 }
 
 /// Renders the sticky bottom Pending Changes bar and optional Review drawer shared by `CompLock` & `Gameinfo.gi`.
@@ -379,25 +373,24 @@ pub(crate) fn pending_footer<S: 'static>(
         box_el = box_el.child(pending_review_list(state, p, kit, write));
     }
 
-    Some(box_el.child(pending_actions_row(state, game_running, p, kit, hooks)))
+    Some(box_el.child(pending_actions_row(state, game_running, p, hooks)))
 }
 
 /// Tier preset action buttons shown in the `Gameinfo.gi` header.
-pub(crate) fn presets_bar<S: 'static>(state: &PerfState, kit: &Kit, hooks: Hooks<S>) -> El {
+pub(crate) fn presets_bar<S: 'static>(state: &PerfState, p: &Palette, hooks: Hooks<S>) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let locked = state.presets_locked();
     let mut presets = row().gap(8.0).center_y();
     for tier in Tier::ALL {
-        let mut btn = Button::new(i18n::perf_tier_label(tier))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| write(s).apply_tier_preset(tier));
-        if locked || state.catalog_phase.catalog().is_none() {
-            btn = btn.state(rune_kit::State::Disabled);
-        }
         presets = presets.child(
-            el().key(format!("preset-{}", tier.label()))
-                .child(btn.build(kit)),
+            UiButton::new(i18n::perf_tier_label(tier))
+                .key(format!("preset-{}", tier.label()))
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .disabled(locked || state.catalog_phase.catalog().is_none())
+                .on_press(move |s: &mut S| write(s).apply_tier_preset(tier))
+                .build(paint),
         );
     }
     presets
@@ -685,6 +678,7 @@ fn editor_panel<S: 'static>(
         card = card.child(editor_controls(name, meta, eff, state, p, kit, write));
     }
 
+    let paint = paint_from_palette(p);
     let path_rev = path.clone();
     let path_comment = path;
     card = card.child(spacer()).child(
@@ -692,27 +686,25 @@ fn editor_panel<S: 'static>(
             .w_full()
             .gap(8.0)
             .child(
-                el().key("perf-cv-comment").child(
-                    Button::new(i18n::performance_comment_out())
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .on_press(move |s: &mut S| {
-                            write(s).stage_entry(path_comment.clone(), None);
-                        })
-                        .build(kit),
-                ),
+                UiButton::new(i18n::performance_comment_out())
+                    .key("perf-cv-comment")
+                    .tone(ButtonTone::Neutral)
+                    .size(ButtonSize::Regular)
+                    .on_press(move |s: &mut S| {
+                        write(s).stage_entry(path_comment.clone(), None);
+                    })
+                    .build(paint),
             )
             .child(spacer())
-            .child({
-                let mut rev = Button::new(i18n::revert_label())
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| write(s).revert_path(&path_rev));
-                if pending.is_none() {
-                    rev = rev.state(rune_kit::State::Disabled);
-                }
-                el().key("perf-cv-revert").child(rev.build(kit))
-            }),
+            .child(
+                UiButton::new(i18n::revert_label())
+                    .key("perf-cv-revert")
+                    .tone(ButtonTone::Ghost)
+                    .size(ButtonSize::Regular)
+                    .disabled(pending.is_none())
+                    .on_press(move |s: &mut S| write(s).revert_path(&path_rev))
+                    .build(paint),
+            ),
     );
 
     let _ = icon(&icons::GAMEINFO, 14.0);
@@ -792,19 +784,18 @@ fn editor_numeric_controls<S: 'static>(
                 ),
             )
             .child(
-                el().key("perf-val-stage").child(
-                    Button::new(i18n::performance_stage())
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .on_press(move |s: &mut S| {
-                            let st = write(s);
-                            let v = st.editor_value_input.text.trim().to_owned();
-                            if perf::is_writable_value(&v) {
-                                st.stage_entry(path_btn.clone(), Some(v));
-                            }
-                        })
-                        .build(kit),
-                ),
+                UiButton::new(i18n::performance_stage())
+                    .key("perf-val-stage")
+                    .tone(ButtonTone::Neutral)
+                    .size(ButtonSize::Regular)
+                    .on_press(move |s: &mut S| {
+                        let st = write(s);
+                        let v = st.editor_value_input.text.trim().to_owned();
+                        if perf::is_writable_value(&v) {
+                            st.stage_entry(path_btn.clone(), Some(v));
+                        }
+                    })
+                    .build(paint_from_palette(p)),
             ),
     )
 }

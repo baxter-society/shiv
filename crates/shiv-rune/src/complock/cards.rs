@@ -2,11 +2,10 @@
 
 use std::sync::Arc;
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone, Segmented};
 use rune::tok::{radius, type_};
 use rune::{Cursor, El, Link, LinkPaint, Span, SurfaceFit, col, el, icon, rich, row, spacer, text};
-use rune_kit::{
-    Button, ButtonVariant, Collapsible, ControlSize, Divider, Kit, SegmentedControl, Switch,
-};
+use rune_kit::{Collapsible, Divider, Kit, Switch};
 use shiv_app::runtime::{open_system_link, spawn_open_link};
 use shiv_core::complock::{
     Choice, DISCORD_URL, GameinfoCard, HOPPCX_URL, Hud, JCSTANI_URL, KOFI_URL, PackLoad,
@@ -22,18 +21,19 @@ use super::{
 use crate::i18n;
 use crate::icons;
 use crate::performance::{self, PerfState};
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit;
 
 pub(super) fn section_bar<S: 'static>(
     active_section: CompLockSection,
     feed_w: f32,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     lens: fn(&mut S) -> &mut CompLockState,
 ) -> El {
+    let paint = paint_from_palette(p);
     if feed_w < 540.0 {
-        let mut bar = row().key("complock-sections").w_full().gap(6.0).wrap();
+        let mut bar = row().key("complock-sections").w_full().gap(6.0).flex_wrap();
         for (i, &sec) in CompLockSection::ALL.iter().enumerate() {
             let active = sec == active_section;
             bar = bar.child(
@@ -80,19 +80,16 @@ pub(super) fn section_bar<S: 'static>(
         .iter()
         .position(|&sec| sec == active_section)
         .unwrap_or(0);
-    el().key("complock-sections").child(
-        SegmentedControl::new(&labels, Some(idx))
-            .fit()
-            .as_tabs()
-            .on_pick(move |s: &mut S, i, _| {
-                if let Some(&sec) = CompLockSection::ALL.get(i) {
-                    let c = lens(s);
-                    c.section = sec;
-                    c.sync_damage_anim();
-                }
-            })
-            .build(kit),
-    )
+    Segmented::new("complock-sections", &labels, Some(idx))
+        .fit()
+        .on_pick(move |s: &mut S, i, _| {
+            if let Some(&sec) = CompLockSection::ALL.get(i) {
+                let c = lens(s);
+                c.section = sec;
+                c.sync_damage_anim();
+            }
+        })
+        .build(paint)
 }
 
 pub(super) fn build_complock_intro() -> (String, Vec<(std::ops::Range<usize>, &'static str)>) {
@@ -125,11 +122,12 @@ pub(super) fn build_complock_intro() -> (String, Vec<(std::ops::Range<usize>, &'
 pub(super) fn complock_header<S: 'static>(
     state: &CompLockState,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let pack = &state.pack;
-    let mut top = row().w_full().gap(12.0).center_y().wrap().child(
+    let mut top = row().w_full().gap(12.0).center_y().flex_wrap().child(
         el().grow(1.0)
             .min_w(0.0)
             .child(text(i18n::complock_title()).font(PAGE_TITLE).color(p.text)),
@@ -151,19 +149,19 @@ pub(super) fn complock_header<S: 'static>(
     }
     let busy = state.pack_store.is_busy();
     let refresh_fn = hooks.refresh_pack;
-    let mut refresh_btn = Button::new(if busy {
+    let refresh_btn = UiButton::new(if busy {
         i18n::updates_checking()
     } else {
         i18n::installed_check_updates()
     })
+    .key("complock-refresh")
     .icon(&icons::REFRESH)
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Regular)
-    .on_press(move |s: &mut S| refresh_fn(s));
-    if busy {
-        refresh_btn = refresh_btn.state(rune_kit::State::Disabled);
-    }
-    top = top.child(el().key("complock-refresh").child(refresh_btn.build(kit)));
+    .tone(ButtonTone::Neutral)
+    .size(ButtonSize::Regular)
+    .disabled(busy)
+    .on_press(move |s: &mut S| refresh_fn(s))
+    .build(paint);
+    top = top.child(refresh_btn);
 
     let (intro_text, intro_links) = build_complock_intro();
     let spans: Vec<Span> = intro_links
@@ -381,7 +379,7 @@ fn hud_bottom_bar<S: 'static>(
         .w_full()
         .gap(12.0)
         .center_y()
-        .wrap()
+        .flex_wrap()
         .child(el().grow(1.0).min_w(220.0).child(enhanced_el));
     if !hud.shots.is_empty() {
         let chevron = if shots_open {
@@ -390,22 +388,21 @@ fn hud_bottom_bar<S: 'static>(
             &icons::CHEVRON_RIGHT
         };
         bar = bar.child(
-            el().key("hud-gallery-toggle").child(
-                Button::new(if shots_open {
-                    i18n::hud_shots_hide()
-                } else {
-                    i18n::hud_shots_show()
-                })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .icon(chevron)
-                .on_press(move |s: &mut S| {
-                    let c = lens(s);
-                    c.hud_gallery_open = !c.hud_gallery_open;
-                    (hooks.save_ui_prefs)(s);
-                })
-                .build(kit),
-            ),
+            UiButton::new(if shots_open {
+                i18n::hud_shots_hide()
+            } else {
+                i18n::hud_shots_show()
+            })
+            .key("hud-gallery-toggle")
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
+            .icon(chevron)
+            .on_press(move |s: &mut S| {
+                let c = lens(s);
+                c.hud_gallery_open = !c.hud_gallery_open;
+                (hooks.save_ui_prefs)(s);
+            })
+            .build(paint_from_palette(p)),
         );
     }
     bar
@@ -534,7 +531,7 @@ fn hud_enhanced_row<S: 'static>(
         toggle = toggle.state(rune_kit::State::Disabled);
     }
 
-    let mut title_row = row().w_full().gap(8.0).center_y().wrap().child(
+    let mut title_row = row().w_full().gap(8.0).center_y().flex_wrap().child(
         text(i18n::complock_hud_enhanced())
             .font(type_::LABEL)
             .color(if active && available {
@@ -773,7 +770,7 @@ fn option_card_info(opt: &PackOption, installed: bool, p: &Palette) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .wrap()
+        .flex_wrap()
         .child(text(opt.title.clone()).font(CARD_TITLE).color(p.text));
     if installed {
         title_row = title_row.child(status_chip(i18n::installed_label(), true, p));
@@ -928,7 +925,7 @@ struct OptionRowFlags {
 fn option_preview_toggle<S: 'static>(
     opt: &PackOption,
     preview_open: bool,
-    kit: &Kit,
+    p: &Palette,
     hooks: Hooks<S>,
 ) -> El {
     let lens = hooks.write;
@@ -939,21 +936,20 @@ fn option_preview_toggle<S: 'static>(
     } else {
         &icons::CHEVRON_RIGHT
     };
-    el().key(format!("opt-preview-btn-{}", opt.id)).child(
-        Button::new(if preview_open {
-            i18n::preview_hide()
-        } else {
-            i18n::preview_show()
-        })
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .icon(chevron)
-        .on_press(move |s: &mut S| {
-            lens(s).toggle_preview(&opt_id_prev, split_default);
-            (hooks.save_ui_prefs)(s);
-        })
-        .build(kit),
-    )
+    UiButton::new(if preview_open {
+        i18n::preview_hide()
+    } else {
+        i18n::preview_show()
+    })
+    .key(format!("opt-preview-btn-{}", opt.id))
+    .tone(ButtonTone::Ghost)
+    .size(ButtonSize::Small)
+    .icon(chevron)
+    .on_press(move |s: &mut S| {
+        lens(s).toggle_preview(&opt_id_prev, split_default);
+        (hooks.save_ui_prefs)(s);
+    })
+    .build(paint_from_palette(p))
 }
 
 #[allow(
@@ -995,7 +991,7 @@ fn option_card_top<S: 'static>(
     let info_col = option_card_info(opt, flags.installed_on_disk, p);
     let preview_btn = flags
         .has_preview
-        .then(|| option_preview_toggle(opt, flags.preview_open, kit, hooks));
+        .then(|| option_preview_toggle(opt, flags.preview_open, p, hooks));
 
     let action_btn = selected_pak.map(|pak| {
         let source = performance::PackSource::Option {
@@ -1022,7 +1018,7 @@ fn option_card_top<S: 'static>(
     });
 
     if card_inner_w < 540.0 {
-        let mut right_row = row().w_full().gap(8.0).center_y().wrap().pl(40.0);
+        let mut right_row = row().w_full().gap(8.0).center_y().flex_wrap().pl(40.0);
         if let Some(pbtn) = preview_btn {
             right_row = right_row.child(pbtn);
         }

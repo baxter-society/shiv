@@ -1,11 +1,11 @@
 //! Mod Profiles views: search & summary toolbar, clean profile cards with live diff-vs-active
 //! badges, interactive per-mod enable/disable switches in drawers, and Sidebar/TopBar quick-switchers.
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone, EmptyState, Segmented};
 use rune::tok::{radius, type_};
 use rune::{Cursor, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Progress, ScrollBar,
-    SegmentedControl, State as KitState, Switch,
+    ControlSize, IconButton, IconButtonVariant, Kit, Progress, ScrollBar, State as KitState, Switch,
 };
 use shiv_app::format::fmt_bytes;
 use shiv_core::perf::Tier;
@@ -19,7 +19,7 @@ use super::worker::{
 use super::{DrawerTab, Hooks, ProfileRow, ProfilesState, short_date};
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, KICKER, MICRO_MONO, Tone};
 
 fn profile_meta_line(row_data: &ProfileRow) -> String {
@@ -40,17 +40,22 @@ fn profile_meta_line(row_data: &ProfileRow) -> String {
 fn header_actions<S: 'static>(
     state: &ProfilesState,
     locked: bool,
+    p: &Palette,
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let mut r = row().gap(8.0).center_y();
     if state.availability.is_set_up() {
-        let mut import_btn = Button::new(i18n::profiles_import_btn())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
+        let import_btn = UiButton::new(i18n::profiles_import_btn())
+            .key("profiles-import-btn")
+            .tone(ButtonTone::Neutral)
+            .size(ButtonSize::Regular)
             .icon(&icons::IMPORT)
-            .on_press(move |s: &mut S| write(s).open_import_modal());
+            .disabled(locked)
+            .on_press(move |s: &mut S| write(s).open_import_modal())
+            .build(paint);
         let mut sync_btn = IconButton::new(&icons::REFRESH)
             .variant(IconButtonVariant::Neutral)
             .control_size(ControlSize::Regular)
@@ -60,31 +65,33 @@ fn header_actions<S: 'static>(
                 write(s).availability.set_busy(true);
                 refresh(s, true, hooks);
             });
-        let mut create_btn = Button::new(i18n::profiles_new_profile())
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| write(s).open_create_modal());
+        let create_btn = UiButton::new(i18n::profiles_new_profile())
+            .key("profiles-create-btn")
+            .tone(ButtonTone::Primary)
+            .size(ButtonSize::Regular)
+            .disabled(locked)
+            .on_press(move |s: &mut S| write(s).open_create_modal())
+            .build(paint);
         if locked {
-            import_btn = import_btn.state(KitState::Disabled);
             sync_btn = sync_btn.state(KitState::Disabled);
-            create_btn = create_btn.state(KitState::Disabled);
         }
         r = r
-            .child(el().key("profiles-import-btn").child(import_btn.build(kit)))
+            .child(import_btn)
             .child(sync_btn.build(kit).key("profiles-sync-btn"))
-            .child(el().key("profiles-create-btn").child(create_btn.build(kit)));
+            .child(create_btn);
     }
     r
 }
 
-fn enable_card<S: 'static>(locked: bool, p: &Palette, kit: &Kit, hooks: Hooks<S>) -> El {
-    let mut btn = Button::new(i18n::profiles_turn_on())
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| enable_profiles(s, hooks));
-    if locked {
-        btn = btn.state(KitState::Disabled);
-    }
+fn enable_card<S: 'static>(locked: bool, p: &Palette, hooks: Hooks<S>) -> El {
+    let paint = paint_from_palette(p);
+    let btn = UiButton::new(i18n::profiles_turn_on())
+        .key("profiles-enable-btn")
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
+        .disabled(locked)
+        .on_press(move |s: &mut S| enable_profiles(s, hooks))
+        .build(paint);
     col()
         .w_full()
         .padding(18.0)
@@ -105,7 +112,7 @@ fn enable_card<S: 'static>(locked: bool, p: &Palette, kit: &Kit, hooks: Hooks<S>
                 .w_full()
                 .wrap(),
         )
-        .child(row().child(el().key("profiles-enable-btn").child(btn.build(kit))))
+        .child(row().child(btn))
 }
 
 fn mods_drawer_rows<S: 'static>(
@@ -311,6 +318,7 @@ fn profile_drawer<S: 'static>(
         .border(1.0, p.border);
 
     if let Some(d) = diff {
+        let paint = paint_from_palette(p);
         let diff_count = d.added.len() + d.removed.len() + d.toggled.len();
         let mods_lbl = i18n::profiles_drawer_tab_mods(entry.summary.total_mods);
         let diff_lbl = i18n::profiles_drawer_tab_diff(diff_count);
@@ -319,17 +327,21 @@ fn profile_drawer<S: 'static>(
         let pid = entry.profile.id.clone();
         drawer = drawer.child(
             row().w_full().child(
-                SegmentedControl::new(&labels, Some(idx))
-                    .fit()
-                    .on_pick(move |s: &mut S, i, _tx| {
-                        let next = if i == 1 {
-                            DrawerTab::Diff
-                        } else {
-                            DrawerTab::Mods
-                        };
-                        write(s).set_drawer_tab(&pid, next);
-                    })
-                    .build(kit),
+                Segmented::new(
+                    format!("prof-drawer-tabs-{}", entry.profile.id),
+                    &labels,
+                    Some(idx),
+                )
+                .fit()
+                .on_pick(move |s: &mut S, i, _tx| {
+                    let next = if i == 1 {
+                        DrawerTab::Diff
+                    } else {
+                        DrawerTab::Mods
+                    };
+                    write(s).set_drawer_tab(&pid, next);
+                })
+                .build(paint),
             ),
         );
     }
@@ -375,28 +387,26 @@ fn profile_card_actions<S: 'static>(
     let open_installed = hooks.open_installed_screen;
     let mut actions = row().gap(4.0).center_y();
 
+    let paint = paint_from_palette(p);
     if is_active {
         actions = actions.child(
-            el().key(format!("prof-manage-{id}")).child(
-                Button::new(i18n::profiles_manage_mods())
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S| open_installed(s))
-                    .build(kit),
-            ),
+            UiButton::new(i18n::profiles_manage_mods())
+                .key(format!("prof-manage-{id}"))
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Small)
+                .on_press(move |s: &mut S| open_installed(s))
+                .build(paint),
         );
     } else {
         let sw_id = id.to_owned();
-        let mut sw_btn = Button::new(i18n::profiles_switch())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S| switch_profile(s, sw_id.clone(), hooks));
-        if locked {
-            sw_btn = sw_btn.state(KitState::Disabled);
-        }
         actions = actions.child(
-            el().key(format!("prof-switch-{id}"))
-                .child(sw_btn.build(kit)),
+            UiButton::new(i18n::profiles_switch())
+                .key(format!("prof-switch-{id}"))
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Small)
+                .disabled(locked)
+                .on_press(move |s: &mut S| switch_profile(s, sw_id.clone(), hooks))
+                .build(paint),
         );
     }
 
@@ -599,16 +609,18 @@ fn profile_card<S: 'static>(
     } else {
         i18n::profiles_show_mods(row_data.summary.total_mods)
     };
-    let toggle_btn = Button::new(toggle_label)
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+    let paint = paint_from_palette(p);
+    let toggle_btn = UiButton::new(toggle_label)
+        .key(format!("prof-expand-{id}"))
+        .tone(ButtonTone::Ghost)
+        .size(ButtonSize::Small)
         .icon(if expanded {
             &icons::CHEVRON_DOWN
         } else {
             &icons::CHEVRON_RIGHT
         })
         .on_press(move |s: &mut S| write(s).toggle_expanded(&toggle_id))
-        .build(kit);
+        .build(paint);
 
     let mut card =
         col()
@@ -630,11 +642,7 @@ fn profile_card<S: 'static>(
             .child(row().w_full().gap(12.0).center_y().child(left_info).child(
                 profile_card_actions(&id, &name, is_active, locked, p, kit, hooks),
             ))
-            .child(
-                row()
-                    .w_full()
-                    .child(el().key(format!("prof-expand-{id}")).child(toggle_btn)),
-            );
+            .child(row().w_full().child(toggle_btn));
 
     if expanded {
         card = card.child(profile_drawer(
@@ -721,7 +729,7 @@ pub(crate) fn view<S: 'static>(
             i18n::nav_profiles(),
             Some(i18n::profiles_subtitle()),
             p,
-            header_actions(state, locked, kit, hooks),
+            header_actions(state, locked, p, kit, hooks),
         ));
 
     if !state.availability.is_supported() {
@@ -764,7 +772,7 @@ pub(crate) fn view<S: 'static>(
     }
 
     if !state.availability.is_set_up() {
-        return page.child(enable_card(locked, p, kit, hooks));
+        return page.child(enable_card(locked, p, hooks));
     }
 
     page = page.child(profiles_toolbar(state, p, kit, write));
@@ -773,9 +781,12 @@ pub(crate) fn view<S: 'static>(
     if visible.is_empty() {
         return page.child(
             el().w_full().grow(1.0).center().child(
-                text(i18n::profiles_empty_filtered())
-                    .font(type_::BODY)
-                    .color(p.text_muted),
+                EmptyState::new(
+                    "profiles-empty-filtered",
+                    &icons::SEARCH,
+                    i18n::profiles_empty_filtered(),
+                )
+                .build(paint_from_palette(p)),
             ),
         );
     }

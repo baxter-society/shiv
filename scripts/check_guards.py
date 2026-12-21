@@ -251,9 +251,11 @@ PLURAL_SUFFIXES = (".zero", ".one", ".two", ".few", ".many", ".other")
 PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 
 UI_LITERAL_TARGETS: tuple[tuple[str, int, bool], ...] = (
-    ("Button::new(", 0, False),
+    ("Button::new(", 0, True),
+    ("UiButton::new(", 0, True),
     ("text(", 0, True),
     (".label(", 0, False),
+    (".copied_label(", 0, False),
     (".help(", 0, False),
     ("ui_kit::pill(", 0, False),
     ("ui_kit::banner(", 2, False),

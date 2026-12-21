@@ -24,12 +24,12 @@ use crate::settings::theme_picker::{
     INPUT_KEY as THEME_PICKER_INPUT_KEY, ThemePickerEffect, ThemePickerEvent,
     option_key as theme_option_key,
 };
-use crate::settings::{DangerZoneModal, HiddenSection, SettingsPopover, SettingsSection};
+use crate::settings::{DangerZoneModal, HiddenSection, SettingsSection};
 use crate::theme::{ColorMode, FontChoice, ThemeId, resolve_font_families};
 use crate::ui_kit::Tone;
 use crate::{
-    Screen, State, clipboard, config, config_hooks, crosshair, crosshair_hooks, launch,
-    launch_hooks, perf_hooks, performance, profiles, profiles_hooks, updater,
+    Screen, State, config, config_hooks, crosshair, crosshair_hooks, launch, launch_hooks,
+    perf_hooks, performance, profiles, profiles_hooks, updater,
 };
 
 /// Worker body: format the Steam Launch Options command pointing at this executable.
@@ -47,21 +47,12 @@ pub(crate) fn format_steam_launch_cmd() -> String {
 impl State {
     pub(crate) fn select_settings_section(&mut self, section: SettingsSection) {
         self.settings_ui.active_section = section;
-        self.settings_ui.open_popover = None;
+        self.settings_ui.close_all_pickers();
         let _ = self.settings_ui.theme_picker.step(ThemePickerEvent::Closed);
-    }
-
-    pub(crate) fn toggle_settings_popover(&mut self, popover: SettingsPopover) {
-        let _ = self.settings_ui.theme_picker.step(ThemePickerEvent::Closed);
-        if self.settings_ui.open_popover == Some(popover) {
-            self.settings_ui.open_popover = None;
-        } else {
-            self.settings_ui.open_popover = Some(popover);
-        }
     }
 
     pub(crate) fn close_settings_popover(&mut self) {
-        self.settings_ui.open_popover = None;
+        self.settings_ui.close_all_pickers();
     }
 
     pub(crate) fn apply_theme_picker_effects(
@@ -96,7 +87,7 @@ impl State {
     }
 
     pub(crate) fn toggle_theme_picker(&mut self, tx: &mut Tx) {
-        self.settings_ui.open_popover = None;
+        self.settings_ui.close_all_pickers();
         if self.settings_ui.theme_picker.is_open() {
             let _ = self.dispatch_theme_picker(ThemePickerEvent::Closed, tx);
         } else {
@@ -225,17 +216,6 @@ impl State {
             self.save_app_settings();
             self.sync_discord_rpc();
         }
-    }
-
-    pub(crate) fn copy_rpc_steam_cmd(&mut self) {
-        if self.boot.is_sample() {
-            self.settings_ui.rpc_cmd_copied = true;
-            return;
-        }
-        let cmd = self.settings_ui.rpc_steam_launch_cmd.clone();
-        clipboard::copy_text(cmd, self.handle.clone(), |s, res| {
-            s.settings_ui.rpc_cmd_copied = res.is_ok();
-        });
     }
 
     pub(crate) fn open_registries_in_browse(&mut self) {
@@ -527,7 +507,7 @@ impl State {
 
     pub(crate) fn open_updates_settings(&mut self) {
         self.settings_ui.active_section = SettingsSection::Updates;
-        self.settings_ui.open_popover = None;
+        self.settings_ui.close_all_pickers();
         self.set_screen(Screen::Settings);
     }
 

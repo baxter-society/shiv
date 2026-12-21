@@ -1,30 +1,30 @@
-//! Settings Steam & Trackers and Discord Rich Presence pages built on `settings/kit.rs`.
+//! Settings Steam & Trackers and Discord Rich Presence pages built on `anomaly-rune-ui`.
 
+use anomaly_rune_ui::{
+    ButtonTone, CopyButton, FactRow, Picker, PickerOption, PickerStyle, SettingsRow, Tone,
+};
 use rune::tok::radius;
-use rune::{Cursor, El, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, State as KitState};
+use rune::{Cursor, El, col, el, row, text};
 use shiv_app::rpc::RpcStatus;
 use shiv_core::settings::HeroPortraitStyle;
 use shiv_core::steam_user::{TrackerSite, parse_account_id};
 
-use super::kit::{
-    HELPER, INSET, MONO_SMALL, ROW_LABEL, card, choice_popover, footnote, page, popup_button,
-    row_frame, section, setting_row, setting_row_leading, switch_control,
-};
-use super::{HiddenSection, Hooks, MICRO_MONO, SettingsPopover, SettingsUiState, ViewCtx};
+use super::kit::{INSET, footnote, page, row_button, section, setting_row, switch_row};
+use super::{HiddenSection, Hooks, MICRO_MONO, SettingsUiState, ViewCtx};
 use crate::i18n;
 use crate::icons;
 use crate::theme::Palette;
 use crate::ui_kit::InputSpec;
 
-const PORTRAIT_ANCHOR: &str = "settings-rpc-portrait-popup";
-const PROFILE_ANCHOR: &str = "settings-rpc-profile-popup";
-
 pub(super) fn steam_trackers_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
-    page([
-        steam_account_section(ctx, hooks),
-        tracker_links_section(ctx, hooks),
-    ])
+    page(
+        ctx.paint,
+        "settings-page-trackers",
+        [
+            steam_account_section(ctx, hooks),
+            tracker_links_section(ctx, hooks),
+        ],
+    )
 }
 
 pub(super) fn discord_page<S: 'static>(
@@ -32,60 +32,71 @@ pub(super) fn discord_page<S: 'static>(
     hooks: &Hooks<S>,
     select_layer: &mut Vec<El>,
 ) -> El {
-    page([discord_rpc_section(ctx, hooks, select_layer)])
+    page(
+        ctx.paint,
+        "settings-page-discord",
+        [discord_rpc_section(ctx, hooks, select_layer)],
+    )
 }
 
 fn tracker_links_section<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
-    let (p, kit, app) = (ctx.p, ctx.kit, ctx.app);
+    let (paint, app) = (ctx.paint, ctx.app);
     let on_toggle_master = hooks.toggle_section;
     let shown = !app.hidden.tracker_links;
-    let mut rows = vec![
-        setting_row_leading(
-            icon(&icons::EXTERNAL, 15.0).color(if shown { p.accent } else { p.text_subtle }),
-            i18n::trackers_show_panel(),
-            "",
-            switch_control(
-                "settings-show-trackers",
-                shown,
-                i18n::trackers_show_panel(),
-                false,
-                kit,
-                move |s: &mut S| on_toggle_master(s, HiddenSection::TrackerLinks, !shown),
-            ),
-            p,
-        )
-        .key("tracker-row-master"),
-    ];
+    let mut rows = vec![switch_row(
+        "settings-show-trackers",
+        Some(&icons::EXTERNAL),
+        i18n::trackers_show_panel(),
+        "",
+        shown,
+        false,
+        paint,
+        move |s: &mut S, next| on_toggle_master(s, HiddenSection::TrackerLinks, next),
+    )];
 
     if shown {
         let toggle_site = hooks.toggle_tracker_site;
         for site in TrackerSite::ALL {
             let on = app.tracker.is_site_visible(site);
+            let sw = rune_kit::Switch::new(on)
+                .label(site.label())
+                .hide_label()
+                .on_toggle(move |s: &mut S| toggle_site(s, site, !on))
+                .build(paint.k)
+                .key(format!("tracker-toggle-{}", site.id()));
             rows.push(
-                setting_row_leading(
-                    icons::tracker_favicon_el(site, 17.0),
-                    site.label(),
-                    "",
-                    switch_control(
-                        format!("tracker-toggle-{}", site.id()),
-                        on,
-                        site.label(),
-                        false,
-                        kit,
-                        move |s: &mut S| toggle_site(s, site, !on),
-                    ),
-                    p,
-                )
-                .key(format!("tracker-row-{}", site.id())),
+                row()
+                    .key(format!("tracker-row-{}", site.id()))
+                    .w_full()
+                    .min_h(paint.m.row_h)
+                    .px(paint.m.row_px)
+                    .py(paint.m.row_py)
+                    .gap(paint.m.icon_lead - 17.0)
+                    .center_y()
+                    .child(icons::tracker_favicon_el(site, 17.0))
+                    .child(
+                        text(site.label())
+                            .font(paint.row_title())
+                            .color(paint.text())
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(sw),
             );
         }
     }
 
-    section(i18n::settings_label_tracker_links(), [card(rows, p)], p)
+    section(
+        "settings-sec-trackers",
+        i18n::settings_label_tracker_links(),
+        rows,
+        [],
+        paint,
+    )
 }
 
 fn steam_account_section<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
-    let (p, kit, ui, app) = (ctx.p, ctx.kit, ctx.ui, ctx.app);
+    let (p, kit, paint, ui, app) = (ctx.p, ctx.kit, ctx.paint, ctx.ui, ctx.app);
     let detected = ui.steam_accounts.first().map(|a| a.account_id);
     let resolved = app.resolved_account_id(detected);
 
@@ -97,23 +108,24 @@ fn steam_account_section<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El 
         |acc| i18n::trackers_detected(&acc.display_label()),
     );
     let rescan_cb = hooks.rescan_steam;
-    let rescan_btn = el().key("settings-steam-rescan").child(
-        Button::new(i18n::trackers_rescan())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .icon(&icons::REFRESH)
-            .on_press(move |s: &mut S| rescan_cb(s))
-            .build(kit),
-    );
-    let status_row = setting_row_leading(
-        icon(&icons::USER, 15.0).color(p.accent),
+    let status_row = setting_row(
+        "steam-row-status",
+        Some(&icons::USER),
         i18n::settings_label_steam_account(),
         &detected_line,
-        rescan_btn,
-        p,
+        row_button(
+            "settings-steam-rescan",
+            i18n::trackers_rescan(),
+            ButtonTone::Ghost,
+            Some(&icons::REFRESH),
+            false,
+            paint,
+            move |s: &mut S| rescan_cb(s),
+        ),
+        paint,
     );
 
-    let mut rows = vec![status_row.key("steam-row-status")];
+    let mut rows = vec![status_row];
     if !ui.steam_accounts.is_empty() {
         rows.push(
             steam_accounts_strip(p, ui, resolved, hooks.pick_steam_account)
@@ -135,49 +147,59 @@ fn steam_account_section<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El 
     .on_submit(move |s: &mut S, _| apply_cb(s))
     .build(p, kit);
 
-    let mut clear_btn = Button::new(i18n::game_reset())
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut S| clear_cb(s));
-    if app.tracker.player_id_override.is_none() {
-        clear_btn = clear_btn.state(KitState::Disabled);
-    }
-
-    let mut override_block = col().w_full().gap(8.0).px(INSET).py(10.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(el().grow(1.0).min_w(0.0).child(input))
-            .child(
-                el().key("settings-steam-apply").child(
-                    Button::new(i18n::game_apply())
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S| apply_cb(s))
-                        .build(kit),
-                ),
-            )
-            .child(el().key("settings-steam-clear").child(clear_btn.build(kit))),
-    );
-    if !input_valid {
-        override_block = override_block.child(
-            text(i18n::trackers_invalid())
-                .font(HELPER)
-                .color(p.danger)
+    let err_msg = (!input_valid).then(i18n::trackers_invalid);
+    let mut override_block = col()
+        .key("steam-row-override")
+        .w_full()
+        .gap(6.0)
+        .px(paint.m.row_px)
+        .py(10.0)
+        .child(
+            row()
                 .w_full()
-                .wrap(),
-        );
-    } else if let Some(id) = resolved {
+                .gap(8.0)
+                .center_y()
+                .child(el().grow(1.0).min_w(0.0).child(input))
+                .child(row_button(
+                    "settings-steam-apply",
+                    i18n::game_apply(),
+                    ButtonTone::Neutral,
+                    None,
+                    false,
+                    paint,
+                    move |s: &mut S| apply_cb(s),
+                ))
+                .child(row_button(
+                    "settings-steam-clear",
+                    i18n::game_reset(),
+                    ButtonTone::Ghost,
+                    None,
+                    app.tracker.player_id_override.is_none(),
+                    paint,
+                    move |s: &mut S| clear_cb(s),
+                )),
+        )
+        .child(anomaly_rune_ui::field_error(
+            paint,
+            "settings-steam-error",
+            err_msg,
+        ));
+    if input_valid && let Some(id) = resolved {
         override_block = override_block.child(
             text(i18n::trackers_resolved(id))
-                .font(MONO_SMALL)
-                .color(p.ok),
+                .font(paint.mono())
+                .color(paint.success()),
         );
     }
-    rows.push(override_block.key("steam-row-override"));
+    rows.push(override_block);
 
-    section(i18n::settings_label_steam_account(), [card(rows, p)], p)
+    section(
+        "settings-sec-steam",
+        i18n::settings_label_steam_account(),
+        rows,
+        [],
+        paint,
+    )
 }
 
 fn steam_accounts_strip<S: 'static>(
@@ -211,104 +233,41 @@ fn steam_accounts_strip<S: 'static>(
     strip
 }
 
-fn rpc_status_line(status: &RpcStatus, p: &Palette) -> (String, rune::Color) {
+fn rpc_status_line(status: &RpcStatus) -> (String, Tone) {
     match status {
-        RpcStatus::Disabled => (i18n::settings_rpc_off().to_owned(), p.text_subtle),
-        RpcStatus::Idle => (i18n::settings_rpc_status_idle().to_owned(), p.text_muted),
-        RpcStatus::WaitingForLog => (i18n::settings_rpc_status_waiting_log().to_owned(), p.warn),
+        RpcStatus::Disabled => (i18n::settings_rpc_off().to_owned(), Tone::Muted),
+        RpcStatus::Idle => (i18n::settings_rpc_status_idle().to_owned(), Tone::Muted),
+        RpcStatus::WaitingForLog => (
+            i18n::settings_rpc_status_waiting_log().to_owned(),
+            Tone::Warning,
+        ),
         RpcStatus::ConnectingDiscord { summary } => {
-            (i18n::settings_rpc_status_connecting(summary), p.warn)
+            (i18n::settings_rpc_status_connecting(summary), Tone::Warning)
         }
-        RpcStatus::Connected { summary } => (i18n::settings_rpc_status_connected(summary), p.ok),
+        RpcStatus::Connected { summary } => {
+            (i18n::settings_rpc_status_connected(summary), Tone::Success)
+        }
     }
 }
 
-fn push_rpc_popover<S: 'static>(
-    ctx: &ViewCtx<'_>,
-    hooks: &Hooks<S>,
-    off_label: &str,
-    select_layer: &mut Vec<El>,
-) {
-    let (p, kit, rpc) = (ctx.p, ctx.kit, &ctx.app.discord_rpc);
-    match ctx.ui.open_popover {
-        Some(SettingsPopover::RpcPortrait) => {
-            let entries: Vec<(String, HeroPortraitStyle)> = HeroPortraitStyle::ALL
-                .into_iter()
-                .map(|s| (s.label().to_owned(), s))
-                .collect();
-            let on_portrait = hooks.rpc_portrait_style;
-            select_layer.push(choice_popover(
-                "settings-rpc-portrait-popover",
-                PORTRAIT_ANCHOR,
-                216.0,
-                ctx.window_size,
-                p,
-                kit,
-                &entries,
-                &rpc.hero_portrait_style,
-                move |s: &mut S, style, _| on_portrait(s, style),
-                hooks.close_popover,
-            ));
-        }
-        Some(SettingsPopover::RpcProfile) => {
-            let mut entries: Vec<(String, Option<TrackerSite>)> =
-                Vec::with_capacity(TrackerSite::ALL.len() + 1);
-            entries.push((off_label.to_owned(), None));
-            for site in TrackerSite::ALL {
-                entries.push((site.label().to_owned(), Some(site)));
-            }
-            let on_site = hooks.rpc_profile_site;
-            select_layer.push(choice_popover(
-                "settings-rpc-profile-popover",
-                PROFILE_ANCHOR,
-                216.0,
-                ctx.window_size,
-                p,
-                kit,
-                &entries,
-                &rpc.profile_button_site,
-                move |s: &mut S, site, _| on_site(s, site),
-                hooks.close_popover,
-            ));
-        }
-        _ => {}
+fn portrait_style_id(style: HeroPortraitStyle) -> &'static str {
+    match style {
+        HeroPortraitStyle::Normal => "normal",
+        HeroPortraitStyle::Gloat => "gloat",
+        HeroPortraitStyle::Critical => "critical",
+        HeroPortraitStyle::Icon => "icon",
+        HeroPortraitStyle::FullBody => "full-body",
     }
 }
 
-fn rpc_enable_row<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
-    let (p, kit, ui, enabled) = (ctx.p, ctx.kit, ctx.ui, ctx.app.discord_rpc.enabled);
-    let on_enabled = hooks.rpc_enabled;
-    let (status_text, status_color) = rpc_status_line(&ui.rpc_status, p);
-    row_frame(true)
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(i18n::settings_rpc_enable())
-                        .font(ROW_LABEL)
-                        .color(p.text)
-                        .w_full()
-                        .wrap(),
-                )
-                .child(
-                    text(status_text)
-                        .font(HELPER)
-                        .color(status_color)
-                        .w_full()
-                        .wrap(),
-                ),
-        )
-        .child(switch_control(
-            "settings-rpc-enabled",
-            enabled,
-            i18n::settings_rpc_enable(),
-            false,
-            kit,
-            move |s: &mut S| on_enabled(s, !enabled),
-        ))
+fn portrait_style_from_id(id: &str) -> HeroPortraitStyle {
+    match id {
+        "gloat" => HeroPortraitStyle::Gloat,
+        "critical" => HeroPortraitStyle::Critical,
+        "icon" => HeroPortraitStyle::Icon,
+        "full-body" => HeroPortraitStyle::FullBody,
+        _ => HeroPortraitStyle::Normal,
+    }
 }
 
 fn discord_rpc_section<S: 'static>(
@@ -316,125 +275,161 @@ fn discord_rpc_section<S: 'static>(
     hooks: &Hooks<S>,
     select_layer: &mut Vec<El>,
 ) -> El {
-    let (p, kit, ui, app) = (ctx.p, ctx.kit, ctx.ui, ctx.app);
+    let (paint, ui, app) = (ctx.paint, ctx.ui, ctx.app);
     let rpc = &app.discord_rpc;
-    let mut rows = vec![rpc_enable_row(ctx, hooks).key("rpc-row-enable")];
+    let on_enabled = hooks.rpc_enabled;
+    let (status_text, status_tone) = rpc_status_line(&ui.rpc_status);
+    let enable_row = SettingsRow::new("rpc-row-enable", i18n::settings_rpc_enable())
+        .status(status_text, status_tone)
+        .switch(rpc.enabled, move |s: &mut S, next| on_enabled(s, next))
+        .build(paint);
+
+    let mut rows = vec![enable_row];
     if !rpc.enabled {
         return section(
+            "settings-sec-rpc",
             i18n::settings_label_discord_rpc(),
-            [card(rows, p).key("rpc-card")],
-            p,
+            rows,
+            [],
+            paint,
         );
     }
 
-    let on_hero_img = hooks.rpc_show_hero_image;
-    let show_hero = rpc.show_hero_image;
-    let on_timer = hooks.rpc_show_match_timer;
-    let show_timer = rpc.show_match_timer;
-
-    let toggle_pop = hooks.toggle_popover;
-    let portrait_btn = popup_button(
-        PORTRAIT_ANCHOR,
-        rpc.hero_portrait_style.label(),
-        None,
-        p,
-        move |s: &mut S| toggle_pop(s, SettingsPopover::RpcPortrait),
-    );
-
-    let off_label = i18n::settings_rpc_off();
-    let current_profile_label = rpc
-        .profile_button_site
-        .map_or(off_label, TrackerSite::label);
-    let profile_btn = popup_button(
-        PROFILE_ANCHOR,
-        current_profile_label,
-        None,
-        p,
-        move |s: &mut S| toggle_pop(s, SettingsPopover::RpcProfile),
-    );
-
-    push_rpc_popover(ctx, hooks, off_label, select_layer);
-
-    rows.extend([
-        setting_row(
-            i18n::settings_rpc_show_hero(),
-            "",
-            switch_control(
-                "settings-rpc-hero",
-                show_hero,
-                i18n::settings_rpc_show_hero(),
-                false,
-                kit,
-                move |s: &mut S| on_hero_img(s, !show_hero),
-            ),
-            p,
-        )
-        .key("rpc-row-hero"),
-        setting_row(
-            i18n::settings_rpc_show_timer(),
-            "",
-            switch_control(
-                "settings-rpc-timer",
-                show_timer,
-                i18n::settings_rpc_show_timer(),
-                false,
-                kit,
-                move |s: &mut S| on_timer(s, !show_timer),
-            ),
-            p,
-        )
-        .key("rpc-row-timer"),
-        setting_row(i18n::settings_rpc_portrait_style(), "", portrait_btn, p)
-            .key("rpc-row-portrait"),
-        setting_row(i18n::settings_rpc_profile_button(), "", profile_btn, p).key("rpc-row-profile"),
-        steam_launch_cmd_row(p, kit, ui, hooks.copy_rpc_steam_cmd).key("rpc-row-cmd"),
-    ]);
+    rows.extend(discord_rpc_detail_rows(ctx, hooks, select_layer));
 
     section(
+        "settings-sec-rpc",
         i18n::settings_label_discord_rpc(),
-        [
-            card(rows, p).key("rpc-card"),
-            footnote(i18n::settings_rpc_steam_hint(), p).key("rpc-footnote"),
-        ],
-        p,
+        rows,
+        [footnote(
+            "rpc-footnote",
+            i18n::settings_rpc_steam_hint(),
+            paint,
+        )],
+        paint,
     )
 }
 
-fn steam_launch_cmd_row<S: 'static>(
-    p: &Palette,
-    kit: &Kit,
-    ui: &SettingsUiState,
-    copy_cb: fn(&mut S),
-) -> El {
-    let copy_btn = Button::new(if ui.rpc_cmd_copied {
-        i18n::settings_rpc_copied()
-    } else {
-        i18n::settings_rpc_copy()
-    })
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Small)
-    .icon(if ui.rpc_cmd_copied {
-        &icons::CHECK
-    } else {
-        &icons::COPY
-    })
-    .on_press(move |s: &mut S| copy_cb(s))
-    .build(kit);
+fn discord_rpc_detail_rows<S: 'static>(
+    ctx: &ViewCtx<'_>,
+    hooks: &Hooks<S>,
+    select_layer: &mut Vec<El>,
+) -> [El; 5] {
+    let (paint, ui, rpc) = (ctx.paint, ctx.ui, &ctx.app.discord_rpc);
+    let on_hero_img = hooks.rpc_show_hero_image;
+    let on_timer = hooks.rpc_show_match_timer;
+    let on_portrait = hooks.rpc_portrait_style;
 
-    row()
-        .w_full()
-        .px(INSET)
-        .py(8.0)
-        .gap(10.0)
-        .center_y()
-        .child(
-            text(ui.rpc_steam_launch_cmd.clone())
-                .font(MONO_SMALL)
-                .color(p.text_muted)
-                .grow(1.0)
-                .min_w(0.0)
-                .shrink()
-                .wrap(),
+    let portrait_opts: Vec<PickerOption> = HeroPortraitStyle::ALL
+        .into_iter()
+        .map(|s| PickerOption::new(portrait_style_id(s), s.label()))
+        .collect();
+    let portrait_picker = Picker::new(
+        "settings-rpc-portrait-picker",
+        &portrait_opts,
+        Some(portrait_style_id(rpc.hero_portrait_style)),
+        &ui.picker_rpc_portrait,
+        hooks.picker_rpc_portrait,
+    )
+    .style(PickerStyle::Inline)
+    .label(i18n::settings_rpc_portrait_style())
+    .min_width(196.0)
+    .on_choose(move |s: &mut S, id, _| on_portrait(s, portrait_style_from_id(id)))
+    .build(paint, select_layer);
+
+    let profile_picker = discord_rpc_profile_picker(ctx, hooks, select_layer);
+
+    let copy_btn = CopyButton::new(
+        "settings-rpc-copy-cmd",
+        ui.rpc_steam_launch_cmd.clone(),
+        &ui.copy_rpc_cmd,
+        hooks.copy_rpc_cmd,
+    )
+    .label(i18n::settings_rpc_copy())
+    .copied_label(i18n::settings_rpc_copied())
+    .show_label(true)
+    .compact()
+    .build(paint);
+
+    [
+        switch_row(
+            "settings-rpc-hero",
+            None,
+            i18n::settings_rpc_show_hero(),
+            "",
+            rpc.show_hero_image,
+            false,
+            paint,
+            move |s: &mut S, next| on_hero_img(s, next),
+        ),
+        switch_row(
+            "settings-rpc-timer",
+            None,
+            i18n::settings_rpc_show_timer(),
+            "",
+            rpc.show_match_timer,
+            false,
+            paint,
+            move |s: &mut S, next| on_timer(s, next),
+        ),
+        setting_row(
+            "rpc-row-portrait",
+            None,
+            i18n::settings_rpc_portrait_style(),
+            "",
+            portrait_picker,
+            paint,
+        ),
+        setting_row(
+            "rpc-row-profile",
+            None,
+            i18n::settings_rpc_profile_button(),
+            "",
+            profile_picker,
+            paint,
+        ),
+        FactRow::new(
+            "rpc-row-cmd",
+            i18n::settings_rpc_steam_hint(),
+            ui.rpc_steam_launch_cmd.clone(),
         )
-        .child(el().key("settings-rpc-copy-cmd").child(copy_btn))
+        .monospace(true)
+        .wrap(true)
+        .trailing(copy_btn)
+        .build(paint),
+    ]
+}
+
+fn discord_rpc_profile_picker<S: 'static>(
+    ctx: &ViewCtx<'_>,
+    hooks: &Hooks<S>,
+    select_layer: &mut Vec<El>,
+) -> El {
+    let (paint, ui, rpc) = (ctx.paint, ctx.ui, &ctx.app.discord_rpc);
+    let on_site = hooks.rpc_profile_site;
+    let mut profile_opts = Vec::with_capacity(TrackerSite::ALL.len() + 1);
+    profile_opts.push(PickerOption::new("off", i18n::settings_rpc_off()));
+    for site in TrackerSite::ALL {
+        profile_opts.push(PickerOption::new(site.id(), site.label()));
+    }
+    let current_profile_id = rpc.profile_button_site.map_or("off", TrackerSite::id);
+    Picker::new(
+        "settings-rpc-profile-picker",
+        &profile_opts,
+        Some(current_profile_id),
+        &ui.picker_rpc_profile,
+        hooks.picker_rpc_profile,
+    )
+    .style(PickerStyle::Inline)
+    .label(i18n::settings_rpc_profile_button())
+    .min_width(196.0)
+    .on_choose(move |s: &mut S, id, _| {
+        let site = if id == "off" {
+            None
+        } else {
+            TrackerSite::ALL.into_iter().find(|t| t.id() == id)
+        };
+        on_site(s, site);
+    })
+    .build(paint, select_layer)
 }

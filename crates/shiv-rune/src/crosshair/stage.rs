@@ -1,15 +1,16 @@
 //! Interactive crosshair preview stage: 2560x1440 1:1 WebP scene crop scaled only by zoom,
 //! Panorama-exact device-pixel reticle rasterization, pointer aim tracking, and floating scene/zoom chips.
 
+use anomaly_rune_ui::Segmented;
 use rune::tok::{TextStyle, radius};
 use rune::{Color, Cursor, El, ImageFilter, Pixels, SurfaceFit, Tx, el, icon, row, text};
-use rune_kit::{Kit, SegmentedControl};
+use rune_kit::Kit;
 use shiv_core::crosshair::{crosshair_reach, render_rgba};
 
 use super::{CrosshairState, ResolutionPreset, ReticleCacheKey, StageBackground};
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 
 const STREET_BACKDROP_WEBP: &[u8] = include_bytes!("../../assets/crosshair/street.webp");
 const SANDBOX_BACKDROP_WEBP: &[u8] = include_bytes!("../../assets/crosshair/sandbox.webp");
@@ -122,7 +123,7 @@ pub(super) fn view<S: 'static>(
     state: &CrosshairState,
     display_scale: f32,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     write: fn(&mut S) -> &mut CrosshairState,
 ) -> El {
     let scale = state.resolution.scale();
@@ -225,7 +226,7 @@ pub(super) fn view<S: 'static>(
         .border(1.0, p.border_strong)
         .child(hit_layer)
         .child(scene_picker_pill(state, p, write))
-        .child(resolution_zoom_pill(state, kit, write))
+        .child(resolution_zoom_pill(state, p, write))
 }
 
 fn scene_picker_pill<S: 'static>(
@@ -322,7 +323,7 @@ fn zoom_step_button<S: 'static>(
 
 fn resolution_zoom_pill<S: 'static>(
     state: &CrosshairState,
-    kit: &Kit,
+    p: &Palette,
     write: fn(&mut S) -> &mut CrosshairState,
 ) -> El {
     let res_labels = ResolutionPreset::ALL.map(ResolutionPreset::label);
@@ -386,17 +387,15 @@ fn resolution_zoom_pill<S: 'static>(
         .fill(Color::BLACK.alpha(0.58))
         .border(1.0, Color::WHITE.alpha(0.14))
         .child(
-            el().key("xh-res-seg").child(
-                SegmentedControl::new(&res_labels, Some(res_idx))
-                    .fit()
-                    .label(i18n::crosshair_resolution_label())
-                    .on_pick(move |s: &mut S, i, _| {
-                        if let Some(&picked) = ResolutionPreset::ALL.get(i) {
-                            write(s).resolution = picked;
-                        }
-                    })
-                    .build(kit),
-            ),
+            Segmented::new("xh-res-seg", &res_labels, Some(res_idx))
+                .fit()
+                .label(i18n::crosshair_resolution_label())
+                .on_pick(move |s: &mut S, i, _| {
+                    if let Some(&picked) = ResolutionPreset::ALL.get(i) {
+                        write(s).resolution = picked;
+                    }
+                })
+                .build(paint_from_palette(p)),
         )
         .child(el().w(1.0).h(18.0).fill(Color::WHITE.alpha(0.16)))
         .child(

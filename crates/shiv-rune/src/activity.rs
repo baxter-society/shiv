@@ -4,9 +4,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone, EmptyState};
 use rune::tok::{radius, type_};
 use rune::{El, ScrollSpec, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Progress, ScrollBar};
+use rune_kit::{Kit, Progress, ScrollBar};
 use shiv_app::format::fmt_size;
 use shiv_app::runtime::{SerialWriter, open_system_folder, spawn_worker};
 use shiv_core::activity::{
@@ -14,7 +15,8 @@ use shiv_core::activity::{
 };
 
 use crate::i18n;
-use crate::theme::Palette;
+use crate::icons;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, KICKER, MICRO_MONO, Tone};
 
 const SAMPLE_AT_EPOCH: u64 = 1_795_801_800;
@@ -379,14 +381,15 @@ pub(crate) fn view<S: 'static>(
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let clear_cb = hooks.write;
-    let mut clear_btn = Button::new(i18n::activity_clear_history())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| clear_cb(s).clear_history());
-    if state.history.is_empty() {
-        clear_btn = clear_btn.state(rune_kit::State::Disabled);
-    }
+    let clear_btn = UiButton::new(i18n::activity_clear_history())
+        .key("activity-clear")
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Regular)
+        .disabled(state.history.is_empty())
+        .on_press(move |s: &mut S| clear_cb(s).clear_history())
+        .build(paint);
 
     let mut page = col()
         .key("activity-root")
@@ -398,7 +401,7 @@ pub(crate) fn view<S: 'static>(
             i18n::activity_title(),
             Some(i18n::activity_subtitle()),
             p,
-            el().key("activity-clear").child(clear_btn.build(kit)),
+            clear_btn,
         ));
 
     if let Some(err) = state.banner_error.as_deref() {
@@ -421,7 +424,7 @@ pub(crate) fn view<S: 'static>(
     if !state.active.is_empty() {
         body = body.child(active_section(state, p, kit, hooks));
     }
-    body = body.child(history_section(state, p, kit, hooks));
+    body = body.child(history_section(state, p, hooks));
 
     page.child(
         col()
@@ -455,44 +458,42 @@ fn active_section<S: 'static>(
     sec
 }
 
-fn active_row_action<S: 'static>(item: &ActiveTransfer, kit: &Kit, hooks: Hooks<S>) -> El {
+fn active_row_action<S: 'static>(item: &ActiveTransfer, p: &Palette, hooks: Hooks<S>) -> El {
+    let paint = paint_from_palette(p);
     let key = item.key.clone();
     let cancel_cb = hooks.cancel_transfer;
     let retry_cb = hooks.retry_transfer;
     let dismiss_cb = hooks.write;
     let retry_target = item.retry;
     match item.phase {
-        TransferPhase::Downloading => el().key(format!("act-cancel-{key}")).child(
-            Button::new(i18n::cancel())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| cancel_cb(s, &key))
-                .build(kit),
-        ),
+        TransferPhase::Downloading => UiButton::new(i18n::cancel())
+            .key(format!("act-cancel-{key}"))
+            .tone(ButtonTone::Neutral)
+            .size(ButtonSize::Regular)
+            .on_press(move |s: &mut S| cancel_cb(s, &key))
+            .build(paint),
         TransferPhase::Failed | TransferPhase::Cancelled => {
             let mut row_btns = row().gap(6.0);
             if retry_target != RetryTarget::None {
                 let k2 = key.clone();
                 let rt = retry_target;
                 row_btns = row_btns.child(
-                    el().key(format!("act-retry-{key}")).child(
-                        Button::new(i18n::retry())
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Regular)
-                            .on_press(move |s: &mut S| retry_cb(s, k2.clone(), rt))
-                            .build(kit),
-                    ),
+                    UiButton::new(i18n::retry())
+                        .key(format!("act-retry-{key}"))
+                        .tone(ButtonTone::Primary)
+                        .size(ButtonSize::Regular)
+                        .on_press(move |s: &mut S| retry_cb(s, k2.clone(), rt))
+                        .build(paint),
                 );
             }
             let k3 = key.clone();
             row_btns.child(
-                el().key(format!("act-clear-{key}")).child(
-                    Button::new(i18n::dismiss_label())
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
-                        .on_press(move |s: &mut S| dismiss_cb(s).remove_active(&k3))
-                        .build(kit),
-                ),
+                UiButton::new(i18n::dismiss_label())
+                    .key(format!("act-clear-{key}"))
+                    .tone(ButtonTone::Ghost)
+                    .size(ButtonSize::Regular)
+                    .on_press(move |s: &mut S| dismiss_cb(s).remove_active(&k3))
+                    .build(paint),
             )
         }
         TransferPhase::Installing | TransferPhase::Cancelling => el(),
@@ -525,7 +526,7 @@ fn active_row<S: 'static>(item: &ActiveTransfer, p: &Palette, kit: &Kit, hooks: 
         TransferPhase::Cancelled => i18n::cancelled_label().to_owned(),
     };
 
-    let action = active_row_action(item, kit, hooks);
+    let action = active_row_action(item, p, hooks);
 
     let mut card = col()
         .key(format!("act-active-{}", item.key))
@@ -564,12 +565,7 @@ fn active_row<S: 'static>(item: &ActiveTransfer, p: &Palette, kit: &Kit, hooks: 
     card
 }
 
-fn history_section<S: 'static>(
-    state: &ActivityState,
-    p: &Palette,
-    kit: &Kit,
-    hooks: Hooks<S>,
-) -> El {
+fn history_section<S: 'static>(state: &ActivityState, p: &Palette, hooks: Hooks<S>) -> El {
     let mut sec = col().w_full().gap(8.0).child(
         text(i18n::activity_history_header(state.history.len()))
             .font(KICKER)
@@ -585,9 +581,8 @@ fn history_section<S: 'static>(
                 .fill(p.surface)
                 .border(1.0, p.border)
                 .child(
-                    text(i18n::activity_empty())
-                        .font(type_::BODY)
-                        .color(p.text_muted),
+                    EmptyState::new("activity-empty", &icons::ACTIVITY, i18n::activity_empty())
+                        .build(paint_from_palette(p)),
                 ),
         );
     }
@@ -595,7 +590,7 @@ fn history_section<S: 'static>(
     let now = state.sample_now.unwrap_or_else(now_secs);
     for (idx, entry) in state.history.iter().enumerate() {
         let superseded = state.superseded.get(idx).copied().unwrap_or(false);
-        sec = sec.child(history_row(entry, now, superseded, p, kit, hooks));
+        sec = sec.child(history_row(entry, now, superseded, p, hooks));
     }
     sec
 }
@@ -605,7 +600,6 @@ fn history_row<S: 'static>(
     now: u64,
     superseded: bool,
     p: &Palette,
-    kit: &Kit,
     _hooks: Hooks<S>,
 ) -> El {
     let (bg_fill, pill_border, fg_col) = match entry.kind {
@@ -698,29 +692,29 @@ fn history_row<S: 'static>(
     );
 
     if let Some(folder) = entry.folder.as_deref() {
-        bottom = bottom.child(history_folder_btn::<S>(&entry.id, folder, kit));
+        bottom = bottom.child(history_folder_btn::<S>(&entry.id, folder, p));
     }
 
     card.child(bottom)
 }
 
-fn history_folder_btn<S: 'static>(id: &str, folder: &str, kit: &Kit) -> El {
+fn history_folder_btn<S: 'static>(id: &str, folder: &str, p: &Palette) -> El {
     let folder_tip = folder.to_owned();
     let folder_open = folder_tip.clone();
-    el().key(format!("hist-dir-{id}")).help(folder_tip).child(
-        Button::new(i18n::activity_open_folder())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
-            .on_press(move |_: &mut S| {
-                let path = PathBuf::from(&folder_open);
-                spawn_worker(
-                    "shiv-rune-open-dir",
-                    move || {
-                        let _ = open_system_folder(&path);
-                    },
-                    |_| {},
-                );
-            })
-            .build(kit),
-    )
+    UiButton::new(i18n::activity_open_folder())
+        .key(format!("hist-dir-{id}"))
+        .tone(ButtonTone::Ghost)
+        .size(ButtonSize::Regular)
+        .help(folder_tip)
+        .on_press(move |_: &mut S| {
+            let path = PathBuf::from(&folder_open);
+            spawn_worker(
+                "shiv-rune-open-dir",
+                move || {
+                    let _ = open_system_folder(&path);
+                },
+                |_| {},
+            );
+        })
+        .build(paint_from_palette(p))
 }

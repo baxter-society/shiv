@@ -1,24 +1,20 @@
-//! Settings Appearance and Navigation pages built on `settings/kit.rs`.
+//! Settings Appearance and Navigation pages built on `anomaly-rune-ui`.
 
-use rune::{El, icon, row};
+use anomaly_rune_ui::{Button, ButtonSize, ButtonTone, Picker, PickerOption, PickerStyle};
+use rune::{El, row};
 use shiv_core::settings::{NavLayout, StartupScreen};
 
 use super::kit::{
-    ChipTone, Segment, card, choice_popover, footnote, page, popup_button, popup_button_tx,
-    section, segmented, setting_row, setting_row_leading, state_chip, switch_control,
+    ChipTone, footnote, page, section, segmented, setting_row, state_chip, switch_row,
     theme_swatch_el,
 };
 use super::theme_picker::{self, PickerCallbacks, TRIGGER_KEY as THEME_ANCHOR};
-use super::{HiddenSection, Hooks, SettingsPopover, ViewCtx};
+use super::{HiddenSection, Hooks, ViewCtx};
 use crate::i18n::{self, LangPref};
 use crate::icons;
 use crate::theme::{ColorMode, FontChoice, ThemeId, theme_swatch};
 
-const FONT_ANCHOR: &str = "settings-font-popup";
-const LANG_ANCHOR: &str = "settings-lang-popup";
-const STARTUP_ANCHOR: &str = "settings-startup-popup";
-
-fn font_entries(ctx: &ViewCtx<'_>) -> Vec<(String, FontChoice)> {
+fn font_options(ctx: &ViewCtx<'_>) -> Vec<PickerOption> {
     let omarchy_font = ctx.sys_theme.omarchy.and_then(|o| o.font.as_deref());
     FontChoice::ALL
         .into_iter()
@@ -30,105 +26,68 @@ fn font_entries(ctx: &ViewCtx<'_>) -> Vec<(String, FontChoice)> {
             } else {
                 i18n::font_name(choice).to_owned()
             };
-            (label, choice)
+            PickerOption::new(choice.id(), label)
         })
         .collect()
 }
 
-fn lang_entries() -> Vec<(String, LangPref)> {
-    let mut entries = vec![(i18n::lang_auto_label().to_owned(), LangPref::Auto)];
+fn lang_options() -> Vec<PickerOption> {
+    let mut opts = vec![PickerOption::new("auto", i18n::lang_auto_label())];
     for loc in i18n::locales() {
         let suffix = loc.tag().to_ascii_uppercase();
-        entries.push((
+        opts.push(PickerOption::new(
+            loc.id(),
             format!("{} ({suffix})", loc.label()),
-            LangPref::Fixed(loc.id()),
         ));
     }
-    entries
+    opts
 }
 
-fn push_general_popover<S: 'static>(
-    ctx: &ViewCtx<'_>,
-    hooks: &Hooks<S>,
-    fonts: &[(String, FontChoice)],
-    langs: &[(String, LangPref)],
-    startup_entries: &[(String, StartupScreen)],
-    effective_startup: StartupScreen,
-    select_layer: &mut Vec<El>,
-) {
-    let (p, kit) = (ctx.p, ctx.kit);
-    if let Some(pop) = theme_picker::popover(
-        &ctx.ui.theme_picker,
-        ctx.prefs.theme,
-        ctx.prefs.mode,
-        ctx.sys_theme,
-        ctx.window_size,
-        p,
-        kit,
-        PickerCallbacks {
-            edit_query: hooks.theme_query_edit,
-            query_changed: hooks.theme_query_changed,
-            clear_query: hooks.theme_clear_query,
-            hover_theme: hooks.theme_hover,
-            commit_theme: hooks.theme_commit,
-            close: hooks.close_theme_picker,
-        },
-    ) {
-        select_layer.push(pop);
-        return;
+fn lang_pref_id(pref: LangPref) -> &'static str {
+    match pref {
+        LangPref::Auto => "auto",
+        LangPref::Fixed(id) => id,
     }
-    match ctx.ui.open_popover {
-        Some(SettingsPopover::Font) => {
-            let on_font = hooks.font;
-            select_layer.push(choice_popover(
-                "settings-font-popover",
-                FONT_ANCHOR,
-                244.0,
-                ctx.window_size,
-                p,
-                kit,
-                fonts,
-                &ctx.prefs.font,
-                move |s: &mut S, choice, tx| on_font(s, choice, tx),
-                hooks.close_popover,
-            ));
-        }
-        Some(SettingsPopover::Language) => {
-            let on_lang = hooks.lang;
-            select_layer.push(choice_popover(
-                "settings-lang-popover",
-                LANG_ANCHOR,
-                252.0,
-                ctx.window_size,
-                p,
-                kit,
-                langs,
-                &ctx.prefs.lang,
-                move |s: &mut S, pref, _| on_lang(s, pref),
-                hooks.close_popover,
-            ));
-        }
-        Some(SettingsPopover::StartupScreen) => {
-            let on_startup = hooks.startup_screen;
-            select_layer.push(choice_popover(
-                "settings-startup-popover",
-                STARTUP_ANCHOR,
-                232.0,
-                ctx.window_size,
-                p,
-                kit,
-                startup_entries,
-                &effective_startup,
-                move |s: &mut S, scr, _| on_startup(s, scr),
-                hooks.close_popover,
-            ));
-        }
-        _ => {}
+}
+
+fn lang_pref_from_id(id: &str) -> LangPref {
+    if id == "auto" {
+        return LangPref::Auto;
+    }
+    i18n::locales()
+        .iter()
+        .find(|l| l.id() == id)
+        .map_or(LangPref::Auto, |l| LangPref::Fixed(l.id()))
+}
+
+fn startup_screen_id(screen: StartupScreen) -> &'static str {
+    match screen {
+        StartupScreen::Browse => "browse",
+        StartupScreen::Installed => "installed",
+        StartupScreen::Crosshair => "crosshair",
+        StartupScreen::Complock => "complock",
+        StartupScreen::Performance => "performance",
+        StartupScreen::Repair => "repair",
+        StartupScreen::Profiles => "profiles",
+        StartupScreen::Activity => "activity",
+    }
+}
+
+fn startup_screen_from_id(id: &str) -> StartupScreen {
+    match id {
+        "installed" => StartupScreen::Installed,
+        "crosshair" => StartupScreen::Crosshair,
+        "complock" => StartupScreen::Complock,
+        "performance" => StartupScreen::Performance,
+        "repair" => StartupScreen::Repair,
+        "profiles" => StartupScreen::Profiles,
+        "activity" => StartupScreen::Activity,
+        _ => StartupScreen::Browse,
     }
 }
 
 fn theme_control<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
-    let p = ctx.p;
+    let (p, paint) = (ctx.p, ctx.paint);
     let shown_theme = ctx
         .ui
         .theme_picker
@@ -147,28 +106,26 @@ fn theme_control<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
             "settings-omarchy-active",
             &i18n::settings_omarchy_active(name),
             ChipTone::Good,
-            p,
+            paint,
         ));
     }
-    ctrl.child(popup_button_tx(
-        THEME_ANCHOR,
-        i18n::theme_name(shown_theme),
-        Some(theme_swatch_el(p, active_swatch)),
-        p,
-        hooks.toggle_theme_picker,
-    ))
+    let toggle_cb = hooks.toggle_theme_picker;
+    let trigger = Button::new(i18n::theme_name(shown_theme))
+        .key(THEME_ANCHOR)
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Small)
+        .on_press_tx(move |s: &mut S, tx| toggle_cb(s, tx))
+        .build(paint);
+    ctrl.child(theme_swatch_el(p, active_swatch)).child(trigger)
 }
 
 fn appearance_section<S: 'static>(
     ctx: &ViewCtx<'_>,
     hooks: &Hooks<S>,
-    fonts: &[(String, FontChoice)],
+    select_layer: &mut Vec<El>,
 ) -> El {
-    let p = ctx.p;
-    let mode_segments: Vec<Segment<'static>> = ColorMode::ALL
-        .into_iter()
-        .map(|m| Segment::new(i18n::mode_name(m)))
-        .collect();
+    let paint = ctx.paint;
+    let mode_labels: Vec<&'static str> = ColorMode::ALL.into_iter().map(i18n::mode_name).collect();
     let mode_idx = ColorMode::ALL
         .iter()
         .position(|&m| m == ctx.prefs.mode)
@@ -176,11 +133,9 @@ fn appearance_section<S: 'static>(
     let on_mode = hooks.mode;
     let mode_control = segmented(
         "settings-modes",
-        84.0,
-        &mode_segments,
+        &mode_labels,
         Some(mode_idx),
-        p,
-        ctx.kit,
+        paint,
         move |s: &mut S, idx, tx| {
             if let Some(&m) = ColorMode::ALL.get(idx) {
                 on_mode(s, m, tx);
@@ -188,135 +143,151 @@ fn appearance_section<S: 'static>(
         },
     );
 
-    let toggle_pop = hooks.toggle_popover;
-    let current_font_label = fonts
-        .iter()
-        .find(|(_, c)| *c == ctx.prefs.font)
-        .map_or_else(
-            || i18n::font_name(FontChoice::System).to_owned(),
-            |(l, _)| l.clone(),
-        );
-    let font_control = popup_button(
-        FONT_ANCHOR,
-        &current_font_label,
-        None,
-        p,
-        move |s: &mut S| toggle_pop(s, SettingsPopover::Font),
-    );
+    let fonts = font_options(ctx);
+    let on_font = hooks.font;
+    let font_control = Picker::new(
+        "settings-font-picker",
+        &fonts,
+        Some(ctx.prefs.font.id()),
+        &ctx.ui.picker_font,
+        hooks.picker_font,
+    )
+    .style(PickerStyle::Inline)
+    .label(i18n::settings_label_font())
+    .min_width(220.0)
+    .on_choose(move |s: &mut S, id, tx| on_font(s, FontChoice::from_id(id), tx))
+    .build(paint, select_layer);
+
+    if let Some(pop) = theme_picker::popover(
+        &ctx.ui.theme_picker,
+        ctx.prefs.theme,
+        ctx.prefs.mode,
+        ctx.sys_theme,
+        ctx.window_size,
+        ctx.p,
+        ctx.kit,
+        PickerCallbacks {
+            edit_query: hooks.theme_query_edit,
+            query_changed: hooks.theme_query_changed,
+            clear_query: hooks.theme_clear_query,
+            hover_theme: hooks.theme_hover,
+            commit_theme: hooks.theme_commit,
+            close: hooks.close_theme_picker,
+        },
+    ) {
+        select_layer.push(pop);
+    }
 
     section(
+        "settings-sec-appearance",
         i18n::settings_nav_appearance(),
-        [card(
-            [
-                setting_row(
-                    i18n::settings_label_color_mode(),
-                    i18n::settings_label_color_mode_desc(),
-                    mode_control,
-                    p,
-                ),
-                setting_row(
-                    i18n::settings_label_theme(),
-                    i18n::theme_desc(ctx.prefs.theme),
-                    theme_control(ctx, hooks),
-                    p,
-                ),
-                setting_row(
-                    i18n::settings_label_font(),
-                    i18n::settings_label_font_desc(),
-                    font_control,
-                    p,
-                ),
-            ],
-            p,
-        )],
-        p,
+        [
+            setting_row(
+                "settings-row-color-mode",
+                None,
+                i18n::settings_label_color_mode(),
+                i18n::settings_label_color_mode_desc(),
+                mode_control,
+                paint,
+            ),
+            setting_row(
+                "settings-row-theme",
+                None,
+                i18n::settings_label_theme(),
+                i18n::theme_desc(ctx.prefs.theme),
+                theme_control(ctx, hooks),
+                paint,
+            ),
+            setting_row(
+                "settings-row-font",
+                None,
+                i18n::settings_label_font(),
+                i18n::settings_label_font_desc(),
+                font_control,
+                paint,
+            ),
+        ],
+        [],
+        paint,
     )
 }
 
 fn startup_language_section<S: 'static>(
     ctx: &ViewCtx<'_>,
     hooks: &Hooks<S>,
-    fonts: &[(String, FontChoice)],
     select_layer: &mut Vec<El>,
 ) -> El {
-    let (p, kit, app) = (ctx.p, ctx.kit, ctx.app);
-    let toggle_pop = hooks.toggle_popover;
-
-    let langs = lang_entries();
-    let current_lang_label = langs
-        .iter()
-        .find(|(_, pref)| *pref == ctx.prefs.lang)
-        .map_or_else(|| i18n::lang_auto_label().to_owned(), |(l, _)| l.clone());
-    let lang_control = popup_button(
-        LANG_ANCHOR,
-        &current_lang_label,
-        None,
-        p,
-        move |s: &mut S| toggle_pop(s, SettingsPopover::Language),
-    );
+    let (paint, app) = (ctx.paint, ctx.app);
+    let langs = lang_options();
+    let on_lang = hooks.lang;
+    let lang_control = Picker::new(
+        "settings-lang-picker",
+        &langs,
+        Some(lang_pref_id(ctx.prefs.lang)),
+        &ctx.ui.picker_lang,
+        hooks.picker_lang,
+    )
+    .style(PickerStyle::Inline)
+    .label(i18n::settings_label_language())
+    .min_width(228.0)
+    .on_choose(move |s: &mut S, id, _| on_lang(s, lang_pref_from_id(id)))
+    .build(paint, select_layer);
 
     let visible = app.visible_startup_screens();
     let effective = app.effective_startup_screen();
-    let startup_entries: Vec<(String, StartupScreen)> = visible
+    let startup_opts: Vec<PickerOption> = visible
         .iter()
         .copied()
-        .map(|scr| (startup_screen_label(scr).to_owned(), scr))
+        .map(|scr| PickerOption::new(startup_screen_id(scr), startup_screen_label(scr)))
         .collect();
-    let startup_control = popup_button(
-        STARTUP_ANCHOR,
-        startup_screen_label(effective),
-        None,
-        p,
-        move |s: &mut S| toggle_pop(s, SettingsPopover::StartupScreen),
-    );
+    let on_startup = hooks.startup_screen;
+    let startup_control = Picker::new(
+        "settings-startup-picker",
+        &startup_opts,
+        Some(startup_screen_id(effective)),
+        &ctx.ui.picker_startup,
+        hooks.picker_startup,
+    )
+    .style(PickerStyle::Inline)
+    .label(i18n::settings_startup_screen())
+    .min_width(208.0)
+    .on_choose(move |s: &mut S, id, _| on_startup(s, startup_screen_from_id(id)))
+    .build(paint, select_layer);
 
     let on_nsfw = hooks.show_nsfw_default;
-    let nsfw_default = app.show_nsfw_by_default;
-    let nsfw_control = switch_control(
-        "settings-startup-nsfw",
-        nsfw_default,
-        i18n::settings_startup_nsfw_default(),
-        false,
-        kit,
-        move |s: &mut S| on_nsfw(s, !nsfw_default),
-    );
-
-    push_general_popover(
-        ctx,
-        hooks,
-        fonts,
-        &langs,
-        &startup_entries,
-        effective,
-        select_layer,
-    );
-
     section(
+        "settings-sec-startup",
         i18n::settings_label_startup_language(),
-        [card(
-            [
-                setting_row(
-                    i18n::settings_label_language(),
-                    i18n::settings_label_language_desc(),
-                    lang_control,
-                    p,
-                ),
-                setting_row(
-                    i18n::settings_startup_screen(),
-                    i18n::settings_startup_screen_desc(),
-                    startup_control,
-                    p,
-                ),
-                setting_row(
-                    i18n::settings_startup_nsfw_default(),
-                    i18n::settings_startup_nsfw_desc(),
-                    nsfw_control,
-                    p,
-                ),
-            ],
-            p,
-        )],
-        p,
+        [
+            setting_row(
+                "settings-row-language",
+                None,
+                i18n::settings_label_language(),
+                i18n::settings_label_language_desc(),
+                lang_control,
+                paint,
+            ),
+            setting_row(
+                "settings-row-startup",
+                None,
+                i18n::settings_startup_screen(),
+                i18n::settings_startup_screen_desc(),
+                startup_control,
+                paint,
+            ),
+            switch_row(
+                "settings-startup-nsfw",
+                None,
+                i18n::settings_startup_nsfw_default(),
+                i18n::settings_startup_nsfw_desc(),
+                app.show_nsfw_by_default,
+                false,
+                paint,
+                move |s: &mut S, next| on_nsfw(s, next),
+            ),
+        ],
+        [],
+        paint,
     )
 }
 
@@ -325,18 +296,21 @@ pub(super) fn general_page<S: 'static>(
     hooks: &Hooks<S>,
     select_layer: &mut Vec<El>,
 ) -> El {
-    let fonts = font_entries(ctx);
-    page([
-        appearance_section(ctx, hooks, &fonts),
-        startup_language_section(ctx, hooks, &fonts, select_layer),
-    ])
+    page(
+        ctx.paint,
+        "settings-page-general",
+        [
+            appearance_section(ctx, hooks, select_layer),
+            startup_language_section(ctx, hooks, select_layer),
+        ],
+    )
 }
 
 pub(super) fn navigation_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
-    let (p, kit, app, prefs) = (ctx.p, ctx.kit, ctx.app, ctx.prefs);
-    let nav_segments = [
-        Segment::new(i18n::nav_layout_name(NavLayout::Sidebar)).icon(&icons::SIDEBAR_LAYOUT),
-        Segment::new(i18n::nav_layout_name(NavLayout::TopBar)).icon(&icons::TOPBAR_LAYOUT),
+    let (paint, app, prefs) = (ctx.paint, ctx.app, ctx.prefs);
+    let nav_labels = [
+        i18n::nav_layout_name(NavLayout::Sidebar),
+        i18n::nav_layout_name(NavLayout::TopBar),
     ];
     let nav_idx = NavLayout::ALL
         .iter()
@@ -345,11 +319,9 @@ pub(super) fn navigation_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -
     let on_nav = hooks.nav_layout;
     let nav_control = segmented(
         "settings-nav-layout",
-        112.0,
-        &nav_segments,
+        &nav_labels,
         Some(nav_idx),
-        p,
-        kit,
+        paint,
         move |s: &mut S, idx, _| {
             if let Some(&layout) = NavLayout::ALL.get(idx) {
                 on_nav(s, layout);
@@ -358,46 +330,49 @@ pub(super) fn navigation_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -
     );
 
     let on_compact = hooks.toggle_compact;
-    let compact_control = switch_control(
-        "settings-compact-rail",
-        prefs.sidebar_collapsed,
-        i18n::compact_rail_label(),
-        false,
-        kit,
-        move |s: &mut S| on_compact(s),
-    );
-
-    page([
-        section(
-            i18n::settings_label_layout(),
-            [card(
+    page(
+        paint,
+        "settings-page-navigation",
+        [
+            section(
+                "settings-sec-layout",
+                i18n::settings_label_layout(),
                 [
                     setting_row(
+                        "settings-row-nav-layout",
+                        Some(&icons::LAYOUT_NAV),
                         i18n::settings_label_nav_layout(),
                         i18n::settings_label_nav_layout_desc(),
                         nav_control,
-                        p,
+                        paint,
                     ),
-                    setting_row(
+                    switch_row(
+                        "settings-compact-rail",
+                        Some(&icons::SIDEBAR_LAYOUT),
                         i18n::compact_rail_label(),
                         i18n::settings_label_compact_rail_desc(),
-                        compact_control,
-                        p,
+                        prefs.sidebar_collapsed,
+                        false,
+                        paint,
+                        move |s: &mut S, _| on_compact(s),
                     ),
                 ],
-                p,
-            )],
-            p,
-        ),
-        section(
-            i18n::settings_label_visible_sections(),
-            [
-                card(visible_section_rows(ctx, hooks), p),
-                footnote(i18n::visibility_hint(), p),
-            ],
-            p,
-        ),
-    ])
+                [],
+                paint,
+            ),
+            section(
+                "settings-sec-visible",
+                i18n::settings_label_visible_sections(),
+                visible_section_rows(ctx, hooks),
+                [footnote(
+                    "settings-vis-footnote",
+                    i18n::visibility_hint(),
+                    paint,
+                )],
+                paint,
+            ),
+        ],
+    )
 }
 
 fn startup_screen_label(screen: StartupScreen) -> &'static str {
@@ -414,7 +389,7 @@ fn startup_screen_label(screen: StartupScreen) -> &'static str {
 }
 
 fn visible_section_rows<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> Vec<El> {
-    let (p, kit, app) = (ctx.p, ctx.kit, ctx.app);
+    let (paint, app) = (ctx.paint, ctx.app);
     let on_toggle = hooks.toggle_section;
     let mut items: Vec<(
         &'static str,
@@ -479,11 +454,16 @@ fn visible_section_rows<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> Vec<
     items
         .into_iter()
         .map(|(key, sec, glyph, label, shown)| {
-            let lead = icon(glyph, 15.0).color(if shown { p.accent } else { p.text_subtle });
-            let sw = switch_control(key, shown, label, false, kit, move |s: &mut S| {
-                on_toggle(s, sec, !shown);
-            });
-            setting_row_leading(lead, label, "", sw, p)
+            switch_row(
+                key,
+                Some(glyph),
+                label,
+                "",
+                shown,
+                false,
+                paint,
+                move |s: &mut S, next| on_toggle(s, sec, next),
+            )
         })
         .collect()
 }

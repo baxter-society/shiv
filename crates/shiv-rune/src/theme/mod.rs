@@ -1,9 +1,12 @@
 //! Color modes, curated themes, and semantic palettes for Shiv (Rune).
 
+use anomaly_rune_ui::{DensityProfile, Paint, ShellLayout};
 use rune::{Color, ColorScheme};
-use rune_kit::{Kit, StateColors, SwitchLook};
+use rune_kit::{CheckboxColors, Kit, StateColors, SwitchLook};
 
 use crate::os_theme::OmarchyTheme;
+
+pub(crate) const APP_DENSITY: DensityProfile = DensityProfile::Vault;
 
 /// Default UI sans and monospace font stacks (with CJK fallbacks).
 pub(crate) const DEFAULT_SANS_FAMILY: &str =
@@ -488,56 +491,134 @@ struct ThemeCacheKey {
     os_accent_bits: [u32; 4],
 }
 
-/// Cached resolved palette and `rune_kit::Kit` for the active window theme inputs.
+/// Cached resolved palette and static `rune_kit::Kit` for the active window theme inputs.
 pub(crate) struct CachedTheme {
     key: ThemeCacheKey,
     omarchy: Option<OmarchyTheme>,
     palette: Palette,
-    kit: Kit,
+    kit: &'static Kit,
 }
 
-/// Resolves and caches the active [`Palette`] and [`Kit`] when theme inputs are unchanged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StaticKitKey {
+    is_dark: bool,
+    srgb_blend: bool,
+    colors: [[u32; 4]; 12],
+}
+
+fn color_bits(c: Color) -> [u32; 4] {
+    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+}
+
+fn static_kit_key(p: &Palette) -> StaticKitKey {
+    StaticKitKey {
+        is_dark: p.is_dark,
+        srgb_blend: rune::theme::blends_srgb(),
+        colors: [
+            color_bits(p.bg),
+            color_bits(p.sidebar),
+            color_bits(p.surface),
+            color_bits(p.surface_raised),
+            color_bits(p.sunken),
+            color_bits(p.border),
+            color_bits(p.text),
+            color_bits(p.accent),
+            color_bits(p.accent_fg),
+            color_bits(p.ok),
+            color_bits(p.warn),
+            color_bits(p.danger),
+        ],
+    }
+}
+
+/// Returns a bounded-cached `'static` [`Kit`] matching `p` for `anomaly_rune_ui::Paint`.
+pub(crate) fn static_kit_for(p: &Palette) -> &'static Kit {
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_STATIC_KITS: usize = 128;
+    static CACHE: OnceLock<Mutex<Vec<(StaticKitKey, &'static Kit)>>> = OnceLock::new();
+
+    let key = static_kit_key(p);
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, kit)) = guard.iter().find(|(k, _)| *k == key) {
+        return kit;
+    }
+    if guard.len() >= MAX_STATIC_KITS {
+        return anomaly_rune_ui::kit(p.is_dark, APP_DENSITY);
+    }
+    let leaked: &'static Kit = Box::leak(Box::new(kit_for(p)));
+    guard.push((key, leaked));
+    leaked
+}
+
+/// Builds an [`anomaly_rune_ui::Paint`] for `p` using default window metrics (use [`paint_for`]
+/// when a [`rune::Cx`] is available).
+pub(crate) fn paint_from_palette(p: &Palette) -> Paint {
+    Paint {
+        k: static_kit_for(p),
+        m: APP_DENSITY.metrics(),
+        profile: APP_DENSITY,
+        hair: 1.0,
+        layout: ShellLayout::default(),
+        reduced_motion: false,
+    }
+}
+
+/// Builds an [`anomaly_rune_ui::Paint`] for the active window frame.
+pub(crate) fn paint_for<S>(kit: &'static Kit, cx: &rune::Cx<S>) -> Paint {
+    let scale = cx.env().scale;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    Paint {
+        k: kit,
+        m: APP_DENSITY.metrics(),
+        profile: APP_DENSITY,
+        hair: 1.0 / scale,
+        layout: ShellLayout::measure(cx),
+        reduced_motion: cx.is_reduced_motion(),
+    }
+}
+
+/// Resolves and caches the active [`Palette`] and static [`Kit`] when theme inputs are unchanged.
 pub(crate) fn resolve_cached(
     cache: &std::cell::RefCell<Option<CachedTheme>>,
     theme: ThemeId,
     mode: ColorMode,
     sys: &SystemThemeCtx<'_>,
-) -> (Palette, Kit) {
+) -> (Palette, &'static Kit) {
     let key = ThemeCacheKey {
         theme,
         mode,
         system_dark: sys.system_dark,
-        os_accent_bits: [
-            sys.os_accent.r.to_bits(),
-            sys.os_accent.g.to_bits(),
-            sys.os_accent.b.to_bits(),
-            sys.os_accent.a.to_bits(),
-        ],
+        os_accent_bits: color_bits(sys.os_accent),
     };
     let mut slot = cache.borrow_mut();
     if let Some(hit) = slot
         .as_ref()
         .filter(|c| c.key == key && c.omarchy.as_ref() == sys.omarchy)
     {
-        return (hit.palette, hit.kit.clone());
+        return (hit.palette, hit.kit);
     }
     let palette = resolve_palette(theme, mode, sys);
-    let kit = kit_for(&palette);
+    let kit = static_kit_for(&palette);
     *slot = Some(CachedTheme {
         key,
         omarchy: sys.omarchy.cloned(),
         palette,
-        kit: kit.clone(),
+        kit,
     });
     (palette, kit)
 }
 
-/// Builds a skinned `rune_kit::Kit` matching `p` for built-in controls.
+/// Builds a skinned `rune_kit::Kit` based on `anomaly-rune-ui`'s `Vault` profile overlaid with `p`.
 pub(crate) fn kit_for(p: &Palette) -> Kit {
-    let mut kit = Kit::neutral(p.is_dark);
-    kit.motion.control = rune::Spring::new(0.10, 0.0);
-    kit.motion.overlay = rune::Spring::new(0.10, 0.0);
-    kit.motion.disclosure = rune::Spring::new(0.12, 0.0);
+    let mut kit = anomaly_rune_ui::theme::build(p.is_dark, APP_DENSITY);
     let c = &mut kit.c;
     c.page = p.bg;
     c.bg_base = p.surface;
@@ -548,6 +629,7 @@ pub(crate) fn kit_for(p: &Palette) -> Kit {
     c.layer_04 = p.surface_raised;
     c.bg_button_neutral = p.pill;
     c.bg_accent = p.accent;
+    c.bg_inverse = p.text;
     c.submit_fg = p.accent_fg;
     c.submit_icon = p.accent_fg;
     c.text_base = p.text;
@@ -556,10 +638,13 @@ pub(crate) fn kit_for(p: &Palette) -> Kit {
     c.text_weak = p.text_muted;
     c.text_faint = p.text_subtle;
     c.text_accent = p.accent;
+    c.text_inverse = p.bg;
     c.icon_base = p.text;
     c.icon_muted = p.text_muted;
     c.icon_faint = p.text_subtle;
     c.icon_accent = p.accent;
+    c.icon_inverse = p.bg;
+    c.scrim = Color::BLACK.alpha(if p.is_dark { 0.58 } else { 0.24 });
     c.border_muted = p.border;
     c.border_base = p.border;
     c.border_weak = p.border;
@@ -605,6 +690,12 @@ pub(crate) fn kit_for(p: &Palette) -> Kit {
     c.std_icon = p.text_muted;
     c.std_icon_strong = p.text;
     c.std_text = p.text;
+    kit.metrics.checkbox = Some(CheckboxColors {
+        fill: p.accent,
+        border: p.accent,
+        mark: p.accent_fg,
+        ..CheckboxColors::kit(&kit)
+    });
     let flat_switch = SwitchLook::flat(&kit);
     kit.metrics.switch_look = Some(SwitchLook {
         track_border: 1.0,

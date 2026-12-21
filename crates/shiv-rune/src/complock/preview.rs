@@ -1,9 +1,10 @@
 //! CompLock preview drawers, before/after comparison widget, choice tiles,
 //! and web-builder configurator cards/dialogs.
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{radius, type_};
 use rune::{El, SurfaceFit, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit};
+use rune_kit::{Divider, Kit};
 use shiv_app::builder_bridge::BuilderKind;
 use shiv_app::format::fmt_bytes;
 use shiv_core::complock::{BuilderPak, Choice, PackOption, site_url};
@@ -12,16 +13,17 @@ use super::cards::status_chip;
 use super::{CARD_TITLE, CompLockState, Hooks, KICKER, MICRO_MONO};
 use crate::i18n;
 use crate::performance::PerfState;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit;
 
 pub(super) fn web_configurators_card<S: 'static>(
     perf: &PerfState,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let open_builder = hooks.open_builder;
     let restore_builder = hooks.restore_builder;
     let installed = perf.builder_hitsound;
@@ -37,23 +39,23 @@ pub(super) fn web_configurators_card<S: 'static>(
     if let Some(ref restore_id) = perf.builder_hitsound_restore_id {
         let rid = restore_id.clone();
         let fallback = i18n::complock_hitsound_title().to_owned();
-        let mut rbtn = Button::new(i18n::installed_restore_previous())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| restore_builder(s, rid.clone(), fallback.clone()));
-        if game_running {
-            rbtn = rbtn.state(rune_kit::State::Disabled);
-        }
-        header = header.child(el().key("cl-hitsound-restore").child(rbtn.build(kit)));
+        header = header.child(
+            UiButton::new(i18n::installed_restore_previous())
+                .key("cl-hitsound-restore")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .disabled(game_running)
+                .on_press(move |s: &mut S| restore_builder(s, rid.clone(), fallback.clone()))
+                .build(paint),
+        );
     }
     header = header.child(
-        el().key("cl-hitsound-open").child(
-            Button::new(i18n::complock_hitsound_btn())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| open_builder(s, BuilderKind::Hitsound))
-                .build(kit),
-        ),
+        UiButton::new(i18n::complock_hitsound_btn())
+            .key("cl-hitsound-open")
+            .tone(ButtonTone::Neutral)
+            .size(ButtonSize::Regular)
+            .on_press(move |s: &mut S| open_builder(s, BuilderKind::Hitsound))
+            .build(paint),
     );
 
     col()
@@ -91,9 +93,10 @@ pub(super) fn hpbars_action_bar<S: 'static>(
     opt_title: &str,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let open_builder = hooks.open_builder;
     let mut hpbars_bar = row().w_full().gap(8.0).center_y();
     if let Some(BuilderPak::HpBars { custom }) = perf.builder_hpbars {
@@ -111,23 +114,23 @@ pub(super) fn hpbars_action_bar<S: 'static>(
         let rid = restore_id.clone();
         let fallback = opt_title.to_owned();
         let restore_builder = hooks.restore_builder;
-        let mut rbtn = Button::new(i18n::installed_restore_previous())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| restore_builder(s, rid.clone(), fallback.clone()));
-        if game_running {
-            rbtn = rbtn.state(rune_kit::State::Disabled);
-        }
-        hpbars_bar = hpbars_bar.child(el().key("cl-hpbar-restore").child(rbtn.build(kit)));
+        hpbars_bar = hpbars_bar.child(
+            UiButton::new(i18n::installed_restore_previous())
+                .key("cl-hpbar-restore")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .disabled(game_running)
+                .on_press(move |s: &mut S| restore_builder(s, rid.clone(), fallback.clone()))
+                .build(paint),
+        );
     }
     hpbars_bar.child(
-        el().key("cl-hpbar-builder").child(
-            Button::new(i18n::complock_open_hpbars_builder())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| open_builder(s, BuilderKind::HpBars))
-                .build(kit),
-        ),
+        UiButton::new(i18n::complock_open_hpbars_builder())
+            .key("cl-hpbar-builder")
+            .tone(ButtonTone::Neutral)
+            .size(ButtonSize::Regular)
+            .on_press(move |s: &mut S| open_builder(s, BuilderKind::HpBars))
+            .build(paint),
     )
 }
 
@@ -136,10 +139,11 @@ pub(crate) fn builder_confirm_dialog<S: 'static>(
     modal: &crate::PendingBuilderModal,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     on_confirm: fn(&mut S),
     on_cancel: fn(&mut S),
 ) -> El {
+    let paint = paint_from_palette(p);
     let upload = &modal.upload;
     let busy = modal.busy;
     let error = modal.error.as_deref();
@@ -177,21 +181,21 @@ pub(crate) fn builder_confirm_dialog<S: 'static>(
         )
     };
 
-    let mut cancel_btn = Button::new(i18n::cancel())
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| on_cancel(s));
-    if busy {
-        cancel_btn = cancel_btn.state(rune_kit::State::Disabled);
-    }
+    let cancel_btn = UiButton::new(i18n::cancel())
+        .key("builder-confirm-cancel")
+        .tone(ButtonTone::Ghost)
+        .size(ButtonSize::Regular)
+        .disabled(busy)
+        .on_press(move |s: &mut S| on_cancel(s))
+        .build(paint);
 
-    let mut apply_btn = Button::new(confirm_label)
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| on_confirm(s));
-    if busy || game_running {
-        apply_btn = apply_btn.state(rune_kit::State::Disabled);
-    }
+    let apply_btn = UiButton::new(confirm_label)
+        .key("builder-confirm-apply")
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
+        .disabled(busy || game_running)
+        .on_press(move |s: &mut S| on_confirm(s))
+        .build(paint);
 
     let mut card = col()
         .w_full()
@@ -218,10 +222,7 @@ pub(crate) fn builder_confirm_dialog<S: 'static>(
                 .wrap(),
         );
     }
-    card = card.child(ui_kit::modal_footer(vec![
-        cancel_btn.build(kit).key("builder-confirm-cancel"),
-        apply_btn.build(kit).key("builder-confirm-apply"),
-    ]));
+    card = card.child(ui_kit::modal_footer(vec![cancel_btn, apply_btn]));
 
     let dismiss: Option<ui_kit::VoidCallback<S>> = if busy {
         None
@@ -276,7 +277,7 @@ pub(super) fn option_preview_drawer<S: 'static>(
     } else if !opt.pics.is_empty() {
         let pic_w = preview_w.min(260.0);
         let pic_h = (pic_w * 220.0 / 260.0).round().max(130.0);
-        let mut pic_row = row().w_full().gap(10.0).wrap();
+        let mut pic_row = row().w_full().gap(10.0).flex_wrap();
         for pic in &opt.pics {
             let mut pic_inner = el().w_full().h_full().fill(p.sunken);
             if let Some(url) = site_url(&pic.src) {
@@ -430,7 +431,7 @@ fn before_after_presets<S: 'static>(
     lens: fn(&mut S) -> &mut CompLockState,
 ) -> El {
     let pct_display = format!("{:.0}", split * 100.0);
-    let mut chips = row().gap(6.0).center_y().wrap();
+    let mut chips = row().gap(6.0).center_y().flex_wrap();
     for pct in [15_u8, 35, 50, 65, 85] {
         let ratio = f32::from(pct) / 100.0;
         let active = (split - ratio).abs() < 0.08;

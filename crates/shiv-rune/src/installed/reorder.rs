@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{radius, type_};
 use rune::{Cursor, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar,
-    SortableDragPresentation, SortableHandle, SortableItem, SortableList, SortableMove,
-    State as KitState,
+    ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, SortableDragPresentation,
+    SortableHandle, SortableItem, SortableList, SortableMove, State as KitState,
 };
 use shiv_core::sidecar::{self, InstalledMod, PakRenamePreview};
 
@@ -16,7 +16,7 @@ use super::worker::apply_reorder_modal;
 use super::{Hooks, InstalledState, RowItem, SourceKind};
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, KICKER, MICRO_MONO};
 
 #[derive(Clone, Debug)]
@@ -660,17 +660,18 @@ fn reorder_list_pane<S: 'static>(
 fn reorder_footer_actions<S: 'static>(
     modal: &ReorderModal,
     game_running: bool,
-    kit: &Kit,
+    p: &Palette,
     hooks: Hooks<S>,
 ) -> Vec<El> {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let dirty = modal.has_changes();
     let mut actions = Vec::new();
     if dirty && !modal.busy {
         actions.push(
-            Button::new(i18n::installed_reorder_reset())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+            UiButton::new(i18n::installed_reorder_reset())
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| {
                     let st = write(s);
                     let addons = st.addons_dir.clone();
@@ -679,28 +680,28 @@ fn reorder_footer_actions<S: 'static>(
                         m.reset(&addons, &raw_mods);
                     }
                 })
-                .build(kit),
+                .build(paint),
         );
     }
     actions.push(
-        Button::new(i18n::cancel())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+        UiButton::new(i18n::cancel())
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
             .on_press(move |s: &mut S| write(s).close_modal())
-            .build(kit),
+            .build(paint),
     );
-    let mut apply_btn = Button::new(if modal.busy {
-        i18n::installed_reorder_applying()
-    } else {
-        i18n::installed_reorder_apply()
-    })
-    .variant(ButtonVariant::Submit)
-    .control_size(ControlSize::Regular)
-    .on_press(move |s: &mut S| apply_reorder_modal(s, hooks));
-    if !dirty || modal.busy || game_running {
-        apply_btn = apply_btn.state(KitState::Disabled);
-    }
-    actions.push(apply_btn.build(kit));
+    actions.push(
+        UiButton::new(if modal.busy {
+            i18n::installed_reorder_applying()
+        } else {
+            i18n::installed_reorder_apply()
+        })
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
+        .disabled(!dirty || modal.busy || game_running)
+        .on_press(move |s: &mut S| apply_reorder_modal(s, hooks))
+        .build(paint),
+    );
     actions
 }
 
@@ -753,7 +754,7 @@ pub(super) fn reorder_dialog<S: 'static>(
     card = card.child(ui_kit::modal_footer(reorder_footer_actions(
         modal,
         game_running,
-        kit,
+        p,
         hooks,
     )));
 

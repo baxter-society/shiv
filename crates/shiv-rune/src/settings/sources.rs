@@ -2,9 +2,13 @@
 
 use std::sync::Arc;
 
+use anomaly_rune_ui::{
+    Button, ButtonSize, ButtonTone, Callout, ModalPanel, ModalSheet, ModalWidth, ScrimBounds,
+    StatusPill, Tone as UiTone,
+};
 use rune::tok::{radius, type_};
 use rune::{El, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, State as KitState, Switch};
+use rune_kit::{Kit, Switch};
 use shiv_api::SourceDescriptor;
 use shiv_app::runtime::{open_system_link, spawn_open_link};
 use shiv_core::registry::AddedSource;
@@ -15,10 +19,11 @@ use super::{
 };
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
-use crate::ui_kit::{self, InputSpec};
+use crate::theme::{Palette, paint_from_palette};
+use crate::ui_kit::InputSpec;
 
-fn sources_docs_bar<S: 'static>(p: &Palette, kit: &Kit) -> El {
+fn sources_docs_bar<S: 'static>(p: &Palette, _kit: &Kit) -> El {
+    let paint = paint_from_palette(p);
     row()
         .w_full()
         .gap(8.0)
@@ -26,13 +31,14 @@ fn sources_docs_bar<S: 'static>(p: &Palette, kit: &Kit) -> El {
         .child(
             text(i18n::section_sources())
                 .font(KICKER)
-                .color(p.text_subtle),
+                .color(paint.faint()),
         )
         .child(spacer())
         .child(
             Button::new(i18n::sources_guide())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .key("src-guide-btn")
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Small)
                 .icon(&icons::EXTERNAL)
                 .on_press(|_: &mut S| {
                     spawn_open_link(
@@ -42,12 +48,13 @@ fn sources_docs_bar<S: 'static>(p: &Palette, kit: &Kit) -> El {
                         |_| {},
                     );
                 })
-                .build(kit),
+                .build(paint),
         )
         .child(
             Button::new(i18n::sources_docs())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .key("src-docs-btn")
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Small)
                 .icon(&icons::EXTERNAL)
                 .on_press(|_: &mut S| {
                     spawn_open_link(
@@ -57,7 +64,7 @@ fn sources_docs_bar<S: 'static>(p: &Palette, kit: &Kit) -> El {
                         |_| {},
                     );
                 })
-                .build(kit),
+                .build(paint),
         )
 }
 
@@ -168,17 +175,18 @@ fn add_custom_source_section<S: 'static>(
     .on_submit(move |s: &mut S, _| add_cb(s))
     .build(p, kit);
 
-    let mut add_btn = Button::new(if ui.add_source_busy {
+    let paint = paint_from_palette(p);
+    let add_btn = Button::new(if ui.add_source_busy {
         i18n::sources_adding()
     } else {
         i18n::sources_add()
     })
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Regular)
-    .on_press(move |s: &mut S| add_cb(s));
-    if ui.add_source_busy {
-        add_btn = add_btn.state(KitState::Disabled);
-    }
+    .key("settings-add-source-btn")
+    .tone(ButtonTone::Neutral)
+    .size(ButtonSize::Regular)
+    .disabled(ui.add_source_busy)
+    .on_press(move |s: &mut S| add_cb(s))
+    .build(paint);
 
     col()
         .w_full()
@@ -186,7 +194,7 @@ fn add_custom_source_section<S: 'static>(
         .child(
             text(i18n::settings_sources_add_kicker())
                 .font(KICKER)
-                .color(p.text_subtle),
+                .color(paint.faint()),
         )
         .child(
             row()
@@ -194,10 +202,7 @@ fn add_custom_source_section<S: 'static>(
                 .gap(8.0)
                 .center_y()
                 .child(el().grow(1.0).min_w(0.0).child(input))
-                .child(
-                    el().key("settings-add-source-btn")
-                        .child(add_btn.build(kit)),
-                ),
+                .child(add_btn),
         )
 }
 
@@ -213,17 +218,12 @@ pub(crate) fn registries_manager_body<S: 'static>(
     let gb_cb = hooks.gamebanana_enabled;
     let docs_bar = sources_docs_bar::<S>(p, kit);
 
-    let gb_badge = el()
-        .px(8.0)
-        .py(3.0)
-        .radius(4.0)
-        .fill(p.pill)
-        .border(1.0, p.border)
-        .child(
-            text(i18n::settings_sources_built_in())
-                .font(MICRO_MONO)
-                .color(p.text_subtle),
-        );
+    let paint = paint_from_palette(p);
+    let gb_badge = StatusPill::new(i18n::settings_sources_built_in())
+        .key("src-gb-badge")
+        .tone(UiTone::Muted)
+        .compact(true)
+        .build(paint);
 
     let gb_row = source_list_row(
         p,
@@ -289,10 +289,11 @@ pub(crate) fn registries_manager_body<S: 'static>(
 
 fn source_review_card<S: 'static>(
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     desc: &SourceDescriptor,
     hooks: SourcesHooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let confirm = hooks.confirm_add_source;
     let cancel = hooks.cancel_add_source;
     let origins = if desc.download_origins.is_empty() {
@@ -340,17 +341,19 @@ fn source_review_card<S: 'static>(
                 .child(spacer())
                 .child(
                     Button::new(i18n::cancel())
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
+                        .key("src-review-cancel")
+                        .tone(ButtonTone::Ghost)
+                        .size(ButtonSize::Regular)
                         .on_press(move |s: &mut S| cancel(s))
-                        .build(kit),
+                        .build(paint),
                 )
                 .child(
                     Button::new(i18n::sources_add())
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Regular)
+                        .key("src-review-confirm")
+                        .tone(ButtonTone::Primary)
+                        .size(ButtonSize::Regular)
                         .on_press(move |s: &mut S| confirm(s))
-                        .build(kit),
+                        .build(paint),
                 ),
         )
 }
@@ -363,15 +366,17 @@ fn source_registry_row<S: 'static>(
     has_update: bool,
     hooks: SourcesHooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let (origin, sid, enabled) = (src.origin.clone(), src.source_id.clone(), src.enabled);
     let (origin2, sid2) = (src.origin.clone(), src.source_id.clone());
     let toggle_cb = hooks.toggle_source;
     let remove_cb = hooks.remove_source;
     let remove_btn = Button::new(i18n::sources_remove())
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .key(format!("src-rm-{}", src.source_id))
+        .tone(ButtonTone::Ghost)
+        .size(ButtonSize::Small)
         .on_press(move |s: &mut S| remove_cb(s, origin2.clone(), sid2.clone()))
-        .build(kit);
+        .build(paint);
 
     let mut row_el = source_list_row(
         p,
@@ -415,10 +420,11 @@ fn source_registry_row<S: 'static>(
             )
             .child(
                 Button::new(i18n::settings_sources_review_update_btn())
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
+                    .key(format!("src-rev-{}", src.source_id))
+                    .tone(ButtonTone::Neutral)
+                    .size(ButtonSize::Small)
                     .on_press(move |s: &mut S| rev_cb(s, &rev_origin, &rev_sid))
-                    .build(kit),
+                    .build(paint),
             );
         row_el = col().w_full().gap(6.0).child(row_el).child(review_strip);
     }
@@ -429,9 +435,10 @@ fn source_registry_row<S: 'static>(
 pub(crate) fn source_update_modal<S: 'static>(
     ui: &SettingsUiState,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     hooks: SourcesHooks<S>,
 ) -> Option<El> {
+    let paint = paint_from_palette(p);
     let update = ui.active_source_update.as_ref()?;
     let approve = hooks.approve_source_update;
     let keep = hooks.keep_current_source_origins;
@@ -447,41 +454,21 @@ pub(crate) fn source_update_modal<S: 'static>(
     );
     let prev = update.previous_origins();
 
-    let mut card = col()
+    let mut body = col()
         .w_full()
         .gap(12.0)
         .child(
-            text(i18n::settings_sources_update_modal_title())
-                .font(KICKER)
-                .color(p.warn),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(2.0)
-                .child(
-                    text(update.next_name.clone())
-                        .font(CARD_TITLE)
-                        .color(p.text),
-                )
-                .child(
-                    text(update.descriptor_url.clone())
-                        .font(MICRO_MONO)
-                        .color(p.text_subtle)
-                        .truncate(),
-                ),
-        )
-        .child(
-            text(i18n::settings_sources_update_modal_body())
-                .font(type_::LABEL)
-                .color(p.text_muted)
-                .w_full()
-                .wrap(),
+            Callout::warning(
+                "src-update-callout",
+                i18n::settings_sources_update_modal_title(),
+            )
+            .description(i18n::settings_sources_update_modal_body())
+            .build(paint),
         )
         .child(added_box);
 
     if !prev.is_empty() {
-        card = card.child(origin_diff_box(
+        body = body.child(origin_diff_box(
             i18n::settings_sources_update_previous_kicker(),
             &prev,
             "",
@@ -492,30 +479,44 @@ pub(crate) fn source_update_modal<S: 'static>(
         ));
     }
 
-    let mut approve_btn = Button::new(i18n::settings_sources_update_approve())
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| approve(s));
-    if ui.add_source_busy {
-        approve_btn = approve_btn.state(KitState::Disabled);
-    }
-
-    card = card.child(ui_kit::modal_footer(vec![
+    let panel = ModalPanel::new(
+        "source-origin-review-panel",
+        update.next_name.clone(),
+        ModalWidth::Medium,
+    )
+    .description(update.descriptor_url.clone())
+    .icon(&icons::ALERT, UiTone::Warning)
+    .body(body)
+    .button(
         Button::new(i18n::settings_sources_update_keep())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
+            .key("src-update-keep")
+            .tone(ButtonTone::Neutral)
+            .size(ButtonSize::Regular)
             .on_press(move |s: &mut S| keep(s))
-            .build(kit),
-        approve_btn.build(kit),
-    ]));
+            .build(paint),
+    )
+    .button(
+        Button::new(i18n::settings_sources_update_approve())
+            .key("src-update-approve")
+            .tone(ButtonTone::Primary)
+            .size(ButtonSize::Regular)
+            .disabled(ui.add_source_busy)
+            .on_press(move |s: &mut S| approve(s))
+            .build(paint),
+    )
+    .build(paint);
 
-    Some(ui_kit::modal_backdrop(
-        "source-origin-review-modal",
-        ui_kit::DialogSize::Normal,
-        p,
-        card,
-        Some(Box::new(move |s: &mut S| keep(s))),
-    ))
+    let mut layer = Vec::with_capacity(2);
+    ModalSheet::new("source-origin-review-modal", panel)
+        .bounds(ScrimBounds::Window)
+        .on_close(move |s: &mut S| keep(s))
+        .mount(paint, &mut layer);
+
+    Some(
+        el().key("source-origin-review-modal")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .children(layer),
+    )
 }
 
 fn origin_diff_box(

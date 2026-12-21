@@ -1,67 +1,24 @@
-//! Settings Danger Zone page and explicit confirmation dialog.
+//! Settings Danger Zone page and `anomaly_rune_ui::ModalPanel::alert` confirmation dialog.
 
-use rune::tok::type_;
-use rune::{El, col, icon, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, State as KitState};
+use anomaly_rune_ui::{
+    Button, ButtonSize, ButtonTone, Callout, ModalPanel, ModalSheet, ModalWidth, ScrimBounds,
+    Tone as UiTone,
+};
+use rune::{El, col, text};
 
-use super::kit::{CARD_RADIUS, HELPER, INSET, footnote, page, section, setting_row_leading, tint};
+use super::kit::{footnote, page, row_button, setting_row, tinted_card};
 use super::{DangerZoneModal, Hooks, ViewCtx};
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
-use crate::ui_kit::{self, CARD_TITLE, DialogSize, KICKER, Tone};
-
-fn danger_card(rows: impl IntoIterator<Item = El>, p: &Palette) -> El {
-    let mut c = col()
-        .w_full()
-        .radius(CARD_RADIUS)
-        .continuous_corners()
-        .fill(p.surface)
-        .border(1.0, p.danger.alpha(0.35));
-    for (idx, row_el) in rows.into_iter().enumerate() {
-        if idx > 0 {
-            c = c.child(
-                rune::row()
-                    .key(format!("sep-{idx}"))
-                    .w_full()
-                    .px(INSET)
-                    .child(
-                        rune::el()
-                            .role("separator")
-                            .grow(1.0)
-                            .h(1.0)
-                            .fill(tint(p, 0.07)),
-                    ),
-            );
-        }
-        c = c.child(row_el);
-    }
-    c
-}
+use crate::theme::{Palette, paint_from_palette};
+use crate::ui_kit;
 
 pub(super) fn danger_zone_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
-    let (p, kit, ui) = (ctx.p, ctx.kit, ctx.ui);
+    let (p, kit, paint, ui) = (ctx.p, ctx.kit, ctx.paint, ctx.ui);
     let busy = ctx.game_running || ui.danger_peeking || ui.danger_modal.is_busy();
 
     let open_del_cb = hooks.open_delete_all_mods;
-    let mut del_btn = Button::new(i18n::settings_danger_delete_mods_btn())
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Regular)
-        .icon(&icons::TRASH)
-        .on_press(move |s: &mut S| open_del_cb(s));
-    if busy {
-        del_btn = del_btn.state(KitState::Disabled);
-    }
-
     let open_rst_cb = hooks.open_reset_all_configs;
-    let mut rst_btn = Button::new(i18n::settings_danger_reset_configs_btn())
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Regular)
-        .icon(&icons::ALERT)
-        .on_press(move |s: &mut S| open_rst_cb(s));
-    if busy {
-        rst_btn = rst_btn.state(KitState::Disabled);
-    }
 
     let mut sections = Vec::new();
     if let Some((tone, msg)) = &ui.danger_banner {
@@ -78,52 +35,69 @@ pub(super) fn danger_zone_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) 
         ));
     }
     if ctx.game_running {
-        sections.push(ui_kit::banner::<S>(
-            "settings-danger-running",
-            Tone::Warn,
-            i18n::settings_danger_game_running(),
-            None,
-            None,
-            None,
-            p,
-            kit,
-        ));
+        sections.push(
+            Callout::warning(
+                "settings-danger-running",
+                i18n::settings_danger_game_running(),
+            )
+            .build(paint),
+        );
     }
 
     let rows = [
-        setting_row_leading(
-            icon(&icons::TRASH, 15.0).color(p.danger),
+        setting_row(
+            "danger-row-delete-mods",
+            Some(&icons::TRASH),
             i18n::settings_danger_delete_mods(),
             i18n::settings_danger_delete_mods_desc(),
-            rune::el()
-                .key("settings-danger-delete-mods")
-                .child(del_btn.build(kit)),
-            p,
+            row_button(
+                "settings-danger-delete-mods",
+                i18n::settings_danger_delete_mods_btn(),
+                ButtonTone::Danger,
+                Some(&icons::TRASH),
+                busy,
+                paint,
+                move |s: &mut S| open_del_cb(s),
+            ),
+            paint,
         ),
-        setting_row_leading(
-            icon(&icons::ALERT, 15.0).color(p.danger),
+        setting_row(
+            "danger-row-reset-configs",
+            Some(&icons::ALERT),
             i18n::settings_danger_reset_configs(),
             i18n::settings_danger_reset_configs_desc(),
-            rune::el()
-                .key("settings-danger-reset-configs")
-                .child(rst_btn.build(kit)),
-            p,
+            row_button(
+                "settings-danger-reset-configs",
+                i18n::settings_danger_reset_configs_btn(),
+                ButtonTone::Danger,
+                Some(&icons::ALERT),
+                busy,
+                paint,
+                move |s: &mut S| open_rst_cb(s),
+            ),
+            paint,
         ),
     ];
 
     sections.push(
-        section(
-            "",
-            [
-                danger_card(rows, p),
-                footnote(i18n::settings_danger_gameinfo_footnote(), p),
-            ],
-            p,
-        )
-        .key("danger-section"),
+        col()
+            .key("danger-section")
+            .w_full()
+            .gap(paint.m.label_gap)
+            .child(tinted_card(
+                "danger-card",
+                rows,
+                paint,
+                p.danger.alpha(0.35),
+            ))
+            .child(footnote(
+                "danger-footnote",
+                i18n::settings_danger_gameinfo_footnote(),
+                paint,
+            )),
     );
 
-    page(sections)
+    page(paint, "settings-page-danger", sections)
 }
 
 struct ModalCopy<'a> {
@@ -198,82 +172,67 @@ fn modal_copy_for(modal: &DangerZoneModal, game_running: bool) -> Option<ModalCo
     }
 }
 
-/// Confirmation dialog for Settings Danger Zone actions.
+/// Confirmation dialog for Settings Danger Zone actions using `ModalPanel::alert` + `ModalSheet`.
 pub(crate) fn danger_confirm_modal<S: 'static>(
     ui: &super::SettingsUiState,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
+    _kit: &rune_kit::Kit,
     hooks: &Hooks<S>,
 ) -> Option<El> {
+    let paint = paint_from_palette(p);
     let cancel_cb = hooks.cancel_danger_modal;
     let confirm_cb = hooks.confirm_danger_action;
     let copy = modal_copy_for(&ui.danger_modal, game_running)?;
 
     let mut details = col().w_full().gap(6.0);
-    for line in copy.body_lines {
+    for (idx, line) in copy.body_lines.into_iter().enumerate() {
         details = details.child(
             text(line)
-                .font(type_::BODY)
-                .color(p.text_muted)
+                .key(format!("danger-line-{idx}"))
+                .font(paint.row_title())
+                .color(paint.muted())
                 .w_full()
                 .wrap(),
         );
     }
 
-    let mut cancel_btn = Button::new(i18n::cancel())
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| cancel_cb(s));
-    if copy.busy {
-        cancel_btn = cancel_btn.state(KitState::Disabled);
-    }
+    let cancel_btn = Button::new(i18n::cancel())
+        .key("settings-danger-cancel")
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Regular)
+        .disabled(copy.busy)
+        .on_press(move |s: &mut S| cancel_cb(s))
+        .build(paint);
 
-    let mut confirm_btn = Button::new(copy.confirm_label)
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| confirm_cb(s));
-    if copy.confirm_disabled {
-        confirm_btn = confirm_btn.state(KitState::Disabled);
-    }
+    let confirm_btn = Button::new(copy.confirm_label)
+        .key("settings-danger-confirm")
+        .tone(ButtonTone::Danger)
+        .size(ButtonSize::Regular)
+        .disabled(copy.confirm_disabled)
+        .on_press(move |s: &mut S| confirm_cb(s))
+        .build(paint);
 
-    let mut card_body = col()
-        .w_full()
-        .gap(12.0)
-        .child(
-            text(i18n::settings_nav_danger().to_uppercase())
-                .font(KICKER)
-                .color(p.danger),
-        )
-        .child(text(copy.title).font(CARD_TITLE).color(p.text))
-        .child(details);
-
+    let mut panel = ModalPanel::alert("settings-danger-panel", copy.title, ModalWidth::Narrow)
+        .icon(&icons::ALERT, UiTone::Danger)
+        .body(details);
     if let Some(err) = copy.error {
-        card_body = card_body.child(
-            text(err.to_owned())
-                .font(HELPER)
-                .color(p.danger)
-                .w_full()
-                .wrap(),
-        );
+        panel = panel.body(Callout::danger("settings-danger-err", err).build(paint));
     }
+    let built = panel.button(cancel_btn).button(confirm_btn).build(paint);
 
-    card_body = card_body.child(ui_kit::modal_footer(vec![
-        cancel_btn.build(kit).key("settings-danger-cancel"),
-        confirm_btn.build(kit).key("settings-danger-confirm"),
-    ]));
+    let mut layer = Vec::with_capacity(2);
+    ModalSheet::new("settings-danger-modal", built)
+        .bounds(ScrimBounds::Window)
+        .click_outside(false)
+        .close_disabled(copy.busy)
+        .on_close(move |s: &mut S| cancel_cb(s))
+        .mount(paint, &mut layer);
 
-    let dismiss: Option<ui_kit::VoidCallback<S>> = if copy.busy {
-        None
-    } else {
-        Some(Box::new(move |s: &mut S| cancel_cb(s)))
-    };
-
-    Some(ui_kit::modal_backdrop(
-        "settings-danger-modal",
-        DialogSize::Normal,
-        p,
-        card_body,
-        dismiss,
-    ))
+    Some(
+        rune::el()
+            .key("settings-danger-modal")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .children(layer),
+    )
 }
