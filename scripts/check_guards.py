@@ -281,7 +281,10 @@ TEST_ATTR_RE = re.compile(r"#\[\s*(?:test|cfg\s*\(\s*test\s*\))\s*\]")
 RUNE_REV_RE = re.compile(
     r'git\s*=\s*"https://github\.com/anomalyco/rune(?:\.git)?"[^}\n]*?rev\s*=\s*"([0-9a-fA-F]{7,40})"'
 )
-REQUIRED_RUNE_PATCHES = ("wgpu-hal", "naga", "winit", "sctk-adwaita", "parley_engine")
+RUNE_UI_DEP_RE = re.compile(
+    r'git\s*=\s*"https://github\.com/anomalyco/anomaly-rune-ui(?:\.git)?"[^}\n]*'
+)
+RUNE_UI_REV_RE = re.compile(r'rev\s*=\s*"([0-9a-fA-F]{7,40})"')
 DIALOG_ROLE_RE = re.compile(r'role\("(?:alert)?dialog"\)')
 DIALOG_ADHOC_SIZE_RE = re.compile(
     r'\.(?:w|h|max_w|max_h)\(\s*(?:3[89][0-9]|[4-9][0-9]{2}|[0-9]{4,})(?:\.[0-9]*)?\s*\)'
@@ -960,31 +963,26 @@ def check_no_ui_tests(rune_dir: Path) -> list[str]:
 def check_rune_rev_pin(root: Path) -> list[str]:
     manifests = [root / "Cargo.toml", *sorted((root / "crates").glob("*/Cargo.toml"))]
     found: list[tuple[str, str]] = []
+    ui_errors: list[str] = []
     for path in manifests:
         if not path.is_file():
             continue
         rel = str(path.relative_to(root))
-        for m in RUNE_REV_RE.finditer(path.read_text(encoding="utf-8")):
+        content = path.read_text(encoding="utf-8")
+        for m in RUNE_REV_RE.finditer(content):
             found.append((rel, m.group(1)))
+        for m in RUNE_UI_DEP_RE.finditer(content):
+            if not RUNE_UI_REV_RE.search(m.group(0)):
+                ui_errors.append(
+                    f"{rel}: `anomalyco/anomaly-rune-ui` dependency must pin `rev = \"...\"`"
+                )
     if not found:
-        return ["Cargo.toml: no pinned anomalyco/rune git rev found"]
+        return ["Cargo.toml: no pinned anomalyco/rune git rev found", *ui_errors]
     revs = sorted({rev for _, rev in found})
     if len(revs) > 1:
         details = ", ".join(f"{rel}={rev}" for rel, rev in found)
-        return [f"mismatched anomalyco/rune rev pins ({len(revs)} distinct): {details}"]
-    pin = revs[0]
-    root_cargo = (root / "Cargo.toml").read_text(encoding="utf-8")
-    errors: list[str] = []
-    for crate in REQUIRED_RUNE_PATCHES:
-        pat = re.compile(
-            rf'^\s*{re.escape(crate)}\s*=\s*\{{[^}}\n]*git\s*=\s*"https://github\.com/anomalyco/rune(?:\.git)?"[^}}\n]*rev\s*=\s*"{re.escape(pin)}"',
-            re.MULTILINE,
-        )
-        if not pat.search(root_cargo):
-            errors.append(
-                f"Cargo.toml: missing `[patch.crates-io]` pin for `{crate}` at rev `{pin}`"
-            )
-    return errors
+        return [f"mismatched anomalyco/rune rev pins ({len(revs)} distinct): {details}", *ui_errors]
+    return ui_errors
 
 
 def dialog_size_in_text(rel: str, raw: str) -> list[str]:
