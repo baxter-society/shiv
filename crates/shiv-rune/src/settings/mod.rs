@@ -44,30 +44,33 @@ pub(super) const SOURCES_DOCS_URL: &str =
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     #[default]
-    Appearance,
     General,
+    Navigation,
     Game,
-    Integrations,
+    SteamTrackers,
+    Discord,
     Updates,
     DangerZone,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [Self; 6] = [
-        Self::Appearance,
+    pub(crate) const ALL: [Self; 7] = [
         Self::General,
+        Self::Navigation,
         Self::Game,
-        Self::Integrations,
+        Self::SteamTrackers,
+        Self::Discord,
         Self::Updates,
         Self::DangerZone,
     ];
 
     const fn key(self) -> &'static str {
         match self {
-            Self::Appearance => "appearance",
             Self::General => "general",
+            Self::Navigation => "navigation",
             Self::Game => "game",
-            Self::Integrations => "integrations",
+            Self::SteamTrackers => "trackers",
+            Self::Discord => "discord",
             Self::Updates => "updates",
             Self::DangerZone => "danger",
         }
@@ -75,10 +78,11 @@ impl SettingsSection {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Appearance => i18n::settings_nav_appearance(),
             Self::General => i18n::settings_nav_general(),
+            Self::Navigation => i18n::settings_nav_navigation(),
             Self::Game => i18n::settings_nav_game(),
-            Self::Integrations => i18n::settings_nav_integrations(),
+            Self::SteamTrackers => i18n::settings_nav_steam_trackers(),
+            Self::Discord => i18n::settings_nav_discord(),
             Self::Updates => i18n::settings_nav_updates(),
             Self::DangerZone => i18n::settings_nav_danger(),
         }
@@ -86,10 +90,11 @@ impl SettingsSection {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::Appearance => i18n::settings_subtitle_appearance(),
             Self::General => i18n::settings_subtitle_general(),
+            Self::Navigation => i18n::settings_subtitle_navigation(),
             Self::Game => i18n::settings_subtitle_game(),
-            Self::Integrations => i18n::settings_subtitle_integrations(),
+            Self::SteamTrackers => i18n::settings_subtitle_steam_trackers(),
+            Self::Discord => i18n::settings_subtitle_discord(),
             Self::Updates => i18n::settings_subtitle_updates(),
             Self::DangerZone => i18n::settings_subtitle_danger(),
         }
@@ -97,10 +102,11 @@ impl SettingsSection {
 
     const fn icon(self) -> &'static Icon {
         match self {
-            Self::Appearance => &icons::APPEARANCE,
-            Self::General => &icons::LAYOUT_NAV,
+            Self::General => &icons::SETTINGS,
+            Self::Navigation => &icons::LAYOUT_NAV,
             Self::Game => &icons::FOLDER,
-            Self::Integrations => &icons::PLUG,
+            Self::SteamTrackers => &icons::USER,
+            Self::Discord => &icons::PLUG,
             Self::Updates => &icons::UPDATE_ARROW,
             Self::DangerZone => &icons::ALERT,
         }
@@ -108,10 +114,10 @@ impl SettingsSection {
 
     fn group_header(self) -> Option<&'static str> {
         match self {
-            Self::Appearance => Some(i18n::settings_group_app()),
+            Self::General => Some(i18n::settings_group_app()),
             Self::Game => Some(i18n::settings_group_deadlock()),
             Self::Updates => Some(i18n::settings_group_system()),
-            Self::General | Self::Integrations | Self::DangerZone => None,
+            Self::Navigation | Self::SteamTrackers | Self::Discord | Self::DangerZone => None,
         }
     }
 }
@@ -211,7 +217,7 @@ pub(crate) struct SettingsUiState {
 impl SettingsUiState {
     pub(crate) fn new(app: &AppSettings) -> Self {
         Self {
-            active_section: SettingsSection::Appearance,
+            active_section: SettingsSection::General,
             search: TextEdit::new(""),
             open_popover: None,
             theme_picker: theme_picker::ThemePickerState::Closed,
@@ -248,7 +254,7 @@ impl SettingsUiState {
     }
 
     pub(crate) fn seed_showcase(&mut self) {
-        self.active_section = SettingsSection::Appearance;
+        self.active_section = SettingsSection::General;
         self.changelog_expanded = false;
         self.updated_from_version = None;
         self.danger_modal = DangerZoneModal::Closed;
@@ -419,34 +425,28 @@ const fn entry(
 
 const SEARCH_ENTRIES: &[SearchEntry] = &[
     entry(
-        SettingsSection::Appearance,
-        i18n::settings_nav_appearance,
-        "appearance theme dark light color mode omarchy palette font typography",
+        SettingsSection::General,
+        i18n::settings_nav_general,
+        "general appearance theme dark light color mode omarchy palette font typography language locale startup nsfw",
         true,
     ),
     entry(
-        SettingsSection::Appearance,
+        SettingsSection::General,
         i18n::settings_label_color_mode,
         "dark light system color mode appearance",
         false,
     ),
     entry(
-        SettingsSection::Appearance,
+        SettingsSection::General,
         i18n::settings_label_theme,
         "theme palette swatch brass complock deadchaps statlocker jade omarchy catppuccin nord dracula tokyo",
         false,
     ),
     entry(
-        SettingsSection::Appearance,
+        SettingsSection::General,
         i18n::settings_label_font,
         "font typography inter geist plex jetbrains commit mono",
         false,
-    ),
-    entry(
-        SettingsSection::General,
-        i18n::settings_nav_general,
-        "general language locale startup navigation sidebar topbar layout compact nsfw visibility sections",
-        true,
     ),
     entry(
         SettingsSection::General,
@@ -461,15 +461,21 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         false,
     ),
     entry(
-        SettingsSection::General,
+        SettingsSection::Navigation,
+        i18n::settings_nav_navigation,
+        "navigation sidebar topbar layout compact icon rail visibility sections hide show",
+        true,
+    ),
+    entry(
+        SettingsSection::Navigation,
         i18n::settings_label_nav_layout,
         "sidebar top bar layout compact icon rail",
         false,
     ),
     entry(
-        SettingsSection::General,
+        SettingsSection::Navigation,
         i18n::settings_label_visible_sections,
-        "hide show crosshair complock gameinfo repair profiles activity",
+        "hide show crosshair complock gameinfo repair profiles activity tracker links",
         false,
     ),
     entry(
@@ -503,27 +509,33 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         false,
     ),
     entry(
-        SettingsSection::Integrations,
-        i18n::settings_nav_integrations,
-        "integrations steam account id tracker links discord rich presence rpc portrait timer condebug",
+        SettingsSection::SteamTrackers,
+        i18n::settings_nav_steam_trackers,
+        "steam trackers integrations account id tracker links",
         true,
     ),
     entry(
-        SettingsSection::Integrations,
+        SettingsSection::SteamTrackers,
         i18n::settings_label_steam_account,
-        "steam account id3 id64 rescan override tracker",
+        "steam account id3 id64 rescan override tracker integrations",
         false,
     ),
     entry(
-        SettingsSection::Integrations,
+        SettingsSection::SteamTrackers,
         i18n::settings_label_tracker_links,
-        "deadlock labs deadchaps statlocker deadlock api tracker links",
+        "deadlock labs deadchaps statlocker deadlock api tracker links integrations",
         false,
     ),
     entry(
-        SettingsSection::Integrations,
+        SettingsSection::Discord,
+        i18n::settings_nav_discord,
+        "discord rich presence rpc integrations hero portrait timer launch command condebug",
+        true,
+    ),
+    entry(
+        SettingsSection::Discord,
         i18n::settings_label_discord_rpc,
-        "discord rich presence rpc hero portrait timer launch command condebug",
+        "discord rich presence rpc hero portrait timer launch command condebug integrations",
         false,
     ),
     entry(
@@ -831,10 +843,11 @@ fn narrow_section_bar<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
 
 fn active_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>, select_layer: &mut Vec<El>) -> El {
     match ctx.ui.active_section {
-        SettingsSection::Appearance => appearance::appearance_page(ctx, hooks, select_layer),
         SettingsSection::General => appearance::general_page(ctx, hooks, select_layer),
+        SettingsSection::Navigation => appearance::navigation_page(ctx, hooks),
         SettingsSection::Game => system::game_page(ctx, hooks),
-        SettingsSection::Integrations => discord::integrations_page(ctx, hooks, select_layer),
+        SettingsSection::SteamTrackers => discord::steam_trackers_page(ctx, hooks),
+        SettingsSection::Discord => discord::discord_page(ctx, hooks, select_layer),
         SettingsSection::Updates => system::updates_page(ctx, hooks),
         SettingsSection::DangerZone => danger::danger_zone_page(ctx, hooks),
     }

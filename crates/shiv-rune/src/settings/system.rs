@@ -20,7 +20,7 @@ use crate::ui_kit::InputSpec;
 use crate::updater::{RELEASES_URL, UpdateStatus};
 
 const BUNDLED_CHANGELOG: &str = include_str!("../../../../CHANGELOG.md");
-const DEFAULT_VISIBLE_RELEASES: usize = 3;
+const DEFAULT_VISIBLE_RELEASES: usize = 2;
 
 pub(super) fn game_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
     let p = ctx.p;

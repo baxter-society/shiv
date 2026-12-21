@@ -1,4 +1,4 @@
-//! Settings Integrations page: Steam Account and Discord Rich Presence built on `settings/kit.rs`.
+//! Settings Steam & Trackers and Discord Rich Presence pages built on `settings/kit.rs`.
 
 use rune::tok::radius;
 use rune::{Cursor, El, col, el, icon, row, text};
@@ -20,55 +20,64 @@ use crate::ui_kit::InputSpec;
 const PORTRAIT_ANCHOR: &str = "settings-rpc-portrait-popup";
 const PROFILE_ANCHOR: &str = "settings-rpc-profile-popup";
 
-pub(super) fn integrations_page<S: 'static>(
+pub(super) fn steam_trackers_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
+    page([
+        steam_account_section(ctx, hooks),
+        tracker_links_section(ctx, hooks),
+    ])
+}
+
+pub(super) fn discord_page<S: 'static>(
     ctx: &ViewCtx<'_>,
     hooks: &Hooks<S>,
     select_layer: &mut Vec<El>,
 ) -> El {
-    page([
-        steam_account_section(ctx, hooks),
-        tracker_links_section(ctx, hooks),
-        discord_rpc_section(ctx, hooks, select_layer),
-    ])
+    page([discord_rpc_section(ctx, hooks, select_layer)])
 }
 
 fn tracker_links_section<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
     let (p, kit, app) = (ctx.p, ctx.kit, ctx.app);
     let on_toggle_master = hooks.toggle_section;
     let shown = !app.hidden.tracker_links;
-    let mut rows = vec![setting_row_leading(
-        icon(&icons::EXTERNAL, 15.0).color(if shown { p.accent } else { p.text_subtle }),
-        i18n::trackers_show_panel(),
-        "",
-        switch_control(
-            "settings-show-trackers",
-            shown,
+    let mut rows = vec![
+        setting_row_leading(
+            icon(&icons::EXTERNAL, 15.0).color(if shown { p.accent } else { p.text_subtle }),
             i18n::trackers_show_panel(),
-            false,
-            kit,
-            move |s: &mut S| on_toggle_master(s, HiddenSection::TrackerLinks, !shown),
-        ),
-        p,
-    )];
+            "",
+            switch_control(
+                "settings-show-trackers",
+                shown,
+                i18n::trackers_show_panel(),
+                false,
+                kit,
+                move |s: &mut S| on_toggle_master(s, HiddenSection::TrackerLinks, !shown),
+            ),
+            p,
+        )
+        .key("tracker-row-master"),
+    ];
 
     if shown {
         let toggle_site = hooks.toggle_tracker_site;
         for site in TrackerSite::ALL {
             let on = app.tracker.is_site_visible(site);
-            rows.push(setting_row_leading(
-                icons::tracker_favicon_el(site, 17.0),
-                site.label(),
-                "",
-                switch_control(
-                    format!("tracker-toggle-{}", site.id()),
-                    on,
+            rows.push(
+                setting_row_leading(
+                    icons::tracker_favicon_el(site, 17.0),
                     site.label(),
-                    false,
-                    kit,
-                    move |s: &mut S| toggle_site(s, site, !on),
-                ),
-                p,
-            ));
+                    "",
+                    switch_control(
+                        format!("tracker-toggle-{}", site.id()),
+                        on,
+                        site.label(),
+                        false,
+                        kit,
+                        move |s: &mut S| toggle_site(s, site, !on),
+                    ),
+                    p,
+                )
+                .key(format!("tracker-row-{}", site.id())),
+            );
         }
     }
 
@@ -104,14 +113,12 @@ fn steam_account_section<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El 
         p,
     );
 
-    let mut rows = vec![status_row];
+    let mut rows = vec![status_row.key("steam-row-status")];
     if !ui.steam_accounts.is_empty() {
-        rows.push(steam_accounts_strip(
-            p,
-            ui,
-            resolved,
-            hooks.pick_steam_account,
-        ));
+        rows.push(
+            steam_accounts_strip(p, ui, resolved, hooks.pick_steam_account)
+                .key("steam-row-accounts"),
+        );
     }
 
     let apply_cb = hooks.apply_steam_id;
@@ -168,7 +175,7 @@ fn steam_account_section<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El 
                 .color(p.ok),
         );
     }
-    rows.push(override_block);
+    rows.push(override_block.key("steam-row-override"));
 
     section(i18n::settings_label_steam_account(), [card(rows, p)], p)
 }
@@ -311,9 +318,13 @@ fn discord_rpc_section<S: 'static>(
 ) -> El {
     let (p, kit, ui, app) = (ctx.p, ctx.kit, ctx.ui, ctx.app);
     let rpc = &app.discord_rpc;
-    let mut rows = vec![rpc_enable_row(ctx, hooks)];
+    let mut rows = vec![rpc_enable_row(ctx, hooks).key("rpc-row-enable")];
     if !rpc.enabled {
-        return section(i18n::settings_label_discord_rpc(), [card(rows, p)], p);
+        return section(
+            i18n::settings_label_discord_rpc(),
+            [card(rows, p).key("rpc-card")],
+            p,
+        );
     }
 
     let on_hero_img = hooks.rpc_show_hero_image;
@@ -357,7 +368,8 @@ fn discord_rpc_section<S: 'static>(
                 move |s: &mut S| on_hero_img(s, !show_hero),
             ),
             p,
-        ),
+        )
+        .key("rpc-row-hero"),
         setting_row(
             i18n::settings_rpc_show_timer(),
             "",
@@ -370,15 +382,20 @@ fn discord_rpc_section<S: 'static>(
                 move |s: &mut S| on_timer(s, !show_timer),
             ),
             p,
-        ),
-        setting_row(i18n::settings_rpc_portrait_style(), "", portrait_btn, p),
-        setting_row(i18n::settings_rpc_profile_button(), "", profile_btn, p),
-        steam_launch_cmd_row(p, kit, ui, hooks.copy_rpc_steam_cmd),
+        )
+        .key("rpc-row-timer"),
+        setting_row(i18n::settings_rpc_portrait_style(), "", portrait_btn, p)
+            .key("rpc-row-portrait"),
+        setting_row(i18n::settings_rpc_profile_button(), "", profile_btn, p).key("rpc-row-profile"),
+        steam_launch_cmd_row(p, kit, ui, hooks.copy_rpc_steam_cmd).key("rpc-row-cmd"),
     ]);
 
     section(
         i18n::settings_label_discord_rpc(),
-        [card(rows, p), footnote(i18n::settings_rpc_steam_hint(), p)],
+        [
+            card(rows, p).key("rpc-card"),
+            footnote(i18n::settings_rpc_steam_hint(), p).key("rpc-footnote"),
+        ],
         p,
     )
 }

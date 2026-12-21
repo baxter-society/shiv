@@ -46,6 +46,7 @@ pub(super) fn section(title: &str, children: impl IntoIterator<Item = El>, p: &P
     if !title.is_empty() {
         body = body.child(
             text(title.to_owned())
+                .key("section-heading")
                 .role("heading")
                 .font(SECTION_HEADING)
                 .color(p.text)
@@ -70,6 +71,7 @@ pub(super) fn card(rows: impl IntoIterator<Item = El>, p: &Palette) -> El {
         if idx > 0 {
             c = c.child(
                 row()
+                    .key(format!("sep-{idx}"))
                     .w_full()
                     .px(INSET)
                     .child(el().role("separator").grow(1.0).h(1.0).fill(tint(p, 0.07))),

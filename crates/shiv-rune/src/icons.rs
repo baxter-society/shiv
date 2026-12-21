@@ -429,13 +429,6 @@ pub(crate) static UPDOWN: Icon = Icon {
     body: r#"<path d="m7 8 3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="m7 12 3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-/// Appearance swatch/circle icon for Settings navigation.
-pub(crate) static APPEARANCE: Icon = Icon {
-    name: "shiv-settings-appearance",
-    view: 20.0,
-    body: r#"<circle cx="10" cy="10" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 3.5A6.5 6.5 0 0 1 10 16.5Z" fill="currentColor"/>"#,
-};
-
 /// Window layout icon for Settings navigation.
 pub(crate) static LAYOUT_NAV: Icon = Icon {
     name: "shiv-settings-layout",

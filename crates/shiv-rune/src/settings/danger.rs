@@ -21,13 +21,17 @@ fn danger_card(rows: impl IntoIterator<Item = El>, p: &Palette) -> El {
     for (idx, row_el) in rows.into_iter().enumerate() {
         if idx > 0 {
             c = c.child(
-                rune::row().w_full().px(INSET).child(
-                    rune::el()
-                        .role("separator")
-                        .grow(1.0)
-                        .h(1.0)
-                        .fill(tint(p, 0.07)),
-                ),
+                rune::row()
+                    .key(format!("sep-{idx}"))
+                    .w_full()
+                    .px(INSET)
+                    .child(
+                        rune::el()
+                            .role("separator")
+                            .grow(1.0)
+                            .h(1.0)
+                            .fill(tint(p, 0.07)),
+                    ),
             );
         }
         c = c.child(row_el);
@@ -107,14 +111,17 @@ pub(super) fn danger_zone_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) 
         ),
     ];
 
-    sections.push(section(
-        i18n::settings_nav_danger(),
-        [
-            danger_card(rows, p),
-            footnote(i18n::settings_danger_gameinfo_footnote(), p),
-        ],
-        p,
-    ));
+    sections.push(
+        section(
+            "",
+            [
+                danger_card(rows, p),
+                footnote(i18n::settings_danger_gameinfo_footnote(), p),
+            ],
+            p,
+        )
+        .key("danger-section"),
+    );
 
     page(sections)
 }
