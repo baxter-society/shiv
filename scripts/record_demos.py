@@ -477,7 +477,7 @@ def build_camera_track(spec: DemoSpec, trace: TraceIndex) -> CameraTrack:
 
 THEME_SWITCH_DEMO = DemoSpec(
     name="theme-switch",
-    description="Theme & color-mode switching inside Settings -> Appearance with live preview zoom-ins.",
+    description="Theme & color-mode switching inside Settings -> General with live preview zoom-ins.",
     scene="settings-brass",
     duration=9.2,
     app_size=DEFAULT_APP_SIZE,

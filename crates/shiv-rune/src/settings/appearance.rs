@@ -47,10 +47,13 @@ fn lang_entries() -> Vec<(String, LangPref)> {
     entries
 }
 
-fn push_appearance_popover<S: 'static>(
+fn push_general_popover<S: 'static>(
     ctx: &ViewCtx<'_>,
     hooks: &Hooks<S>,
     fonts: &[(String, FontChoice)],
+    langs: &[(String, LangPref)],
+    startup_entries: &[(String, StartupScreen)],
+    effective_startup: StartupScreen,
     select_layer: &mut Vec<El>,
 ) {
     let (p, kit) = (ctx.p, ctx.kit);
@@ -74,33 +77,22 @@ fn push_appearance_popover<S: 'static>(
         select_layer.push(pop);
         return;
     }
-    if ctx.ui.open_popover == Some(SettingsPopover::Font) {
-        let on_font = hooks.font;
-        select_layer.push(choice_popover(
-            "settings-font-popover",
-            FONT_ANCHOR,
-            244.0,
-            ctx.window_size,
-            p,
-            kit,
-            fonts,
-            &ctx.prefs.font,
-            move |s: &mut S, choice, tx| on_font(s, choice, tx),
-            hooks.close_popover,
-        ));
-    }
-}
-
-fn push_general_popover<S: 'static>(
-    ctx: &ViewCtx<'_>,
-    hooks: &Hooks<S>,
-    langs: &[(String, LangPref)],
-    startup_entries: &[(String, StartupScreen)],
-    effective_startup: StartupScreen,
-    select_layer: &mut Vec<El>,
-) {
-    let (p, kit) = (ctx.p, ctx.kit);
     match ctx.ui.open_popover {
+        Some(SettingsPopover::Font) => {
+            let on_font = hooks.font;
+            select_layer.push(choice_popover(
+                "settings-font-popover",
+                FONT_ANCHOR,
+                244.0,
+                ctx.window_size,
+                p,
+                kit,
+                fonts,
+                &ctx.prefs.font,
+                move |s: &mut S, choice, tx| on_font(s, choice, tx),
+                hooks.close_popover,
+            ));
+        }
         Some(SettingsPopover::Language) => {
             let on_lang = hooks.lang;
             select_layer.push(choice_popover(
@@ -167,10 +159,10 @@ fn theme_control<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
     ))
 }
 
-pub(super) fn appearance_page<S: 'static>(
+fn appearance_section<S: 'static>(
     ctx: &ViewCtx<'_>,
     hooks: &Hooks<S>,
-    select_layer: &mut Vec<El>,
+    fonts: &[(String, FontChoice)],
 ) -> El {
     let p = ctx.p;
     let mode_segments: Vec<Segment<'static>> = ColorMode::ALL
@@ -197,7 +189,6 @@ pub(super) fn appearance_page<S: 'static>(
     );
 
     let toggle_pop = hooks.toggle_popover;
-    let fonts = font_entries(ctx);
     let current_font_label = fonts
         .iter()
         .find(|(_, c)| *c == ctx.prefs.font)
@@ -213,49 +204,39 @@ pub(super) fn appearance_page<S: 'static>(
         move |s: &mut S| toggle_pop(s, SettingsPopover::Font),
     );
 
-    push_appearance_popover(ctx, hooks, &fonts, select_layer);
-
-    page([
-        section(
-            i18n::settings_label_theme_colors(),
-            [card(
-                [
-                    setting_row(
-                        i18n::settings_label_color_mode(),
-                        i18n::settings_label_color_mode_desc(),
-                        mode_control,
-                        p,
-                    ),
-                    setting_row(
-                        i18n::settings_label_theme(),
-                        i18n::theme_desc(ctx.prefs.theme),
-                        theme_control(ctx, hooks),
-                        p,
-                    ),
-                ],
-                p,
-            )],
-            p,
-        ),
-        section(
-            i18n::settings_label_typography_only(),
-            [card(
-                [setting_row(
+    section(
+        i18n::settings_nav_appearance(),
+        [card(
+            [
+                setting_row(
+                    i18n::settings_label_color_mode(),
+                    i18n::settings_label_color_mode_desc(),
+                    mode_control,
+                    p,
+                ),
+                setting_row(
+                    i18n::settings_label_theme(),
+                    i18n::theme_desc(ctx.prefs.theme),
+                    theme_control(ctx, hooks),
+                    p,
+                ),
+                setting_row(
                     i18n::settings_label_font(),
                     i18n::settings_label_font_desc(),
                     font_control,
                     p,
-                )],
-                p,
-            )],
+                ),
+            ],
             p,
-        ),
-    ])
+        )],
+        p,
+    )
 }
 
 fn startup_language_section<S: 'static>(
     ctx: &ViewCtx<'_>,
     hooks: &Hooks<S>,
+    fonts: &[(String, FontChoice)],
     select_layer: &mut Vec<El>,
 ) -> El {
     let (p, kit, app) = (ctx.p, ctx.kit, ctx.app);
@@ -303,6 +284,7 @@ fn startup_language_section<S: 'static>(
     push_general_popover(
         ctx,
         hooks,
+        fonts,
         &langs,
         &startup_entries,
         effective,
@@ -343,6 +325,14 @@ pub(super) fn general_page<S: 'static>(
     hooks: &Hooks<S>,
     select_layer: &mut Vec<El>,
 ) -> El {
+    let fonts = font_entries(ctx);
+    page([
+        appearance_section(ctx, hooks, &fonts),
+        startup_language_section(ctx, hooks, &fonts, select_layer),
+    ])
+}
+
+pub(super) fn navigation_page<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
     let (p, kit, app, prefs) = (ctx.p, ctx.kit, ctx.app, ctx.prefs);
     let nav_segments = [
         Segment::new(i18n::nav_layout_name(NavLayout::Sidebar)).icon(&icons::SIDEBAR_LAYOUT),
@@ -378,13 +368,12 @@ pub(super) fn general_page<S: 'static>(
     );
 
     page([
-        startup_language_section(ctx, hooks, select_layer),
         section(
-            i18n::settings_nav_navigation(),
+            i18n::settings_label_layout(),
             [card(
                 [
                     setting_row(
-                        i18n::settings_label_layout(),
+                        i18n::settings_label_nav_layout(),
                         i18n::settings_label_nav_layout_desc(),
                         nav_control,
                         p,
@@ -478,6 +467,13 @@ fn visible_section_rows<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> Vec<
         &icons::ACTIVITY,
         i18n::visibility_activity(),
         !app.hidden.activity,
+    ));
+    items.push((
+        "settings-nav-show-trackers",
+        HiddenSection::TrackerLinks,
+        &icons::EXTERNAL,
+        i18n::settings_label_tracker_links(),
+        !app.hidden.tracker_links,
     ));
 
     items
