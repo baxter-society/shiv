@@ -404,7 +404,10 @@ fn unpack_pak_stops_when_the_output_or_the_download_does_not_match() {
         Some("not-a-sha256"),
     )
     .expect_err("malformed sha256");
-    assert!(err_malformed_sha.contains("invalid SHA-256"), "{err_malformed_sha}");
+    assert!(
+        err_malformed_sha.contains("invalid SHA-256"),
+        "{err_malformed_sha}"
+    );
     assert!(!dest.exists());
     complock::unpack_pak(
         std::slice::from_ref(&piece),
@@ -1231,7 +1234,10 @@ fn a_pak_with_the_parts_bytes_is_reused_under_any_number() {
         sha256: Some("0".repeat(64)),
         ..part.clone()
     };
-    assert_eq!(complock::locate_reusable(&addons, &bad_sha).expect("scan"), None);
+    assert_eq!(
+        complock::locate_reusable(&addons, &bad_sha).expect("scan"),
+        None
+    );
     let malformed_sha = complock::Part {
         sha256: Some("bad-hex".into()),
         ..part
@@ -1755,11 +1761,7 @@ fn enhanced_hud_parses_resolves_caches_and_integrates_with_pack_load() {
     let parsed_with_sha =
         complock::EnhancedHud::parse(&with_sha.to_string()).expect("parse enhanced with sha256");
     assert_eq!(
-        parsed_with_sha
-            .default_pak
-            .as_ref()
-            .unwrap()
-            .parts[0]
+        parsed_with_sha.default_pak.as_ref().unwrap().parts[0]
             .sha256
             .as_deref(),
         Some(valid_sha.as_str())
@@ -2026,11 +2028,20 @@ fn revision_and_part_sha256_are_optional_keys_and_malformed_part_sha256_fails() 
     first_pak["parts"][0]["sha256"] = serde_json::json!(SOUNDCAP_SHA256);
 
     let fresh = with_new_fields.to_string();
-    assert_eq!(complock::check_pack(&fresh, GAMEINFO_ASSET, OPTIONS_ASSET), []);
-    assert_eq!(complock::check_pack(OPTIONS_ASSET, GAMEINFO_ASSET, &fresh), []);
+    assert_eq!(
+        complock::check_pack(&fresh, GAMEINFO_ASSET, OPTIONS_ASSET),
+        []
+    );
+    assert_eq!(
+        complock::check_pack(OPTIONS_ASSET, GAMEINFO_ASSET, &fresh),
+        []
+    );
 
     let mut bad_sha = asset_value();
-    let hud_pak = bad_sha["base"][0]["pak"].as_str().expect("hud pak").to_owned();
+    let hud_pak = bad_sha["base"][0]["pak"]
+        .as_str()
+        .expect("hud pak")
+        .to_owned();
     bad_sha["files"][&hud_pak]["parts"][0]["sha256"] = serde_json::json!("short");
     let problems = complock::check_pack(&bad_sha.to_string(), GAMEINFO_ASSET, OPTIONS_ASSET);
     assert!(

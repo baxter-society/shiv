@@ -748,6 +748,44 @@ enum SourceOutcome {
     Unavailable,
 }
 
+fn verify_and_parse_artifact(
+    pack_text: &str,
+    meta: &mut ArtifactMeta,
+    sig_url: &str,
+    fetch: &mut impl FnMut(&str) -> Result<String, String>,
+    public_key_b64: &str,
+) -> Option<(RawArtifact, Option<String>, bool)> {
+    // Verify Ed25519 signature over exact raw bytes BEFORE parsing JSON whenever meta declares a revision.
+    let mut verified_sig: Option<String> = None;
+    if meta.revision.is_some() {
+        let sig_text = fetch(sig_url).ok()?;
+        if !verify_pack_signature_with_key(pack_text.as_bytes(), &sig_text, public_key_b64) {
+            return None;
+        }
+        verified_sig = Some(sig_text);
+    }
+    let artifact = parse_artifact(pack_text)?;
+    if artifact.revision == Some(0) {
+        return None;
+    }
+    let mut upgraded_meta = false;
+    if meta.revision.is_some() {
+        if artifact.revision != meta.revision {
+            return None;
+        }
+    } else if let Some(rev) = artifact.revision {
+        // Pack carries a revision even though meta omitted it: require a valid detached signature.
+        let sig_text = fetch(sig_url).ok()?;
+        if !verify_pack_signature_with_key(pack_text.as_bytes(), &sig_text, public_key_b64) {
+            return None;
+        }
+        meta.revision = Some(rev);
+        upgraded_meta = true;
+        verified_sig = Some(sig_text);
+    }
+    Some((artifact, verified_sig, upgraded_meta))
+}
+
 fn try_load_from_source(
     meta_url: &str,
     pack_url: &str,
@@ -803,44 +841,16 @@ fn try_load_from_source(
     {
         return SourceOutcome::Unavailable;
     }
-    // Verify Ed25519 signature over exact raw bytes BEFORE parsing JSON whenever meta declares a revision.
-    let mut verified_sig: Option<String> = None;
-    if meta.revision.is_some() {
-        let Ok(sig_text) = fetch(sig_url) else {
-            return SourceOutcome::Unavailable;
-        };
-        if !verify_pack_signature_with_key(pack_text.as_bytes(), &sig_text, public_key_b64) {
-            return SourceOutcome::Unavailable;
-        }
-        verified_sig = Some(sig_text);
-    }
-    let Some(artifact) = parse_artifact(&pack_text) else {
+    let Some((artifact, verified_sig, upgraded_meta)) =
+        verify_and_parse_artifact(&pack_text, &mut meta, sig_url, fetch, public_key_b64)
+    else {
         return SourceOutcome::Unavailable;
     };
-    if artifact.revision == Some(0) {
-        return SourceOutcome::Unavailable;
-    }
-    let mut upgraded_meta = false;
-    if meta.revision.is_some() {
-        if artifact.revision != meta.revision {
-            return SourceOutcome::Unavailable;
-        }
-    } else if let Some(rev) = artifact.revision {
-        // Pack carries a revision even though meta omitted it: require a valid detached signature.
-        let Ok(sig_text) = fetch(sig_url) else {
-            return SourceOutcome::Unavailable;
-        };
-        if !verify_pack_signature_with_key(pack_text.as_bytes(), &sig_text, public_key_b64) {
-            return SourceOutcome::Unavailable;
-        }
-        meta.revision = Some(rev);
-        upgraded_meta = true;
-        verified_sig = Some(sig_text);
-        if let Some((ref cached_meta, ref cached_load)) = cached
-            && cached_is_newer(cached_meta, &meta)
-        {
-            return SourceOutcome::StaleVsCache(Box::new(cached_load.clone()));
-        }
+    if upgraded_meta
+        && let Some((ref cached_meta, ref cached_load)) = cached
+        && cached_is_newer(cached_meta, &meta)
+    {
+        return SourceOutcome::StaleVsCache(Box::new(cached_load.clone()));
     }
     if artifact.app_min.as_ref().is_some_and(app_min_is_newer) {
         return SourceOutcome::AppMinExceeded;
@@ -945,7 +955,10 @@ fn load_fallback(cache_dir: Option<&Path>, public_key_b64: &str) -> PackLoad {
         .map_or_else(baked_pack, |(_, load)| load)
 }
 
-fn load_cached_with_key(cache_dir: &Path, public_key_b64: &str) -> Option<(ArtifactMeta, PackLoad)> {
+fn load_cached_with_key(
+    cache_dir: &Path,
+    public_key_b64: &str,
+) -> Option<(ArtifactMeta, PackLoad)> {
     let meta_path = cache_dir.join(PACK_META_CACHE_FILE);
     let meta_text = crate::fs_util::read_regular_string_limited(&meta_path, MAX_META_BYTES).ok()?;
     let mut meta = parse_artifact_meta(&meta_text)?;
@@ -960,7 +973,8 @@ fn load_cached_with_key(cache_dir: &Path, public_key_b64: &str) -> Option<(Artif
     let mut sig_verified = false;
     if meta.revision.is_some() {
         let sig_path = cache_dir.join(PACK_SIG_CACHE_FILE);
-        let sig_text = crate::fs_util::read_regular_string_limited(&sig_path, MAX_SIG_BYTES).ok()?;
+        let sig_text =
+            crate::fs_util::read_regular_string_limited(&sig_path, MAX_SIG_BYTES).ok()?;
         if !verify_pack_signature_with_key(pack_text.as_bytes(), &sig_text, public_key_b64) {
             return None;
         }

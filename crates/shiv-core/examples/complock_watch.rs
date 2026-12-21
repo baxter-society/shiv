@@ -35,29 +35,30 @@ fn main() -> ExitCode {
             idx += 1;
         }
     }
-    let (fresh, gameinfo, last_good, parts, report, baseline_gameinfo_path) =
-        match positional.as_slice() {
-            [fresh, gameinfo, last_good, parts, report] => {
-                (fresh, gameinfo, last_good, parts, report, None)
-            }
-            [fresh, gameinfo, last_good, parts, report, baseline_gameinfo] => (
-                fresh,
-                gameinfo,
-                last_good,
-                parts,
-                report,
-                Some(baseline_gameinfo.as_str()),
-            ),
-            _ => {
-                eprintln!(
-                    "usage: complock_watch [--verify-sig PACK_DATA_JSON PACK_DATA_SIG] FRESH_JSON GAMEINFO LAST_GOOD_JSON PARTS_DIR REPORT_MD [BASELINE_GAMEINFO]"
-                );
-                return ExitCode::from(2);
-            }
-        };
+    let (fresh, gameinfo, last_good, parts, report, baseline_gameinfo_path) = match positional
+        .as_slice()
+    {
+        [fresh, gameinfo, last_good, parts, report] => {
+            (fresh, gameinfo, last_good, parts, report, None)
+        }
+        [fresh, gameinfo, last_good, parts, report, baseline_gameinfo] => (
+            fresh,
+            gameinfo,
+            last_good,
+            parts,
+            report,
+            Some(baseline_gameinfo.as_str()),
+        ),
+        _ => {
+            eprintln!(
+                "usage: complock_watch [--verify-sig PACK_DATA_JSON PACK_DATA_SIG] FRESH_JSON GAMEINFO LAST_GOOD_JSON PARTS_DIR REPORT_MD [BASELINE_GAMEINFO]"
+            );
+            return ExitCode::from(2);
+        }
+    };
     if let Some((pack_path, sig_path)) = verify_sig {
-        let Ok(raw_bytes) = std::fs::read(&pack_path)
-            .map_err(|e| eprintln!("cannot read {pack_path}: {e}"))
+        let Ok(raw_bytes) =
+            std::fs::read(&pack_path).map_err(|e| eprintln!("cannot read {pack_path}: {e}"))
         else {
             return ExitCode::from(2);
         };

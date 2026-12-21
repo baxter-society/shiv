@@ -473,10 +473,26 @@ fn verify_pack_signature_checks_rfc8032_and_rejects_bad_inputs() {
     assert!(!verify_pack_signature_with_key(b"x", &sig_b64, &pk_b64));
     let mut bad_sig = sig;
     bad_sig[0] ^= 1;
-    assert!(!verify_pack_signature_with_key(b"", &b64(&bad_sig), &pk_b64));
-    assert!(!verify_pack_signature_with_key(b"", "!!!invalid!!!", &pk_b64));
-    assert!(!verify_pack_signature_with_key(b"", &b64(&sig[..63]), &pk_b64));
-    assert!(!verify_pack_signature_with_key(b"", &"A".repeat(MAX_SIG_BYTES + 1), &pk_b64));
+    assert!(!verify_pack_signature_with_key(
+        b"",
+        &b64(&bad_sig),
+        &pk_b64
+    ));
+    assert!(!verify_pack_signature_with_key(
+        b"",
+        "!!!invalid!!!",
+        &pk_b64
+    ));
+    assert!(!verify_pack_signature_with_key(
+        b"",
+        &b64(&sig[..63]),
+        &pk_b64
+    ));
+    assert!(!verify_pack_signature_with_key(
+        b"",
+        &"A".repeat(MAX_SIG_BYTES + 1),
+        &pk_b64
+    ));
 }
 
 #[test]
@@ -548,8 +564,7 @@ fn load_pack_with_key_enforces_ed25519_signatures_and_monotonic_revision() {
     assert_eq!(rollback_res.revision(), Some(100));
 
     // 4. Unsigned remote feed cannot downgrade a cached signed pack even with higher game/date.
-    let (meta_unsigned, pack_unsigned, _) =
-        signed_pack_and_meta(&pair, "7000", "2026-12-31", None);
+    let (meta_unsigned, pack_unsigned, _) = signed_pack_and_meta(&pair, "7000", "2026-12-31", None);
     let downgrade_res = load_pack_with_key(
         |url| match url {
             MIRROR_META_URL => Ok(meta_unsigned.clone()),
