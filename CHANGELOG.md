@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.33.0](https://github.com/baxter-society/shiv/compare/v0.32.2...v0.33.0) - 2026-12-21
+
+### Features
+- *(showcase)* add fframes 3D feature showcase & fix reorder truncation ([#140](https://github.com/baxter-society/shiv/pull/140))
+- *(complock)* verify Ed25519 signatures, full part SHA-256, and monotonic revision ([#163](https://github.com/baxter-society/shiv/pull/163))
+- *(settings)* reorganize Settings into 7 balanced tabs ([#165](https://github.com/baxter-society/shiv/pull/165))
+- *(shiv-rune)* adopt anomaly-rune-ui, bump rune, and use rune::single_instance ([#167](https://github.com/baxter-society/shiv/pull/167))
 ## [0.32.2](https://github.com/baxter-society/shiv/compare/v0.32.1...v0.32.2) - 2026-12-15
 
 ### Fixes
