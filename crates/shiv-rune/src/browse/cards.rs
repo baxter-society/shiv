@@ -2,12 +2,10 @@
 
 use std::sync::atomic::Ordering;
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{radius, type_};
 use rune::{Color, Cursor, El, col, el, icon, row, spacer, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Progress,
-    State as KitState,
-};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Progress, State as KitState};
 use shiv_api::ModDto;
 use shiv_app::format::fmt_count;
 use shiv_app::thumbs::thumb_url_cow;
@@ -20,7 +18,7 @@ use crate::mod_cards::{
     CARD_TITLE, GRID_CARD_HEIGHT, GRID_COVER_HEIGHT, GRID_ROW_GAP, LIST_ROW_GAP, LIST_ROW_PITCH,
     LIST_THUMB_HEIGHT, LIST_THUMB_WIDTH, cover_box, grid_card_frame, hero_head_box, list_row_frame,
 };
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, MICRO_MONO};
 
 pub(super) use crate::mod_cards::{GRID_ROW_PITCH, LIST_ROW_PITCH as BROWSE_LIST_ROW_PITCH};
@@ -78,17 +76,15 @@ pub(super) fn install_control<S: 'static>(
             return badge;
         }
         let mid = mod_dto.id.clone();
-        let mut files_btn = Button::new(i18n::browse_files_label())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S| start_add_files(s, mid.clone(), hooks));
-        if game_running {
-            files_btn = files_btn.state(KitState::Disabled);
-        }
-        return row().gap(6.0).center_y().child(badge).child(
-            el().key(format!("br-files-{}", mod_dto.id))
-                .child(files_btn.build(kit)),
-        );
+        let paint = paint_from_palette(p);
+        let files_btn = UiButton::new(i18n::browse_files_label())
+            .key(format!("br-files-{}", mod_dto.id))
+            .tone(ButtonTone::Neutral)
+            .size(ButtonSize::Small)
+            .disabled(game_running)
+            .on_press(move |s: &mut S| start_add_files(s, mid.clone(), hooks))
+            .build(paint);
+        return row().gap(6.0).center_y().child(badge).child(files_btn);
     }
 
     if let Some(reason) = state.unavailable_reasons.get(&mod_dto.id) {
@@ -105,15 +101,14 @@ pub(super) fn install_control<S: 'static>(
     }
 
     let mid = mod_dto.id.clone();
-    let mut btn = Button::new(i18n::install_label())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| start_install(s, mid.clone(), hooks));
-    if game_running {
-        btn = btn.state(KitState::Disabled);
-    }
-    el().key(format!("br-install-{}", mod_dto.id))
-        .child(btn.build(kit))
+    let paint = paint_from_palette(p);
+    UiButton::new(i18n::install_label())
+        .key(format!("br-install-{}", mod_dto.id))
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
+        .disabled(game_running)
+        .on_press(move |s: &mut S| start_install(s, mid.clone(), hooks))
+        .build(paint)
 }
 
 fn compact_install_control<S: 'static>(

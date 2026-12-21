@@ -5,9 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use anomaly_rune_ui::{
+    Button as UiButton, ButtonSize, ButtonTone, ModalPanel, ModalSheet, ModalWidth, ScrimBounds,
+    Tone as UiTone,
+};
 use rune::tok::{radius, type_};
 use rune::{AppHandle, Cursor, El, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::Kit;
 use shiv_app::game_locator::locate_game;
 use shiv_app::runtime::{spawn_worker, wait_pid_exit};
 use shiv_core::game::{can_detect, running_at, running_pid_at};
@@ -19,8 +23,8 @@ use shiv_repair::{OverlayState, RepairStatus, apply_with, game_build, overlay_st
 
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
-use crate::ui_kit::{self, KICKER, MICRO_MONO};
+use crate::theme::{Palette, paint_from_palette};
+use crate::ui_kit::{self, MICRO_MONO};
 
 const HEALTH_COOLDOWN: Duration = Duration::from_secs(5);
 const WATCH_POLL: Duration = Duration::from_secs(1);
@@ -1227,76 +1231,83 @@ pub(crate) fn dialog_view<S: 'static>(
     if !state.is_dialog_open() {
         return None;
     }
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let list = dialog_problems_list(state, p, kit, hooks);
 
-    let mut actions = vec![
-        el().key("launch-dlg-cancel").child(
-            Button::new(i18n::cancel())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| write(s).overlay.close_dialog())
-                .build(kit),
-        ),
-    ];
+    let mut panel = ModalPanel::new(
+        "launch-dialog-panel",
+        i18n::launch_dialog_title(),
+        ModalWidth::Medium,
+    )
+    .description(i18n::launch_pre_check_kicker())
+    .icon(
+        if state.problem_count() > 0 {
+            &icons::ALERT
+        } else {
+            &icons::PLAY_VANILLA
+        },
+        if state.problem_count() > 0 {
+            UiTone::Warning
+        } else {
+            UiTone::Accent
+        },
+    )
+    .body(list)
+    .button(
+        UiButton::new(i18n::cancel())
+            .key("launch-dlg-cancel")
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
+            .on_press(move |s: &mut S| write(s).overlay.close_dialog())
+            .build(paint),
+    );
     if state.has_missing_mount() {
-        let mut fix_btn = Button::new(i18n::launch_fix_mount())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| fix_mount(s, hooks));
-        if state.overlay.is_fixing_mount() {
-            fix_btn = fix_btn.state(rune_kit::State::Disabled);
-        }
-        actions.push(el().key("launch-dlg-fix").child(fix_btn.build(kit)));
+        panel = panel.button(
+            UiButton::new(i18n::launch_fix_mount())
+                .key("launch-dlg-fix")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .disabled(state.overlay.is_fixing_mount())
+                .on_press(move |s: &mut S| fix_mount(s, hooks))
+                .build(paint),
+        );
     }
     if state.repair_stale || state.fixable_mods > 0 {
-        let mut r_btn = Button::new(i18n::launch_repair_and_launch())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| repair_and_launch(s, hooks));
-        if state.activity.is_auto_fixing() {
-            r_btn = r_btn.state(rune_kit::State::Disabled);
-        }
-        actions.push(el().key("launch-dlg-repair").child(r_btn.build(kit)));
+        panel = panel.button(
+            UiButton::new(i18n::launch_repair_and_launch())
+                .key("launch-dlg-repair")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .disabled(state.activity.is_auto_fixing())
+                .on_press(move |s: &mut S| repair_and_launch(s, hooks))
+                .build(paint),
+        );
     }
     let primary_label = if state.problem_count() > 0 {
         i18n::launch_anyway()
     } else {
         i18n::launch_button()
     };
-    actions.push(
-        el().key("launch-dlg-go").child(
-            Button::new(primary_label)
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
+    let built = panel
+        .button(
+            UiButton::new(primary_label)
+                .key("launch-dlg-go")
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| start_launch_now(s, false, hooks))
-                .build(kit),
-        ),
-    );
-
-    let card = col()
-        .w_full()
-        .gap(12.0)
-        .child(
-            text(i18n::launch_pre_check_kicker())
-                .font(KICKER)
-                .color(p.text_subtle),
+                .build(paint),
         )
-        .child(
-            text(i18n::launch_dialog_title())
-                .font(ui_kit::CARD_TITLE)
-                .color(p.text),
-        )
-        .child(list)
-        .child(ui_kit::modal_footer(actions));
+        .build(paint);
 
-    Some(ui_kit::modal_backdrop(
-        "launch-dialog",
-        ui_kit::DialogSize::Normal,
-        p,
-        card,
-        Some(Box::new(move |s: &mut S| {
-            write(s).overlay.close_dialog();
-        })),
-    ))
+    let mut layer = Vec::with_capacity(2);
+    ModalSheet::new("launch-dialog", built)
+        .bounds(ScrimBounds::Window)
+        .on_close(move |s: &mut S| write(s).overlay.close_dialog())
+        .mount(paint, &mut layer);
+    Some(
+        el().key("launch-dialog")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .children(layer),
+    )
 }

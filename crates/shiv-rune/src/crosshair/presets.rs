@@ -1,16 +1,17 @@
 //! Horizontal saved crosshair preset rail below the stage.
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{TextStyle, radius, type_};
 use rune::{
     Color, Cursor, El, ImageFilter, Pixels, SurfaceFit, TextEdit, col, el, icon, row, spacer, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar};
+use rune_kit::{Kit, ScrollBar};
 use shiv_core::crosshair::{CrosshairPreset, render_rgba};
 
 use super::{CrosshairState, Hooks, PresetRailMode, worker};
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, CARD_TITLE};
 
 const PRESET_TILE_PX: u32 = 72;
@@ -41,35 +42,34 @@ fn rail_header_controls<S: 'static>(
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let mut header_right = row().gap(8.0).center_y();
     if state.active_preset_id.is_some() {
         header_right = header_right.child(
-            el().key("xh-preset-clear-active").child(
-                Button::new(i18n::crosshair_presets_deselect())
-                    .icon(&icons::X_CIRCLE)
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| worker::clear_active_preset(s, hooks))
-                    .build(kit),
-            ),
+            UiButton::new(i18n::crosshair_presets_deselect())
+                .key("xh-preset-clear-active")
+                .icon(&icons::X_CIRCLE)
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| worker::clear_active_preset(s, hooks))
+                .build(paint),
         );
     }
 
     match state.rail_mode {
         PresetRailMode::Idle => header_right.child(
-            el().key("xh-preset-new").child(
-                Button::new(i18n::crosshair_presets_save_current())
-                    .icon(&icons::PLUS)
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| {
-                        let c = write(s);
-                        c.rail_mode = PresetRailMode::Naming { saving: false };
-                        c.preset_name_input = TextEdit::new("");
-                    })
-                    .build(kit),
-            ),
+            UiButton::new(i18n::crosshair_presets_save_current())
+                .key("xh-preset-new")
+                .icon(&icons::PLUS)
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| {
+                    let c = write(s);
+                    c.rail_mode = PresetRailMode::Naming { saving: false };
+                    c.preset_name_input = TextEdit::new("");
+                })
+                .build(paint),
         ),
         PresetRailMode::Naming { saving } => {
             let can_save = !saving && !state.preset_name_input.text.trim().is_empty();
@@ -85,13 +85,13 @@ fn rail_header_controls<S: 'static>(
             .build(p, kit)
             .w(168.0);
 
-            let mut save_btn = Button::new(i18n::crosshair_presets_save())
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| worker::save_preset(s, hooks));
-            if !can_save {
-                save_btn = save_btn.state(rune_kit::State::Disabled);
-            }
+            let save_btn = UiButton::new(i18n::crosshair_presets_save())
+                .key("xh-preset-save")
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Regular)
+                .disabled(!can_save)
+                .on_press(move |s: &mut S| worker::save_preset(s, hooks))
+                .build(paint);
 
             let cancel_btn = el()
                 .key("xh-preset-cancel")
@@ -111,7 +111,7 @@ fn rail_header_controls<S: 'static>(
 
             header_right
                 .child(input_el)
-                .child(el().key("xh-preset-save").child(save_btn.build(kit)))
+                .child(save_btn)
                 .child(cancel_btn)
         }
     }
@@ -160,7 +160,7 @@ pub(super) fn view<S: 'static>(
                 .py(10.0)
                 .gap(10.0)
                 .center_y()
-                .wrap()
+                .flex_wrap()
                 .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
                 .child(text(title).font(CARD_TITLE).color(p.text))
                 .child(spacer())

@@ -63,7 +63,8 @@
       cargoLock = {
         lockFile = ./Cargo.lock;
         outputHashes = {
-          "rune-0.0.1" = "sha256-CYpPw5e0SeDuIui71F5nFNWSExe1z1jee6mUGosWj2s=";
+          "rune-0.0.1" = "sha256-Nxgrf7dA9mrPzIMzGN8CLpqLVhnuDpF52SOeUnHa1hA=";
+          "anomaly-rune-ui-0.0.1" = "sha256-bS31sNBB2uDA/Sj+3EH7gb2qhcM/Jp4JMchS7KfqGDU=";
         };
       };
       windowingDeps =
@@ -107,23 +108,6 @@
           ]
         );
 
-      # rune-paint's build.rs reads `../rune-render/src/shaders/*.wgsl`, whereas
-      # importCargoLock vendors git workspace crates with version suffixes
-      # (`rune-render-0.0.1`). Expose the unversioned sibling symlink inside the
-      # vendor directory so the sandbox build resolves the WGSL sources.
-      linkVendoredRuneRender = ''
-        vendor_dir="''${cargoDepsCopy:-cargo-vendor-dir}"
-        case "$vendor_dir" in
-          /*) ;;
-          *) vendor_dir="$NIX_BUILD_TOP/$vendor_dir" ;;
-        esac
-        if [ -d "$vendor_dir" ] && [ ! -e "$vendor_dir/rune-render" ]; then
-          render_dir="$(find "$vendor_dir" -maxdepth 1 \( -type d -o -type l \) -name 'rune-render-*' | head -n 1)"
-          test -n "$render_dir" || { echo "missing vendored rune-render dir in $vendor_dir" >&2; exit 1; }
-          ln -s "$(basename "$render_dir")" "$vendor_dir/rune-render"
-        fi
-      '';
-
       shivPackage =
         pkgs:
         (rustPlatform pkgs).buildRustPackage {
@@ -157,8 +141,6 @@
           env = nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             ZSTD_SYS_USE_PKG_CONFIG = "1";
           };
-
-          postConfigure = linkVendoredRuneRender;
 
           nativeBuildInputs =
             windowingDeps pkgs
@@ -329,8 +311,6 @@
               ++ zstdForPkgConfig pkgs
               ++ [ pkgs.python3 ];
             buildInputs = runtimeDeps pkgs;
-
-            postConfigure = linkVendoredRuneRender;
 
             dontBuild = true;
             doCheck = true;

@@ -1,17 +1,19 @@
 //! Shared UI building blocks for consistent spacing, inputs, banners, pills, and modals.
 
-use rune::tok::{TextStyle, radius, type_};
+use anomaly_rune_ui::surface::{self, SurfaceLevel};
+use anomaly_rune_ui::{
+    Button as UiButton, ButtonSize, ButtonTone, Callout, ModalWidth, Tone as UiTone,
+};
+use rune::tok::TextStyle;
 use rune::{
-    Color, Cursor, El, Icon, ScrollSpec, Shadow, Spring, SpringPair, TextEdit, Transition, Tx, col,
-    el, icon, row, spacer, text,
+    Color, Cursor, El, Icon, ScrollSpec, Spring, SpringPair, TextEdit, Transition, Tx, col, el,
+    icon, row, spacer, text,
 };
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, Kit, ScrollBar as _, ScrollBarStyle, TextInput,
-};
+use rune_kit::{Kit, ScrollBar as _, ScrollBarStyle, TextInput};
 
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 
 pub(crate) const KICKER: TextStyle = TextStyle::new(10.5, 700.0).mono().tracking(0.8);
 pub(crate) const PAGE_TITLE: TextStyle = TextStyle::new(22.0, 700.0);
@@ -142,7 +144,7 @@ impl<'a, S: 'static> InputSpec<'a, S> {
             .large()
             .height(self.height)
             .width(None)
-            .text_style(type_::BODY)
+            .text_style(paint_from_palette(p).row_title())
             .placeholder(self.placeholder)
             .label(self.a11y_label)
             .invalid(self.invalid);
@@ -166,39 +168,45 @@ impl<'a, S: 'static> InputSpec<'a, S> {
             field = field.on_action(move |s: &mut S, tx| cb(s, tx));
         }
 
-        let border = if self.invalid {
-            p.danger
-        } else if self.edit.focused {
-            p.accent
-        } else {
-            p.border_strong
-        };
-        let fill = if p.is_dark {
-            p.sunken
-        } else {
-            p.surface_raised
-        };
-
-        el().key(self.key)
+        let paint = paint_from_palette(p);
+        let box_el = el()
+            .key(self.key)
             .w_full()
             .h(self.height + 2.0)
             .px(4.0)
             .center_y()
-            .radius(radius::SM)
-            .fill(fill)
-            .border(1.0, border)
-            .child(field.build(kit))
+            .child(field.build(kit));
+        if self.invalid {
+            box_el
+                .radius(paint.m.radii.md)
+                .continuous_corners()
+                .fill(surface::control_fill(paint, self.edit.focused))
+                .border(1.0, p.danger)
+        } else {
+            surface::control_field(box_el, paint, paint.m.radii.md, self.edit.focused)
+        }
     }
 }
 
-/// Renders a compact bordered badge pill.
+/// Renders a compact bordered badge pill lit with `anomaly_rune_ui::surface::callout_rim`.
 pub(crate) fn pill(label: &str, fill: Color, border: Color, fg: Color) -> El {
     el().px(8.0)
         .py(3.0)
-        .radius(4.0)
+        .radius(10.0)
+        .continuous_corners()
         .fill(fill)
-        .border(1.0, border)
+        .border(surface::RIM.max(0.5), border)
         .child(text(label.to_owned()).font(MICRO_MONO).color(fg))
+}
+
+/// Converts Shiv's [`Tone`] to [`anomaly_rune_ui::Tone`].
+pub(crate) const fn to_ui_tone(tone: Tone) -> UiTone {
+    match tone {
+        Tone::Info => UiTone::Accent,
+        Tone::Warn => UiTone::Warning,
+        Tone::Danger => UiTone::Danger,
+        Tone::Ok => UiTone::Success,
+    }
 }
 
 /// Renders a high-contrast badge pill overlaid on mod cover art (opaque scrim matching palette polarity).
@@ -220,7 +228,16 @@ pub(crate) enum Tone {
     Ok,
 }
 
-/// Renders a dismissible or persistent inline status banner.
+fn banner_glyph(tone: UiTone) -> &'static rune::Icon {
+    match tone {
+        UiTone::Success => &rune_kit::glyphs::CIRCLE_CHECK,
+        UiTone::Warning => &rune_kit::glyphs::WARNING,
+        UiTone::Danger => &rune_kit::glyphs::CIRCLE_X,
+        UiTone::Accent | UiTone::Muted | UiTone::Neutral => &rune_kit::glyphs::INFO,
+    }
+}
+
+/// Renders a dismissible or persistent inline status banner backed by `anomaly_rune_ui::Callout`.
 #[allow(
     clippy::too_many_arguments,
     reason = "shared inline banner takes key, tone, copy, optional action/dismiss callbacks, theme, and kit"
@@ -233,27 +250,55 @@ pub(crate) fn banner<S: 'static>(
     action: Option<(&'static str, VoidCallback<S>)>,
     on_dismiss: Option<VoidCallback<S>>,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
 ) -> El {
-    let (fill, border, fg) = match tone {
-        Tone::Info => (p.accent_soft, p.accent.alpha(0.45), p.accent),
-        Tone::Warn => (p.warn_soft, p.warn.alpha(0.45), p.warn),
-        Tone::Danger => (p.danger_soft, p.danger.alpha(0.5), p.danger),
-        Tone::Ok => (p.ok_soft, p.ok.alpha(0.45), p.ok),
-    };
+    let paint = paint_from_palette(p);
+    let ui_tone = to_ui_tone(tone);
+    let title = title.into();
+    let detail = detail.filter(|s| !s.is_empty());
 
-    let mut body = col().grow(1.0).min_w(0.0).shrink().gap(3.0).child(
-        text(title.into())
-            .font(type_::LABEL)
-            .color(fg)
-            .w_full()
-            .wrap(),
-    );
-    if let Some(sub) = detail.filter(|s| !s.is_empty()) {
+    if action.is_none() && on_dismiss.is_none() {
+        let mut callout = Callout::new(key, ui_tone, title);
+        if let Some(sub) = detail {
+            callout = callout.description(sub);
+        }
+        return callout.build(paint);
+    }
+
+    let (fill, (top, bottom), ink) = match paint.state(ui_tone) {
+        Some(state) => (
+            state.bg,
+            surface::callout_rim(paint, state.border),
+            state.fg,
+        ),
+        None => (
+            paint.k.c.layer_01,
+            SurfaceLevel::Card.rim(paint),
+            paint.k.c.icon_muted,
+        ),
+    };
+    let glyph = banner_glyph(ui_tone);
+
+    let mut body = col()
+        .key("copy")
+        .grow(1.0)
+        .min_w(0.0)
+        .shrink()
+        .gap(3.0)
+        .child(
+            text(title)
+                .key("title")
+                .font(paint.row_title())
+                .color(paint.text())
+                .w_full()
+                .wrap(),
+        );
+    if let Some(sub) = detail {
         body = body.child(
             text(sub)
-                .font(type_::LABEL)
-                .color(p.text_muted)
+                .key("description")
+                .font(paint.description())
+                .color(paint.muted())
                 .w_full()
                 .wrap(),
         );
@@ -261,20 +306,25 @@ pub(crate) fn banner<S: 'static>(
 
     let mut content = row()
         .w_full()
-        .gap(10.0)
+        .gap(paint.m.icon_lead - paint.m.icon)
         .center_y()
-        .child(icon(&icons::ALERT, 15.0).color(fg))
+        .child(
+            el().key("icon")
+                .size(paint.m.icon, paint.row_title().line_height)
+                .center()
+                .child(icon(glyph, paint.m.icon).color(ink))
+                .a11y_hidden(),
+        )
         .child(body);
 
     if let Some((btn_label, cb)) = action {
         content = content.child(
-            el().key(format!("{key}-act")).child(
-                Button::new(btn_label)
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| cb(s))
-                    .build(kit),
-            ),
+            UiButton::new(btn_label)
+                .key(format!("{key}-act"))
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Small)
+                .on_press(move |s: &mut S| cb(s))
+                .build(paint),
         );
     }
 
@@ -285,23 +335,25 @@ pub(crate) fn banner<S: 'static>(
                 .size(26.0, 26.0)
                 .center()
                 .cursor(Cursor::Pointer)
-                .radius(radius::SM)
-                .hover_fill(p.pill_hover)
+                .radius(paint.m.radii.sm)
+                .continuous_corners()
+                .hover_fill(paint.k.c.hover)
                 .label(dismiss_label)
                 .help(dismiss_label)
-                .child(icon(&icons::CLOSE, 14.0).color(p.text_muted))
+                .child(icon(&icons::CLOSE, 14.0).color(paint.muted()))
                 .on_press(move |s: &mut S| dismiss(s)),
         );
     }
 
     el().key(key)
+        .role("note")
         .w_full()
-        .px(14.0)
-        .py(10.0)
-        .radius(radius::MD)
+        .px(paint.m.row_px)
+        .py(12.0)
+        .radius(paint.m.radii.lg)
         .continuous_corners()
         .fill(fill)
-        .border(1.0, border)
+        .border_gradient(surface::RIM, top, bottom)
         .child(content)
 }
 
@@ -320,8 +372,8 @@ pub(crate) enum DialogSize {
 impl DialogSize {
     pub(crate) const fn width(self) -> f32 {
         match self {
-            Self::Normal => 500.0,
-            Self::Large => 680.0,
+            Self::Normal => ModalWidth::Medium.px(),
+            Self::Large => ModalWidth::Wide.px(),
             Self::XLarge => 860.0,
         }
     }
@@ -330,7 +382,8 @@ impl DialogSize {
 const MODAL_SPRINGS: SpringPair = SpringPair::new(Spring::new(0.18, 0.0), Spring::new(0.14, 0.0));
 const POPOVER_SPRINGS: SpringPair = SpringPair::new(Spring::new(0.12, 0.0), Spring::NONE);
 
-/// Full-window translucent backdrop holding a centered modal card sized by [`DialogSize`].
+/// Full-window translucent backdrop holding a centered modal card lit with `anomaly_rune_ui`'s
+/// `SurfaceLevel::Overlay` and sized by [`DialogSize`].
 pub(crate) fn modal_backdrop<S: 'static>(
     key: &'static str,
     size: DialogSize,
@@ -338,42 +391,34 @@ pub(crate) fn modal_backdrop<S: 'static>(
     card_content: El,
     on_close: Option<VoidCallback<S>>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let mut overlay = el()
         .key(key)
         .transition(Transition::opacity().springs(MODAL_SPRINGS))
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .px(20.0)
-        .py(20.0)
+        .px(anomaly_rune_ui::MODAL.margin)
+        .py(anomaly_rune_ui::MODAL.margin)
         .center()
-        .fill(Color::BLACK.alpha(if p.is_dark { 0.62 } else { 0.36 }));
+        .fill(anomaly_rune_ui::modal::scrim(paint));
 
     if let Some(close) = on_close {
         overlay = overlay.on_press(move |s: &mut S| close(s));
     }
 
-    let shadow_alpha = if p.is_dark { 0.55 } else { 0.16 };
-    let card = el()
-        .key(format!("{key}-card"))
-        .transition(Transition::scale(0.96).springs(MODAL_SPRINGS))
-        .w_full()
-        .max_w(size.width())
-        .padding(20.0)
-        .radius(12.0)
-        .continuous_corners()
-        .fill(p.surface_raised)
-        .border(1.0, p.border_strong)
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 20.0,
-            blur: 48.0,
-            spread: 0.0,
-            color: Color::BLACK.alpha(shadow_alpha),
-            inset: false,
-        })
-        .on_press(|_: &mut S| {})
-        .child(card_content);
+    let card = surface::apply(
+        el().key(format!("{key}-card"))
+            .transition(Transition::scale(0.96).springs(MODAL_SPRINGS))
+            .w_full()
+            .max_w(size.width())
+            .padding(20.0)
+            .on_press(|_: &mut S| {})
+            .child(card_content),
+        paint,
+        SurfaceLevel::Overlay,
+        anomaly_rune_ui::modal::MODAL_RADIUS,
+    );
 
     overlay.child(card)
 }
@@ -389,7 +434,7 @@ pub(crate) fn page_header(title: &str, subtitle: Option<&str>, p: &Palette, trai
     if let Some(sub) = subtitle {
         left = left.child(
             text(sub.to_owned())
-                .font(type_::LABEL)
+                .font(paint_from_palette(p).description())
                 .color(p.text_muted)
                 .w_full()
                 .wrap(),
@@ -446,30 +491,9 @@ pub(crate) fn selection_colors(p: &Palette) -> (Color, Color) {
     )
 }
 
-fn drop_shadow(p: &Palette, alpha: f32) -> Color {
-    Color::BLACK.alpha(if p.is_dark { alpha } else { alpha * 0.24 })
-}
-
-fn shadow(x: f32, y: f32, blur: f32, color: Color) -> Shadow {
-    Shadow {
-        x,
-        y,
-        blur,
-        spread: 0.0,
-        color,
-        inset: false,
-    }
-}
-
-/// Frosted elevated sheet for transient anchored popovers (never use on persistent chrome).
+/// Frosted elevated sheet for transient anchored popovers (delegates to `anomaly_rune_ui::surface`).
 pub(crate) fn glass(e: El, radius: f32, p: &Palette) -> El {
-    e.fill(p.surface_raised.alpha(if p.is_dark { 0.96 } else { 0.98 }))
-        .border_gradient(1.0, tint(p, 0.16), tint(p, 0.06))
-        .radius(radius)
-        .continuous_corners()
-        .backdrop_blur(18.0)
-        .box_shadow(shadow(0.0, 18.0, 44.0, drop_shadow(p, 0.55)))
-        .box_shadow(shadow(0.0, 2.0, 6.0, drop_shadow(p, 0.30)))
+    surface::apply(e, paint_from_palette(p), SurfaceLevel::Floating, radius)
 }
 
 /// Rounded pill combobox button (`value` + optional leading element + circular `UPDOWN` chevron).

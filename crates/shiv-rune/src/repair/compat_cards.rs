@@ -1,10 +1,9 @@
 //! Compatibility mod card and detail row views for Mod Repair.
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{radius, type_};
-use rune::{El, col, el, row, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, State as KitState,
-};
+use rune::{El, col, row, text};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 use shiv_repair::{ModHealth, RepairStatus};
 
 use super::worker::{copy_diagnostics, disable_mod, run_apply_single, toggle_original_files};
@@ -12,7 +11,7 @@ use super::{ConfirmAction, Hooks, RepairState};
 use crate::i18n;
 use crate::icons;
 use crate::mod_cards::selection_checkbox;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, KICKER, MICRO_MONO};
 
 const COLLAPSED_CHANGES_LIMIT: usize = 4;
@@ -41,7 +40,14 @@ fn symptom_chips(
     r
 }
 
-fn mod_card_actions<S: 'static>(m: &ModHealth, locked: bool, kit: &Kit, hooks: Hooks<S>) -> El {
+fn mod_card_actions<S: 'static>(
+    m: &ModHealth,
+    locked: bool,
+    p: &Palette,
+    kit: &Kit,
+    hooks: Hooks<S>,
+) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let id = m.mod_id.clone();
     let mut actions = row().gap(6.0).center_y();
@@ -49,67 +55,62 @@ fn mod_card_actions<S: 'static>(m: &ModHealth, locked: bool, kit: &Kit, hooks: H
     if m.enabled && m.is_repairable() {
         let rep_id = id.clone();
         let crash = m.has_crash_risk();
-        let mut rep_btn = Button::new(i18n::repair_single_mod())
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S| {
-                if crash {
-                    write(s).confirm = Some(ConfirmAction::RepairCrashRisk(rep_id.clone()));
-                } else {
-                    run_apply_single(s, rep_id.clone(), hooks);
-                }
-            });
-        if locked {
-            rep_btn = rep_btn.state(KitState::Disabled);
-        }
         actions = actions.child(
-            el().key(format!("repair-one-{id}"))
-                .child(rep_btn.build(kit)),
+            UiButton::new(i18n::repair_single_mod())
+                .key(format!("repair-one-{id}"))
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Small)
+                .disabled(locked)
+                .on_press(move |s: &mut S| {
+                    if crash {
+                        write(s).confirm = Some(ConfirmAction::RepairCrashRisk(rep_id.clone()));
+                    } else {
+                        run_apply_single(s, rep_id.clone(), hooks);
+                    }
+                })
+                .build(paint),
         );
     }
 
     if m.enabled && (m.is_repairable() || m.status == RepairStatus::Fixed) {
         let opt_id = id.clone();
         let was_fixed = m.status == RepairStatus::Fixed;
-        let mut opt_btn = Button::new(i18n::repair_use_original_files())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S| {
-                toggle_original_files(s, opt_id.clone(), true, was_fixed, hooks);
-            });
-        if locked {
-            opt_btn = opt_btn.state(KitState::Disabled);
-        }
         actions = actions.child(
-            el().key(format!("repair-opt-{id}"))
-                .child(opt_btn.build(kit)),
+            UiButton::new(i18n::repair_use_original_files())
+                .key(format!("repair-opt-{id}"))
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Small)
+                .disabled(locked)
+                .on_press(move |s: &mut S| {
+                    toggle_original_files(s, opt_id.clone(), true, was_fixed, hooks);
+                })
+                .build(paint),
         );
     } else if m.enabled && m.status == RepairStatus::OriginalFiles {
         let opt_id = id.clone();
-        let mut re_btn = Button::new(i18n::repair_reenable_repair())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S| {
-                toggle_original_files(s, opt_id.clone(), false, false, hooks);
-            });
-        if locked {
-            re_btn = re_btn.state(KitState::Disabled);
-        }
-        actions = actions.child(el().key(format!("repair-re-{id}")).child(re_btn.build(kit)));
+        actions = actions.child(
+            UiButton::new(i18n::repair_reenable_repair())
+                .key(format!("repair-re-{id}"))
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Small)
+                .disabled(locked)
+                .on_press(move |s: &mut S| {
+                    toggle_original_files(s, opt_id.clone(), false, false, hooks);
+                })
+                .build(paint),
+        );
     }
 
     if m.enabled && (m.status == RepairStatus::NeedsUpdate || m.has_crash_risk()) {
         let dis_id = id.clone();
-        let mut dis_btn = Button::new(i18n::repair_disable_mod())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S| disable_mod(s, dis_id.clone(), hooks));
-        if locked {
-            dis_btn = dis_btn.state(KitState::Disabled);
-        }
         actions = actions.child(
-            el().key(format!("repair-dis-{id}"))
-                .child(dis_btn.build(kit)),
+            UiButton::new(i18n::repair_disable_mod())
+                .key(format!("repair-dis-{id}"))
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Small)
+                .disabled(locked)
+                .on_press(move |s: &mut S| disable_mod(s, dis_id.clone(), hooks))
+                .build(paint),
         );
     }
 
@@ -131,7 +132,6 @@ fn append_mod_details<S: 'static>(
     state: &RepairState,
     m: &ModHealth,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
     let write = hooks.write;
@@ -200,13 +200,12 @@ fn append_mod_details<S: 'static>(
         };
         card = card.child(
             row().child(
-                el().key(format!("repair-expand-{id}")).child(
-                    Button::new(label)
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S| write(s).toggle_expanded_mod(&toggle_id))
-                        .build(kit),
-                ),
+                UiButton::new(label)
+                    .key(format!("repair-expand-{id}"))
+                    .tone(ButtonTone::Ghost)
+                    .size(ButtonSize::Small)
+                    .on_press(move |s: &mut S| write(s).toggle_expanded_mod(&toggle_id))
+                    .build(paint_from_palette(p)),
             ),
         );
     }
@@ -233,9 +232,9 @@ pub(super) fn healthy_mod_row<S: 'static>(
     state: &RepairState,
     m: &ModHealth,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let id = m.mod_id.clone();
     let expanded = state.expanded_mods.contains(&id);
@@ -286,15 +285,15 @@ pub(super) fn healthy_mod_row<S: 'static>(
                         .color(p.text_subtle),
                 )
                 .child(
-                    Button::new(if expanded {
+                    UiButton::new(if expanded {
                         i18n::repair_row_hide_details()
                     } else {
                         i18n::repair_row_expand_details()
                     })
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
+                    .tone(ButtonTone::Ghost)
+                    .size(ButtonSize::Small)
                     .on_press(move |s: &mut S| write(s).toggle_expanded_mod(&exp_id))
-                    .build(kit),
+                    .build(paint),
                 ),
         );
 
@@ -313,12 +312,12 @@ pub(super) fn healthy_mod_row<S: 'static>(
                         .min_w(0.0),
                 )
                 .child(
-                    Button::new(i18n::repair_copy_mod_diag())
+                    UiButton::new(i18n::repair_copy_mod_diag())
                         .icon(&icons::COPY)
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
+                        .tone(ButtonTone::Ghost)
+                        .size(ButtonSize::Small)
                         .on_press(move |s: &mut S| copy_diagnostics(s, Some(&copy_id), hooks))
-                        .build(kit),
+                        .build(paint),
                 ),
         );
     }
@@ -334,7 +333,7 @@ pub(super) fn mod_card<S: 'static>(
     hooks: Hooks<S>,
 ) -> El {
     if m.status == RepairStatus::Works && m.error.is_none() && m.remaining.is_empty() {
-        return healthy_mod_row(state, m, p, kit, hooks);
+        return healthy_mod_row(state, m, p, hooks);
     }
     let write = hooks.write;
     let id = &m.mod_id;
@@ -421,5 +420,5 @@ pub(super) fn mod_card<S: 'static>(
                 .child(text(files_str).font(MICRO_MONO).color(p.text_subtle)),
         );
 
-    append_mod_details(card, state, m, p, kit, hooks).child(mod_card_actions(m, locked, kit, hooks))
+    append_mod_details(card, state, m, p, hooks).child(mod_card_actions(m, locked, p, kit, hooks))
 }

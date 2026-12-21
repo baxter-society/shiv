@@ -1,12 +1,10 @@
 //! Mod Repair views: interactive KPI strip, live stage progress, selective Compatibility tab,
 //! Conflicts & Review tab, Folder Health & inspectable Backups tab, and confirmation modals.
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone, EmptyState, Segmented};
 use rune::tok::{radius, type_};
 use rune::{Cursor, El, ScrollSpec, col, el, row, spacer, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Progress, ScrollBar,
-    SegmentedControl, State as KitState, Switch,
-};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Progress, ScrollBar, Switch};
 use shiv_repair::{OverlayState, RepairStatus};
 
 use super::compat_cards::mod_card;
@@ -19,15 +17,17 @@ use super::worker::{
 use super::{ConfirmAction, Hooks, RepairState, RepairTab, StatusFilter};
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, KICKER, Tone};
 
 fn header_actions<S: 'static>(
     state: &RepairState,
     game_running: bool,
+    p: &Palette,
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let busy = state.phase.is_scanning_or_busy() || game_running;
     let safe_fixable = state.safe_fixable_count();
@@ -47,40 +47,43 @@ fn header_actions<S: 'static>(
         .key("repair-copy-diag");
     row_el = row_el.child(copy_btn);
 
-    let mut scan_btn = Button::new(if state.phase.is_scanning() {
-        i18n::repair_scanning()
-    } else {
-        i18n::repair_rescan()
-    })
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Regular)
-    .icon(&icons::REFRESH)
-    .on_press(move |s: &mut S| scan_if_needed(s, true, hooks));
-    if busy {
-        scan_btn = scan_btn.state(KitState::Disabled);
-    }
-    row_el = row_el.child(el().key("repair-rescan").child(scan_btn.build(kit)));
+    row_el = row_el.child(
+        UiButton::new(if state.phase.is_scanning() {
+            i18n::repair_scanning()
+        } else {
+            i18n::repair_rescan()
+        })
+        .key("repair-rescan")
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Regular)
+        .icon(&icons::REFRESH)
+        .disabled(busy)
+        .on_press(move |s: &mut S| scan_if_needed(s, true, hooks))
+        .build(paint),
+    );
 
     if state.can_undo {
-        let mut undo_btn = Button::new(i18n::repair_undo_last())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| write(s).confirm = Some(ConfirmAction::Undo));
-        if busy {
-            undo_btn = undo_btn.state(KitState::Disabled);
-        }
-        row_el = row_el.child(el().key("repair-undo").child(undo_btn.build(kit)));
+        row_el = row_el.child(
+            UiButton::new(i18n::repair_undo_last())
+                .key("repair-undo")
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Regular)
+                .disabled(busy)
+                .on_press(move |s: &mut S| write(s).confirm = Some(ConfirmAction::Undo))
+                .build(paint),
+        );
     }
 
     if state.has_package {
-        let mut rm_btn = Button::new(i18n::repair_remove_package())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| write(s).confirm = Some(ConfirmAction::Remove));
-        if busy {
-            rm_btn = rm_btn.state(KitState::Disabled);
-        }
-        row_el = row_el.child(el().key("repair-remove").child(rm_btn.build(kit)));
+        row_el = row_el.child(
+            UiButton::new(i18n::repair_remove_package())
+                .key("repair-remove")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .disabled(busy)
+                .on_press(move |s: &mut S| write(s).confirm = Some(ConfirmAction::Remove))
+                .build(paint),
+        );
     }
 
     if safe_fixable > 0 || (state.overlay_state == OverlayState::Stale && has_fixed) {
@@ -89,14 +92,15 @@ fn header_actions<S: 'static>(
         } else {
             i18n::repair_reapply().to_owned()
         };
-        let mut apply_btn = Button::new(label)
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| run_apply_safe(s, hooks));
-        if busy {
-            apply_btn = apply_btn.state(KitState::Disabled);
-        }
-        row_el = row_el.child(el().key("repair-apply-all").child(apply_btn.build(kit)));
+        row_el = row_el.child(
+            UiButton::new(label)
+                .key("repair-apply-all")
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Regular)
+                .disabled(busy)
+                .on_press(move |s: &mut S| run_apply_safe(s, hooks))
+                .build(paint),
+        );
     }
     row_el
 }
@@ -253,38 +257,35 @@ fn compat_bulk_bar<S: 'static>(
     state: &RepairState,
     locked: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let rep_cnt = state.selected_repairable_ids().len();
     let dis_ids = state.selected_disableable_ids();
     let dis_cnt = dis_ids.len();
     let opt_cnt = state.selected_opt_out_ids().len();
 
-    let mut rep_btn = Button::new(i18n::repair_bulk_repair_selected(rep_cnt))
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut S| run_apply_selected(s, hooks));
-    if locked || rep_cnt == 0 {
-        rep_btn = rep_btn.state(KitState::Disabled);
-    }
+    let rep_btn = UiButton::new(i18n::repair_bulk_repair_selected(rep_cnt))
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Small)
+        .disabled(locked || rep_cnt == 0)
+        .on_press(move |s: &mut S| run_apply_selected(s, hooks))
+        .build(paint);
 
-    let mut opt_btn = Button::new(i18n::repair_bulk_original_selected())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut S| run_bulk_original_files(s, hooks));
-    if locked || opt_cnt == 0 {
-        opt_btn = opt_btn.state(KitState::Disabled);
-    }
+    let opt_btn = UiButton::new(i18n::repair_bulk_original_selected())
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Small)
+        .disabled(locked || opt_cnt == 0)
+        .on_press(move |s: &mut S| run_bulk_original_files(s, hooks))
+        .build(paint);
 
-    let mut dis_btn = Button::new(i18n::repair_bulk_disable_selected())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut S| run_bulk_disable(s, dis_ids.clone(), hooks));
-    if locked || dis_cnt == 0 {
-        dis_btn = dis_btn.state(KitState::Disabled);
-    }
+    let dis_btn = UiButton::new(i18n::repair_bulk_disable_selected())
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Small)
+        .disabled(locked || dis_cnt == 0)
+        .on_press(move |s: &mut S| run_bulk_disable(s, dis_ids.clone(), hooks))
+        .build(paint);
 
     row()
         .key("repair-bulk-bar")
@@ -304,23 +305,23 @@ fn compat_bulk_bar<S: 'static>(
             p.accent_fg,
         ))
         .child(
-            Button::new(i18n::repair_bulk_select_all())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            UiButton::new(i18n::repair_bulk_select_all())
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Small)
                 .on_press(move |s: &mut S| write(s).select_all_visible())
-                .build(kit),
+                .build(paint),
         )
         .child(
-            Button::new(i18n::repair_bulk_clear())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            UiButton::new(i18n::repair_bulk_clear())
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Small)
                 .on_press(move |s: &mut S| write(s).clear_selection())
-                .build(kit),
+                .build(paint),
         )
         .child(spacer())
-        .child(rep_btn.build(kit))
-        .child(opt_btn.build(kit))
-        .child(dis_btn.build(kit))
+        .child(rep_btn)
+        .child(opt_btn)
+        .child(dis_btn)
 }
 
 fn compat_filter_bar<S: 'static>(
@@ -400,16 +401,14 @@ fn compat_filter_bar<S: 'static>(
 
     if !broken_ids.is_empty() {
         let count = broken_ids.len();
-        let mut dis_broken = Button::new(i18n::repair_bulk_disable_broken(count))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S| run_bulk_disable(s, broken_ids.clone(), hooks));
-        if locked {
-            dis_broken = dis_broken.state(KitState::Disabled);
-        }
         filters = filters.child(
-            el().key("repair-disable-broken")
-                .child(dis_broken.build(kit)),
+            UiButton::new(i18n::repair_bulk_disable_broken(count))
+                .key("repair-disable-broken")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Small)
+                .disabled(locked)
+                .on_press(move |s: &mut S| run_bulk_disable(s, broken_ids.clone(), hooks))
+                .build(paint_from_palette(p)),
         );
     }
 
@@ -427,11 +426,8 @@ fn compat_tab_view<S: 'static>(
     let mut body = col().w_full().pr(14.0).gap(8.0);
     if items.is_empty() && !state.phase.is_scanning() {
         body = body.child(
-            el().w_full().py(32.0).center().child(
-                text(i18n::repair_no_mods())
-                    .font(type_::BODY)
-                    .color(p.text_muted),
-            ),
+            EmptyState::new("repair-empty", &icons::REPAIR, i18n::repair_no_mods())
+                .build(paint_from_palette(p)),
         );
     } else {
         for m in items {
@@ -447,7 +443,7 @@ fn compat_tab_view<S: 'static>(
         .gap(10.0)
         .child(compat_filter_bar(state, locked, p, kit, hooks));
     if !state.selected_mods.is_empty() {
-        out = out.child(compat_bulk_bar(state, locked, p, kit, hooks));
+        out = out.child(compat_bulk_bar(state, locked, p, hooks));
     }
     out.child(
         col()
@@ -555,7 +551,7 @@ pub(crate) fn view<S: 'static>(
             i18n::nav_repair(),
             Some(&sub),
             p,
-            header_actions(state, game_running, kit, hooks),
+            header_actions(state, game_running, p, kit, hooks),
         ));
 
     page = status_banners(page, state, game_running, p, kit, hooks);
@@ -574,29 +570,27 @@ pub(crate) fn view<S: 'static>(
         RepairTab::HealthAndBackups => 2,
     };
     let tab_bar = row().w_full().child(
-        el().key("repair-tabs").child(
-            SegmentedControl::new(&tabs, Some(active_tab))
-                .fit()
-                .on_pick(move |s: &mut S, i, _tx| {
-                    let next = match i {
-                        0 => RepairTab::Compatibility,
-                        1 => RepairTab::Conflicts,
-                        _ => RepairTab::HealthAndBackups,
-                    };
-                    let should_analyze = {
-                        let r = write(s);
-                        r.tab = next;
-                        next == RepairTab::Conflicts
-                            && r.review.is_none()
-                            && !r.phase.is_analyzing_review()
-                            && !r.mods.is_empty()
-                    };
-                    if should_analyze {
-                        load_combined_review(s, hooks);
-                    }
-                })
-                .build(kit),
-        ),
+        Segmented::new("repair-tabs", &tabs, Some(active_tab))
+            .fit()
+            .on_pick(move |s: &mut S, i, _tx| {
+                let next = match i {
+                    0 => RepairTab::Compatibility,
+                    1 => RepairTab::Conflicts,
+                    _ => RepairTab::HealthAndBackups,
+                };
+                let should_analyze = {
+                    let r = write(s);
+                    r.tab = next;
+                    next == RepairTab::Conflicts
+                        && r.review.is_none()
+                        && !r.phase.is_analyzing_review()
+                        && !r.mods.is_empty()
+                };
+                if should_analyze {
+                    load_combined_review(s, hooks);
+                }
+            })
+            .build(paint_from_palette(p)),
     );
     page = page.child(tab_bar);
 
@@ -612,9 +606,10 @@ pub(crate) fn view<S: 'static>(
 pub(crate) fn dialog_view<S: 'static>(
     state: &RepairState,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     hooks: Hooks<S>,
 ) -> Option<El> {
+    let paint = paint_from_palette(p);
     let action = state.confirm.as_ref()?;
     let write = hooks.write;
     let (title, body, btn_label) = match action {
@@ -667,18 +662,17 @@ pub(crate) fn dialog_view<S: 'static>(
                 .wrap(),
         )
         .child(ui_kit::modal_footer(vec![
-            Button::new(i18n::cancel())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+            UiButton::new(i18n::cancel())
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| write(s).confirm = None)
-                .build(kit),
-            el().key("repair-dlg-confirm").child(
-                Button::new(btn_label)
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| confirm_modal_action(s, hooks))
-                    .build(kit),
-            ),
+                .build(paint),
+            UiButton::new(btn_label)
+                .key("repair-dlg-confirm")
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| confirm_modal_action(s, hooks))
+                .build(paint),
         ]));
 
     Some(ui_kit::modal_backdrop(

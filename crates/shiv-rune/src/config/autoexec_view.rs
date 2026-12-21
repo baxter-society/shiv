@@ -1,18 +1,16 @@
 //! Autoexec.cfg tab view: searchable Premade Commands library + staged Your Commands editor.
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{radius, type_};
 use rune::{Cursor, El, Icon, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar,
-    State as KitState,
-};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar};
 use shiv_core::autoexec::{PRESET_COMMANDS, PresetCategoryId, PresetCommand};
 
 use super::worker::{copy_autoexec, save_autoexec};
 use super::{ConfigState, Hooks};
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, CARD_TITLE, MICRO_MONO, Tone};
 
 const SPLIT_MIN_W: f32 = 900.0;
@@ -259,12 +257,8 @@ fn library_card<S: 'static>(state: &ConfigState, p: &Palette, kit: &Kit, hooks: 
         .child(list_body)
 }
 
-fn commands_toolbar<S: 'static>(
-    state: &ConfigState,
-    p: &Palette,
-    kit: &Kit,
-    hooks: Hooks<S>,
-) -> El {
+fn commands_toolbar<S: 'static>(state: &ConfigState, p: &Palette, hooks: Hooks<S>) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let ax = &state.autoexec;
     let total = ax.commands.len() + ax.manual_commands.len();
@@ -280,41 +274,38 @@ fn commands_toolbar<S: 'static>(
         ));
     }
 
-    let mut clear_btn = Button::new(i18n::autoexec_clear())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
+    let clear_btn = UiButton::new(i18n::autoexec_clear())
+        .key("ax-clear")
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Regular)
         .icon(&icons::REFRESH)
-        .on_press(move |s: &mut S| write(s).autoexec.clear_confirm_open = true);
-    if ax.commands.is_empty() {
-        clear_btn = clear_btn.state(KitState::Disabled);
-    }
+        .disabled(ax.commands.is_empty())
+        .on_press(move |s: &mut S| write(s).autoexec.clear_confirm_open = true)
+        .build(paint);
 
-    let mut copy_btn = Button::new(if copied {
+    let copy_btn = UiButton::new(if copied {
         i18n::autoexec_copied()
     } else {
         i18n::autoexec_copy()
     })
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Regular)
+    .key("ax-copy")
+    .tone(ButtonTone::Neutral)
+    .size(ButtonSize::Regular)
     .icon(if copied { &icons::CHECK } else { &icons::COPY })
-    .on_press(move |s: &mut S| copy_autoexec(s, hooks));
-    if total == 0 || ax.copy_busy {
-        copy_btn = copy_btn.state(KitState::Disabled);
-    }
+    .disabled(total == 0 || ax.copy_busy)
+    .on_press(move |s: &mut S| copy_autoexec(s, hooks))
+    .build(paint);
 
-    let mut save_btn = Button::new(i18n::autoexec_save())
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
+    let save_btn = UiButton::new(i18n::autoexec_save())
+        .key("ax-save")
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
         .icon(&icons::SAVE)
-        .on_press(move |s: &mut S| save_autoexec(s, hooks));
-    if ax.saving || !ax.game_path_found {
-        save_btn = save_btn.state(KitState::Disabled);
-    }
+        .disabled(ax.saving || !ax.game_path_found)
+        .on_press(move |s: &mut S| save_autoexec(s, hooks))
+        .build(paint);
 
-    actions = actions
-        .child(el().key("ax-clear").child(clear_btn.build(kit)))
-        .child(el().key("ax-copy").child(copy_btn.build(kit)))
-        .child(el().key("ax-save").child(save_btn.build(kit)));
+    actions = actions.child(clear_btn).child(copy_btn).child(save_btn);
 
     row()
         .w_full()
@@ -486,27 +477,27 @@ fn commands_card<S: 'static>(
 
     let can_add =
         !ax.custom_command.text.trim().is_empty() && !ax.command_present(&ax.custom_command.text);
-    let mut add_btn = Button::new(i18n::autoexec_add())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
+    let add_btn = UiButton::new(i18n::autoexec_add())
+        .key("ax-add-custom")
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Regular)
         .icon(&icons::PLUS)
+        .disabled(!can_add)
         .on_press(move |s: &mut S| {
             let ax = &mut write(s).autoexec;
             let cmd = ax.custom_command.text.clone();
             if ax.add_command(&cmd) {
                 ax.custom_command = rune::TextEdit::new("");
             }
-        });
-    if !can_add {
-        add_btn = add_btn.state(KitState::Disabled);
-    }
+        })
+        .build(paint_from_palette(p));
 
     let add_row = row()
         .w_full()
         .gap(8.0)
         .center_y()
         .child(el().grow(1.0).min_w(0.0).child(custom_input))
-        .child(el().key("ax-add-custom").child(add_btn.build(kit)));
+        .child(add_btn);
 
     let mut card = col()
         .key("ax-commands-card")
@@ -517,7 +508,7 @@ fn commands_card<S: 'static>(
         .radius(radius::MD)
         .fill(p.surface)
         .border(1.0, p.border)
-        .child(commands_toolbar(state, p, kit, hooks))
+        .child(commands_toolbar(state, p, hooks))
         .child(add_row);
 
     card = if split {

@@ -1,6 +1,6 @@
 # Shiv Design System
 
-Shiv draws calm, high-contrast native chrome around Deadlock mods, profiles, CompLock packs, and `gameinfo.gi` tools. Visual styling lives in `crates/shiv-rune/src/theme.rs`, shared primitives in `crates/shiv-rune/src/ui_kit.rs`, and the Settings layout kit in `crates/shiv-rune/src/settings/kit.rs`.
+Shiv draws calm, high-contrast native chrome around Deadlock mods, profiles, CompLock packs, and `gameinfo.gi` tools. Visual styling lives in `crates/shiv-rune/src/theme/mod.rs`, shared primitives in `crates/shiv-rune/src/ui_kit.rs`, and the Settings layout kit in `crates/shiv-rune/src/settings/kit.rs`.
 
 ## Principles
 
@@ -16,7 +16,7 @@ Shiv draws calm, high-contrast native chrome around Deadlock mods, profiles, Com
 
 ## Color & Themes
 
-Semantic tokens live in `Palette` (`crates/shiv-rune/src/theme.rs`) and are skinned onto `rune_kit::Kit` via `kit_for`:
+Semantic tokens live in `Palette` (`crates/shiv-rune/src/theme/mod.rs`) and are skinned onto `anomaly_rune_ui::Paint` (`DensityProfile::Vault`) and `rune_kit::Kit` via `paint_from_palette` / `paint_for` and `kit_for`:
 
 | Token | Role |
 |---|---|
@@ -69,6 +69,13 @@ Settings uses a master-detail layout inspired by `rex-rune`:
   - **Theme picker popover** (`308 pt` wide, explicit state machine in `settings/theme_picker.rs`): auto-focused search field with zero-alloc ASCII matching, `10 pt` scroll edge fade, grouped into `Curated` and `Community` (flat when filtered), aligned `14 pt` checkmark on the committed theme, `32×16 pt` palette swatches, and `SELECTION` highlight on the active row. Supports live theme preview across the whole app on keyboard navigation (`Up`/`Down`/`Home`/`End`, scrolling into view) and pointer hover (`180 ms` warmup, `35 ms` settle); `Enter` or click commits and saves, while `Escape` or outside click reverts cleanly.
 - **Dialogs (`ui_kit::DialogSize`):** Every modal dialog uses a named `DialogSize` preset (`Normal` `500 pt`, `Large` `680 pt`, `XLarge` `860 pt`) on a `12 pt` continuous-corner elevated card rather than ad-hoc pixel widths.
 
+## Widget Layer (`anomaly-rune-ui` & `rune-kit`)
+
+- **Primary components (`anomaly-rune-ui`):** buttons (`Button` with `ButtonTone`/`ButtonSize`), `Segmented` controls, `Callout` notices (`surface::callout_rim`), `StatusPill`, `EmptyState`, modal dialogs (`ModalPanel`, `ModalSheet`, `ModalWidth`, `ScrimBounds`, `modal::scrim`, `modal::MODAL_RADIUS`), Settings structure (`SettingsSection`, `SettingsRow`, `settings::page`), `CopyButton` (`CopyButtonState`), `Picker` (`PickerState`, `PickerOption`, `PickerStyle`), `FactRow`, `NavItem`/`nav_group`, `field_error`, `surface::control_field`, and `SurfaceLevel::{Card, Floating, Overlay}`.
+- **Kit & theme bridging (`crates/shiv-rune/src/theme/mod.rs`):** `paint_from_palette` and `paint_for` construct `anomaly_rune_ui::Paint` with `DensityProfile::Vault`; `kit_for` builds on `anomaly_rune_ui::kit` and overlays Shiv's inverse and scrim tokens (`bg_inverse`, `text_inverse`, `icon_inverse`, `scrim`).
+- **Remaining `rune-kit` primitives:** retained strictly for lower-level controls and helpers not provided by `anomaly-rune-ui` — `Kit`, `Switch`, `Checkbox`, `Slider`, `Progress`, `TextInput`, `ScrollBar`, `IconButton`, `SortableState`, `RollingText`, `Collapsible`, `Divider`, `glyphs`, and `shell`.
+- **Action hierarchy & wrapping:** keep at most one `ButtonTone::Primary` CTA per view or header (for example, on Installed when updates are available, `Update all` stays `Primary` and `Install a mod` steps down to `Neutral`). Use `.flex_wrap()` to wrap flex children on `row()`/`col()`; `.wrap()` is for text elements only.
+
 ## Radii, Elevation & Motion
 
 - **Radii:** inputs and small controls `8 pt`; medium pills and dialogs `10 pt`; cards, modals, and floating popovers `12 pt` with `continuous_corners()`.
@@ -77,6 +84,7 @@ Settings uses a master-detail layout inspired by `rex-rune`:
 
 ## Do and Don't
 
+- **Do** use `anomaly-rune-ui` widgets first and keep `rune-kit` strictly for primitives not covered by it.
 - **Do** route every color through `Palette` and `kit::tint` rather than hardcoding RGB values in views.
 - **Do** route every user-visible string through `crates/shiv-rune/src/i18n.rs` and keep all 8 locale files in sync.
 - **Do** compose Settings pages from `settings/kit.rs` so dividers, heights, and popovers stay uniform.

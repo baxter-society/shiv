@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{TextStyle, radius, type_};
 use rune::{Cursor, Curve, Easing, El, SurfaceFit, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, RollingText, Slider};
+use rune_kit::{Divider, Kit, RollingText, Slider};
 use shiv_app::format::fmt_size;
 use shiv_core::complock::{Fov, site_url};
 
@@ -15,7 +16,7 @@ use super::{
 use crate::i18n;
 use crate::icons;
 use crate::performance::{self, PerfState};
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit;
 
 const SUMMARY_METRIC: TextStyle = TextStyle::new(18.0, 700.0).mono();
@@ -100,7 +101,7 @@ pub(super) fn fov_studio<S: 'static>(
         .gap(12.0)
         .child(controls_hdr)
         .child(slider)
-        .child(fov_controls(stops, fov, current, controls_w, kit, lens))
+        .child(fov_controls(stops, fov, current, controls_w, p, lens))
         .child(
             text(i18n::complock_stage_hint())
                 .font(type_::LABEL)
@@ -217,20 +218,21 @@ fn fov_controls<S: 'static>(
     fov: &Fov,
     current: &str,
     controls_w: f32,
-    kit: &Kit,
+    p: &Palette,
     lens: fn(&mut S) -> &mut CompLockState,
 ) -> El {
+    let paint = paint_from_palette(p);
     let last_val = stops.last().map_or("2.60", String::as_str);
     let presets = row()
         .gap(6.0)
         .center_y()
-        .wrap()
+        .flex_wrap()
         .child(fov_preset_btn(
             "fov-stock",
             i18n::stock_label(),
             "0",
             current,
-            kit,
+            p,
             lens,
         ))
         .child(fov_preset_btn(
@@ -238,7 +240,7 @@ fn fov_controls<S: 'static>(
             i18n::complock_preset(),
             &fov.default,
             current,
-            kit,
+            p,
             lens,
         ))
         .child(fov_preset_btn(
@@ -246,29 +248,27 @@ fn fov_controls<S: 'static>(
             i18n::widest_preset(),
             last_val,
             current,
-            kit,
+            p,
             lens,
         ));
     let stepper = row()
         .gap(6.0)
         .center_y()
         .child(
-            el().key("fov-minus").child(
-                Button::new("-")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| lens(s).step_fov(-1))
-                    .build(kit),
-            ),
+            UiButton::new("-")
+                .key("fov-minus")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| lens(s).step_fov(-1))
+                .build(paint),
         )
         .child(
-            el().key("fov-plus").child(
-                Button::new("+")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| lens(s).step_fov(1))
-                    .build(kit),
-            ),
+            UiButton::new("+")
+                .key("fov-plus")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| lens(s).step_fov(1))
+                .build(paint),
         );
     if controls_w < 320.0 {
         col().w(controls_w).gap(8.0).child(presets).child(stepper)
@@ -288,22 +288,21 @@ fn fov_preset_btn<S: 'static>(
     label: &'static str,
     target: &str,
     current: &str,
-    kit: &Kit,
+    p: &Palette,
     lens: fn(&mut S) -> &mut CompLockState,
 ) -> El {
     let active = current == target;
     let val = target.to_owned();
-    el().key(key).child(
-        Button::new(label)
-            .variant(if active {
-                ButtonVariant::Submit
-            } else {
-                ButtonVariant::Neutral
-            })
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| lens(s).set_fov(&val))
-            .build(kit),
-    )
+    UiButton::new(label)
+        .key(key)
+        .tone(if active {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Neutral
+        })
+        .size(ButtonSize::Regular)
+        .on_press(move |s: &mut S| lens(s).set_fov(&val))
+        .build(paint_from_palette(p))
 }
 
 fn summary_actions<S: 'static>(
@@ -311,10 +310,10 @@ fn summary_actions<S: 'static>(
     perf: &PerfState,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: super::Hooks<S>,
     perf_hooks: performance::Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let lens = hooks.write;
     let pw = perf_hooks.write;
     let pack_stage = Arc::clone(&state.pack);
@@ -326,7 +325,7 @@ fn summary_actions<S: 'static>(
         || perf.complock_disk.is_active()
         || perf.has_gameinfo_backup;
 
-    let mut actions = row().gap(8.0).center_y().wrap();
+    let mut actions = row().gap(8.0).center_y().flex_wrap();
     if perf.complock_disk.is_outdated() {
         actions = actions.child(ui_kit::pill(
             i18n::installed_badge_update_available(),
@@ -337,79 +336,74 @@ fn summary_actions<S: 'static>(
     }
 
     actions = actions.child(
-        el().key("complock-stage-all").child(
-            Button::new(if perf.complock_disk.is_active() {
-                i18n::complock_restage_gameinfo()
-            } else {
-                i18n::complock_stage_gameinfo_profile()
-            })
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| pw(s).stage_complock_profile(&pack_stage, &fov_stage))
-            .build(kit),
-        ),
+        UiButton::new(if perf.complock_disk.is_active() {
+            i18n::complock_restage_gameinfo()
+        } else {
+            i18n::complock_stage_gameinfo_profile()
+        })
+        .key("complock-stage-all")
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
+        .on_press(move |s: &mut S| pw(s).stage_complock_profile(&pack_stage, &fov_stage))
+        .build(paint),
     );
 
     if perf.has_gameinfo_backup {
-        let mut undo_btn = Button::new(i18n::complock_undo_gameinfo())
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| performance::restore_gameinfo(s, perf_hooks));
-        if game_running || applying {
-            undo_btn = undo_btn.state(rune_kit::State::Disabled);
-        }
         actions = actions.child(
-            el().key("complock-undo-gameinfo")
-                .child(undo_btn.build(kit)),
+            UiButton::new(i18n::complock_undo_gameinfo())
+                .key("complock-undo-gameinfo")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .disabled(game_running || applying)
+                .on_press(move |s: &mut S| performance::restore_gameinfo(s, perf_hooks))
+                .build(paint),
         );
     }
 
     if has_any_complock {
         if perf.remove_complock_confirm {
-            let mut confirm_btn = Button::new(i18n::complock_confirm_remove())
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| performance::remove_all_complock(s, perf_hooks));
-            if game_running || applying {
-                confirm_btn = confirm_btn.state(rune_kit::State::Disabled);
-            }
             actions = actions
                 .child(
-                    el().key("complock-remove-confirm")
-                        .child(confirm_btn.build(kit)),
+                    UiButton::new(i18n::complock_confirm_remove())
+                        .key("complock-remove-confirm")
+                        .tone(ButtonTone::Danger)
+                        .size(ButtonSize::Regular)
+                        .disabled(game_running || applying)
+                        .on_press(move |s: &mut S| performance::remove_all_complock(s, perf_hooks))
+                        .build(paint),
                 )
                 .child(
-                    Button::new(i18n::cancel())
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
+                    UiButton::new(i18n::cancel())
+                        .tone(ButtonTone::Ghost)
+                        .size(ButtonSize::Regular)
                         .on_press(move |s: &mut S| pw(s).remove_complock_confirm = false)
-                        .build(kit),
+                        .build(paint),
                 );
         } else {
-            let mut rm_btn = Button::new(i18n::complock_remove_all())
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| pw(s).remove_complock_confirm = true);
-            if game_running || applying {
-                rm_btn = rm_btn.state(rune_kit::State::Disabled);
-            }
-            actions = actions.child(el().key("complock-remove-all").child(rm_btn.build(kit)));
+            actions = actions.child(
+                UiButton::new(i18n::complock_remove_all())
+                    .key("complock-remove-all")
+                    .tone(ButtonTone::Danger)
+                    .size(ButtonSize::Regular)
+                    .disabled(game_running || applying)
+                    .on_press(move |s: &mut S| pw(s).remove_complock_confirm = true)
+                    .build(paint),
+            );
         }
     }
 
     actions.child(
-        el().key("complock-reset").child(
-            Button::new(i18n::reset_defaults())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| {
-                    let c = lens(s);
-                    c.reset_defaults();
-                    c.mark_hud_user_overridden();
-                    (hooks.save_ui_prefs)(s);
-                })
-                .build(kit),
-        ),
+        UiButton::new(i18n::reset_defaults())
+            .key("complock-reset")
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
+            .on_press(move |s: &mut S| {
+                let c = lens(s);
+                c.reset_defaults();
+                c.mark_hud_user_overridden();
+                (hooks.save_ui_prefs)(s);
+            })
+            .build(paint),
     )
 }
 
@@ -559,18 +553,18 @@ pub(super) fn pack_summary_bar<S: 'static>(
     let left = row()
         .gap(16.0)
         .center_y()
-        .wrap()
+        .flex_wrap()
         .child(fps_cluster)
         .child(el().w(1.0).h(30.0).fill(p.border))
         .child(pack_meta_cluster);
 
-    let actions = summary_actions(state, perf, game_running, p, kit, hooks, perf_hooks);
+    let actions = summary_actions(state, perf, game_running, p, hooks, perf_hooks);
 
     let top_row = row()
         .w_full()
         .gap(14.0)
         .center_y()
-        .wrap()
+        .flex_wrap()
         .child(left)
         .child(spacer())
         .child(actions);

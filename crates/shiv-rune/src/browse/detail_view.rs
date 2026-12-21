@@ -4,14 +4,15 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use anomaly_rune_ui::{
+    Button as UiButton, ButtonSize, ButtonTone, ModalPanel, ModalSheet, ModalWidth, ScrimBounds,
+    Segmented,
+};
 use rune::tok::{TextStyle, radius, type_};
 use rune::{
     Color, Cursor, El, ScrollPos, ScrollSpec, SurfaceFit, col, el, icon, row, spacer, text,
 };
-use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Kit, ScrollBar, SegmentedControl,
-    State as KitState, Switch,
-};
+use rune_kit::{Checkbox, Kit, ScrollBar, Switch};
 use shiv_api::ModDto;
 use shiv_app::format::{fmt_count, fmt_size};
 use shiv_app::runtime::{open_system_link, spawn_open_link};
@@ -25,8 +26,8 @@ use crate::detail_tabs;
 use crate::i18n;
 use crate::icons;
 use crate::settings::{self, SettingsUiState, SourcesHooks};
-use crate::theme::Palette;
-use crate::ui_kit::{self, KICKER, MICRO_MONO};
+use crate::theme::{Palette, paint_from_palette};
+use crate::ui_kit::{self, MICRO_MONO};
 
 const DETAIL_METRIC_FIT: TextStyle = TextStyle::new(15.5, 700.0).mono();
 
@@ -54,14 +55,14 @@ pub(super) fn detail_view<S: 'static>(
     } else {
         i18n::back_to_browse()
     };
-    let back_btn = el().key("back").child(
-        Button::new(back_label)
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Large)
-            .icon(&icons::ARROW_LEFT)
-            .on_press(move |s: &mut S| close_cb(s))
-            .build(kit),
-    );
+    let paint = paint_from_palette(p);
+    let back_btn = UiButton::new(back_label)
+        .key("back")
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Regular)
+        .icon(&icons::ARROW_LEFT)
+        .on_press(move |s: &mut S| close_cb(s))
+        .build(paint);
 
     if let Some(session) = state.detail.as_ref()
         && let Some(local_meta) = session.local_meta.as_ref()
@@ -98,7 +99,7 @@ pub(super) fn detail_view<S: 'static>(
             );
     };
 
-    let gallery_box = detail_gallery(state, m, p, kit, hooks);
+    let gallery_box = detail_gallery(state, m, p, hooks);
     let side_col = detail_meta_card(state, m, game_running, p, kit, hooks);
     let top_bar = detail_top_bar::<S>(state, m, back_btn, p, kit, hooks);
 
@@ -151,22 +152,22 @@ fn local_detail_view<S: 'static>(
         .filter(|u| is_web_link(u))
         .map(ToOwned::to_owned)
     {
+        let paint = paint_from_palette(p);
         top_bar = top_bar.child(
-            el().key("detail-web-link").child(
-                Button::new(i18n::detail_open_source())
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Large)
-                    .icon(&icons::EXTERNAL)
-                    .on_press(move |_: &mut S| {
-                        spawn_open_link(
-                            "shiv-rune-link",
-                            web_url.clone(),
-                            Arc::new(open_system_link),
-                            |_| {},
-                        );
-                    })
-                    .build(kit),
-            ),
+            UiButton::new(i18n::detail_open_source())
+                .key("detail-web-link")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .icon(&icons::EXTERNAL)
+                .on_press(move |_: &mut S| {
+                    spawn_open_link(
+                        "shiv-rune-link",
+                        web_url.clone(),
+                        Arc::new(open_system_link),
+                        |_| {},
+                    );
+                })
+                .build(paint),
         );
     }
 
@@ -178,10 +179,9 @@ fn local_detail_view<S: 'static>(
         false,
         meta.is_audio,
         p,
-        kit,
         hooks,
     );
-    let side_col = local_detail_meta_card(meta, game_running, p, kit, hooks);
+    let side_col = local_detail_meta_card(meta, game_running, p, hooks);
 
     col()
         .key("detail-root")
@@ -205,9 +205,9 @@ fn local_detail_pills<S: 'static>(
     meta: &LocalDetailMeta,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let mut pills = row().w_full().gap(6.0).center_y();
     if meta.is_complock {
         pills = pills.child(ui_kit::pill(
@@ -241,38 +241,37 @@ fn local_detail_pills<S: 'static>(
     if meta.has_update {
         let upd_id = meta.mod_id.clone();
         let upd_cb = hooks.update_mod;
-        let mut btn = Button::new(i18n::update_label())
-            .icon(&icons::DOWNLOAD)
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S| upd_cb(s, upd_id.clone()));
-        if game_running {
-            btn = btn.state(KitState::Disabled);
-        }
-        pills = pills.child(el().key("local-detail-update").child(btn.build(kit)));
+        pills = pills.child(
+            UiButton::new(i18n::update_label())
+                .key("local-detail-update")
+                .icon(&icons::DOWNLOAD)
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Small)
+                .disabled(game_running)
+                .on_press(move |s: &mut S| upd_cb(s, upd_id.clone()))
+                .build(paint),
+        );
     } else if let Some(kind) = meta.builder_kind {
         let open_builder = hooks.open_builder;
         pills = pills.child(
-            el().key("local-detail-builder").child(
-                Button::new(i18n::installed_customize_builder())
-                    .icon(&icons::COMPLOCK)
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S| open_builder(s, kind))
-                    .build(kit),
-            ),
+            UiButton::new(i18n::installed_customize_builder())
+                .key("local-detail-builder")
+                .icon(&icons::COMPLOCK)
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Small)
+                .on_press(move |s: &mut S| open_builder(s, kind))
+                .build(paint),
         );
     } else if meta.is_complock {
         let open_complock = hooks.open_complock;
         pills = pills.child(
-            el().key("local-detail-complock").child(
-                Button::new(i18n::complock_open_studio())
-                    .icon(&icons::COMPLOCK)
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S| open_complock(s))
-                    .build(kit),
-            ),
+            UiButton::new(i18n::complock_open_studio())
+                .key("local-detail-complock")
+                .icon(&icons::COMPLOCK)
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Small)
+                .on_press(move |s: &mut S| open_complock(s))
+                .build(paint),
         );
     }
     pills
@@ -282,10 +281,9 @@ fn local_detail_meta_card<S: 'static>(
     meta: &LocalDetailMeta,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
-    let pills = local_detail_pills(meta, game_running, p, kit, hooks);
+    let pills = local_detail_pills(meta, game_running, p, hooks);
 
     let author = meta
         .author
@@ -396,23 +394,23 @@ fn detail_top_bar<S: 'static>(
             );
     }
 
+    let paint = paint_from_palette(p);
     if let Some((platform, don_url)) = m.donation_link() {
         let u = don_url.to_owned();
         top_bar = top_bar.child(
-            el().key("detail-donate").child(
-                Button::new(i18n::browse_detail_support_on(platform))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |_: &mut S| {
-                        spawn_open_link(
-                            "shiv-rune-donate",
-                            u.clone(),
-                            Arc::new(open_system_link),
-                            |_| {},
-                        );
-                    })
-                    .build(kit),
-            ),
+            UiButton::new(i18n::browse_detail_support_on(platform))
+                .key("detail-donate")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |_: &mut S| {
+                    spawn_open_link(
+                        "shiv-rune-donate",
+                        u.clone(),
+                        Arc::new(open_system_link),
+                        |_| {},
+                    );
+                })
+                .build(paint),
         );
     }
 
@@ -423,34 +421,27 @@ fn detail_top_bar<S: 'static>(
         .map(ToOwned::to_owned)
     {
         top_bar = top_bar.child(
-            el().key("detail-web-link").child(
-                Button::new(i18n::detail_open_source())
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Large)
-                    .icon(&icons::EXTERNAL)
-                    .on_press(move |_: &mut S| {
-                        spawn_open_link(
-                            "shiv-rune-link",
-                            web_url.clone(),
-                            Arc::new(open_system_link),
-                            |_| {},
-                        );
-                    })
-                    .build(kit),
-            ),
+            UiButton::new(i18n::detail_open_source())
+                .key("detail-web-link")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .icon(&icons::EXTERNAL)
+                .on_press(move |_: &mut S| {
+                    spawn_open_link(
+                        "shiv-rune-link",
+                        web_url.clone(),
+                        Arc::new(open_system_link),
+                        |_| {},
+                    );
+                })
+                .build(paint),
         );
     }
 
     top_bar
 }
 
-fn detail_gallery<S: 'static>(
-    state: &BrowseState,
-    m: &ModDto,
-    p: &Palette,
-    kit: &Kit,
-    hooks: Hooks<S>,
-) -> El {
+fn detail_gallery<S: 'static>(state: &BrowseState, m: &ModDto, p: &Palette, hooks: Hooks<S>) -> El {
     let obscure = m.is_nsfw && !state.show_nsfw;
     let (urls, active_idx) = state
         .detail
@@ -466,7 +457,6 @@ fn detail_gallery<S: 'static>(
         obscure,
         m.is_audio,
         p,
-        kit,
         hooks,
     )
 }
@@ -483,7 +473,6 @@ fn detail_gallery_for_urls<S: 'static>(
     obscure: bool,
     is_audio: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
     let write = hooks.write;
@@ -530,16 +519,17 @@ fn detail_gallery_for_urls<S: 'static>(
 
     let mut box_col = col().w(416.0).gap(8.0).child(main_img);
     if urls.len() > 1 {
+        let paint = paint_from_palette(p);
         let nav = row()
             .w_full()
             .gap(8.0)
             .center_y()
             .child(
-                Button::new(i18n::previous_label())
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
+                UiButton::new(i18n::previous_label())
+                    .tone(ButtonTone::Neutral)
+                    .size(ButtonSize::Small)
                     .on_press(move |s: &mut S| write(s).step_gallery(-1))
-                    .build(kit),
+                    .build(paint),
             )
             .child(spacer())
             .child(
@@ -549,11 +539,11 @@ fn detail_gallery_for_urls<S: 'static>(
             )
             .child(spacer())
             .child(
-                Button::new(i18n::next_label())
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
+                UiButton::new(i18n::next_label())
+                    .tone(ButtonTone::Neutral)
+                    .size(ButtonSize::Small)
                     .on_press(move |s: &mut S| write(s).step_gallery(1))
-                    .build(kit),
+                    .build(paint),
             );
         let mut strip = row().w_full().gap(6.0);
         for (i, u) in urls.iter().take(6).enumerate() {
@@ -986,9 +976,9 @@ fn picker_file_row<S: 'static>(
 fn picker_summary_bar<S: 'static>(
     picker: &super::DownloadPickerModal,
     p: &Palette,
-    kit: &Kit,
     write: fn(&mut S) -> &mut BrowseState,
 ) -> El {
+    let paint = paint_from_palette(p);
     let selected_count = picker.selected.len();
     let all_selected = !picker.entries.is_empty() && selected_count == picker.entries.len();
     let total_bytes = picker.selected_total_bytes();
@@ -1021,48 +1011,46 @@ fn picker_summary_bar<S: 'static>(
                 .truncate(),
         )
         .child(
-            el().key("download-picker-toggle-all").child(
-                Button::new(toggle_all_label)
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S| {
-                        if let Some(m) = write(s).download_picker_mut() {
-                            if all_selected {
-                                m.clear_selection();
-                            } else {
-                                m.select_all();
-                            }
+            UiButton::new(toggle_all_label)
+                .key("download-picker-toggle-all")
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Small)
+                .on_press(move |s: &mut S| {
+                    if let Some(m) = write(s).download_picker_mut() {
+                        if all_selected {
+                            m.clear_selection();
+                        } else {
+                            m.select_all();
                         }
-                    })
-                    .build(kit),
-            ),
+                    }
+                })
+                .build(paint),
         )
 }
 
 fn picker_mode_bar<S: 'static>(
     mode: PickerInstallMode,
-    kit: &Kit,
+    p: &Palette,
     write: fn(&mut S) -> &mut BrowseState,
 ) -> El {
+    let paint = paint_from_palette(p);
     let mode_labels = [
         i18n::browse_picker_mode_add(),
         i18n::browse_picker_mode_replace(),
     ];
     let mode_idx = usize::from(mode == PickerInstallMode::Replace);
-    el().key("download-picker-mode").child(
-        SegmentedControl::new(&mode_labels, Some(mode_idx))
-            .fit()
-            .on_pick(move |s: &mut S, i, _| {
-                if let Some(m) = write(s).download_picker_mut() {
-                    m.mode = if i == 1 {
-                        PickerInstallMode::Replace
-                    } else {
-                        PickerInstallMode::Add
-                    };
-                }
-            })
-            .build(kit),
-    )
+    Segmented::new("download-picker-mode", &mode_labels, Some(mode_idx))
+        .fit()
+        .on_pick(move |s: &mut S, i, _| {
+            if let Some(m) = write(s).download_picker_mut() {
+                m.mode = if i == 1 {
+                    PickerInstallMode::Replace
+                } else {
+                    PickerInstallMode::Add
+                };
+            }
+        })
+        .build(paint)
 }
 
 /// Renders the multi-file `DownloadPicker` modal over the window if open.
@@ -1108,12 +1096,15 @@ pub(crate) fn download_picker_modal<S: 'static>(
     } else {
         i18n::browse_picker_install_count(selected_count)
     };
+    let paint = paint_from_palette(p);
     let selected_entries = picker.selected_entries();
     let mode = picker.mode;
     let allowed_origins = picker.allowed_origins.clone();
-    let mut install_btn = Button::new(install_label)
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
+    let install_btn = UiButton::new(install_label)
+        .key("download-picker-install")
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
+        .disabled(selected_count == 0)
         .on_press(move |s: &mut S| {
             download_and_install_files(
                 s,
@@ -1123,49 +1114,41 @@ pub(crate) fn download_picker_modal<S: 'static>(
                 allowed_origins.clone(),
                 hooks,
             );
-        });
-    if selected_count == 0 {
-        install_btn = install_btn.state(rune_kit::State::Disabled);
-    }
+        })
+        .build(paint);
 
-    let mut card = col()
-        .w_full()
-        .gap(12.0)
-        .child(
-            text(i18n::browse_detail_choose_file())
-                .font(KICKER)
-                .color(p.text_subtle),
-        )
-        .child(
-            text(picker.mod_name.clone())
-                .font(ui_kit::CARD_TITLE)
-                .color(p.text)
-                .w_full()
-                .truncate(),
-        );
+    let mut panel = ModalPanel::new(
+        "download-picker-panel",
+        picker.mod_name.clone(),
+        ModalWidth::Wide,
+    )
+    .description(i18n::browse_detail_choose_file());
     if picker.already_installed {
-        card = card.child(picker_mode_bar(picker.mode, kit, write));
+        panel = panel.body(picker_mode_bar(picker.mode, p, write));
     }
-    let card = card
-        .child(picker_summary_bar(picker, p, kit, write))
-        .child(list_viewport)
-        .child(ui_kit::modal_footer(vec![
-            Button::new(i18n::cancel())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+    let built = panel
+        .body(picker_summary_bar(picker, p, write))
+        .body(list_viewport)
+        .button(
+            UiButton::new(i18n::cancel())
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| write(s).close_modal())
-                .build(kit),
-            el().key("download-picker-install")
-                .child(install_btn.build(kit)),
-        ]));
+                .build(paint),
+        )
+        .button(install_btn)
+        .build(paint);
 
-    Some(ui_kit::modal_backdrop(
-        "download-picker-dlg",
-        ui_kit::DialogSize::Large,
-        p,
-        card,
-        Some(Box::new(move |s: &mut S| write(s).close_modal())),
-    ))
+    let mut layer = Vec::with_capacity(2);
+    ModalSheet::new("download-picker-dlg", built)
+        .bounds(ScrimBounds::Window)
+        .on_close(move |s: &mut S| write(s).close_modal())
+        .mount(paint, &mut layer);
+    Some(
+        el().key("download-picker-dlg")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .children(layer),
+    )
 }
 
 /// Renders the Browse "Manage registries" modal dialog over the window when open.
@@ -1180,6 +1163,7 @@ pub(crate) fn registries_modal<S: 'static>(
     if !state.is_registries_open() {
         return None;
     }
+    let paint = paint_from_palette(p);
 
     let body = settings::registries_manager_body(
         ui,
@@ -1190,60 +1174,34 @@ pub(crate) fn registries_modal<S: 'static>(
         sources_hooks,
     );
 
-    let card = col()
-        .w_full()
-        .gap(14.0)
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(i18n::browse_detail_sources_kicker())
-                                .font(KICKER)
-                                .color(p.text_subtle),
-                        )
-                        .child(
-                            text(i18n::browse_manage_registries())
-                                .font(ui_kit::CARD_TITLE)
-                                .color(p.text),
-                        ),
-                )
-                .child(
-                    el().key("registries-modal-close").child(
-                        Button::new(i18n::close_label())
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Regular)
-                            .icon(&icons::CLOSE)
-                            .on_press(move |s: &mut S| write(s).close_modal())
-                            .build(kit),
-                    ),
-                ),
-        )
-        .child(
-            col()
-                .key("registries-modal-scroll")
-                .w_full()
-                .shrink()
-                .min_h(0.0)
-                .max_h(520.0)
-                .scroll(ScrollSpec::default())
-                .child(body.pr(12.0))
-                .scroll_bar_styled(ui_kit::scrollbar_style(p, kit)),
-        );
+    let built = ModalPanel::new(
+        "browse-registries-panel",
+        i18n::browse_manage_registries(),
+        ModalWidth::Wide,
+    )
+    .description(i18n::browse_detail_sources_kicker())
+    .close_button(move |s: &mut S| write(s).close_modal())
+    .body(
+        col()
+            .key("registries-modal-scroll")
+            .w_full()
+            .shrink()
+            .min_h(0.0)
+            .max_h(520.0)
+            .scroll(ScrollSpec::default())
+            .child(body.pr(12.0))
+            .scroll_bar_styled(ui_kit::scrollbar_style(p, kit)),
+    )
+    .build(paint);
 
-    Some(ui_kit::modal_backdrop(
-        "browse-registries-dlg",
-        ui_kit::DialogSize::Large,
-        p,
-        card,
-        Some(Box::new(move |s: &mut S| {
-            write(s).close_modal();
-        })),
-    ))
+    let mut layer = Vec::with_capacity(2);
+    ModalSheet::new("browse-registries-dlg", built)
+        .bounds(ScrimBounds::Window)
+        .on_close(move |s: &mut S| write(s).close_modal())
+        .mount(paint, &mut layer);
+    Some(
+        el().key("browse-registries-dlg")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .children(layer),
+    )
 }

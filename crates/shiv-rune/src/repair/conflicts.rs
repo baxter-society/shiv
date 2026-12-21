@@ -3,9 +3,10 @@
 
 use std::collections::BTreeMap;
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{radius, type_};
 use rune::{Cursor, El, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar, State as KitState};
+use rune_kit::{Kit, ScrollBar};
 use shiv_repair::{
     AnimationDependencyStatus, BaselineStatus, CombinedReview, CompiledDataConflict,
     HudCheckStatus, LocalizationConflict, LocalizationResolution,
@@ -17,7 +18,7 @@ use super::worker::{
 use super::{ConflictFilter, Hooks, RepairState};
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, KICKER, MICRO_MONO, Tone};
 
 fn truncate_value(raw: &str, max_chars: usize) -> String {
@@ -350,64 +351,55 @@ fn data_conflict_card<S: 'static>(
 fn conflicts_toolbar<S: 'static>(
     state: &RepairState,
     locked: bool,
-    kit: &Kit,
+    p: &Palette,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let analyzing = state.phase.is_analyzing_review();
-    let mut analyze_btn = Button::new(if analyzing {
+    let analyze_btn = UiButton::new(if analyzing {
         i18n::repair_analyzing_conflicts()
     } else if state.review.is_some() {
         i18n::repair_reanalyze_conflicts()
     } else {
         i18n::repair_analyze_conflicts()
     })
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Regular)
+    .key("repair-analyze-btn")
+    .tone(ButtonTone::Neutral)
+    .size(ButtonSize::Regular)
     .icon(&icons::REFRESH)
-    .on_press(move |s: &mut S| load_combined_review(s, hooks));
-    if locked || analyzing {
-        analyze_btn = analyze_btn.state(KitState::Disabled);
-    }
+    .disabled(locked || analyzing)
+    .on_press(move |s: &mut S| load_combined_review(s, hooks))
+    .build(paint);
 
-    let mut toolbar = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(el().key("repair-analyze-btn").child(analyze_btn.build(kit)));
+    let mut toolbar = row().w_full().gap(8.0).center_y().child(analyze_btn);
 
     if !state.draft_resolutions.is_empty() {
-        let mut apply_res_btn = Button::new(i18n::repair_conflicts_pending_count(
+        let apply_res_btn = UiButton::new(i18n::repair_conflicts_pending_count(
             state.draft_resolutions.len(),
         ))
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| save_and_apply_drafts(s, hooks));
-        if locked {
-            apply_res_btn = apply_res_btn.state(KitState::Disabled);
-        }
-        let reset_btn = Button::new(i18n::repair_reset_choices())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+        .key("repair-apply-res-btn")
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
+        .disabled(locked)
+        .on_press(move |s: &mut S| save_and_apply_drafts(s, hooks))
+        .build(paint);
+        let reset_btn = UiButton::new(i18n::repair_reset_choices())
+            .key("repair-reset-res-btn")
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
             .on_press(move |s: &mut S| write(s).draft_resolutions.clear())
-            .build(kit);
-        toolbar = toolbar
-            .child(
-                el().key("repair-apply-res-btn")
-                    .child(apply_res_btn.build(kit)),
-            )
-            .child(el().key("repair-reset-res-btn").child(reset_btn));
+            .build(paint);
+        toolbar = toolbar.child(apply_res_btn).child(reset_btn);
     } else if state.review.is_some() {
-        let mut apply_clean_btn = Button::new(i18n::repair_reapply())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| apply_with_resolutions(s, hooks));
-        if locked {
-            apply_clean_btn = apply_clean_btn.state(KitState::Disabled);
-        }
         toolbar = toolbar.child(
-            el().key("repair-reapply-res")
-                .child(apply_clean_btn.build(kit)),
+            UiButton::new(i18n::repair_reapply())
+                .key("repair-reapply-res")
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Regular)
+                .disabled(locked)
+                .on_press(move |s: &mut S| apply_with_resolutions(s, hooks))
+                .build(paint),
         );
     }
     toolbar
@@ -538,12 +530,12 @@ fn overlaps_section<S: 'static>(
     overlaps: &[&shiv_repair::FileOverlap],
     locked: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
     if overlaps.is_empty() {
         return content;
     }
+    let paint = paint_from_palette(p);
     let open_installed = hooks.open_installed;
     content = content.child(
         row()
@@ -556,12 +548,12 @@ fn overlaps_section<S: 'static>(
             )
             .child(spacer())
             .child(
-                Button::new(i18n::repair_conflicts_manage_order())
+                UiButton::new(i18n::repair_conflicts_manage_order())
                     .icon(&icons::REORDER)
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
+                    .tone(ButtonTone::Ghost)
+                    .size(ButtonSize::Small)
                     .on_press(move |s: &mut S| open_installed(s))
-                    .build(kit),
+                    .build(paint),
             ),
     );
     for (idx, ov) in overlaps.iter().take(60).enumerate() {
@@ -570,19 +562,17 @@ fn overlaps_section<S: 'static>(
             .iter()
             .map(|s| format!("{} (pak{:02})", s.name, s.pak))
             .collect();
-        let mut actions = row().w_full().gap(6.0).wrap();
+        let mut actions = row().w_full().gap(6.0).flex_wrap();
         for sh in &ov.shadowed {
             let dis_id = sh.mod_id.clone();
-            let mut btn = Button::new(i18n::repair_conflicts_disable_shadowed(&sh.name))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S| disable_mod(s, dis_id.clone(), hooks));
-            if locked {
-                btn = btn.state(KitState::Disabled);
-            }
             actions = actions.child(
-                el().key(format!("ov-dis-{idx}-{}", sh.mod_id))
-                    .child(btn.build(kit)),
+                UiButton::new(i18n::repair_conflicts_disable_shadowed(&sh.name))
+                    .key(format!("ov-dis-{idx}-{}", sh.mod_id))
+                    .tone(ButtonTone::Neutral)
+                    .size(ButtonSize::Small)
+                    .disabled(locked)
+                    .on_press(move |s: &mut S| disable_mod(s, dis_id.clone(), hooks))
+                    .build(paint),
             );
         }
         content = content.child(
@@ -786,7 +776,7 @@ fn build_conflicts_sections<S: 'static>(
             .collect();
         if !ov_hits.is_empty() {
             rendered_any = true;
-            content = overlaps_section(content, &ov_hits, locked, p, kit, hooks);
+            content = overlaps_section(content, &ov_hits, locked, p, hooks);
         }
     }
 
@@ -834,7 +824,7 @@ pub(super) fn conflicts_tab_view<S: 'static>(
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
-    let toolbar = conflicts_toolbar(state, locked, kit, hooks);
+    let toolbar = conflicts_toolbar(state, locked, p, hooks);
     let Some(review) = &state.review else {
         return col().w_full().grow(1.0).gap(12.0).child(toolbar).child(
             col()

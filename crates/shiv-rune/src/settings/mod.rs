@@ -12,6 +12,7 @@ pub(crate) mod theme_picker;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use anomaly_rune_ui::{CopyButtonState, NavItem, Paint, PickerState, ShellStyle, nav_group};
 use rune::tok::TextStyle;
 use rune::{Cursor, El, Icon, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, ScrollBar as _, TextInput};
@@ -22,8 +23,8 @@ use shiv_core::settings::{AppSettings, HeroPortraitStyle, NavLayout, StartupScre
 use shiv_core::steam_user::{SteamAccount, TrackerSite};
 
 use self::kit::{
-    GROUP_CAPS, HEADER_H, HELPER, INSET, NAV_WIDTH, PAGE_HEADER, PAGE_INSET, ROW_LABEL,
-    ROW_LABEL_MED, search_box, selection_colors, tint,
+    HEADER_H, HELPER, INSET, NAV_WIDTH, PAGE_INSET, ROW_LABEL, ROW_LABEL_MED, search_box,
+    selection_colors, tint,
 };
 use crate::i18n::{self, LangPref};
 use crate::icons;
@@ -154,17 +155,6 @@ impl DangerZoneModal {
     }
 }
 
-/// Mutually exclusive anchored Settings choice popovers (the Theme picker has its own explicit
-/// state machine in [`theme_picker::ThemePickerState`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SettingsPopover {
-    Font,
-    Language,
-    StartupScreen,
-    RpcPortrait,
-    RpcProfile,
-}
-
 /// Optional shell/navigation sections that can be hidden in Settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HiddenSection {
@@ -185,11 +175,15 @@ pub(crate) enum HiddenSection {
 pub(crate) struct SettingsUiState {
     pub(crate) active_section: SettingsSection,
     pub(crate) search: TextEdit,
-    pub(crate) open_popover: Option<SettingsPopover>,
+    pub(crate) picker_font: PickerState,
+    pub(crate) picker_lang: PickerState,
+    pub(crate) picker_startup: PickerState,
+    pub(crate) picker_rpc_portrait: PickerState,
+    pub(crate) picker_rpc_profile: PickerState,
     pub(crate) theme_picker: theme_picker::ThemePickerState,
     pub(crate) rpc_status: RpcStatus,
     pub(crate) rpc_steam_launch_cmd: String,
-    pub(crate) rpc_cmd_copied: bool,
+    pub(crate) copy_rpc_cmd: CopyButtonState,
     pub(crate) detected_game_path: Option<PathBuf>,
     pub(crate) game_path_error: Option<String>,
     pub(crate) game_path_input: TextEdit,
@@ -219,7 +213,11 @@ impl SettingsUiState {
         Self {
             active_section: SettingsSection::General,
             search: TextEdit::new(""),
-            open_popover: None,
+            picker_font: PickerState::new(),
+            picker_lang: PickerState::new(),
+            picker_startup: PickerState::new(),
+            picker_rpc_portrait: PickerState::new(),
+            picker_rpc_profile: PickerState::new(),
             theme_picker: theme_picker::ThemePickerState::Closed,
             rpc_status: if app.discord_rpc.enabled {
                 RpcStatus::Idle
@@ -227,7 +225,7 @@ impl SettingsUiState {
                 RpcStatus::Disabled
             },
             rpc_steam_launch_cmd: "shiv --launch-with-command -- %command%".into(),
-            rpc_cmd_copied: false,
+            copy_rpc_cmd: CopyButtonState::new(),
             detected_game_path: None,
             game_path_error: None,
             game_path_input: TextEdit::new(app.game_path_override.as_deref().unwrap_or("")),
@@ -253,6 +251,22 @@ impl SettingsUiState {
         }
     }
 
+    pub(crate) fn has_open_picker(&self) -> bool {
+        self.picker_font.is_open()
+            || self.picker_lang.is_open()
+            || self.picker_startup.is_open()
+            || self.picker_rpc_portrait.is_open()
+            || self.picker_rpc_profile.is_open()
+    }
+
+    pub(crate) fn close_all_pickers(&mut self) {
+        self.picker_font.close();
+        self.picker_lang.close();
+        self.picker_startup.close();
+        self.picker_rpc_portrait.close();
+        self.picker_rpc_profile.close();
+    }
+
     pub(crate) fn seed_showcase(&mut self) {
         self.active_section = SettingsSection::General;
         self.changelog_expanded = false;
@@ -261,11 +275,11 @@ impl SettingsUiState {
         self.danger_peeking = false;
         self.danger_banner = None;
         self.search = TextEdit::new("");
-        self.open_popover = None;
+        self.close_all_pickers();
         self.theme_picker = theme_picker::ThemePickerState::Closed;
         self.rpc_status = RpcStatus::Disabled;
         self.rpc_steam_launch_cmd = "shiv --launch-with-command -- %command%".into();
-        self.rpc_cmd_copied = false;
+        let _ = self.copy_rpc_cmd.reset();
         self.detected_game_path = Some(PathBuf::from(
             "/home/player/.local/share/Steam/steamapps/common/Deadlock",
         ));
@@ -299,8 +313,12 @@ pub(crate) struct Hooks<S: 'static> {
     pub(crate) select_section: fn(&mut S, SettingsSection),
     pub(crate) search_edit: fn(&mut S) -> &mut TextEdit,
     pub(crate) clear_search: fn(&mut S),
-    pub(crate) toggle_popover: fn(&mut S, SettingsPopover),
-    pub(crate) close_popover: fn(&mut S),
+    pub(crate) picker_font: fn(&mut S) -> &mut PickerState,
+    pub(crate) picker_lang: fn(&mut S) -> &mut PickerState,
+    pub(crate) picker_startup: fn(&mut S) -> &mut PickerState,
+    pub(crate) picker_rpc_portrait: fn(&mut S) -> &mut PickerState,
+    pub(crate) picker_rpc_profile: fn(&mut S) -> &mut PickerState,
+    pub(crate) copy_rpc_cmd: fn(&mut S) -> &mut CopyButtonState,
     pub(crate) mode: fn(&mut S, ColorMode, &mut Tx),
     pub(crate) font: fn(&mut S, FontChoice, &mut Tx),
     pub(crate) toggle_theme_picker: fn(&mut S, &mut Tx),
@@ -342,7 +360,6 @@ pub(crate) struct Hooks<S: 'static> {
     pub(crate) rpc_show_match_timer: fn(&mut S, bool),
     pub(crate) rpc_portrait_style: fn(&mut S, HeroPortraitStyle),
     pub(crate) rpc_profile_site: fn(&mut S, Option<TrackerSite>),
-    pub(crate) copy_rpc_steam_cmd: fn(&mut S),
     pub(crate) open_delete_all_mods: fn(&mut S),
     pub(crate) open_reset_all_configs: fn(&mut S),
     pub(crate) confirm_danger_action: fn(&mut S),
@@ -384,6 +401,7 @@ impl<S: 'static> Copy for SourcesHooks<S> {}
 pub(crate) struct ViewCtx<'a> {
     pub(crate) p: &'a Palette,
     pub(crate) kit: &'a Kit,
+    pub(crate) paint: Paint,
     pub(crate) prefs: UiPrefs,
     pub(crate) app: &'a AppSettings,
     pub(crate) ui: &'a SettingsUiState,
@@ -634,7 +652,7 @@ fn section_tile(sec: SettingsSection, active: bool, p: &Palette) -> El {
 }
 
 fn search_field<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
-    let (p, kit, ui) = (ctx.p, ctx.kit, ctx.ui);
+    let (kit, ui) = (ctx.kit, ctx.ui);
     let clear_cb = hooks.clear_search;
     let mut input = TextInput::new(&ui.search)
         .plain()
@@ -660,7 +678,7 @@ fn search_field<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
     search_box(
         "settings-search-box",
         30.0,
-        p,
+        ctx.paint,
         input.build(kit).key("settings-search"),
     )
 }
@@ -697,47 +715,23 @@ fn settings_sidebar<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
 }
 
 fn section_list<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
-    let p = ctx.p;
+    let paint = ctx.paint;
     let on_select = hooks.select_section;
-    let mut list = col().key("settings-sections").role("tablist").gap(2.0);
+    let mut list = col().key("settings-sections").role("tablist").gap(1.0);
     for (idx, sec) in SettingsSection::ALL.into_iter().enumerate() {
         if let Some(group) = sec.group_header() {
-            let mut hdr = text(group)
-                .font(GROUP_CAPS)
-                .color(p.text_subtle)
-                .px(8.0)
-                .pb(4.0);
-            if idx > 0 {
-                hdr = hdr.pt(12.0);
-            }
-            list = list.child(hdr);
+            list = list.child(nav_group(paint, format!("settings-group-{idx}"), group));
         }
         let selected = ctx.ui.active_section == sec;
-        let mut item = row()
-            .key(format!("settings-section-{}", sec.key()))
-            .role("tab")
-            .label(sec.title())
-            .w_full()
-            .h(32.0)
-            .px(6.0)
-            .gap(9.0)
-            .center_y()
-            .radius(8.0)
-            .continuous_corners()
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut S| on_select(s, sec))
-            .child(section_tile(sec, selected, p))
-            .child(
-                text(sec.title())
-                    .font(if selected { ROW_LABEL_MED } else { ROW_LABEL })
-                    .color(if selected { p.text } else { p.text_muted })
-                    .truncate(),
-            );
-        item = if selected {
-            item.fill(tint(p, 0.09))
-        } else {
-            item.hover(tint(p, 0.05))
-        };
+        let item = NavItem::new(
+            format!("settings-section-{}", sec.key()),
+            sec.icon(),
+            sec.title(),
+        )
+        .shell(ShellStyle::FlushHairline)
+        .selected(selected)
+        .on_press(move |s: &mut S| on_select(s, sec))
+        .build(paint);
         list = list.child(item);
     }
     list
@@ -797,7 +791,7 @@ fn search_results_list<S: 'static>(query: &str, ctx: &ViewCtx<'_>, hooks: &Hooks
 fn narrow_section_bar<S: 'static>(ctx: &ViewCtx<'_>, hooks: &Hooks<S>) -> El {
     let p = ctx.p;
     let on_select = hooks.select_section;
-    let mut tabs = row().w_full().gap(4.0).center_y().wrap();
+    let mut tabs = row().w_full().gap(4.0).center_y().flex_wrap();
     for sec in SettingsSection::ALL {
         let selected = ctx.ui.active_section == sec;
         let icon_color = if sec == SettingsSection::DangerZone {
@@ -893,12 +887,12 @@ pub(crate) fn view<S: 'static>(
         .child(
             text(active.title())
                 .key("settings-title")
-                .font(PAGE_HEADER)
+                .font(ctx.paint.headline())
                 .color(p.text),
         )
         .child(
             text(active.subtitle())
-                .font(HELPER)
+                .font(ctx.paint.description())
                 .color(p.text_muted)
                 .w_full()
                 .wrap(),

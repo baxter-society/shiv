@@ -1,13 +1,14 @@
 //! Tabbed Crosshair Studio controls: Lines, Dot, Color, and Game settings.
 
+use anomaly_rune_ui::Segmented;
 use rune::tok::{radius, type_};
 use rune::{Color, Cursor, El, ScrollSpec, col, el, row, spacer, text};
-use rune_kit::{Kit, ScrollBar, SegmentedControl, Slider, Switch};
+use rune_kit::{Kit, ScrollBar, Slider, Switch};
 use shiv_core::crosshair::{CrosshairConfig, OPACITY_RANGE, Rgb};
 
 use super::{ControlTab, CrosshairState};
 use crate::i18n;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, KICKER, MICRO_MONO};
 
 const QUICK_COLORS: [Rgb; 6] = [
@@ -88,17 +89,15 @@ pub(super) fn view<S: 'static>(
                 .padding(12.0)
                 .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
                 .child(
-                    el().key("xh-controls-tabs").w_full().child(
-                        SegmentedControl::new(&tab_labels, Some(tab_idx))
-                            .width(None)
-                            .label(i18n::crosshair_tab_group())
-                            .on_pick(move |s: &mut S, i, _| {
-                                if let Some(&picked) = ControlTab::ALL.get(i) {
-                                    write(s).control_tab = picked;
-                                }
-                            })
-                            .build(kit),
-                    ),
+                    Segmented::new("xh-controls-tabs", &tab_labels, Some(tab_idx))
+                        .width(None)
+                        .label(i18n::crosshair_tab_group())
+                        .on_pick(move |s: &mut S, i, _| {
+                            if let Some(&picked) = ControlTab::ALL.get(i) {
+                                write(s).control_tab = picked;
+                            }
+                        })
+                        .build(paint_from_palette(p)),
                 ),
         )
         .child(
@@ -399,7 +398,7 @@ fn color_editor_block<S: 'static>(
     let hex = format!("#{:02X}{:02X}{:02X}", rgb.r, rgb.g, rgb.b);
     let rgb_text = i18n::crosshair_rgb_readout(rgb.r, rgb.g, rgb.b);
 
-    let mut swatches = row().gap(6.0).center_y().wrap();
+    let mut swatches = row().gap(6.0).center_y().flex_wrap();
     for (idx, &preset_rgb) in presets.iter().enumerate() {
         let active = rgb == preset_rgb;
         let fill = Color {

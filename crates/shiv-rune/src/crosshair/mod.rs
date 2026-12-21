@@ -10,13 +10,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use rune::{AppHandle, El, Live, Pixels, ScrollSpec, TextEdit, Tx, col, el, row, spacer};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar};
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
+use rune::{AppHandle, El, Live, Pixels, ScrollSpec, TextEdit, Tx, col, row, spacer};
+use rune_kit::{Kit, ScrollBar};
 use shiv_core::crosshair::{CrosshairConfig, CrosshairPreset, Rgb, to_commands};
 
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, Tone};
 
 pub(crate) use worker::reload;
@@ -446,7 +447,7 @@ pub(crate) fn view<S: 'static>(
         base_sub
     };
 
-    let (primary_actions, utility_bar) = header_actions(state, kit, hooks);
+    let (primary_actions, utility_bar) = header_actions(state, p, hooks);
 
     let mut page = col()
         .key("crosshair-root")
@@ -513,25 +514,28 @@ fn action_button<S: 'static>(
     ico: &'static rune::Icon,
     active: bool,
     disabled: bool,
-    kit: &Kit,
+    p: &Palette,
     on_press: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
-    let mut btn = Button::new(label)
+    UiButton::new(label)
+        .key(key)
         .icon(ico)
-        .variant(if active {
-            ButtonVariant::Submit
+        .tone(if active {
+            ButtonTone::Primary
         } else {
-            ButtonVariant::Outline
+            ButtonTone::Neutral
         })
-        .control_size(ControlSize::Regular)
-        .on_press(on_press);
-    if disabled {
-        btn = btn.state(rune_kit::State::Disabled);
-    }
-    el().key(key).child(btn.build(kit))
+        .size(ButtonSize::Regular)
+        .disabled(disabled)
+        .on_press_tx(on_press)
+        .build(paint_from_palette(p))
 }
 
-fn share_code_buttons<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hooks<S>) -> (El, El) {
+fn share_code_buttons<S: 'static>(
+    state: &CrosshairState,
+    p: &Palette,
+    hooks: Hooks<S>,
+) -> (El, El) {
     let code_pasted = state.is_flashed(CrosshairFlash::CodePasted);
     let code_copied = state.is_flashed(CrosshairFlash::CodeCopied);
     let paste_code_el = action_button(
@@ -548,7 +552,7 @@ fn share_code_buttons<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hook
         },
         code_pasted,
         state.code_busy,
-        kit,
+        p,
         move |s: &mut S, _| worker::paste_share_code(s, hooks),
     );
     let copy_code_el = action_button(
@@ -565,13 +569,13 @@ fn share_code_buttons<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hook
         },
         code_copied,
         state.code_busy,
-        kit,
+        p,
         move |s: &mut S, _| worker::copy_share_code(s, hooks),
     );
     (paste_code_el, copy_code_el)
 }
 
-fn header_actions<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hooks<S>) -> (El, El) {
+fn header_actions<S: 'static>(state: &CrosshairState, p: &Palette, hooks: Hooks<S>) -> (El, El) {
     let write = hooks.write;
     let toggle_pin = hooks.toggle_always_on_top;
     let imported = state.is_flashed(CrosshairFlash::Imported);
@@ -583,7 +587,7 @@ fn header_actions<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hooks<S>
         &icons::REFRESH,
         false,
         false,
-        kit,
+        p,
         move |s: &mut S, _| write(s).reset_default(),
     );
     let import_el = action_button(
@@ -600,7 +604,7 @@ fn header_actions<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hooks<S>
         },
         imported,
         state.busy,
-        kit,
+        p,
         move |s: &mut S, _| worker::import_from_game(s, hooks),
     );
     let pin_el = action_button(
@@ -613,7 +617,7 @@ fn header_actions<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hooks<S>
         &icons::PIN,
         state.always_on_top,
         false,
-        kit,
+        p,
         move |s: &mut S, _| toggle_pin(s),
     );
     let copy_cmds_el = action_button(
@@ -630,34 +634,30 @@ fn header_actions<S: 'static>(state: &CrosshairState, kit: &Kit, hooks: Hooks<S>
         },
         cmd_copied,
         false,
-        kit,
+        p,
         move |s: &mut S, tx: &mut Tx| {
             let cmds = to_commands(&write(s).config);
             tx.copy(cmds);
             write(s).set_flash(CrosshairFlash::CommandsCopied, tx);
         },
     );
-    let (paste_code_el, copy_code_el) = share_code_buttons(state, kit, hooks);
+    let (paste_code_el, copy_code_el) = share_code_buttons(state, p, hooks);
 
-    let mut apply_btn = Button::new(i18n::crosshair_apply())
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| worker::apply_crosshair(s, hooks));
-    if state.busy {
-        apply_btn = apply_btn.state(rune_kit::State::Disabled);
-    }
+    let apply_btn = UiButton::new(i18n::crosshair_apply())
+        .key("xh-apply")
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
+        .disabled(state.busy)
+        .on_press(move |s: &mut S| worker::apply_crosshair(s, hooks))
+        .build(paint_from_palette(p));
 
-    let primary = row()
-        .gap(8.0)
-        .center_y()
-        .child(pin_el)
-        .child(el().key("xh-apply").child(apply_btn.build(kit)));
+    let primary = row().gap(8.0).center_y().child(pin_el).child(apply_btn);
 
     let utilities = row()
         .w_full()
         .gap(6.0)
         .center_y()
-        .wrap()
+        .flex_wrap()
         .child(import_el)
         .child(copy_cmds_el)
         .child(paste_code_el)

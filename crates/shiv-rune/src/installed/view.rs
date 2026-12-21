@@ -1,12 +1,10 @@
 //! Installed Mods header, filter toolbar, bulk-action bar, virtualized Grid/List body,
 //! and overlay dialogs (Reorder, Link to GameBanana, Delete confirm, Edit, Restore, Conflicts).
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone, EmptyState, Segmented};
 use rune::tok::{radius, type_};
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar,
-    SegmentedControl, State as KitState, Switch,
-};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Switch};
 use shiv_core::sidecar::Move;
 
 use super::cards::{CardTheme, build_grid_row, build_list_row};
@@ -24,41 +22,45 @@ use crate::browse::BrowseViewMode;
 use crate::i18n;
 use crate::icons;
 use crate::mod_cards::{GRID_ROW_PITCH, LIST_ROW_PITCH, grid_columns, view_mode_toggle};
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, KICKER, MICRO_MONO, Tone};
 
 fn installed_header_actions<S: 'static>(
     state: &InstalledState,
     game_running: bool,
     stage_width: f32,
+    p: &Palette,
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let updatable = state.updatable_count();
     let has_movable = state.rows.iter().any(|r| !r.pak_numbers.is_empty());
     let mut actions = row().gap(8.0).center_y();
 
     if updatable > 0 {
-        let mut all_btn = Button::new(i18n::installed_update_all(updatable))
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| run_update_all(s, hooks));
-        if game_running || state.batch_queue.is_running() {
-            all_btn = all_btn.state(KitState::Disabled);
-        }
-        actions = actions.child(el().key("inst-update-all").child(all_btn.build(kit)));
+        actions = actions.child(
+            UiButton::new(i18n::installed_update_all(updatable))
+                .key("inst-update-all")
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Regular)
+                .disabled(game_running || state.batch_queue.is_running())
+                .on_press(move |s: &mut S| run_update_all(s, hooks))
+                .build(paint),
+        );
     }
 
-    let mut reorder_btn = Button::new(i18n::installed_reorder_button())
-        .icon(&icons::REORDER)
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| write(s).open_reorder_modal());
-    if !has_movable || state.load_phase.is_loading() || state.bulk_busy {
-        reorder_btn = reorder_btn.state(KitState::Disabled);
-    }
-    actions = actions.child(el().key("inst-reorder-btn").child(reorder_btn.build(kit)));
+    actions = actions.child(
+        UiButton::new(i18n::installed_reorder_button())
+            .key("inst-reorder-btn")
+            .icon(&icons::REORDER)
+            .tone(ButtonTone::Neutral)
+            .size(ButtonSize::Regular)
+            .disabled(!has_movable || state.load_phase.is_loading() || state.bulk_busy)
+            .on_press(move |s: &mut S| write(s).open_reorder_modal())
+            .build(paint),
+    );
 
     actions
         .child({
@@ -68,13 +70,15 @@ fn installed_header_actions<S: 'static>(
             } else {
                 i18n::installed_conflicts_scan().to_owned()
             };
-            let mut btn = Button::new(label)
-                .variant(if count > 0 {
-                    ButtonVariant::Outline
+            UiButton::new(label)
+                .key("inst-conflicts-btn")
+                .tone(if count > 0 {
+                    ButtonTone::Neutral
                 } else {
-                    ButtonVariant::Ghost
+                    ButtonTone::Ghost
                 })
-                .control_size(ControlSize::Regular)
+                .size(ButtonSize::Regular)
+                .disabled(state.load_phase.is_loading())
                 .on_press(move |s: &mut S| {
                     let st = write(s);
                     if st.conflicts.is_some() {
@@ -82,21 +86,17 @@ fn installed_header_actions<S: 'static>(
                     } else {
                         reload(s, false, hooks);
                     }
-                });
-            if state.load_phase.is_loading() {
-                btn = btn.state(KitState::Disabled);
-            }
-            el().key("inst-conflicts-btn").child(btn.build(kit))
+                })
+                .build(paint)
         })
         .child(if stage_width >= 1080.0 {
-            el().key("inst-open-addons").child(
-                Button::new(i18n::installed_open_addons_folder())
-                    .icon(&icons::FOLDER)
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| open_addons_folder(s, hooks))
-                    .build(kit),
-            )
+            UiButton::new(i18n::installed_open_addons_folder())
+                .key("inst-open-addons")
+                .icon(&icons::FOLDER)
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| open_addons_folder(s, hooks))
+                .build(paint)
         } else {
             IconButton::new(&icons::FOLDER)
                 .variant(IconButtonVariant::Neutral)
@@ -117,16 +117,19 @@ fn installed_header_actions<S: 'static>(
                 .build(kit)
                 .key("inst-check-updates"),
         )
-        .child({
-            let mut add_btn = Button::new(i18n::installed_install_mod())
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| write(s).open_local_modal("", ""));
-            if game_running {
-                add_btn = add_btn.state(KitState::Disabled);
-            }
-            el().key("inst-add-mod").child(add_btn.build(kit))
-        })
+        .child(
+            UiButton::new(i18n::installed_install_mod())
+                .key("inst-add-mod")
+                .tone(if updatable > 0 {
+                    ButtonTone::Neutral
+                } else {
+                    ButtonTone::Primary
+                })
+                .size(ButtonSize::Regular)
+                .disabled(game_running)
+                .on_press(move |s: &mut S| write(s).open_local_modal("", ""))
+                .build(paint),
+        )
 }
 
 fn installed_toolbar<S: 'static>(
@@ -172,29 +175,27 @@ fn installed_toolbar<S: 'static>(
         StatusFilter::Enabled => 1,
         StatusFilter::Disabled => 2,
     };
-    let status_seg = el().key("inst-status-filter").child(
-        SegmentedControl::new(&filter_labels, Some(filter_idx))
-            .fit()
-            .on_pick(move |s: &mut S, idx, tx: &mut Tx| {
-                let next = match idx {
-                    1 => StatusFilter::Enabled,
-                    2 => StatusFilter::Disabled,
-                    _ => StatusFilter::All,
-                };
-                write(s).set_status_filter(next);
-                tx.scroll_to_y("installed-scroll", 0.0);
-            })
-            .build(kit),
-    );
+    let paint = paint_from_palette(p);
+    let status_seg = Segmented::new("inst-status-filter", &filter_labels, Some(filter_idx))
+        .fit()
+        .on_pick(move |s: &mut S, idx, tx: &mut Tx| {
+            let next = match idx {
+                1 => StatusFilter::Enabled,
+                2 => StatusFilter::Disabled,
+                _ => StatusFilter::All,
+            };
+            write(s).set_status_filter(next);
+            tx.scroll_to_y("installed-scroll", 0.0);
+        })
+        .build(paint);
 
     let select_all_btn = (!state.filtered.is_empty()).then(|| {
-        el().key("inst-select-all").child(
-            Button::new(i18n::installed_bulk_select_all())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut S| write(s).select_all_visible())
-                .build(kit),
-        )
+        UiButton::new(i18n::installed_bulk_select_all())
+            .key("inst-select-all")
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
+            .on_press(move |s: &mut S| write(s).select_all_visible())
+            .build(paint)
     });
 
     let view_toggle = view_mode_toggle(view_mode, "installed-scroll", p, kit, hooks.set_view_mode);
@@ -240,38 +241,35 @@ fn bulk_action_bar<S: 'static>(
     state: &InstalledState,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let count = state.selected_ids.len();
     let (can_enable, can_disable) = state.selected_enable_disable_counts();
     let disabled = game_running || state.bulk_busy;
 
-    let mut en_btn = Button::new(i18n::installed_bulk_enable())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut S| run_bulk_set_enabled(s, true, hooks));
-    if disabled || can_enable == 0 {
-        en_btn = en_btn.state(KitState::Disabled);
-    }
+    let en_btn = UiButton::new(i18n::installed_bulk_enable())
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Small)
+        .disabled(disabled || can_enable == 0)
+        .on_press(move |s: &mut S| run_bulk_set_enabled(s, true, hooks))
+        .build(paint);
 
-    let mut dis_btn = Button::new(i18n::installed_bulk_disable())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut S| run_bulk_set_enabled(s, false, hooks));
-    if disabled || can_disable == 0 {
-        dis_btn = dis_btn.state(KitState::Disabled);
-    }
+    let dis_btn = UiButton::new(i18n::installed_bulk_disable())
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Small)
+        .disabled(disabled || can_disable == 0)
+        .on_press(move |s: &mut S| run_bulk_set_enabled(s, false, hooks))
+        .build(paint);
 
-    let mut del_btn = Button::new(i18n::installed_bulk_delete())
+    let del_btn = UiButton::new(i18n::installed_bulk_delete())
         .icon(&icons::TRASH)
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut S| write(s).open_delete_confirm_selected());
-    if disabled {
-        del_btn = del_btn.state(KitState::Disabled);
-    }
+        .tone(ButtonTone::Danger)
+        .size(ButtonSize::Small)
+        .disabled(disabled)
+        .on_press(move |s: &mut S| write(s).open_delete_confirm_selected())
+        .build(paint);
 
     row()
         .key("inst-bulk-bar")
@@ -291,23 +289,23 @@ fn bulk_action_bar<S: 'static>(
             p.accent_fg,
         ))
         .child(
-            Button::new(i18n::installed_bulk_select_all())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            UiButton::new(i18n::installed_bulk_select_all())
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Small)
                 .on_press(move |s: &mut S| write(s).select_all_visible())
-                .build(kit),
+                .build(paint),
         )
         .child(
-            Button::new(i18n::installed_bulk_clear())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            UiButton::new(i18n::installed_bulk_clear())
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Small)
                 .on_press(move |s: &mut S| write(s).clear_selection())
-                .build(kit),
+                .build(paint),
         )
         .child(spacer())
-        .child(en_btn.build(kit))
-        .child(dis_btn.build(kit))
-        .child(del_btn.build(kit))
+        .child(en_btn)
+        .child(dis_btn)
+        .child(del_btn)
 }
 
 pub(crate) fn view<S: 'static>(
@@ -321,7 +319,7 @@ pub(crate) fn view<S: 'static>(
 ) -> El {
     let write = hooks.write;
     let open_repair = hooks.open_repair;
-    let actions = installed_header_actions(state, game_running, stage_width, kit, hooks);
+    let actions = installed_header_actions(state, game_running, stage_width, p, kit, hooks);
 
     let sub = i18n::installed_subtitle_count(state.rows.len());
     let mut page = col()
@@ -346,7 +344,7 @@ pub(crate) fn view<S: 'static>(
         ));
 
     if !state.selected_ids.is_empty() {
-        page = page.child(bulk_action_bar(state, game_running, p, kit, hooks));
+        page = page.child(bulk_action_bar(state, game_running, p, hooks));
     }
 
     if game_running {
@@ -431,17 +429,20 @@ fn installed_list_view<S: 'static>(
         );
     }
     if state.rows.is_empty() {
+        let paint = paint_from_palette(p);
         return el().w_full().grow(1.0).center().child(
-            text(i18n::installed_empty())
-                .font(type_::BODY)
-                .color(p.text_muted),
+            EmptyState::new("inst-empty", &icons::CUBE, i18n::installed_empty()).build(paint),
         );
     }
     if state.filtered.is_empty() {
+        let paint = paint_from_palette(p);
         return el().w_full().grow(1.0).center().child(
-            text(i18n::installed_empty_filtered())
-                .font(type_::BODY)
-                .color(p.text_muted),
+            EmptyState::new(
+                "inst-empty-filtered",
+                &icons::SEARCH,
+                i18n::installed_empty_filtered(),
+            )
+            .build(paint),
         );
     }
 
@@ -633,25 +634,25 @@ fn link_gb_dialog<S: 'static>(
         );
     }
 
-    let mut submit_btn = Button::new(if modal.busy {
+    let paint = paint_from_palette(p);
+    let submit_btn = UiButton::new(if modal.busy {
         i18n::installed_link_gb_linking()
     } else {
         i18n::installed_link_gb_submit()
     })
-    .variant(ButtonVariant::Submit)
-    .control_size(ControlSize::Regular)
-    .on_press(move |s: &mut S| submit_link_gamebanana(s, hooks));
-    if modal.busy {
-        submit_btn = submit_btn.state(KitState::Disabled);
-    }
+    .tone(ButtonTone::Primary)
+    .size(ButtonSize::Regular)
+    .disabled(modal.busy)
+    .on_press(move |s: &mut S| submit_link_gamebanana(s, hooks))
+    .build(paint);
 
     card = card.child(ui_kit::modal_footer(vec![
-        Button::new(i18n::cancel())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+        UiButton::new(i18n::cancel())
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
             .on_press(move |s: &mut S| write(s).close_modal())
-            .build(kit),
-        submit_btn.build(kit),
+            .build(paint),
+        submit_btn,
     ]));
 
     ui_kit::modal_backdrop(
@@ -672,9 +673,10 @@ fn delete_confirm_dialog<S: 'static>(
     modal: &DeleteConfirmModal,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let mut names = col().w_full().gap(4.0);
     for (_, name) in modal.targets.iter().take(8) {
@@ -694,13 +696,12 @@ fn delete_confirm_dialog<S: 'static>(
         );
     }
 
-    let mut del_btn = Button::new(i18n::delete_label())
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| run_delete_confirmed(s, hooks));
-    if modal.busy || game_running {
-        del_btn = del_btn.state(KitState::Disabled);
-    }
+    let del_btn = UiButton::new(i18n::delete_label())
+        .tone(ButtonTone::Danger)
+        .size(ButtonSize::Regular)
+        .disabled(modal.busy || game_running)
+        .on_press(move |s: &mut S| run_delete_confirmed(s, hooks))
+        .build(paint);
 
     let card = col()
         .w_full()
@@ -726,12 +727,12 @@ fn delete_confirm_dialog<S: 'static>(
                 .child(names),
         )
         .child(ui_kit::modal_footer(vec![
-            Button::new(i18n::keep_label())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+            UiButton::new(i18n::keep_label())
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| write(s).close_modal())
-                .build(kit),
-            del_btn.build(kit),
+                .build(paint),
+            del_btn,
         ]));
 
     ui_kit::modal_backdrop(
@@ -754,6 +755,7 @@ fn local_install_dialog<S: 'static>(
     kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let card = col()
         .w_full()
@@ -783,11 +785,11 @@ fn local_install_dialog<S: 'static>(
                     ),
                 )
                 .child(
-                    Button::new(i18n::game_browse())
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
+                    UiButton::new(i18n::game_browse())
+                        .tone(ButtonTone::Neutral)
+                        .size(ButtonSize::Regular)
                         .on_press(move |s: &mut S| browse_local_file(s, hooks))
-                        .build(kit),
+                        .build(paint),
                 ),
         )
         .child(
@@ -813,25 +815,21 @@ fn local_install_dialog<S: 'static>(
     };
 
     let card = card.child(ui_kit::modal_footer(vec![
-        Button::new(i18n::cancel())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+        UiButton::new(i18n::cancel())
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
             .on_press(move |s: &mut S| write(s).close_modal())
-            .build(kit),
-        {
-            let mut b = Button::new(if modal.busy {
-                i18n::installing_ellipsis()
-            } else {
-                i18n::install_label()
-            })
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
-            .on_press(move |s: &mut S| submit_local_install(s, hooks));
-            if modal.busy {
-                b = b.state(KitState::Disabled);
-            }
-            b.build(kit)
-        },
+            .build(paint),
+        UiButton::new(if modal.busy {
+            i18n::installing_ellipsis()
+        } else {
+            i18n::install_label()
+        })
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
+        .disabled(modal.busy)
+        .on_press(move |s: &mut S| submit_local_install(s, hooks))
+        .build(paint),
     ]));
 
     ui_kit::modal_backdrop(
@@ -848,42 +846,43 @@ fn local_install_dialog<S: 'static>(
 fn update_file_dialog<S: 'static>(
     modal: &UpdateFileModal,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let file_as_new = modal.file.clone();
     let mut actions = vec![
-        Button::new(i18n::cancel())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+        UiButton::new(i18n::cancel())
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
             .on_press(move |s: &mut S| {
                 write(s).close_modal();
                 process_next_drop(s, hooks);
             })
-            .build(kit),
+            .build(paint),
     ];
     if modal.allow_new {
         actions.push(
-            Button::new(i18n::installed_modal_install_as_new())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+            UiButton::new(i18n::installed_modal_install_as_new())
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| {
                     write(s).open_local_modal(&file_as_new.display().to_string(), "");
                 })
-                .build(kit),
+                .build(paint),
         );
     }
     actions.push(
-        Button::new(if modal.busy {
+        UiButton::new(if modal.busy {
             i18n::updating_ellipsis()
         } else {
             i18n::installed_modal_replace_existing()
         })
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
         .on_press(move |s: &mut S| run_replace_local(s, hooks))
-        .build(kit),
+        .build(paint),
     );
 
     let mut card = col()
@@ -987,35 +986,36 @@ fn edit_mod_dialog<S: 'static>(
         card = card.child(text(err.clone()).font(type_::LABEL).color(p.danger));
     }
 
+    let paint = paint_from_palette(p);
     let mut footer_actions = Vec::new();
     if modal.can_link_gb() {
         let link_id = modal.mod_id.clone();
         footer_actions.push(
-            Button::new(i18n::installed_link_gb_action())
+            UiButton::new(i18n::installed_link_gb_action())
                 .icon(&icons::LINK)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| write(s).open_link_gb_modal_by_id(&link_id))
-                .build(kit),
+                .build(paint),
         );
     }
     footer_actions.push(
-        Button::new(i18n::cancel())
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+        UiButton::new(i18n::cancel())
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
             .on_press(move |s: &mut S| write(s).close_modal())
-            .build(kit),
+            .build(paint),
     );
     footer_actions.push(
-        Button::new(if modal.adopt {
+        UiButton::new(if modal.adopt {
             i18n::installed_adopt()
         } else {
             i18n::save_label()
         })
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
         .on_press(move |s: &mut S| run_edit_save(s, hooks))
-        .build(kit),
+        .build(paint),
     );
     card = card.child(ui_kit::modal_footer(footer_actions));
 
@@ -1028,7 +1028,13 @@ fn edit_mod_dialog<S: 'static>(
     )
 }
 
-fn restore_dialog<S: 'static>(modal: &RestoreModal, p: &Palette, kit: &Kit, hooks: Hooks<S>) -> El {
+fn restore_dialog<S: 'static>(
+    modal: &RestoreModal,
+    p: &Palette,
+    _kit: &Kit,
+    hooks: Hooks<S>,
+) -> El {
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let id = modal.mod_id.clone();
     let card = col()
@@ -1063,16 +1069,16 @@ fn restore_dialog<S: 'static>(modal: &RestoreModal, p: &Palette, kit: &Kit, hook
             .wrap(),
         )
         .child(ui_kit::modal_footer(vec![
-            Button::new(i18n::cancel())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+            UiButton::new(i18n::cancel())
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| write(s).close_modal())
-                .build(kit),
-            Button::new(i18n::restore_backup_label())
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
+                .build(paint),
+            UiButton::new(i18n::restore_backup_label())
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| run_restore(s, id.clone(), hooks))
-                .build(kit),
+                .build(paint),
         ]));
 
     ui_kit::modal_backdrop(
@@ -1089,9 +1095,9 @@ fn conflict_pair_card<S: 'static>(
     pair: &shiv_core::vpk_inspect::ConflictPairSummary,
     game_running: bool,
     p: &Palette,
-    kit: &Kit,
     hooks: Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     let mut card = col()
         .w_full()
         .padding(12.0)
@@ -1134,31 +1140,23 @@ fn conflict_pair_card<S: 'static>(
     let winner_idx = state.index_of(&pair.winner_id);
     let loser_id_move = pair.loser_id.clone();
     let loser_id_disable = pair.loser_id.clone();
-    let mut move_btn = Button::new(i18n::installed_conflicts_move_above())
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
+    let move_btn = UiButton::new(i18n::installed_conflicts_move_above())
+        .tone(ButtonTone::Neutral)
+        .size(ButtonSize::Regular)
+        .disabled(game_running || winner_idx.is_none())
         .on_press(move |s: &mut S| {
             if let Some(target_idx) = winner_idx {
                 move_order(s, &loser_id_move, Move::To(target_idx), hooks);
             }
-        });
-    let mut disable_btn = Button::new(i18n::installed_conflicts_disable_loser())
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut S| toggle_mod(s, loser_id_disable.clone(), hooks));
-    if game_running || winner_idx.is_none() {
-        move_btn = move_btn.state(KitState::Disabled);
-    }
-    if game_running {
-        disable_btn = disable_btn.state(KitState::Disabled);
-    }
-    card.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(move_btn.build(kit))
-            .child(disable_btn.build(kit)),
-    )
+        })
+        .build(paint);
+    let disable_btn = UiButton::new(i18n::installed_conflicts_disable_loser())
+        .tone(ButtonTone::Ghost)
+        .size(ButtonSize::Regular)
+        .disabled(game_running)
+        .on_press(move |s: &mut S| toggle_mod(s, loser_id_disable.clone(), hooks))
+        .build(paint);
+    card.child(row().w_full().gap(8.0).child(move_btn).child(disable_btn))
 }
 
 fn conflicts_dialog<S: 'static>(
@@ -1185,7 +1183,7 @@ fn conflicts_dialog<S: 'static>(
     } else {
         let mut list = col().w_full().gap(10.0);
         for pair in pairs {
-            list = list.child(conflict_pair_card(state, pair, game_running, p, kit, hooks));
+            list = list.child(conflict_pair_card(state, pair, game_running, p, hooks));
         }
         body = body.child(
             col()
@@ -1210,11 +1208,11 @@ fn conflicts_dialog<S: 'static>(
         )
         .child(body)
         .child(ui_kit::modal_footer(vec![
-            Button::new(i18n::close_label())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+            UiButton::new(i18n::close_label())
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| write(s).close_modal())
-                .build(kit),
+                .build(paint_from_palette(p)),
         ]));
 
     ui_kit::modal_backdrop(

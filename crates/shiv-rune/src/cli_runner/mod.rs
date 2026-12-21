@@ -18,7 +18,6 @@ use shiv_api::{
 use shiv_app::catalog_cache;
 use shiv_app::cli::{Cli, CliCommand, parse};
 use shiv_app::game_locator::{locate_game, set_game_root_override};
-use shiv_app::ipc::{AcquireError, SingleInstanceGuard, try_focus_existing, try_forward_uri};
 use shiv_core::complock as core_complock;
 use shiv_core::drift::{Drift, Published, drift};
 use shiv_core::game::{self, GamePaths};
@@ -53,11 +52,9 @@ fn attach_parent_console() {}
 /// Startup outcome from CLI / single-instance check before GUI initialization.
 pub(crate) struct StartupLaunch {
     pub(crate) uri: Option<String>,
-    pub(crate) _instance_guard: Option<SingleInstanceGuard>,
 }
 
 struct CollectedArgs {
-    after_update: bool,
     is_probe_or_scene: bool,
     prepare_scene_cache: Option<PathBuf>,
     utf8_args: Vec<String>,
@@ -86,7 +83,6 @@ fn match_rune_tooling_flag(arg: &str) -> Option<rune::tooling::FlagValue> {
 }
 
 fn collect_cli_args() -> CollectedArgs {
-    let mut after_update = false;
     let mut is_scene_arg = false;
     let mut prepare_scene_cache = None;
     let mut after_double_dash = false;
@@ -108,7 +104,6 @@ fn collect_cli_args() -> CollectedArgs {
             continue;
         }
         if s == "--after-update" {
-            after_update = true;
             continue;
         }
         if s == "--scene" {
@@ -164,11 +159,17 @@ fn collect_cli_args() -> CollectedArgs {
         || std::env::var_os("SHIV_FRAME_PROBE").is_some_and(|v| !v.is_empty())
         || std::env::var_os("SHIV_SCROLL_SECS").is_some_and(|v| !v.is_empty());
     CollectedArgs {
-        after_update,
         is_probe_or_scene,
         prepare_scene_cache,
         utf8_args,
     }
+}
+
+fn instance_id() -> String {
+    std::env::var("FLATPAK_ID")
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| "io.github.baxter_society.shiv".to_owned())
 }
 
 /// Run any CLI flag or subcommand before initializing the GUI window.
@@ -177,7 +178,6 @@ fn collect_cli_args() -> CollectedArgs {
 /// headless subcommands, or when an existing interactive instance is running.
 pub(crate) fn dispatch_before_gui(api_url: &str) -> StartupLaunch {
     let CollectedArgs {
-        after_update,
         is_probe_or_scene,
         prepare_scene_cache,
         utf8_args,
@@ -210,58 +210,17 @@ pub(crate) fn dispatch_before_gui(api_url: &str) -> StartupLaunch {
         }
         Cli::Run { uri } => {
             if is_probe_or_scene {
-                return StartupLaunch {
-                    uri,
-                    _instance_guard: None,
-                };
+                return StartupLaunch { uri };
             }
-            if after_update {
-                // Wait for the previous process to drop `instance.lock` before deciding another
-                // instance is genuinely active.
-                for _ in 0..100 {
-                    match SingleInstanceGuard::acquire() {
-                        Ok(guard) => {
-                            return StartupLaunch {
-                                uri,
-                                _instance_guard: Some(guard),
-                            };
-                        }
-                        Err(AcquireError::AlreadyRunning) => {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        Err(AcquireError::Io(_)) => {
-                            return StartupLaunch {
-                                uri,
-                                _instance_guard: None,
-                            };
-                        }
-                    }
-                }
-                let _ = notify_running_instance(uri.as_deref());
+            rune::url_schemes(shiv_core::uri_handler::SCHEMES);
+            if !rune::single_instance(&instance_id()) {
                 process::exit(0);
             }
-            if notify_running_instance(uri.as_deref()) {
-                process::exit(0);
-            }
-            match SingleInstanceGuard::acquire() {
-                Ok(guard) => StartupLaunch {
-                    uri,
-                    _instance_guard: Some(guard),
-                },
-                Err(AcquireError::AlreadyRunning) => {
-                    // Brief backoff handles the race while an earlier instance binds its IPC socket.
-                    for _ in 0..6 {
-                        std::thread::sleep(Duration::from_millis(50));
-                        if notify_running_instance(uri.as_deref()) {
-                            break;
-                        }
-                    }
-                    process::exit(0);
-                }
-                Err(AcquireError::Io(_)) => StartupLaunch {
-                    uri,
-                    _instance_guard: None,
-                },
+            // Rune delivers `scheme://...` launch arguments to `App::on_open_url`;
+            // keep only opaque `scheme:...` URIs (e.g. `deadlock-mod-manager:https://...`)
+            // for initial boot state so links are never processed twice.
+            StartupLaunch {
+                uri: uri.filter(|u| !shiv_app::link_target::is_hierarchical_manager_uri(u)),
             }
         }
         Cli::Command(cmd) => {
@@ -272,13 +231,6 @@ pub(crate) fn dispatch_before_gui(api_url: &str) -> StartupLaunch {
             }
             process::exit(0);
         }
-    }
-}
-
-fn notify_running_instance(uri: Option<&str>) -> bool {
-    match uri {
-        Some(target) => try_forward_uri(target),
-        None => try_focus_existing(),
     }
 }
 

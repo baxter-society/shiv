@@ -5,9 +5,10 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{radius, type_};
 use rune::{AppHandle, Cursor, El, ScrollSpec, TextEdit, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar};
+use rune_kit::{Kit, ScrollBar};
 use shiv_api::{
     ChangelogEntry, Comment, Comments, GameBananaClient, ModFile, NativeListing,
     NativeSourceClient, Page, SubmissionKind,
@@ -21,7 +22,7 @@ use shiv_core::vpk_inspect::{self, VpkPakContents};
 
 use crate::i18n;
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, KICKER, MICRO_MONO};
 
 const MAX_BODY: usize = 3_000;
@@ -717,7 +718,7 @@ fn files_body<S: 'static>(
 ) -> El {
     match &tabs.files_status {
         TabStatus::Idle | TabStatus::Loading => loading_box(i18n::detail_tabs_loading_files(), p),
-        TabStatus::Failed(err) => error_box(err, DetailTab::Files, p, kit, write_tabs, handle_of),
+        TabStatus::Failed(err) => error_box(err, DetailTab::Files, p, write_tabs, handle_of),
         TabStatus::Hidden | TabStatus::Ready => {
             if tabs.files.is_empty() {
                 return empty_box(i18n::detail_tabs_no_files(), p);
@@ -784,7 +785,7 @@ fn changelog_body<S: 'static>(
     if let TabStatus::Failed(err) = &tabs.changes_status
         && tabs.changes.is_empty()
     {
-        return error_box(err, DetailTab::Changelog, p, kit, write_tabs, handle_of);
+        return error_box(err, DetailTab::Changelog, p, write_tabs, handle_of);
     }
     if tabs.changes.is_empty() {
         return empty_box(i18n::detail_tabs_no_changelog(), p);
@@ -836,16 +837,16 @@ fn changelog_body<S: 'static>(
         );
     }
     if !tabs.changes_complete {
+        let paint = paint_from_palette(p);
         list = list.child(
-            el().key("chg-more").child(
-                Button::new(i18n::load_more_label())
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| {
-                        fetch_tab(s, DetailTab::Changelog, true, write_tabs, handle_of(s));
-                    })
-                    .build(kit),
-            ),
+            UiButton::new(i18n::load_more_label())
+                .key("chg-more")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| {
+                    fetch_tab(s, DetailTab::Changelog, true, write_tabs, handle_of(s));
+                })
+                .build(paint),
         );
     }
     col()
@@ -878,7 +879,7 @@ fn comments_body<S: 'static>(
     if let TabStatus::Failed(err) = &tabs.comments_status
         && tabs.comments.is_empty()
     {
-        return error_box(err, DetailTab::Comments, p, kit, write_tabs, handle_of);
+        return error_box(err, DetailTab::Comments, p, write_tabs, handle_of);
     }
     if tabs.comments.is_empty() {
         return empty_box(i18n::detail_tabs_no_comments(), p);
@@ -921,16 +922,16 @@ fn comments_body<S: 'static>(
         );
     }
     if !tabs.comments_complete {
+        let paint = paint_from_palette(p);
         list = list.child(
-            el().key("cmt-more").child(
-                Button::new(i18n::load_more_label())
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| {
-                        fetch_tab(s, DetailTab::Comments, true, write_tabs, handle_of(s));
-                    })
-                    .build(kit),
-            ),
+            UiButton::new(i18n::load_more_label())
+                .key("cmt-more")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| {
+                    fetch_tab(s, DetailTab::Comments, true, write_tabs, handle_of(s));
+                })
+                .build(paint),
         );
     }
     col()
@@ -1057,7 +1058,7 @@ fn pak_contents_body<S: 'static>(
             return loading_box(i18n::detail_tabs_inspecting_vpks(), p);
         }
         TabStatus::Failed(err) => {
-            return error_box(err, DetailTab::PakContents, p, kit, write_tabs, handle_of);
+            return error_box(err, DetailTab::PakContents, p, write_tabs, handle_of);
         }
         TabStatus::Hidden | TabStatus::Ready => {}
     }
@@ -1143,10 +1144,10 @@ fn error_box<S: 'static>(
     err: &str,
     tab: DetailTab,
     p: &Palette,
-    kit: &Kit,
     write_tabs: fn(&mut S) -> &mut DetailTabsState,
     handle_of: fn(&S) -> Option<AppHandle<S>>,
 ) -> El {
+    let paint = paint_from_palette(p);
     col()
         .w_full()
         .grow(1.0)
@@ -1159,12 +1160,11 @@ fn error_box<S: 'static>(
                 .wrap(),
         )
         .child(
-            el().key("tab-retry").child(
-                Button::new(i18n::retry())
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| fetch_tab(s, tab, false, write_tabs, handle_of(s)))
-                    .build(kit),
-            ),
+            UiButton::new(i18n::retry())
+                .key("tab-retry")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| fetch_tab(s, tab, false, write_tabs, handle_of(s)))
+                .build(paint),
         )
 }

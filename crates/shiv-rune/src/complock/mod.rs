@@ -1,4 +1,4 @@
-//! CompLock Pack Studio powered by `rune-kit` (`Slider`, `Switch`, `RollingText`, `SegmentedControl`, `Button`) and `rune-i18n`.
+//! CompLock Pack Studio powered by `anomaly-rune-ui` (`Button`, `Segmented`) and `rune-kit` (`Slider`, `Switch`, `RollingText`).
 
 mod cards;
 mod damage_anim;

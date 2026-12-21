@@ -1,26 +1,28 @@
 //! Unified Config view routing between `Gameinfo.gi`, `Autoexec.cfg`, and `Launch Options` tabs.
 
-use rune::{El, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, State as KitState};
+use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone, Segmented};
+use rune::{El, col, row, text};
+use rune_kit::Kit;
 
 use super::worker::{reload_autoexec, reload_launch_options};
 use super::{ConfigState, ConfigTab, Hooks, autoexec_view, launch_options_view};
 use crate::i18n;
 use crate::icons;
 use crate::performance::{self, PerfState};
-use crate::theme::Palette;
+use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit::{self, DialogSize};
 
 fn header_actions<S: 'static>(
     config: &ConfigState,
     perf: &PerfState,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     cfg_hooks: Hooks<S>,
     perf_hooks: performance::Hooks<S>,
 ) -> El {
+    let paint = paint_from_palette(p);
     match config.tab {
-        ConfigTab::Gameinfo => performance::presets_bar(perf, kit, perf_hooks),
+        ConfigTab::Gameinfo => performance::presets_bar(perf, p, perf_hooks),
         ConfigTab::Autoexec => {
             let mut r = row().gap(8.0).center_y();
             if let Some(status) = &config.autoexec.status {
@@ -41,30 +43,27 @@ fn header_actions<S: 'static>(
                 };
                 r = r.child(ui_kit::pill(label, fill, border, fg));
             }
-            let mut refresh = Button::new(i18n::config_refresh())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::REFRESH)
-                .on_press(move |s: &mut S| reload_autoexec(s, true, cfg_hooks));
-            if config.autoexec.loading {
-                refresh = refresh.state(KitState::Disabled);
-            }
-            r.child(el().key("ax-refresh").child(refresh.build(kit)))
+            r.child(
+                UiButton::new(i18n::config_refresh())
+                    .key("ax-refresh")
+                    .tone(ButtonTone::Neutral)
+                    .size(ButtonSize::Regular)
+                    .icon(&icons::REFRESH)
+                    .disabled(config.autoexec.loading)
+                    .on_press(move |s: &mut S| reload_autoexec(s, true, cfg_hooks))
+                    .build(paint),
+            )
         }
-        ConfigTab::LaunchOptions => {
-            let mut refresh = Button::new(i18n::config_refresh())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+        ConfigTab::LaunchOptions => row().gap(8.0).center_y().child(
+            UiButton::new(i18n::config_refresh())
+                .key("lo-refresh")
+                .tone(ButtonTone::Neutral)
+                .size(ButtonSize::Regular)
                 .icon(&icons::REFRESH)
-                .on_press(move |s: &mut S| reload_launch_options(s, true, cfg_hooks));
-            if config.launch_opts.loading {
-                refresh = refresh.state(KitState::Disabled);
-            }
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(el().key("lo-refresh").child(refresh.build(kit)))
-        }
+                .disabled(config.launch_opts.loading)
+                .on_press(move |s: &mut S| reload_launch_options(s, true, cfg_hooks))
+                .build(paint),
+        ),
     }
 }
 
@@ -94,26 +93,25 @@ pub(crate) fn view<S: 'static>(
         ConfigTab::Autoexec => 1,
         ConfigTab::LaunchOptions => 2,
     };
+    let paint = paint_from_palette(p);
     let tabs = row().w_full().child(
-        el().key("config-tabs").child(
-            SegmentedControl::new(&tab_labels, Some(active_idx))
-                .fit()
-                .label(i18n::config_tab_group())
-                .on_pick(move |s: &mut S, i, _| {
-                    let next = match i {
-                        0 => ConfigTab::Gameinfo,
-                        1 => ConfigTab::Autoexec,
-                        _ => ConfigTab::LaunchOptions,
-                    };
-                    write_cfg(s).tab = next;
-                    match next {
-                        ConfigTab::Gameinfo => performance::refresh_disk_state(s, true, perf_hooks),
-                        ConfigTab::Autoexec => reload_autoexec(s, false, cfg_hooks),
-                        ConfigTab::LaunchOptions => reload_launch_options(s, false, cfg_hooks),
-                    }
-                })
-                .build(kit),
-        ),
+        Segmented::new("config-tabs", &tab_labels, Some(active_idx))
+            .fit()
+            .label(i18n::config_tab_group())
+            .on_pick(move |s: &mut S, i, _| {
+                let next = match i {
+                    0 => ConfigTab::Gameinfo,
+                    1 => ConfigTab::Autoexec,
+                    _ => ConfigTab::LaunchOptions,
+                };
+                write_cfg(s).tab = next;
+                match next {
+                    ConfigTab::Gameinfo => performance::refresh_disk_state(s, true, perf_hooks),
+                    ConfigTab::Autoexec => reload_autoexec(s, false, cfg_hooks),
+                    ConfigTab::LaunchOptions => reload_launch_options(s, false, cfg_hooks),
+                }
+            })
+            .build(paint),
     );
 
     let subtitle = match config.tab {
@@ -154,12 +152,13 @@ pub(crate) fn view<S: 'static>(
 pub(crate) fn dialog_view<S: 'static>(
     config: &ConfigState,
     p: &Palette,
-    kit: &Kit,
+    _kit: &Kit,
     hooks: Hooks<S>,
 ) -> Option<El> {
     if !(config.tab == ConfigTab::Autoexec && config.autoexec.clear_confirm_open) {
         return None;
     }
+    let paint = paint_from_palette(p);
     let write = hooks.write;
     let body = col()
         .w_full()
@@ -179,18 +178,17 @@ pub(crate) fn dialog_view<S: 'static>(
             .wrap(),
         )
         .child(ui_kit::modal_footer(vec![
-            Button::new(i18n::cancel())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+            UiButton::new(i18n::cancel())
+                .tone(ButtonTone::Ghost)
+                .size(ButtonSize::Regular)
                 .on_press(move |s: &mut S| write(s).autoexec.clear_confirm_open = false)
-                .build(kit),
-            el().key("ax-clear-confirm").child(
-                Button::new(i18n::autoexec_clear())
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| write(s).autoexec.clear_commands())
-                    .build(kit),
-            ),
+                .build(paint),
+            UiButton::new(i18n::autoexec_clear())
+                .key("ax-clear-confirm")
+                .tone(ButtonTone::Primary)
+                .size(ButtonSize::Regular)
+                .on_press(move |s: &mut S| write(s).autoexec.clear_commands())
+                .build(paint),
         ]));
 
     Some(ui_kit::modal_backdrop(

@@ -14,7 +14,7 @@ use crate::i18n;
 use crate::icons;
 use crate::installed;
 use crate::settings;
-use crate::theme::{Palette, SystemThemeCtx, resolve_cached};
+use crate::theme::{Palette, SystemThemeCtx, paint_for, resolve_cached};
 use crate::updater::{self, ToastHooks, UpdateStatus, UpdaterState};
 use crate::{
     Screen, State, activity, activity_hooks, browse_hooks, complock, complock_hooks, config,
@@ -49,6 +49,7 @@ fn active_screen_content(
     s: &State,
     p: &Palette,
     kit: &Kit,
+    paint: anomaly_rune_ui::Paint,
     sys_theme: SystemThemeCtx<'_>,
     vp: ViewportMetrics,
     overlay_layer: &mut Vec<El>,
@@ -118,6 +119,7 @@ fn active_screen_content(
             &settings::ViewCtx {
                 p,
                 kit,
+                paint,
                 prefs: s.prefs,
                 app: &s.app_settings,
                 ui: &s.settings_ui,
@@ -140,8 +142,12 @@ const fn settings_hooks() -> settings::Hooks<State> {
         select_section: State::select_settings_section,
         search_edit: |st| &mut st.settings_ui.search,
         clear_search: |st| st.settings_ui.search = rune::TextEdit::new(""),
-        toggle_popover: State::toggle_settings_popover,
-        close_popover: State::close_settings_popover,
+        picker_font: |st| &mut st.settings_ui.picker_font,
+        picker_lang: |st| &mut st.settings_ui.picker_lang,
+        picker_startup: |st| &mut st.settings_ui.picker_startup,
+        picker_rpc_portrait: |st| &mut st.settings_ui.picker_rpc_portrait,
+        picker_rpc_profile: |st| &mut st.settings_ui.picker_rpc_profile,
+        copy_rpc_cmd: |st| &mut st.settings_ui.copy_rpc_cmd,
         mode: State::set_mode,
         font: State::set_font,
         toggle_theme_picker: State::toggle_theme_picker,
@@ -187,7 +193,6 @@ const fn settings_hooks() -> settings::Hooks<State> {
         rpc_show_match_timer: State::set_rpc_show_match_timer,
         rpc_portrait_style: State::set_rpc_portrait_style,
         rpc_profile_site: State::set_rpc_profile_site,
-        copy_rpc_steam_cmd: State::copy_rpc_steam_cmd,
         open_delete_all_mods: State::open_delete_all_mods_confirm,
         open_reset_all_configs: State::open_reset_all_configs_confirm,
         confirm_danger_action: State::confirm_danger_action,
@@ -424,6 +429,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .preview_theme()
         .unwrap_or(s.prefs.theme);
     let (p, kit) = resolve_cached(&s.theme_cache, effective_theme, s.prefs.mode, &sys_theme);
+    let paint = paint_for(kit, cx);
 
     let (win_w, win_h) = cx.window_size();
     let items = visible_nav_items(
@@ -448,8 +454,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         display_scale: cx.env().scale,
     };
     let mut overlay_layer = Vec::new();
-    let content = active_screen_content(s, &p, &kit, sys_theme, vp, &mut overlay_layer);
-    let shell_el = app_shell(s, &p, &kit, items, trackers, nav_pres, content);
+    let content = active_screen_content(s, &p, kit, paint, sys_theme, vp, &mut overlay_layer);
+    let shell_el = app_shell(s, &p, kit, items, trackers, nav_pres, content);
 
     let mut root = el()
         .key("window-root")
@@ -484,7 +490,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(layer_el);
     }
 
-    if let Some(overlay) = active_overlay(s, (win_w, win_h), nav_pres.icon_only, &p, &kit) {
+    if let Some(overlay) = active_overlay(s, (win_w, win_h), nav_pres.icon_only, &p, kit) {
         root = root.child(overlay);
     }
     root
