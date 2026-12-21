@@ -535,6 +535,16 @@ fn asset_value() -> serde_json::Value {
     serde_json::from_str(OPTIONS_ASSET).expect("the asset parses")
 }
 
+/// Embedded asset with `revision` stripped so unsigned-feed delivery fixtures stay unsigned
+/// even after the baked feed carries a signed monotonic revision.
+fn unsigned_asset_value() -> serde_json::Value {
+    let mut doc = asset_value();
+    if let Some(obj) = doc.as_object_mut() {
+        obj.remove("revision");
+    }
+    doc
+}
+
 /// The watch's data checks of a mutated asset against the embedded one.
 fn check_mutated(mutate: impl FnOnce(&mut serde_json::Value)) -> Vec<complock::PackProblem> {
     let mut fresh = asset_value();
@@ -651,10 +661,9 @@ fn the_part_check_proves_the_bytes_and_names_a_bad_crc_or_a_failed_download() {
 /// The fetcher is injected: this test never opens a socket.
 #[test]
 fn live_pack_data_uses_the_artifact_then_the_cache_then_the_baked_copy() {
-    let asset = std::fs::read_to_string(manifest("assets/complock-options.json")).expect("asset");
     let gameinfo =
         std::fs::read_to_string(manifest("assets/complock-gameinfo.gi")).expect("gameinfo");
-    let mut live: serde_json::Value = serde_json::from_str(&asset).expect("asset json");
+    let mut live = unsigned_asset_value();
     live["gameinfo"] = serde_json::Value::String(gameinfo);
     live["app_min"] = serde_json::json!(complock::PACK_APP_VERSION);
     let live_pack = live.to_string();
@@ -843,7 +852,7 @@ fn app_min_above_the_pack_app_version_asks_for_an_update() {
 #[test]
 fn newer_model_or_schema_refuses_without_clobbering_cache() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut base_doc = asset_value();
+    let mut base_doc = unsigned_asset_value();
     let gameinfo =
         std::fs::read_to_string(manifest("assets/complock-gameinfo.gi")).expect("gameinfo");
     base_doc["gameinfo"] = serde_json::Value::String(gameinfo);
@@ -966,7 +975,7 @@ fn newer_model_or_schema_refuses_without_clobbering_cache() {
 #[test]
 fn malformed_or_oversized_artifacts_are_refused_without_touching_cache() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut base_doc = asset_value();
+    let mut base_doc = unsigned_asset_value();
     let gameinfo =
         std::fs::read_to_string(manifest("assets/complock-gameinfo.gi")).expect("gameinfo");
     base_doc["gameinfo"] = serde_json::Value::String(gameinfo);
@@ -1337,6 +1346,9 @@ fn an_off_state_key_coming_or_going_is_not_a_schema_change() {
 #[test]
 fn an_option_without_gameinfo_else_turns_off_by_leaving_its_line_out() {
     let mut live = with_ragdolls(serde_json::from_str(RAGDOLLS_6860).expect("fixture"));
+    if let Some(obj) = live.as_object_mut() {
+        obj.remove("revision");
+    }
     live["gameinfo"] = serde_json::Value::String(GAMEINFO_ASSET.to_owned());
     let live_pack = live.to_string();
     let live_meta = artifact_meta(
@@ -1414,7 +1426,7 @@ fn mirror_meta_without_model(
 }
 
 fn live_mirror_pack_json(game: &str, option_date: &str) -> String {
-    let mut doc = asset_value();
+    let mut doc = unsigned_asset_value();
     let gameinfo =
         std::fs::read_to_string(manifest("assets/complock-gameinfo.gi")).expect("gameinfo");
     doc["game"] = serde_json::json!(game);
