@@ -631,6 +631,7 @@ pub(crate) fn restart_if_ready<S: 'static>(s: &mut S, lens: fn(&mut S) -> &mut U
     spawn_worker(
         "shiv-rune-restart",
         move || {
+            rune::release_instance();
             let _ = launch_updated_exe(&exe);
             rune::shutdown_gpu();
             std::process::exit(0);

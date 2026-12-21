@@ -525,7 +525,6 @@ impl State {
 
     pub(crate) fn restart_update(&mut self) {
         if !self.boot.is_sample() {
-            self.instance_server = None;
             updater::restart_if_ready(self, |s| &mut s.updater);
         }
     }

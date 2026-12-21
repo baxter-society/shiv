@@ -26,6 +26,20 @@ pub fn is_manager_uri(raw: &str) -> bool {
         .any(|scheme| after_scheme(trimmed, scheme).is_some())
 }
 
+/// True when `raw` is a hierarchical (`scheme://...`) 1-click manager URI.
+///
+/// Mirrors Rune's `open_url::instance::is_link` check so callers can avoid
+/// double-handling links already routed to `App::on_open_url`.
+#[must_use]
+pub fn is_hierarchical_manager_uri(raw: &str) -> bool {
+    let Some((scheme, _)) = raw.trim().split_once("://") else {
+        return false;
+    };
+    shiv_core::uri_handler::SCHEMES
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+}
+
 const NOT_A_MOD_PAGE: &str = "That is a GameBanana page, but not a mod, sound, or WIP page. Paste the submission's page link.";
 const NOT_A_DEADLOCKER_MOD: &str =
     "That is a deadlocker.net page, but not a mod page. Paste the mod's link.";
@@ -888,5 +902,22 @@ mod tests {
                 mod_id: Some("42".into()),
             }))
         );
+    }
+
+    #[test]
+    fn hierarchical_manager_uri_distinguishes_authority_from_opaque_links() {
+        assert!(is_hierarchical_manager_uri("gb1click://Mod,42,1"));
+        assert!(is_hierarchical_manager_uri(
+            "DEADLOCK-MOD-MANAGER://https://files.gamebanana.com/mods/mod.zip,Mod,42"
+        ));
+        assert!(!is_hierarchical_manager_uri(
+            "deadlock-mod-manager:https://gamebanana.com/dl/9,Mod,650634"
+        ));
+        assert!(!is_hierarchical_manager_uri(
+            "gb1click:https://gamebanana.com/dl/9,Mod,650634"
+        ));
+        assert!(!is_hierarchical_manager_uri(
+            "https://gamebanana.com/mods/1"
+        ));
     }
 }

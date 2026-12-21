@@ -52,7 +52,6 @@ use std::time::Duration;
 
 use rune::{App, AppHandle, AppSpec, GpuMemoryPolicy, Tx, Waker, WindowHandle};
 use shiv_app::builder_bridge::{BuilderBridge, BuilderKind, PendingBuilderUpload};
-use shiv_app::ipc::InstanceServer;
 use shiv_app::pack_store::PackStore;
 use shiv_app::rpc::RpcController;
 use shiv_app::runtime::{SerialWriter, tune_allocator};
@@ -193,7 +192,6 @@ pub(crate) struct State {
     pub(crate) clipboard: ClipboardState,
     pub(crate) pending_clipboard: Option<ResolvedClipboard>,
     pub(crate) pending_uri: Option<String>,
-    pub(crate) instance_server: Option<Arc<InstanceServer>>,
     pub(crate) omarchy_theme: Option<OmarchyTheme>,
     #[cfg(target_os = "linux")]
     pub(crate) omarchy_refreshing: bool,
@@ -240,7 +238,6 @@ impl State {
             clipboard: ClipboardState::default(),
             pending_clipboard: None,
             pending_uri,
-            instance_server: None,
             omarchy_theme: None,
             #[cfg(target_os = "linux")]
             omarchy_refreshing: false,
@@ -684,6 +681,50 @@ fn configure_linux_app_id() {
 #[cfg(not(target_os = "linux"))]
 const fn configure_linux_app_id() {}
 
+fn raise_running_window(s: &State) {
+    let Some(handle) = &s.handle else {
+        return;
+    };
+    handle.open();
+    #[cfg(target_os = "linux")]
+    {
+        let _ = rune::task::spawn_background("shiv-raise-window", || {
+            let _ = shiv_app::ipc::try_raise_compositor_window(std::process::id());
+        });
+    }
+}
+
+fn on_open_url(s: &mut State, url: &str, _tx: &mut Tx) {
+    if s.boot.is_sample() {
+        return;
+    }
+    s.handle_incoming_uri(url.to_owned());
+    raise_running_window(s);
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "App::on_open_args requires Fn(&mut S, LaunchArgs, &mut Tx)"
+)]
+fn on_open_args(s: &mut State, launch: rune::LaunchArgs, _tx: &mut Tx) {
+    if s.boot.is_sample() {
+        return;
+    }
+    let mut has_rune_url = false;
+    let mut handled_opaque_uri = false;
+    for arg in launch.args().iter().filter_map(|a| a.to_str()) {
+        if shiv_app::link_target::is_hierarchical_manager_uri(arg) {
+            has_rune_url = true;
+        } else if shiv_app::link_target::is_manager_uri(arg) {
+            s.handle_incoming_uri(arg.to_owned());
+            handled_opaque_uri = true;
+        }
+    }
+    if handled_opaque_uri || !has_rune_url {
+        raise_running_window(s);
+    }
+}
+
 fn main() {
     tune_allocator();
     rune::task::on_idle(shiv_app::runtime::release_freed_memory);
@@ -691,10 +732,7 @@ fn main() {
     rune::prewarm_gpu();
 
     let api_url = std::env::var("SHIV_API_URL").unwrap_or_else(|_| DEFAULT_API_URL.to_owned());
-    let cli_runner::StartupLaunch {
-        uri: startup_uri,
-        _instance_guard,
-    } = cli_runner::dispatch_before_gui(&api_url);
+    let cli_runner::StartupLaunch { uri: startup_uri } = cli_runner::dispatch_before_gui(&api_url);
     let probe_mode = probe::frame_probe_mode(std::env::var_os("SHIV_FRAME_PROBE").as_deref());
     let wait_for_scroll = std::env::var("SHIV_SCROLL_SECS").is_ok_and(|v| v.parse::<u64>().is_ok());
     let recorder = (probe_mode != FrameProbeMode::Off)
@@ -748,6 +786,8 @@ fn main() {
         .on_file_drag(|st: &mut State, over, _| {
             st.installed.drag_hovering = over;
         })
+        .on_open_url(on_open_url)
+        .on_open_args(on_open_args)
         .init(move || {
             let probe = init_probe.borrow_mut().take().unwrap_or(ActiveProbe::None);
             State::minimal(api_url.clone(), startup_uri.clone(), probe)
@@ -783,6 +823,7 @@ fn main() {
     });
 
     app.run();
+    rune::release_instance();
 
     if let Some(rec) = recorder {
         rec.borrow_mut().report();

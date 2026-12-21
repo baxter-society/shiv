@@ -10,7 +10,6 @@ use shiv_app::builder_bridge::{
 };
 use shiv_app::catalog_cache;
 use shiv_app::game_locator::set_game_root_override;
-use shiv_app::ipc::InstanceServer;
 use shiv_app::runtime::{open_system_link, release_freed_memory, spawn_worker};
 use shiv_app::source_filter::{self, SourceKey};
 use shiv_core::activity::{self as core_activity, ActivityKind};
@@ -50,16 +49,7 @@ struct BootPayload {
     steam_accounts: Vec<shiv_core::steam_user::SteamAccount>,
     omarchy_theme: Option<OmarchyTheme>,
     uri_registered: bool,
-    instance_server: Option<Arc<InstanceServer>>,
     rpc_steam_launch_cmd: String,
-}
-
-fn raise_window(handle: &AppHandle<State>, activation_token: Option<String>) {
-    if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
-        handle.activate(token);
-    } else {
-        handle.open();
-    }
 }
 
 impl State {
@@ -83,7 +73,7 @@ impl State {
                         let h = ev_handle.clone();
                         ev_handle.update(move |app, _| {
                             app.on_builder_upload_received(upload);
-                            raise_window(&h, None);
+                            h.open();
                         });
                         #[cfg(target_os = "linux")]
                         let _ = shiv_app::ipc::try_raise_compositor_window(std::process::id());
@@ -237,8 +227,6 @@ impl State {
             return;
         }
         self.boot = BootPhase::Booting;
-        let ipc_enabled = matches!(self.probe, ActiveProbe::None);
-        let ipc_handle = handle.clone();
         let pack_store = Arc::clone(&self.pack_store);
         spawn_worker(
             "shiv-rune-boot",
@@ -269,31 +257,6 @@ impl State {
                 {
                     shiv_app::update_target::sweep_stale_artifacts(&exe_path);
                 }
-                let uri_handle = ipc_handle.clone();
-                let focus_handle = ipc_handle;
-                let instance_server = ipc_enabled
-                    .then(|| {
-                        InstanceServer::start_with_focus(
-                            Arc::new(move |uri, activation_token| {
-                                let h = uri_handle.clone();
-                                uri_handle.update(move |s, _| {
-                                    s.handle_incoming_uri(uri);
-                                    raise_window(&h, activation_token);
-                                });
-                                #[cfg(target_os = "linux")]
-                                let _ =
-                                    shiv_app::ipc::try_raise_compositor_window(std::process::id());
-                            }),
-                            Arc::new(move |activation_token| {
-                                raise_window(&focus_handle, activation_token);
-                                #[cfg(target_os = "linux")]
-                                let _ =
-                                    shiv_app::ipc::try_raise_compositor_window(std::process::id());
-                            }),
-                        )
-                        .ok()
-                    })
-                    .flatten();
                 let rpc_steam_launch_cmd = format_steam_launch_cmd();
                 BootPayload {
                     prefs,
@@ -305,7 +268,6 @@ impl State {
                     steam_accounts,
                     omarchy_theme,
                     uri_registered,
-                    instance_server,
                     rpc_steam_launch_cmd,
                 }
             },
@@ -327,7 +289,6 @@ impl State {
         tx.set_color_scheme(boot.prefs.mode.to_rune());
 
         self.settings_ui.uri_registered = boot.uri_registered;
-        self.instance_server = boot.instance_server;
 
         self.settings_ui.game_path_input = TextEdit::new(
             boot.app_settings
