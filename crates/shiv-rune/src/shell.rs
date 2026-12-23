@@ -15,6 +15,7 @@ use crate::icons;
 use crate::installed;
 use crate::settings;
 use crate::theme::{Palette, SystemThemeCtx, paint_for, resolve_cached};
+use crate::ui_kit;
 use crate::updater::{self, ToastHooks, UpdateStatus, UpdaterState};
 use crate::{
     Screen, State, activity, activity_hooks, browse_hooks, complock, complock_hooks, config,
@@ -473,6 +474,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         14.0
     };
+    let mut next_toast_top = toast_top;
     if let Some(toast) = updater::toast_card(
         &s.updater,
         s.app_settings.dismissed_update_tag.as_deref(),
@@ -483,6 +485,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             dismiss: State::dismiss_update_toast,
         },
     ) {
+        root = root.child(toast);
+        next_toast_top += 116.0;
+    }
+    if let Some(toast) = ui_kit::toast_card(&s.toast, next_toast_top, &p, State::dismiss_toast) {
         root = root.child(toast);
     }
 

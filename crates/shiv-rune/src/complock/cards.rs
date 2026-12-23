@@ -727,15 +727,6 @@ fn hud_shots_strip(state: &CompLockState, hud: &Hud, card_inner_w: f32, p: &Pale
     rows
 }
 
-fn option_installed_on_disk(opt_id: &str, perf: &PerfState) -> bool {
-    if opt_id == "hpbars" && perf.builder_hpbars.is_some() {
-        return true;
-    }
-    perf.installed_packs
-        .get(&format!("complock-{opt_id}"))
-        .is_some_and(|info| info.enabled)
-}
-
 fn option_choices_row<S: 'static>(
     state: &CompLockState,
     opt: &PackOption,
@@ -765,15 +756,25 @@ fn option_choices_row<S: 'static>(
     choice_row
 }
 
-fn option_card_info(opt: &PackOption, installed: bool, p: &Palette) -> El {
+fn option_card_info(
+    opt: &PackOption,
+    disk_status: performance::OptionDiskStatus,
+    p: &Palette,
+) -> El {
     let mut title_row = row()
         .w_full()
         .gap(8.0)
         .center_y()
         .flex_wrap()
         .child(text(opt.title.clone()).font(CARD_TITLE).color(p.text));
-    if installed {
-        title_row = title_row.child(status_chip(i18n::installed_label(), true, p));
+    match disk_status {
+        performance::OptionDiskStatus::InstalledEnabled => {
+            title_row = title_row.child(status_chip(i18n::installed_label(), true, p));
+        }
+        performance::OptionDiskStatus::InstalledDisabled => {
+            title_row = title_row.child(status_chip(i18n::disabled_label(), false, p));
+        }
+        performance::OptionDiskStatus::NotInstalled => {}
     }
     col()
         .grow(1.0)
@@ -807,15 +808,18 @@ fn option_card<S: 'static>(
     perf_hooks: performance::Hooks<S>,
 ) -> El {
     let lens = hooks.write;
-    let installed_on_disk = option_installed_on_disk(&opt.id, perf);
-    let enabled = state.enabled.contains(&opt.id) || installed_on_disk;
+    let disk_status = perf.option_disk_status(&opt.id);
+    let enabled = state.enabled.contains(&opt.id);
+    let toggling = perf.toggling_options.contains(&opt.id);
+    let touches_disk = disk_status.is_installed() || !shiv_app::complock_calc::option_has_pak(opt);
     let has_preview = (opt.before.is_some() && opt.after.is_some()) || !opt.pics.is_empty();
     let preview_open = has_preview && !state.collapsed_previews.contains(&opt.id);
     let flags = OptionRowFlags {
+        disk_status,
         enabled,
-        installed_on_disk,
         has_preview,
         preview_open,
+        switch_disabled: toggling || (game_running && touches_disk),
         game_running,
     };
 
@@ -912,13 +916,14 @@ fn option_card<S: 'static>(
 #[derive(Clone, Copy)]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "per-row presentation and game-running lock flags"
+    reason = "per-row presentation, toggle lock, and game-running lock flags"
 )]
 struct OptionRowFlags {
+    disk_status: performance::OptionDiskStatus,
     enabled: bool,
-    installed_on_disk: bool,
     has_preview: bool,
     preview_open: bool,
+    switch_disabled: bool,
     game_running: bool,
 }
 
@@ -968,15 +973,18 @@ fn option_card_top<S: 'static>(
     hooks: Hooks<S>,
     perf_hooks: performance::Hooks<S>,
 ) -> El {
-    let lens = hooks.write;
     let opt_id = opt.id.clone();
-    let toggle = el().key(format!("opt-toggle-{}", opt.id)).child(
-        Switch::new(flags.enabled)
-            .label(opt.title.clone())
-            .hide_label()
-            .on_toggle(move |s: &mut S| lens(s).toggle_option(&opt_id))
-            .build(kit),
-    );
+    let toggle_fn = hooks.toggle_option;
+    let mut sw = Switch::new(flags.enabled)
+        .label(opt.title.clone())
+        .hide_label()
+        .on_toggle(move |s: &mut S| toggle_fn(s, opt_id.clone()));
+    if flags.switch_disabled {
+        sw = sw.state(rune_kit::State::Disabled);
+    }
+    let toggle = el()
+        .key(format!("opt-toggle-{}", opt.id))
+        .child(sw.build(kit));
 
     let active_choice = state.option_choices.get(&opt.id).map(String::as_str);
     let selected_pak = opt.pak.as_ref().or_else(|| {
@@ -988,7 +996,7 @@ fn option_card_top<S: 'static>(
         })
     });
 
-    let info_col = option_card_info(opt, flags.installed_on_disk, p);
+    let info_col = option_card_info(opt, flags.disk_status, p);
     let preview_btn = flags
         .has_preview
         .then(|| option_preview_toggle(opt, flags.preview_open, p, hooks));

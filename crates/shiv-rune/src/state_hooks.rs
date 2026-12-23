@@ -74,6 +74,8 @@ pub(crate) fn complock_hooks() -> complock::Hooks<State> {
         open_settings: |s| s.set_screen(Screen::Settings),
         open_builder: State::open_builder,
         restore_builder: State::open_builder_restore_modal,
+        toggle_option: State::toggle_complock_option,
+        stage_profile: State::stage_complock_profile,
         save_ui_prefs: State::save_complock_ui_prefs,
     }
 }
@@ -86,6 +88,15 @@ pub(crate) fn perf_hooks() -> performance::Hooks<State> {
         write_conflict: |s| &mut s.conflict,
         handle_of: |s| s.handle.clone(),
         pack_store: |s| Arc::clone(&s.pack_store),
+        notify: |s, tone, msg| s.show_toast(tone, msg),
+        set_option_enabled: |s, opt_id, enabled| s.complock.set_option_enabled(opt_id, enabled),
+        complock_profile_inputs: |s| {
+            (
+                s.complock.hud_choice,
+                s.complock.enabled.clone(),
+                s.complock.option_choices.clone(),
+            )
+        },
         on_installed_changed: State::on_mods_changed,
         on_disk_loaded: State::on_perf_disk_loaded,
     }

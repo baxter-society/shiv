@@ -1,5 +1,7 @@
 //! Shared UI building blocks for consistent spacing, inputs, banners, pills, and modals.
 
+use std::time::{Duration, Instant};
+
 use anomaly_rune_ui::surface::{self, SurfaceLevel};
 use anomaly_rune_ui::{
     Button as UiButton, ButtonSize, ButtonTone, Callout, ModalWidth, Tone as UiTone,
@@ -220,7 +222,7 @@ pub(crate) fn overlay_pill(label: &str, border: Color, fg: Color, p: &Palette) -
 }
 
 /// Semantic tone for inline notification banners.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Tone {
     Info,
     Warn,
@@ -740,4 +742,113 @@ pub(crate) fn framed_media(
                 .clip_rounded(inner_r)
                 .child(inner),
         )
+}
+
+const TOAST_DURATION: Duration = Duration::from_secs(4);
+
+/// Finite, rest-safe state machine for transient floating action toasts.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum ToastState {
+    #[default]
+    Hidden,
+    Visible {
+        tone: Tone,
+        message: String,
+        expires_at: Instant,
+    },
+}
+
+impl ToastState {
+    pub(crate) fn show(&mut self, tone: Tone, message: impl Into<String>) {
+        *self = Self::Visible {
+            tone,
+            message: message.into(),
+            expires_at: Instant::now() + TOAST_DURATION,
+        };
+    }
+
+    pub(crate) fn dismiss(&mut self) {
+        *self = Self::Hidden;
+    }
+
+    pub(crate) fn poll(&mut self, now: Instant, tx: &mut Tx) -> bool {
+        let Self::Visible { expires_at, .. } = self else {
+            return false;
+        };
+        if now >= *expires_at {
+            *self = Self::Hidden;
+            true
+        } else {
+            tx.wake_after(expires_at.saturating_duration_since(now));
+            false
+        }
+    }
+}
+
+/// Non-blocking floating confirmation toast dressed as `anomaly_rune_ui::SurfaceLevel::Overlay`.
+pub(crate) fn toast_card<S: 'static>(
+    toast: &ToastState,
+    top_offset: f32,
+    p: &Palette,
+    on_dismiss: fn(&mut S),
+) -> Option<El> {
+    let ToastState::Visible { tone, message, .. } = toast else {
+        return None;
+    };
+    let paint = paint_from_palette(p);
+    let ui_tone = to_ui_tone(*tone);
+    let accent = match tone {
+        Tone::Ok => p.ok,
+        Tone::Info => p.accent,
+        Tone::Warn => p.warn,
+        Tone::Danger => p.danger,
+    };
+    let header = row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(icon(banner_glyph(ui_tone), 15.0).color(accent))
+        .child(
+            text(message.clone())
+                .font(TextStyle::new(12.5, 500.0))
+                .color(p.text)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0)
+                .shrink(),
+        )
+        .child(
+            el().key("app-toast-dismiss")
+                .role("button")
+                .label(i18n::dismiss_label())
+                .help(i18n::dismiss_label())
+                .size(24.0, 24.0)
+                .center()
+                .radius(8.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(p.pill_hover)
+                .preserve_focus_on_press(true)
+                .child(icon(&icons::CLOSE, 13.0).color(p.text_muted))
+                .on_press(move |s: &mut S| on_dismiss(s)),
+        );
+
+    Some(surface::apply(
+        col()
+            .key("app-toast")
+            .role("status")
+            .w(356.0)
+            .pin(None, Some(top_offset), Some(14.0), None)
+            .pl(14.0)
+            .pr(10.0)
+            .py(12.0)
+            .transition(Transition::scale(0.96).springs(SpringPair::new(
+                Spring::new(0.18, 0.12),
+                Spring::new(0.12, 0.0),
+            )))
+            .preserve_focus_on_press(true)
+            .child(header),
+        paint,
+        SurfaceLevel::Overlay,
+        paint.m.radii.xl,
+    ))
 }

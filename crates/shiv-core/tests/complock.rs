@@ -1675,10 +1675,55 @@ fn gameinfo_matches_pack_detects_reset_and_ignores_user_fov() {
     // Resetting/removing another baseline ConVar marks gameinfo as outdated.
     let target_idx = entries
         .iter()
-        .position(|e| e.path.last().is_some_and(|n| n != "r_aspectratio"))
-        .expect("non-fov convar");
+        .position(|e| {
+            e.path
+                .last()
+                .is_some_and(|n| n != "r_aspectratio" && n != "cloth_update")
+        })
+        .expect("non-fov, non-option convar");
     entries.remove(target_idx);
     assert!(!complock::gameinfo_matches_pack(&entries, &pack));
+}
+
+#[test]
+fn gameinfo_matches_pack_allows_option_controlled_convars() {
+    let pack = complock::baked_pack();
+
+    // Option override value ("cloth_update" = "false") matches.
+    let mut with_override = pack.entries();
+    let cloth = with_override
+        .iter_mut()
+        .find(|e| e.path.last().is_some_and(|n| n == "cloth_update"))
+        .expect("cloth_update in baseline");
+    cloth.value = Some("false".into());
+    assert!(complock::gameinfo_matches_pack(&with_override, &pack));
+
+    // Omitting/commenting out an option-controlled ConVar matches.
+    let mut without_cloth = pack.entries();
+    without_cloth.retain(|e| !e.path.last().is_some_and(|n| n == "cloth_update"));
+    assert!(complock::gameinfo_matches_pack(&without_cloth, &pack));
+
+    // An unrelated value for the option-controlled ConVar does not match.
+    let mut invalid_cloth = pack.entries();
+    let cloth = invalid_cloth
+        .iter_mut()
+        .find(|e| e.path.last().is_some_and(|n| n == "cloth_update"))
+        .expect("cloth_update in baseline");
+    cloth.value = Some("invalid".into());
+    assert!(!complock::gameinfo_matches_pack(&invalid_cloth, &pack));
+
+    // Removing a non-option baseline ConVar still fails.
+    let mut missing_other = pack.entries();
+    let idx = missing_other
+        .iter()
+        .position(|e| {
+            e.path
+                .last()
+                .is_some_and(|n| n != "r_aspectratio" && n != "cloth_update")
+        })
+        .expect("non-option convar");
+    missing_other.remove(idx);
+    assert!(!complock::gameinfo_matches_pack(&missing_other, &pack));
 }
 
 #[test]

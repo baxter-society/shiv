@@ -199,6 +199,18 @@ impl State {
                     .map(|(_, pak)| (pak.title.clone(), pak.clone()))
             });
             if let Some((title, pak)) = resolved {
+                let option_convars = id
+                    .strip_prefix(shiv_core::complock::MOD_PREFIX)
+                    .filter(|opt_id| *opt_id != shiv_core::complock::HUD_ID)
+                    .and_then(|opt_id| pack_snapshot.options().iter().find(|o| o.id == opt_id))
+                    .map_or_default(|opt| {
+                        let cid = self
+                            .complock
+                            .option_choices
+                            .get(&opt.id)
+                            .map(String::as_str);
+                        shiv_app::complock_calc::option_gameinfo_entries(opt, cid, true)
+                    });
                 performance::install_pack(
                     self,
                     performance::PackInstallRequest {
@@ -206,6 +218,7 @@ impl State {
                         title,
                         pak,
                         auto_stage_fov: self.complock.fov_value.clone(),
+                        option_convars,
                         is_update: true,
                     },
                     pack_snapshot,

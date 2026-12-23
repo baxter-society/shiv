@@ -202,6 +202,7 @@ pub(crate) struct State {
     pub(crate) boot: BootPhase,
     pub(crate) builder_bridge: Arc<Mutex<Option<Arc<BuilderBridge>>>>,
     pub(crate) pending_builder_upload: Option<PendingBuilderModal>,
+    pub(crate) toast: ui_kit::ToastState,
     pub(crate) handle: Option<AppHandle<State>>,
     pub(crate) window_handle: Option<WindowHandle>,
     pub(crate) probe: ActiveProbe,
@@ -248,6 +249,7 @@ impl State {
             boot: BootPhase::Minimal,
             builder_bridge: Arc::new(Mutex::new(None)),
             pending_builder_upload: None,
+            toast: ui_kit::ToastState::Hidden,
             handle: None,
             window_handle: None,
             probe,
@@ -366,6 +368,75 @@ impl State {
         }
     }
 
+    pub(crate) fn show_toast(&mut self, tone: ui_kit::Tone, msg: impl Into<String>) {
+        self.toast.show(tone, msg);
+    }
+
+    pub(crate) fn dismiss_toast(&mut self) {
+        self.toast.dismiss();
+    }
+
+    pub(crate) fn stage_complock_profile(&mut self) {
+        self.perf.stage_complock_profile(
+            &self.complock.pack,
+            self.complock.hud_choice,
+            &self.complock.fov_value,
+            &self.complock.enabled,
+            &self.complock.option_choices,
+        );
+    }
+
+    pub(crate) fn toggle_complock_option(&mut self, opt_id: String) {
+        if self.boot.is_sample() {
+            self.complock.toggle_option(&opt_id);
+            return;
+        }
+        let Some(opt) = self.complock.pack.options().iter().find(|o| o.id == opt_id) else {
+            self.complock.toggle_option(&opt_id);
+            return;
+        };
+        let target_enable = !self.complock.enabled.contains(&opt_id);
+        let has_installed_pak = self.perf.option_disk_status(&opt_id).is_installed();
+        let has_pak_def = shiv_app::complock_calc::option_has_pak(opt);
+        let choice_id = self
+            .complock
+            .option_choices
+            .get(&opt_id)
+            .map(String::as_str);
+        let gi_entries =
+            shiv_app::complock_calc::option_gameinfo_entries(opt, choice_id, target_enable);
+        let gi_active_on_disk = shiv_app::complock_calc::option_gameinfo_active(
+            opt,
+            choice_id,
+            &self.perf.current_entries,
+        );
+        if has_installed_pak {
+            let req = performance::OptionToggleRequest {
+                opt_id,
+                title: opt.title.clone(),
+                target_enable,
+                toggle_mod: true,
+                gameinfo_entries: gi_entries,
+            };
+            let pack = Arc::clone(&self.complock.pack);
+            performance::toggle_option(self, req, pack, perf_hooks());
+        } else if (!has_pak_def && !gi_entries.is_empty())
+            || (!target_enable && !gi_entries.is_empty() && gi_active_on_disk)
+        {
+            let req = performance::OptionToggleRequest {
+                opt_id,
+                title: opt.title.clone(),
+                target_enable,
+                toggle_mod: false,
+                gameinfo_entries: gi_entries,
+            };
+            let pack = Arc::clone(&self.complock.pack);
+            performance::toggle_option(self, req, pack, perf_hooks());
+        } else {
+            self.complock.toggle_option(&opt_id);
+        }
+    }
+
     pub(crate) fn on_perf_disk_loaded(&mut self) {
         let ver = self
             .perf
@@ -375,6 +446,7 @@ impl State {
         if self.complock.sync_hud_from_installed(ver) {
             self.save_complock_ui_prefs();
         }
+        self.complock.sync_options_from_disk(&self.perf);
     }
 
     fn on_pack_store_updated(&mut self) {
@@ -550,6 +622,7 @@ fn poll_state(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let now = std::time::Instant::now();
     changed |= s.crosshair.poll_flash(now, tx);
     changed |= s.config.poll_flash(now, tx);
+    changed |= s.toast.poll(now, tx);
     if s.boot.is_live() && matches!(s.probe, ActiveProbe::None) {
         changed |= if s.window_visible && s.window_focused {
             s.launch.poll_blink(now, tx)

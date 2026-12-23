@@ -12,7 +12,7 @@ use shiv_core::complock::{BuilderPak, Choice, PackOption, site_url};
 use super::cards::status_chip;
 use super::{CARD_TITLE, CompLockState, Hooks, KICKER, MICRO_MONO};
 use crate::i18n;
-use crate::performance::PerfState;
+use crate::performance::{InstalledBuilderHpBars, PerfState};
 use crate::theme::{Palette, paint_from_palette};
 use crate::ui_kit;
 
@@ -99,14 +99,18 @@ pub(super) fn hpbars_action_bar<S: 'static>(
     let paint = paint_from_palette(p);
     let open_builder = hooks.open_builder;
     let mut hpbars_bar = row().w_full().gap(8.0).center_y();
-    if let Some(BuilderPak::HpBars { custom }) = perf.builder_hpbars {
+    if let Some(InstalledBuilderHpBars {
+        kind: BuilderPak::HpBars { custom },
+        enabled,
+    }) = perf.builder_hpbars
+    {
         hpbars_bar = hpbars_bar.child(status_chip(
             if custom {
                 i18n::complock_custom_build()
             } else {
                 i18n::installed_label()
             },
-            true,
+            enabled,
             p,
         ));
     }
