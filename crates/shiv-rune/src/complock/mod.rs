@@ -58,6 +58,8 @@ pub(crate) struct Hooks<S: 'static> {
     pub(crate) open_settings: fn(&mut S),
     pub(crate) open_builder: fn(&mut S, BuilderKind),
     pub(crate) restore_builder: fn(&mut S, String, String),
+    pub(crate) toggle_option: fn(&mut S, String),
+    pub(crate) stage_profile: fn(&mut S),
     pub(crate) save_ui_prefs: fn(&mut S),
 }
 
@@ -414,6 +416,51 @@ impl CompLockState {
             self.enabled.insert(id.to_owned());
         }
         self.recompute_derived();
+    }
+
+    pub(crate) fn set_option_enabled(&mut self, id: &str, enabled: bool) {
+        let changed = if enabled {
+            self.enabled.insert(id.to_owned())
+        } else {
+            self.enabled.remove(id)
+        };
+        if changed {
+            self.recompute_derived();
+        }
+    }
+
+    pub(crate) fn sync_options_from_disk(&mut self, perf: &PerfState) {
+        let mut changed = false;
+        for opt in self.pack.options() {
+            match perf.option_disk_status(&opt.id) {
+                performance::OptionDiskStatus::InstalledEnabled => {
+                    changed |= self.enabled.insert(opt.id.clone());
+                }
+                performance::OptionDiskStatus::InstalledDisabled => {
+                    changed |= self.enabled.remove(&opt.id);
+                }
+                performance::OptionDiskStatus::NotInstalled => {
+                    if !shiv_app::complock_calc::option_has_pak(opt)
+                        && !perf.current_entries.is_empty()
+                    {
+                        let cid = self.option_choices.get(&opt.id).map(String::as_str);
+                        let active = shiv_app::complock_calc::option_gameinfo_active(
+                            opt,
+                            cid,
+                            &perf.current_entries,
+                        );
+                        changed |= if active {
+                            self.enabled.insert(opt.id.clone())
+                        } else {
+                            self.enabled.remove(&opt.id)
+                        };
+                    }
+                }
+            }
+        }
+        if changed {
+            self.recompute_derived();
+        }
     }
 
     pub(crate) fn toggle_group_collapsed(&mut self, group_id: &str) {

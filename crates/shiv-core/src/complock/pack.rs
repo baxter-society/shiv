@@ -904,9 +904,44 @@ fn cached_is_newer(cached: &ArtifactMeta, remote: &ArtifactMeta) -> bool {
     }
 }
 
+fn path_eq_ignore_case(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+fn option_overrides_path(pack: &PackLoad, path: &[String]) -> bool {
+    pack.options().iter().any(|opt| {
+        opt.convars
+            .iter()
+            .chain(&opt.off_convars)
+            .chain(&opt.off_comment_convars)
+            .chain(
+                opt.choices
+                    .iter()
+                    .flat_map(|c| c.convars.iter().chain(&c.off_convars)),
+            )
+            .any(|e| path_eq_ignore_case(&e.path, path))
+    })
+}
+
+fn option_value_allowed(pack: &PackLoad, path: &[String], current_val: &str) -> bool {
+    pack.options().iter().any(|opt| {
+        opt.convars
+            .iter()
+            .chain(&opt.off_convars)
+            .chain(opt.choices.iter().flat_map(|c| &c.convars))
+            .any(|e| {
+                path_eq_ignore_case(&e.path, path)
+                    && e.value
+                        .as_deref()
+                        .is_some_and(|v| crate::perf::values_equal(current_val, v))
+            })
+    })
+}
+
 /// Whether `current` (`gameinfo.gi` settings on disk) already matches every
 /// baseline `ConVar` and `SceneSystem` fog setting published by `pack`,
-/// ignoring the user's FOV cvar (`r_aspectratio`).
+/// ignoring the user's FOV cvar (`r_aspectratio`) and allowing option-controlled
+/// ConVars to hold either their baseline value, an option override, or be omitted.
 #[must_use]
 pub fn gameinfo_matches_pack(current: &[ConfigEntry], pack: &PackLoad) -> bool {
     let baseline = pack.entries_slice();
@@ -924,18 +959,15 @@ pub fn gameinfo_matches_pack(current: &[ConfigEntry], pack: &PackLoad) -> bool {
         let Some(want_val) = want.value.as_deref() else {
             return true;
         };
-        current.iter().any(|cur| {
-            cur.path.len() == want.path.len()
-                && cur
-                    .path
-                    .iter()
-                    .zip(&want.path)
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                && cur
-                    .value
-                    .as_deref()
-                    .is_some_and(|v| crate::perf::values_equal(v, want_val))
-        })
+        let cur_entry = current
+            .iter()
+            .find(|cur| path_eq_ignore_case(&cur.path, &want.path));
+        let Some(cur_val) = cur_entry.and_then(|cur| cur.value.as_deref()) else {
+            return option_overrides_path(pack, &want.path);
+        };
+        crate::perf::values_equal(cur_val, want_val)
+            || (option_overrides_path(pack, &want.path)
+                && option_value_allowed(pack, &want.path, cur_val))
     })
 }
 

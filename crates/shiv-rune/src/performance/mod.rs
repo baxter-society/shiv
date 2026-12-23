@@ -5,7 +5,7 @@ mod worker;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -60,6 +60,27 @@ pub(super) struct ConvarListCache {
 pub(crate) struct InstalledPackInfo {
     pub(crate) version: Option<String>,
     pub(crate) enabled: bool,
+}
+
+/// Detected HP Bars builder pak and whether it is currently enabled on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InstalledBuilderHpBars {
+    pub(crate) kind: BuilderPak,
+    pub(crate) enabled: bool,
+}
+
+/// Disk installation and enabled state for a CompLock option's VPK(s).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OptionDiskStatus {
+    NotInstalled,
+    InstalledDisabled,
+    InstalledEnabled,
+}
+
+impl OptionDiskStatus {
+    pub(crate) const fn is_installed(self) -> bool {
+        !matches!(self, Self::NotInstalled)
+    }
 }
 
 /// Download/install progress state for a single CompLock pack id.
@@ -156,7 +177,7 @@ impl ComplockDiskState {
 )]
 pub(crate) struct PerfState {
     pub(crate) installed_packs: BTreeMap<String, InstalledPackInfo>,
-    pub(crate) builder_hpbars: Option<BuilderPak>,
+    pub(crate) builder_hpbars: Option<InstalledBuilderHpBars>,
     pub(crate) builder_hpbars_restore_id: Option<String>,
     pub(crate) builder_hitsound: bool,
     pub(crate) builder_hitsound_restore_id: Option<String>,
@@ -165,6 +186,7 @@ pub(crate) struct PerfState {
     pub(crate) remove_complock_confirm: bool,
     pub(crate) switch_notice: Option<String>,
     pub(crate) pack_transfers: BTreeMap<String, PackTransfer>,
+    pub(crate) toggling_options: BTreeSet<String>,
     pub(crate) pack_banner: Option<(Tone, String)>,
 
     pub(crate) catalog_phase: CatalogPhase,
@@ -196,6 +218,7 @@ impl PerfState {
             remove_complock_confirm: false,
             switch_notice: None,
             pack_transfers: BTreeMap::new(),
+            toggling_options: BTreeSet::new(),
             pack_banner: None,
             catalog_phase: CatalogPhase::Unloaded,
             current_entries: Vec::new(),
@@ -216,6 +239,26 @@ impl PerfState {
 
     pub(crate) fn presets_locked(&self) -> bool {
         self.installed_packs.values().any(|p| p.enabled)
+    }
+
+    pub(crate) fn option_disk_status(&self, opt_id: &str) -> OptionDiskStatus {
+        let pack_info = self.installed_packs.get(&format!("complock-{opt_id}"));
+        if opt_id == "hpbars" {
+            let hp = self.builder_hpbars;
+            if pack_info.is_some_and(|i| i.enabled) || hp.is_some_and(|h| h.enabled) {
+                OptionDiskStatus::InstalledEnabled
+            } else if pack_info.is_some() || hp.is_some() {
+                OptionDiskStatus::InstalledDisabled
+            } else {
+                OptionDiskStatus::NotInstalled
+            }
+        } else {
+            match pack_info {
+                Some(info) if info.enabled => OptionDiskStatus::InstalledEnabled,
+                Some(_) => OptionDiskStatus::InstalledDisabled,
+                None => OptionDiskStatus::NotInstalled,
+            }
+        }
     }
 
     pub(crate) fn drop_heavy_caches(&mut self) {
@@ -274,6 +317,7 @@ impl PerfState {
         };
         let matches_disk = match (&current, &value) {
             (Some(a), Some(b)) => values_equal(a, b),
+            (None, None) => true,
             _ => false,
         };
         self.pending.retain(|e| !path_eq(&e.path, &path));
@@ -305,18 +349,23 @@ impl PerfState {
         self.review_open = false;
     }
 
-    pub(crate) fn stage_complock_profile(&mut self, pack: &PackLoad, fov: &str) {
+    pub(crate) fn stage_complock_profile(
+        &mut self,
+        pack: &PackLoad,
+        hud_choice: usize,
+        fov: &str,
+        enabled: &BTreeSet<String>,
+        option_choices: &BTreeMap<String, String>,
+    ) {
         self.staged_preset = Some(GameinfoPresetKind::CompLock);
-        for e in pack.entries_slice() {
-            let mut value = e.value.clone();
-            if e.path.len() == 2
-                && e.path[0].eq_ignore_ascii_case("ConVars")
-                && e.path[1].eq_ignore_ascii_case("r_aspectratio")
-                && !fov.is_empty()
-            {
-                value = Some(fov.to_owned());
-            }
-            self.stage_entry(e.path.clone(), value);
+        for e in shiv_app::complock_calc::complock_profile_entries(
+            pack,
+            hud_choice,
+            fov,
+            enabled,
+            option_choices,
+        ) {
+            self.stage_entry(e.path, e.value);
         }
         self.apply_phase = if self.pending.is_empty() {
             ApplyPhase::Banner {
@@ -471,7 +520,10 @@ impl PerfState {
             },
         );
         self.builder_hitsound = true;
-        self.builder_hpbars = Some(BuilderPak::HpBars { custom: true });
+        self.builder_hpbars = Some(InstalledBuilderHpBars {
+            kind: BuilderPak::HpBars { custom: true },
+            enabled: true,
+        });
         self.has_gameinfo_backup = true;
         self.remove_complock_confirm = false;
         self.current_entries = vec![
@@ -520,6 +572,9 @@ fn match_convar_score(query: &str, name: &str, help: Option<&str>) -> Option<u8>
     }
 }
 
+/// Snapshot of CompLock HUD choice, enabled options, and per-option choice selections.
+pub(crate) type CompLockProfileInputs = (usize, BTreeSet<String>, BTreeMap<String, String>);
+
 /// Host hooks wiring CompLock & `Gameinfo.gi` to Activity, Conflict/Slots, and Launch.
 pub(crate) struct Hooks<S: 'static> {
     pub(crate) read: fn(&S) -> &PerfState,
@@ -528,6 +583,9 @@ pub(crate) struct Hooks<S: 'static> {
     pub(crate) write_conflict: fn(&mut S) -> &mut ConflictState,
     pub(crate) handle_of: fn(&S) -> Option<AppHandle<S>>,
     pub(crate) pack_store: fn(&S) -> Arc<PackStore>,
+    pub(crate) notify: fn(&mut S, Tone, String),
+    pub(crate) set_option_enabled: fn(&mut S, &str, bool),
+    pub(crate) complock_profile_inputs: fn(&S) -> CompLockProfileInputs,
     pub(crate) on_installed_changed: fn(&mut S),
     pub(crate) on_disk_loaded: fn(&mut S),
 }
@@ -542,7 +600,8 @@ impl<S: 'static> Copy for Hooks<S> {}
 
 pub(crate) use view::{PackSource, pack_action_button, pending_footer, presets_bar, tab_content};
 pub(crate) use worker::{
-    PackInstallRequest, install_pack, refresh_disk_state, remove_all_complock, restore_gameinfo,
+    OptionToggleRequest, PackInstallRequest, install_pack, refresh_disk_state, remove_all_complock,
+    restore_gameinfo, toggle_option,
 };
 
 pub(super) fn is_complock_or_builder_mod(m: &sidecar::InstalledMod) -> bool {

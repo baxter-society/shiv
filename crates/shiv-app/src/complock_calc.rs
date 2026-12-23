@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use shiv_core::complock::{Fov, PackLoad};
+use shiv_core::complock::{Choice, Fov, PackLoad, PackOption};
+use shiv_core::perf::{ConfigEntry, values_equal};
 
 use crate::format::fmt_size;
 
@@ -309,6 +310,199 @@ pub fn resolve_manifest(
     }
 }
 
+fn path_eq(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+fn upsert_entry(out: &mut Vec<ConfigEntry>, entry: ConfigEntry) {
+    if let Some(slot) = out.iter_mut().find(|e| path_eq(&e.path, &entry.path)) {
+        slot.value = entry.value;
+    } else {
+        out.push(entry);
+    }
+}
+
+fn active_choice<'a>(opt: &'a PackOption, choice_id: Option<&str>) -> Option<&'a Choice> {
+    choice_id
+        .and_then(|cid| opt.choices.iter().find(|c| c.id == cid))
+        .or_else(|| opt.choices.iter().find(|c| c.default))
+        .or_else(|| opt.choices.first())
+}
+
+/// Returns whether a CompLock option ships a downloadable VPK (directly or via any choice).
+#[must_use]
+pub fn option_has_pak(opt: &PackOption) -> bool {
+    opt.pak.is_some() || opt.choices.iter().any(|c| c.pak.is_some())
+}
+
+/// Returns the `gameinfo.gi` edits for turning `opt` on or off (`None` comments the entry out).
+#[must_use]
+pub fn option_gameinfo_entries(
+    opt: &PackOption,
+    choice_id: Option<&str>,
+    enabled: bool,
+) -> Vec<ConfigEntry> {
+    let mut out = Vec::new();
+    let choice = active_choice(opt, choice_id);
+    if enabled {
+        for e in &opt.convars {
+            upsert_entry(&mut out, e.clone());
+        }
+        if let Some(c) = choice {
+            for e in &c.convars {
+                upsert_entry(&mut out, e.clone());
+            }
+            for e in &c.off_convars {
+                upsert_entry(
+                    &mut out,
+                    ConfigEntry {
+                        path: e.path.clone(),
+                        value: None,
+                    },
+                );
+            }
+        }
+    } else {
+        for e in &opt.off_convars {
+            upsert_entry(&mut out, e.clone());
+        }
+        for e in &opt.off_comment_convars {
+            upsert_entry(
+                &mut out,
+                ConfigEntry {
+                    path: e.path.clone(),
+                    value: None,
+                },
+            );
+        }
+        let choice_convars = choice.into_iter().flat_map(|c| c.convars.iter());
+        for e in opt.convars.iter().chain(choice_convars) {
+            if !out.iter().any(|existing| path_eq(&existing.path, &e.path)) {
+                out.push(ConfigEntry {
+                    path: e.path.clone(),
+                    value: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Returns whether all `Some(value)` ConVars required by `opt` when enabled match `current`.
+#[must_use]
+pub fn option_gameinfo_active(
+    opt: &PackOption,
+    choice_id: Option<&str>,
+    current: &[ConfigEntry],
+) -> bool {
+    let on_entries = option_gameinfo_entries(opt, choice_id, true);
+    let mut has_value_entry = false;
+    for entry in &on_entries {
+        let Some(want) = entry.value.as_deref() else {
+            continue;
+        };
+        has_value_entry = true;
+        let matches = current
+            .iter()
+            .find(|cur| path_eq(&cur.path, &entry.path))
+            .and_then(|cur| cur.value.as_deref())
+            .is_some_and(|cur_val| values_equal(cur_val, want));
+        if !matches {
+            return false;
+        }
+    }
+    has_value_entry
+}
+
+/// Resolves the complete `gameinfo.gi` entry list for the current CompLock configuration,
+/// including FOV, base card convars, active HUD choice, and enabled/disabled option convars.
+#[must_use]
+pub fn complock_profile_entries(
+    pack: &PackLoad,
+    hud_choice: usize,
+    fov: &str,
+    enabled: &BTreeSet<String>,
+    option_choices: &BTreeMap<String, String>,
+) -> Vec<ConfigEntry> {
+    let fov_cvar = pack.fov().map_or("r_aspectratio", |f| f.cvar.as_str());
+    let mut out = Vec::new();
+    let baseline = pack.entries_slice();
+    for e in baseline {
+        let mut entry = e.clone();
+        if entry.path.len() == 2
+            && entry.path[0].eq_ignore_ascii_case("ConVars")
+            && entry.path[1].eq_ignore_ascii_case(fov_cvar)
+            && !fov.is_empty()
+        {
+            entry.value = Some(fov.to_owned());
+        }
+        upsert_entry(&mut out, entry);
+    }
+
+    if let Some(gi) = pack.gameinfo_card() {
+        for e in &gi.convars {
+            upsert_entry(&mut out, e.clone());
+        }
+    }
+
+    if let Some(hud) = pack.hud()
+        && let Some(choice) = hud.choices.get(hud_choice)
+    {
+        for e in &choice.convars {
+            upsert_entry(&mut out, e.clone());
+        }
+        for e in &choice.off_convars {
+            upsert_entry(
+                &mut out,
+                ConfigEntry {
+                    path: e.path.clone(),
+                    value: None,
+                },
+            );
+        }
+    }
+
+    for opt in pack.options() {
+        let cid = option_choices.get(&opt.id).map(String::as_str);
+        if enabled.contains(&opt.id) {
+            for e in option_gameinfo_entries(opt, cid, true) {
+                upsert_entry(&mut out, e);
+            }
+        } else {
+            for e in &opt.off_convars {
+                upsert_entry(&mut out, e.clone());
+            }
+            for e in &opt.off_comment_convars {
+                upsert_entry(
+                    &mut out,
+                    ConfigEntry {
+                        path: e.path.clone(),
+                        value: None,
+                    },
+                );
+            }
+            let choice_convars = active_choice(opt, cid)
+                .into_iter()
+                .flat_map(|c| c.convars.iter());
+            for e in opt.convars.iter().chain(choice_convars) {
+                let in_baseline = baseline.iter().any(|b| path_eq(&b.path, &e.path));
+                let has_explicit_off = opt.off_convars.iter().any(|o| path_eq(&o.path, &e.path));
+                if !in_baseline && !has_explicit_off {
+                    upsert_entry(
+                        &mut out,
+                        ConfigEntry {
+                            path: e.path.clone(),
+                            value: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use shiv_core::complock;
@@ -388,5 +582,177 @@ mod tests {
         let with_opt = resolve_manifest(&pack, 0, false, "0", &enabled, &BTreeMap::new());
         assert_eq!(with_opt.paks[0].title, "HUD A+Opt");
         assert_eq!(with_opt.total_bytes, 120);
+    }
+
+    fn find_entry<'a>(entries: &'a [ConfigEntry], name: &str) -> Option<&'a ConfigEntry> {
+        entries
+            .iter()
+            .find(|e| e.path.last().is_some_and(|k| k.eq_ignore_ascii_case(name)))
+    }
+
+    #[test]
+    fn option_helpers_cover_pak_and_gameinfo_options() {
+        let pack = complock::baked_pack();
+        let opt = |id: &str| pack.options().iter().find(|o| o.id == id).unwrap();
+
+        assert!(option_has_pak(opt("soundcap")));
+        assert!(option_has_pak(opt("particles")));
+        assert!(option_has_pak(opt("cloth")));
+        assert!(!option_has_pak(opt("ragdolls")));
+        assert!(!option_has_pak(opt("ticklines")));
+
+        assert!(option_gameinfo_entries(opt("soundcap"), None, true).is_empty());
+        assert!(option_gameinfo_entries(opt("soundcap"), None, false).is_empty());
+
+        let cloth_on = option_gameinfo_entries(opt("cloth"), None, true);
+        assert_eq!(
+            find_entry(&cloth_on, "cloth_update").and_then(|e| e.value.as_deref()),
+            Some("false")
+        );
+        let cloth_off = option_gameinfo_entries(opt("cloth"), None, false);
+        assert_eq!(
+            find_entry(&cloth_off, "cloth_update").and_then(|e| e.value.as_deref()),
+            None
+        );
+
+        let rag_on = option_gameinfo_entries(opt("ragdolls"), None, true);
+        assert_eq!(
+            find_entry(&rag_on, "cl_disable_ragdolls").and_then(|e| e.value.as_deref()),
+            Some("true")
+        );
+        let rag_off = option_gameinfo_entries(opt("ragdolls"), None, false);
+        assert_eq!(
+            find_entry(&rag_off, "cl_disable_ragdolls").and_then(|e| e.value.as_deref()),
+            None
+        );
+
+        let tick_on = option_gameinfo_entries(opt("ticklines"), None, true);
+        assert_eq!(
+            find_entry(&tick_on, "citadel_unit_status_breakpoint_line_small_amt")
+                .and_then(|e| e.value.as_deref()),
+            Some("1000000")
+        );
+        let tick_off = option_gameinfo_entries(opt("ticklines"), None, false);
+        assert_eq!(
+            find_entry(&tick_off, "citadel_unit_status_breakpoint_line_small_amt")
+                .and_then(|e| e.value.as_deref()),
+            None
+        );
+
+        assert!(option_gameinfo_active(
+            opt("ragdolls"),
+            None,
+            &[ConfigEntry {
+                path: vec!["ConVars".into(), "cl_disable_ragdolls".into()],
+                value: Some("true".into()),
+            }],
+        ));
+        assert!(option_gameinfo_active(
+            opt("ragdolls"),
+            None,
+            &[ConfigEntry {
+                path: vec!["ConVars".into(), "cl_disable_ragdolls".into()],
+                value: Some("1".into()),
+            }],
+        ));
+        assert!(!option_gameinfo_active(opt("ragdolls"), None, &[]));
+        assert!(!option_gameinfo_active(opt("soundcap"), None, &[]));
+    }
+
+    #[test]
+    fn complock_profile_entries_merges_hud_fov_and_option_convars() {
+        let pack = complock::baked_pack();
+        let hud = pack.hud().unwrap();
+        let vanilla_idx = hud.choices.iter().position(|c| c.id == "vanilla").unwrap();
+        let cumulative_idx = hud
+            .choices
+            .iter()
+            .position(|c| c.id == "cumulative")
+            .unwrap();
+
+        let off_profile = complock_profile_entries(
+            &pack,
+            vanilla_idx,
+            "2.35",
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            find_entry(&off_profile, "r_aspectratio").and_then(|e| e.value.as_deref()),
+            Some("2.35")
+        );
+        // Baseline cloth_update stays "true" when cloth option is off.
+        assert_eq!(
+            find_entry(&off_profile, "cloth_update").and_then(|e| e.value.as_deref()),
+            Some("true")
+        );
+        // Non-baseline options are commented out when off.
+        assert_eq!(
+            find_entry(&off_profile, "cl_disable_ragdolls").and_then(|e| e.value.as_deref()),
+            None
+        );
+        assert_eq!(
+            find_entry(
+                &off_profile,
+                "citadel_unit_status_breakpoint_line_small_amt"
+            )
+            .and_then(|e| e.value.as_deref()),
+            None
+        );
+        // HUD vanilla choice uses gameinfo_off (None) and gameinfo card convars are included.
+        assert_eq!(
+            find_entry(
+                &off_profile,
+                "citadel_damage_text_batching_window_individual"
+            )
+            .and_then(|e| e.value.as_deref()),
+            None
+        );
+        assert_eq!(
+            find_entry(
+                &off_profile,
+                "citadel_unit_status_healthbar_highlight_speed"
+            )
+            .and_then(|e| e.value.as_deref()),
+            Some("100")
+        );
+
+        let enabled = BTreeSet::from([
+            "cloth".to_owned(),
+            "ragdolls".to_owned(),
+            "ticklines".to_owned(),
+        ]);
+        let on_profile =
+            complock_profile_entries(&pack, cumulative_idx, "2.15", &enabled, &BTreeMap::new());
+        assert_eq!(
+            find_entry(&on_profile, "cloth_update").and_then(|e| e.value.as_deref()),
+            Some("false")
+        );
+        assert_eq!(
+            find_entry(&on_profile, "cl_disable_ragdolls").and_then(|e| e.value.as_deref()),
+            Some("true")
+        );
+        assert_eq!(
+            find_entry(&on_profile, "citadel_unit_status_breakpoint_line_small_amt")
+                .and_then(|e| e.value.as_deref()),
+            Some("1000000")
+        );
+        assert_eq!(
+            find_entry(
+                &on_profile,
+                "citadel_damage_text_batching_window_individual"
+            )
+            .and_then(|e| e.value.as_deref()),
+            Some("2")
+        );
+        let fog_count = on_profile
+            .iter()
+            .filter(|e| {
+                e.path.len() == 2
+                    && e.path[0].eq_ignore_ascii_case("SceneSystem")
+                    && e.path[1].eq_ignore_ascii_case("VolumetricFog")
+            })
+            .count();
+        assert_eq!(fog_count, 1);
     }
 }

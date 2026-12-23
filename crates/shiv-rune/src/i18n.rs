@@ -3891,3 +3891,33 @@ pub(crate) fn autoexec_preset_desc(id: &str) -> &'static str {
         _ => "",
     }
 }
+
+pub(crate) fn complock_toast_mod_enabled(name: &str) -> String {
+    fmt(k!("complock.toast.mod_enabled"), &[("name", &name)])
+}
+
+pub(crate) fn complock_toast_mod_disabled(name: &str) -> String {
+    fmt(k!("complock.toast.mod_disabled"), &[("name", &name)])
+}
+
+pub(crate) fn complock_toast_gameinfo_applied(name: &str) -> String {
+    fmt(k!("complock.toast.gameinfo_applied"), &[("name", &name)])
+}
+
+pub(crate) fn complock_toast_gameinfo_removed(name: &str) -> String {
+    fmt(k!("complock.toast.gameinfo_removed"), &[("name", &name)])
+}
+
+pub(crate) fn complock_toast_mod_and_gameinfo_enabled(name: &str) -> String {
+    fmt(
+        k!("complock.toast.mod_and_gameinfo_enabled"),
+        &[("name", &name)],
+    )
+}
+
+pub(crate) fn complock_toast_mod_and_gameinfo_disabled(name: &str) -> String {
+    fmt(
+        k!("complock.toast.mod_and_gameinfo_disabled"),
+        &[("name", &name)],
+    )
+}

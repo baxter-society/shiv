@@ -63,6 +63,23 @@ impl PackSource {
             }
         }
     }
+
+    fn option_convars(&self, pack: &PackLoad) -> Vec<perf::ConfigEntry> {
+        match self {
+            Self::Option { opt_id, choice_id } => pack
+                .options()
+                .iter()
+                .find(|o| &o.id == opt_id)
+                .map_or_default(|opt| {
+                    shiv_app::complock_calc::option_gameinfo_entries(
+                        opt,
+                        choice_id.as_deref(),
+                        true,
+                    )
+                }),
+            Self::HudChoice { .. } => Vec::new(),
+        }
+    }
 }
 
 /// Renders the pack install/update/installed status control for `CompLock` cards.
@@ -110,6 +127,7 @@ pub(crate) fn pack_action_button<S: 'static>(
     let needs_update =
         existing.is_some_and(|info| info.version.as_deref() != Some(wanted_rev.as_str()));
     let installed_match = existing.is_some() && !needs_update;
+    let installed_enabled = existing.is_some_and(|info| info.enabled);
 
     let size_bytes: u64 = pak_def.parts.iter().map(|pt| pt.csize).sum();
     let size_str = fmt_size(Some(size_bytes));
@@ -135,6 +153,7 @@ pub(crate) fn pack_action_button<S: 'static>(
                         title: ttl.clone(),
                         pak: pak_cl,
                         auto_stage_fov: fov_str.clone(),
+                        option_convars: src_cl.option_convars(&pack),
                         is_update: false,
                     },
                     Arc::clone(&pack),
@@ -142,15 +161,15 @@ pub(crate) fn pack_action_button<S: 'static>(
                 );
             })
             .build(paint);
+        let status_pill = if installed_enabled {
+            ui_kit::pill(i18n::installed_label(), p.ok_soft, p.ok.alpha(0.45), p.ok)
+        } else {
+            ui_kit::pill(i18n::disabled_label(), p.pill, p.border, p.text_muted)
+        };
         return row()
             .gap(6.0)
             .center_y()
-            .child(ui_kit::pill(
-                i18n::installed_label(),
-                p.ok_soft,
-                p.ok.alpha(0.45),
-                p.ok,
-            ))
+            .child(status_pill)
             .child(reinstall);
     }
 
@@ -175,6 +194,7 @@ pub(crate) fn pack_action_button<S: 'static>(
                     title: ttl.clone(),
                     pak: pak_cl,
                     auto_stage_fov: fov_str.clone(),
+                    option_convars: pak_source.option_convars(&pack),
                     is_update: needs_update,
                 },
                 Arc::clone(&pack),

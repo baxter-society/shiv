@@ -1,7 +1,5 @@
 //! CompLock FOV studio preview widget and compact pack summary & action bar.
 
-use std::sync::Arc;
-
 use anomaly_rune_ui::{Button as UiButton, ButtonSize, ButtonTone};
 use rune::tok::{TextStyle, radius, type_};
 use rune::{Cursor, Curve, Easing, El, SurfaceFit, col, el, icon, row, spacer, text};
@@ -306,7 +304,6 @@ fn fov_preset_btn<S: 'static>(
 }
 
 fn summary_actions<S: 'static>(
-    state: &CompLockState,
     perf: &PerfState,
     game_running: bool,
     p: &Palette,
@@ -316,8 +313,7 @@ fn summary_actions<S: 'static>(
     let paint = paint_from_palette(p);
     let lens = hooks.write;
     let pw = perf_hooks.write;
-    let pack_stage = Arc::clone(&state.pack);
-    let fov_stage = state.fov_value.clone();
+    let stage_profile = hooks.stage_profile;
     let applying = perf.apply_phase.is_applying();
     let has_any_complock = !perf.installed_packs.is_empty()
         || perf.builder_hpbars.is_some()
@@ -344,7 +340,7 @@ fn summary_actions<S: 'static>(
         .key("complock-stage-all")
         .tone(ButtonTone::Primary)
         .size(ButtonSize::Regular)
-        .on_press(move |s: &mut S| pw(s).stage_complock_profile(&pack_stage, &fov_stage))
+        .on_press(move |s: &mut S| stage_profile(s))
         .build(paint),
     );
 
@@ -402,6 +398,7 @@ fn summary_actions<S: 'static>(
                 c.reset_defaults();
                 c.mark_hud_user_overridden();
                 (hooks.save_ui_prefs)(s);
+                performance::refresh_disk_state(s, false, perf_hooks);
             })
             .build(paint),
     )
@@ -558,7 +555,7 @@ pub(super) fn pack_summary_bar<S: 'static>(
         .child(el().w(1.0).h(30.0).fill(p.border))
         .child(pack_meta_cluster);
 
-    let actions = summary_actions(state, perf, game_running, p, hooks, perf_hooks);
+    let actions = summary_actions(perf, game_running, p, hooks, perf_hooks);
 
     let top_row = row()
         .w_full()

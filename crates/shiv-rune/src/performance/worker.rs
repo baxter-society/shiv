@@ -24,14 +24,17 @@ use shiv_core::perf::{self, Catalog, CatalogCache, ConfigEntry};
 use shiv_core::reset;
 use shiv_core::sidecar;
 
-use super::{API_BASE, Hooks, InstalledPackInfo, PackTransfer, is_complock_or_builder_mod};
+use super::{
+    API_BASE, Hooks, InstalledBuilderHpBars, InstalledPackInfo, PackTransfer,
+    is_complock_or_builder_mod,
+};
 use crate::activity::RetryTarget;
 use crate::i18n;
 use crate::ui_kit::Tone;
 
 struct AddonScan {
     installed: BTreeMap<String, InstalledPackInfo>,
-    hp_builder: Option<BuilderPak>,
+    hp_builder: Option<InstalledBuilderHpBars>,
     hp_restore_id: Option<String>,
     hitsound_on: bool,
     hitsound_restore_id: Option<String>,
@@ -71,13 +74,8 @@ fn find_matching_pak<'a>(
 }
 
 fn record_builder_paks(addons: &Path, m: &sidecar::InstalledMod, out: &mut AddonScan) {
-    if !m.is_enabled() {
-        return;
-    }
+    let mod_enabled = m.is_enabled();
     for vpk in &m.vpks {
-        if !vpk.enabled {
-            continue;
-        }
         if let Some(kind) = complock::detect_builder_pak(&vpk.file, m.sidecar.as_ref()) {
             let restore_id = m
                 .sidecar
@@ -86,17 +84,26 @@ fn record_builder_paks(addons: &Path, m: &sidecar::InstalledMod, out: &mut Addon
                 .map(|sc| sc.mod_id.clone());
             match kind {
                 BuilderPak::HpBars { .. } => {
-                    out.hp_builder = Some(kind);
-                    if out.hp_restore_id.is_none() {
+                    let should_replace = out
+                        .hp_builder
+                        .is_none_or(|prev| !prev.enabled && mod_enabled);
+                    if should_replace {
+                        out.hp_builder = Some(InstalledBuilderHpBars {
+                            kind,
+                            enabled: mod_enabled,
+                        });
+                    }
+                    if out.hp_restore_id.is_none() || (mod_enabled && restore_id.is_some()) {
                         out.hp_restore_id = restore_id;
                     }
                 }
-                BuilderPak::Hitsound => {
+                BuilderPak::Hitsound if mod_enabled && vpk.enabled => {
                     out.hitsound_on = true;
                     if out.hitsound_restore_id.is_none() {
                         out.hitsound_restore_id = restore_id;
                     }
                 }
+                BuilderPak::Hitsound => {}
             }
         }
     }
@@ -104,7 +111,7 @@ fn record_builder_paks(addons: &Path, m: &sidecar::InstalledMod, out: &mut Addon
 
 /// Worker body: scans `addons` against `pack` parts using `(size, crc32)` and builder signatures.
 fn scan_addons_against_pack(addons: &Path, pack: &PackLoad) -> AddonScan {
-    let grouped = sidecar::group(addons);
+    let grouped = sidecar::group_all_shards(addons);
     let all_paks = pack.all_mod_paks();
     let mut out = AddonScan {
         installed: BTreeMap::new(),
@@ -343,7 +350,17 @@ pub(crate) struct PackInstallRequest {
     pub(crate) title: String,
     pub(crate) pak: Pak,
     pub(crate) auto_stage_fov: String,
+    pub(crate) option_convars: Vec<ConfigEntry>,
     pub(crate) is_update: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct OptionToggleRequest {
+    pub(crate) opt_id: String,
+    pub(crate) title: String,
+    pub(crate) target_enable: bool,
+    pub(crate) toggle_mod: bool,
+    pub(crate) gameinfo_entries: Vec<ConfigEntry>,
 }
 
 type StagedPackParts = (Vec<PathBuf>, Vec<(usize, shiv_core::complock::Part)>);
@@ -632,6 +649,10 @@ fn download_and_install_pack_blocking<S: 'static>(
         Err(err) => return Err(err.to_string()),
     };
     let _ = (adopt_reused, placed);
+    if !req.option_convars.is_empty() && !shiv_core::vanilla::is_active(&paths) {
+        let _ = perf::apply(&paths, &req.option_convars);
+        let _ = shiv_core::profiles::save_active_gameinfo(&paths, None);
+    }
     Ok(final_paths)
 }
 
@@ -645,10 +666,18 @@ fn apply_pack_install_result<S: 'static>(
     let write = hooks.write;
     let write_act = hooks.write_activity;
     let on_changed = hooks.on_installed_changed;
-    let p = write(app);
-    p.pack_transfers.remove(&req_done.mod_id);
+    let set_option_enabled = hooks.set_option_enabled;
+    let complock_profile_inputs = hooks.complock_profile_inputs;
+    write(app).pack_transfers.remove(&req_done.mod_id);
     match res {
         Ok(Ok(_)) => {
+            if let Some(opt_id) = req_done.mod_id.strip_prefix(complock::MOD_PREFIX)
+                && opt_id != complock::HUD_ID
+            {
+                set_option_enabled(app, opt_id, true);
+            }
+            let (hud_choice, enabled_opts, option_choices) = complock_profile_inputs(app);
+            let p = write(app);
             let rev = revision(&req_done.pak);
             p.installed_packs.insert(
                 req_done.mod_id.clone(),
@@ -660,7 +689,13 @@ fn apply_pack_install_result<S: 'static>(
             if p.pending.is_empty()
                 && (!p.complock_disk.is_active() || p.complock_disk.is_outdated())
             {
-                p.stage_complock_profile(pack_done, &req_done.auto_stage_fov);
+                p.stage_complock_profile(
+                    pack_done,
+                    hud_choice,
+                    &req_done.auto_stage_fov,
+                    &enabled_opts,
+                    &option_choices,
+                );
                 if !p.pending.is_empty() {
                     p.switch_notice = Some(i18n::performance_staged_to_match_pack().to_owned());
                 }
@@ -751,6 +786,186 @@ pub(crate) fn install_pack<S: 'static>(
         move |res| {
             ui_handle.update(move |app, _| {
                 apply_pack_install_result(app, &req_done, &pack_done, res, hooks);
+            });
+        },
+    );
+}
+
+/// Worker body: returns true when `m` backs CompLock option `opt_id`.
+fn mod_matches_complock_option(
+    m: &sidecar::InstalledMod,
+    opt_id: &str,
+    all_paks: &[(String, &Pak)],
+) -> bool {
+    let target_mod_id = format!("{}{opt_id}", complock::MOD_PREFIX);
+    if m.sidecar
+        .as_ref()
+        .is_some_and(|sc| sc.mod_id == target_mod_id)
+    {
+        return true;
+    }
+    if opt_id == "hpbars"
+        && m.vpks.iter().any(|v| {
+            matches!(
+                complock::detect_builder_pak(&v.file, m.sidecar.as_ref()),
+                Some(BuilderPak::HpBars { .. })
+            )
+        })
+    {
+        return true;
+    }
+    if m.sidecar
+        .as_ref()
+        .is_none_or(|sc| sidecar::is_local(&sc.mod_id))
+    {
+        for vpk in &m.vpks {
+            if find_matching_pak(&vpk.file, all_paks, Some(&target_mod_id)).is_some() {
+                return true;
+            }
+            if let Some(ident) = complock::inspect_vpk(&vpk.file, m.sidecar.as_ref()).identity
+                && all_paks.iter().any(|(id, pak)| {
+                    id == &target_mod_id && pak.title.eq_ignore_ascii_case(&ident.title)
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn gameinfo_entries_differ(current: &[ConfigEntry], planned: &[ConfigEntry]) -> bool {
+    planned.iter().any(|want| {
+        let cur_val = current
+            .iter()
+            .find(|c| {
+                c.path.len() == want.path.len()
+                    && c.path
+                        .iter()
+                        .zip(&want.path)
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            })
+            .and_then(|c| c.value.as_deref());
+        match (cur_val, want.value.as_deref()) {
+            (Some(a), Some(b)) => !perf::values_equal(a, b),
+            (None, None) => false,
+            _ => true,
+        }
+    })
+}
+
+/// Worker body: enables/disables installed VPKs and applies/removes `gameinfo.gi` ConVars for a CompLock option.
+fn toggle_option_blocking(
+    req: &OptionToggleRequest,
+    pack: &PackLoad,
+) -> Result<(bool, bool), String> {
+    let paths = locate_game().map_err(|e| e.to_string())?;
+    if game::running_at(&paths.root) {
+        return Err(i18n::installed_err_close_game_toggle().to_owned());
+    }
+    let mut mods_changed = false;
+    if req.toggle_mod {
+        let all_paks = pack.all_mod_paks();
+        for m in sidecar::group_all_shards(&paths.addons) {
+            if !mod_matches_complock_option(&m, &req.opt_id, &all_paks) {
+                continue;
+            }
+            for vpk in &m.vpks {
+                if vpk.enabled != req.target_enable {
+                    shiv_core::addons::set_enabled(vpk, req.target_enable)
+                        .map_err(|e| e.to_string())?;
+                    mods_changed = true;
+                }
+            }
+        }
+    }
+    let mut gameinfo_changed = false;
+    if !req.gameinfo_entries.is_empty() {
+        let should_apply = match perf::read_current(&paths) {
+            Ok(before) => gameinfo_entries_differ(&before, &req.gameinfo_entries),
+            Err(_) => true,
+        };
+        if should_apply {
+            perf::apply(&paths, &req.gameinfo_entries).map_err(|e| e.to_string())?;
+            let _ = shiv_core::profiles::save_active_gameinfo(&paths, None);
+            gameinfo_changed = true;
+        }
+    }
+    Ok((mods_changed, gameinfo_changed))
+}
+
+fn option_toggle_toast(
+    req: &OptionToggleRequest,
+    mods_changed: bool,
+    gameinfo_changed: bool,
+) -> String {
+    let title = req.title.as_str();
+    match (mods_changed, gameinfo_changed, req.target_enable) {
+        (true, true, true) => i18n::complock_toast_mod_and_gameinfo_enabled(title),
+        (true, true, false) => i18n::complock_toast_mod_and_gameinfo_disabled(title),
+        (true, false, true) => i18n::complock_toast_mod_enabled(title),
+        (true, false, false) => i18n::complock_toast_mod_disabled(title),
+        (false, false, true) if req.toggle_mod => i18n::complock_toast_mod_enabled(title),
+        (false, false, false) if req.toggle_mod => i18n::complock_toast_mod_disabled(title),
+        (false, _, true) => i18n::complock_toast_gameinfo_applied(title),
+        (false, _, false) => i18n::complock_toast_gameinfo_removed(title),
+    }
+}
+
+pub(crate) fn toggle_option<S: 'static>(
+    s: &mut S,
+    req: OptionToggleRequest,
+    pack_snapshot: Arc<PackLoad>,
+    hooks: Hooks<S>,
+) {
+    let write = hooks.write;
+    let Some(handle) = (hooks.handle_of)(s) else {
+        return;
+    };
+    if !write(s).toggling_options.insert(req.opt_id.clone()) {
+        return;
+    }
+    let notify = hooks.notify;
+    let set_option_enabled = hooks.set_option_enabled;
+    let on_changed = hooks.on_installed_changed;
+    let req_work = req.clone();
+    spawn_worker(
+        "shiv-rune-complock-toggle",
+        move || toggle_option_blocking(&req_work, &pack_snapshot),
+        move |res| {
+            handle.update(move |app, _| {
+                write(app).toggling_options.remove(&req.opt_id);
+                match res {
+                    Ok(Ok((mods_changed, gameinfo_changed))) => {
+                        set_option_enabled(app, &req.opt_id, req.target_enable);
+                        let p = write(app);
+                        if req.toggle_mod {
+                            if let Some(info) = p.installed_packs.get_mut(&format!(
+                                "{}{}",
+                                complock::MOD_PREFIX,
+                                req.opt_id
+                            )) {
+                                info.enabled = req.target_enable;
+                            }
+                            if req.opt_id == "hpbars"
+                                && let Some(hp) = p.builder_hpbars.as_mut()
+                            {
+                                hp.enabled = req.target_enable;
+                            }
+                        }
+                        for entry in &req.gameinfo_entries {
+                            p.revert_path(&entry.path);
+                        }
+                        let msg = option_toggle_toast(&req, mods_changed, gameinfo_changed);
+                        notify(app, Tone::Ok, msg);
+                        on_changed(app);
+                        refresh_disk_state(app, false, hooks);
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        notify(app, Tone::Danger, err);
+                        refresh_disk_state(app, false, hooks);
+                    }
+                }
             });
         },
     );
