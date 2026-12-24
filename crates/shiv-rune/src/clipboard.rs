@@ -189,12 +189,86 @@ impl crate::State {
                     local_suggested_name: None,
                 });
             }
+            Ok(Some(LinkTarget::RegistryDescriptor { url })) => {
+                self.open_clipboard_target(ResolvedClipboard {
+                    target: ClipboardTarget::RegistryDescriptor { url },
+                    local_suggested_name: None,
+                });
+            }
+            Ok(Some(LinkTarget::SourceInstall {
+                url,
+                source,
+                listing,
+                release,
+                artifact,
+            })) => {
+                self.handle_source_install_uri(
+                    url,
+                    &source,
+                    &listing,
+                    release.as_deref(),
+                    artifact.as_deref(),
+                );
+            }
             Ok(Some(LinkTarget::Download { url })) => {
                 self.installed.open_local_modal(&url, "");
                 self.set_screen(Screen::Installed);
             }
             Ok(None) | Err(_) => {}
         }
+    }
+
+    fn handle_source_install_uri(
+        &mut self,
+        url: String,
+        source: &str,
+        listing: &str,
+        release: Option<&str>,
+        artifact: Option<&str>,
+    ) {
+        let needle = url.trim().trim_end_matches('/');
+        let url_origin = shiv_api::origin_of(&url);
+        let Some(src) = self
+            .settings_ui
+            .saved_sources
+            .iter()
+            .find(|src| {
+                src.source_id == source
+                    && (src.descriptor_url.trim().trim_end_matches('/') == needle
+                        || url_origin.as_deref() == Some(src.origin.trim().trim_end_matches('/')))
+            })
+            .cloned()
+        else {
+            self.open_clipboard_target(ResolvedClipboard {
+                target: ClipboardTarget::RegistryDescriptor { url },
+                local_suggested_name: None,
+            });
+            return;
+        };
+        let mod_id = src.mod_id_of(listing);
+        if let Some(rel_id) = release
+            && let Some((_, native)) = self.browse.registry_listings.get(&mod_id)
+            && native.release.as_ref().is_some_and(|r| r.id != rel_id)
+        {
+            self.set_screen(Screen::Browse);
+            self.browse.banner = Some((
+                crate::ui_kit::Tone::Warn,
+                format!("Release {rel_id} is not the current release."),
+            ));
+            return;
+        }
+        if self.browse.bundle.mods.iter().any(|m| m.id == mod_id) {
+            self.open_browse_mod(&mod_id);
+            browse::start_install_artifact(self, mod_id, artifact, browse_hooks());
+            return;
+        }
+        let key = SourceKey::Added {
+            origin: src.origin,
+            source_id: src.source_id,
+        };
+        self.set_browse_source(key);
+        self.browse.close_detail();
+        self.set_screen(Screen::Browse);
     }
 
     fn open_profiles_share_import(&mut self, input: &str) {

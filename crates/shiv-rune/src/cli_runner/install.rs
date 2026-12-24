@@ -261,5 +261,9 @@ pub(crate) fn run_install(
             "GameBanana collections are imported as profiles — run `shiv profile import <url>` instead."
                 .to_owned(),
         ),
+        LinkTarget::RegistryDescriptor { .. } | LinkTarget::SourceInstall { .. } => Err(
+            "Custom registries are added in the GUI — open Shiv or paste the URL in Browse > Registries."
+                .to_owned(),
+        ),
     }
 }

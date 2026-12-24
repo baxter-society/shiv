@@ -2,6 +2,7 @@
 //! multi-file download picker, and Mod Detail view with 24-image gallery & lazy tabs.
 
 mod cards;
+mod component_picker;
 mod detail_view;
 mod list_view;
 mod taxonomy;
@@ -19,8 +20,7 @@ use rune::{AppHandle, El, Pixels, TextEdit, col};
 use rune_kit::Kit;
 use rustc_hash::{FxHashMap, FxHashSet};
 use shiv_api::{
-    CatalogIndex, DownloadFile, HeroIconEntry, ModDto, ModQueryRef, NativeListing, SortKey,
-    SubmissionKind,
+    CatalogIndex, HeroIconEntry, ModDto, ModQueryRef, NativeListing, SortKey, SubmissionKind,
 };
 use shiv_app::builder_bridge::BuilderKind;
 use shiv_app::runtime::release_freed_memory;
@@ -117,93 +117,7 @@ pub(crate) enum PickerInstallMode {
     Add,
 }
 
-#[derive(Clone)]
-pub(crate) struct DownloadPickerEntry {
-    pub(crate) file: DownloadFile,
-    pub(crate) sha256: Option<String>,
-    pub(crate) resolver: Option<String>,
-}
-
-#[derive(Clone)]
-pub(crate) struct DownloadPickerModal {
-    pub(crate) mod_id: String,
-    pub(crate) mod_name: String,
-    pub(crate) entries: Vec<DownloadPickerEntry>,
-    pub(crate) selected: BTreeSet<usize>,
-    pub(crate) installed_files: BTreeSet<String>,
-    pub(crate) already_installed: bool,
-    pub(crate) mode: PickerInstallMode,
-    pub(crate) allowed_origins: Option<Vec<String>>,
-    pub(crate) scroll_y_bits: Arc<AtomicU32>,
-    pub(crate) max_scroll_bits: Arc<AtomicU32>,
-}
-
-impl DownloadPickerModal {
-    pub(crate) fn new(
-        mod_id: String,
-        mod_name: String,
-        entries: Vec<DownloadPickerEntry>,
-        installed_files: BTreeSet<String>,
-        already_installed: bool,
-        mode: PickerInstallMode,
-        allowed_origins: Option<Vec<String>>,
-    ) -> Self {
-        let mut selected = BTreeSet::new();
-        if mode == PickerInstallMode::Replace && already_installed && !installed_files.is_empty() {
-            for (idx, entry) in entries.iter().enumerate() {
-                if installed_files.contains(entry.file.name.trim()) {
-                    selected.insert(idx);
-                }
-            }
-        }
-        Self {
-            mod_id,
-            mod_name,
-            entries,
-            selected,
-            installed_files,
-            already_installed,
-            mode,
-            allowed_origins,
-            scroll_y_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
-            max_scroll_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
-        }
-    }
-
-    pub(crate) fn toggle(&mut self, idx: usize) {
-        if idx < self.entries.len() && !self.selected.remove(&idx) {
-            self.selected.insert(idx);
-        }
-    }
-
-    pub(crate) fn select_all(&mut self) {
-        self.selected.extend(0..self.entries.len());
-    }
-
-    pub(crate) fn clear_selection(&mut self) {
-        self.selected.clear();
-    }
-
-    pub(crate) fn selected_entries(&self) -> Vec<DownloadPickerEntry> {
-        self.selected
-            .iter()
-            .filter_map(|&idx| self.entries.get(idx).cloned())
-            .collect()
-    }
-
-    pub(crate) fn selected_total_bytes(&self) -> u64 {
-        self.selected
-            .iter()
-            .filter_map(|&idx| self.entries.get(idx)?.file.size)
-            .sum()
-    }
-
-    pub(crate) fn is_entry_installed(&self, idx: usize) -> bool {
-        self.entries
-            .get(idx)
-            .is_some_and(|e| self.installed_files.contains(e.file.name.trim()))
-    }
-}
+pub(crate) use component_picker::{ComponentPickerModal, DownloadPickerEntry, DownloadPickerModal};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DetailOrigin {
@@ -457,6 +371,7 @@ pub(crate) fn build_catalog_bundle(
 /// Mutually exclusive Browse modal overlays.
 pub(crate) enum BrowseModal {
     DownloadPicker(Box<DownloadPickerModal>),
+    ComponentPicker(Box<ComponentPickerModal>),
     Registries,
 }
 
@@ -500,6 +415,7 @@ pub(crate) struct BrowseState {
     pub(crate) detail_tabs: DetailTabsState,
     pub(crate) installed_ids: BTreeSet<String>,
     pub(crate) installed_files_by_id: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) component_choices_by_id: BTreeMap<String, Vec<String>>,
     pub(crate) active_installs: BTreeMap<String, ActiveInstall>,
     pub(crate) modal: Option<BrowseModal>,
     pub(crate) pending_source_update: Option<(String, String, String)>,
@@ -557,6 +473,7 @@ impl BrowseState {
             detail_tabs: DetailTabsState::new(),
             installed_ids: BTreeSet::new(),
             installed_files_by_id: BTreeMap::new(),
+            component_choices_by_id: BTreeMap::new(),
             active_installs: BTreeMap::new(),
             modal: None,
             pending_source_update: None,
@@ -669,6 +586,25 @@ impl BrowseState {
     pub(crate) fn download_picker_mut(&mut self) -> Option<&mut DownloadPickerModal> {
         match &mut self.modal {
             Some(BrowseModal::DownloadPicker(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn open_component_picker(&mut self, picker: ComponentPickerModal) {
+        self.close_menus();
+        self.modal = Some(BrowseModal::ComponentPicker(Box::new(picker)));
+    }
+
+    pub(crate) fn component_picker(&self) -> Option<&ComponentPickerModal> {
+        match &self.modal {
+            Some(BrowseModal::ComponentPicker(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn component_picker_mut(&mut self) -> Option<&mut ComponentPickerModal> {
+        match &mut self.modal {
+            Some(BrowseModal::ComponentPicker(p)) => Some(p),
             _ => None,
         }
     }
@@ -1492,5 +1428,7 @@ pub(crate) fn view<S: 'static>(
     ))
 }
 
-pub(crate) use detail_view::{download_picker_modal, registries_modal};
-pub(crate) use worker::{open_catalog_detail, refresh_installed_ids, start_install};
+pub(crate) use detail_view::{component_picker_modal, download_picker_modal, registries_modal};
+pub(crate) use worker::{
+    open_catalog_detail, refresh_installed_ids, start_install, start_install_artifact,
+};

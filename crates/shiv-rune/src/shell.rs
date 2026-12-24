@@ -312,6 +312,9 @@ fn active_overlay(
     ) {
         return Some(dlg);
     }
+    if let Some(dlg) = browse::component_picker_modal(&s.browse, p, kit, browse_hooks()) {
+        return Some(dlg);
+    }
     browse::download_picker_modal(&s.browse, p, kit, browse_hooks())
 }
 

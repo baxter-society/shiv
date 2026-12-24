@@ -349,9 +349,9 @@ impl NativeSourceClient {
         source: &SourceDescriptor,
     ) -> Result<NativeListing, ApiError> {
         let id = item.identity()?.to_owned();
-        let title = item.title.clone().unwrap_or_default();
-        let nsfw = item.is_nsfw;
-        let removed = item.availability.as_deref() == Some("removed");
+        let title = item.detail.title.clone().unwrap_or_default();
+        let nsfw = item.detail.is_nsfw;
+        let removed = item.detail.availability.as_deref() == Some("removed");
         Ok(self
             .resolve_listing(item, page_url, source)
             .unwrap_or_else(|e| NativeListing {
@@ -371,7 +371,13 @@ impl NativeSourceClient {
         source: &SourceDescriptor,
     ) -> Result<NativeListing, ApiError> {
         let Some(detail_href) = &item.detail_url else {
-            return item.into_index_listing();
+            let (mut listing, release_href) = item.detail.into_listing(page_url, source)?;
+            if listing.release.is_none()
+                && let Some(href) = release_href
+            {
+                listing.release = Some(self.fetch_current_release(page_url, &href, source)?);
+            }
+            return Ok(listing);
         };
         let detail_url = resolve_url(page_url, detail_href);
         if !origin_allowed(&detail_url, &source.api_origins) {
@@ -449,6 +455,7 @@ pub struct SourceDescriptor {
     pub source_id: String,
     pub name: String,
     pub catalog: CatalogConfig,
+    pub release_history_url_template: Option<String>,
     pub api_origins: Vec<String>,
     pub download_origins: Vec<String>,
     pub media_origins: Vec<String>,
@@ -489,6 +496,8 @@ struct CatalogWire {
     kind: Option<String>,
     index_url: Option<String>,
     list_url: Option<String>,
+    #[serde(default)]
+    release_history_url_template: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -542,15 +551,21 @@ impl DescriptorWire {
                 "the source serves {game_id}, not deadlock"
             )));
         }
-        let catalog = self
+        let catalog_wire = self
             .catalog
             .ok_or_else(|| ApiError::Parse("the source descriptor has no catalog".into()))?;
-        let catalog = match catalog.kind.as_deref() {
+        let release_history_url_template = catalog_wire
+            .release_history_url_template
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let catalog = match catalog_wire.kind.as_deref() {
             Some("static") => CatalogConfig::Static {
-                index_url: resolve_url(url, &required("catalog.indexUrl", catalog.index_url)?),
+                index_url: resolve_url(url, &required("catalog.indexUrl", catalog_wire.index_url)?),
             },
             Some("api") => CatalogConfig::Api {
-                list_url: resolve_url(url, &required("catalog.listUrl", catalog.list_url)?),
+                list_url: resolve_url(url, &required("catalog.listUrl", catalog_wire.list_url)?),
             },
             other => {
                 return Err(ApiError::Parse(format!(
@@ -572,6 +587,7 @@ impl DescriptorWire {
             source_id,
             name,
             catalog,
+            release_history_url_template,
             api_origins,
             download_origins,
             media_origins,
@@ -593,6 +609,7 @@ pub struct NativeListing {
     pub removed: bool,
     pub nsfw: Option<bool>,
     pub description: Option<String>,
+    pub description_format: Option<String>,
     pub homepage_url: Option<String>,
     pub author: Option<String>,
     pub hero: Option<String>,
@@ -606,6 +623,8 @@ pub struct NativeListing {
     pub problem: Option<String>,
 }
 
+use crate::native_components::{ComponentPlan, InstallationWire};
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NativeRelease {
     pub id: String,
@@ -614,12 +633,13 @@ pub struct NativeRelease {
     pub published_at: Option<String>,
     pub changelog: Option<String>,
     pub artifacts: Vec<NativeArtifact>,
+    pub installation: Option<ComponentPlan>,
 }
 
 impl NativeRelease {
     #[must_use]
     pub fn manual(&self) -> bool {
-        !self.artifacts.is_empty()
+        self.installation.is_none() && !self.artifacts.is_empty()
     }
 }
 
@@ -630,6 +650,7 @@ pub struct NativeArtifact {
     pub url: String,
     pub size: Option<u64>,
     pub sha256: Option<String>,
+    pub md5: Option<String>,
     /// A registry that rotates its download URLs serves a fresh one from
     /// here (a JSON `{"url": ...}` document on an API origin).
     pub resolver_url: Option<String>,
@@ -657,7 +678,7 @@ impl NativeListing {
             && self
                 .release
                 .as_ref()
-                .is_some_and(|r| r.manual() && !r.artifacts.is_empty())
+                .is_some_and(|r| !r.artifacts.is_empty())
     }
 
     pub fn thumbnail_url(&self) -> Option<&str> {
@@ -703,45 +724,14 @@ struct ApiPage {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageItem {
-    id: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    availability: Option<String>,
-    #[serde(default)]
-    is_nsfw: Option<bool>,
+    #[serde(flatten)]
+    detail: DetailWire,
     detail_url: Option<String>,
 }
 
 impl PageItem {
     fn identity(&self) -> Result<&str, ApiError> {
-        self.id
-            .as_deref()
-            .filter(|i| !i.trim().is_empty())
-            .ok_or_else(|| ApiError::Parse("a catalog entry has no id".into()))
-    }
-
-    fn into_index_listing(self) -> Result<NativeListing, ApiError> {
-        let id = self.identity()?.to_owned();
-        let (available, removed) = availability_of(&id, self.availability.as_deref())?;
-        Ok(NativeListing {
-            id,
-            title: self.title.unwrap_or_default(),
-            available,
-            removed,
-            nsfw: self.is_nsfw,
-            release_history_url: None,
-            images: Vec::new(),
-            tags: Vec::new(),
-            description: None,
-            homepage_url: None,
-            author: None,
-            hero: None,
-            content_type: None,
-            updated_at: None,
-            release: None,
-            problem: None,
-        })
+        self.detail.identity()
     }
 }
 
@@ -767,6 +757,8 @@ struct DetailWire {
     is_nsfw: Option<bool>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    description_format: Option<String>,
     #[serde(default)]
     homepage_url: Option<String>,
     #[serde(default)]
@@ -819,12 +811,28 @@ impl DetailWire {
                 "a screenshot of {id} is outside the source's media origins"
             )));
         }
+        let has_release_url = self
+            .release_url
+            .as_deref()
+            .is_some_and(|href| !href.trim().is_empty());
+        if self.release.is_some() && has_release_url {
+            return Err(ApiError::Parse(format!(
+                "the listing {id} declares both release and releaseUrl"
+            )));
+        }
         let release_history_url = self
             .release_history_url
             .as_deref()
             .map(str::trim)
             .filter(|href| !href.is_empty())
-            .map(|href| resolve_url(detail_url, href));
+            .map(|href| resolve_url(detail_url, href))
+            .or_else(|| {
+                source
+                    .release_history_url_template
+                    .as_deref()
+                    .map(|tmpl| tmpl.replace("{id}", &id))
+                    .map(|href| resolve_url(&source.descriptor_url, &href))
+            });
         if let Some(history_url) = &release_history_url
             && !origin_allowed(history_url, &source.api_origins)
         {
@@ -843,6 +851,11 @@ impl DetailWire {
             .filter(|href| !href.is_empty())
             .map(|href| resolve_url(detail_url, href))
             .filter(|u| has_http_scheme(u));
+        let description_format = if self.description_format.as_deref() == Some("markdown") {
+            Some("markdown".to_owned())
+        } else {
+            Some("plain".to_owned())
+        };
         Ok((
             NativeListing {
                 id,
@@ -851,6 +864,7 @@ impl DetailWire {
                 removed,
                 nsfw: self.is_nsfw,
                 description: self.description,
+                description_format,
                 homepage_url,
                 author: self.author,
                 hero: self.hero,
@@ -886,12 +900,6 @@ struct ReleaseWire {
 }
 
 #[derive(Deserialize)]
-struct InstallationWire {
-    #[serde(default)]
-    mode: Option<String>,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArtifactWire {
     id: Option<String>,
@@ -919,6 +927,8 @@ struct DownloadWire {
 struct HashesWire {
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    md5: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -966,17 +976,15 @@ impl ReleaseWire {
             .content_revision
             .filter(|r| !r.trim().is_empty())
             .ok_or_else(|| ApiError::Parse(format!("the release {id} has no contentRevision")))?;
-        if let Some(mode) = self.installation.as_ref().and_then(|i| i.mode.as_deref())
-            && mode != "manual"
-        {
-            return Err(ApiError::Parse(format!(
-                "the release {id} uses installation mode {mode:?}, which Shiv cannot install yet"
-            )));
-        }
         let mut artifacts = Vec::new();
         for wire in self.artifacts {
             artifacts.push(wire.into_artifact(&id, document_url, source)?);
         }
+        let artifact_ids: HashSet<&str> = artifacts.iter().map(|a| a.id.as_str()).collect();
+        let installation = match self.installation {
+            Some(inst) => inst.into_plan(&id, &artifact_ids)?,
+            None => None,
+        };
         Ok(NativeRelease {
             id,
             content_revision,
@@ -984,6 +992,7 @@ impl ReleaseWire {
             published_at: self.published_at,
             changelog: self.changelog,
             artifacts,
+            installation,
         })
     }
 }
@@ -1052,15 +1061,20 @@ impl ArtifactWire {
                 .hashes
                 .as_ref()
                 .and_then(|h| h.sha256.as_deref())
-                .and_then(valid_sha256_hex),
+                .and_then(|h| valid_hex_digest(h, 64)),
+            md5: self
+                .hashes
+                .as_ref()
+                .and_then(|h| h.md5.as_deref())
+                .and_then(|h| valid_hex_digest(h, 32)),
             resolver_url,
         })
     }
 }
 
-fn valid_sha256_hex(hex: &str) -> Option<String> {
+fn valid_hex_digest(hex: &str, len: usize) -> Option<String> {
     let hex = hex.to_ascii_lowercase();
-    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+    (hex.len() == len && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
 }
 
 /// Resolve `href` relative to `base`, preserving query strings and fragments.

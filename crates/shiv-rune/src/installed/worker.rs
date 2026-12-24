@@ -1026,8 +1026,13 @@ pub(super) fn submit_local_install<S: 'static>(s: &mut S, hooks: Hooks<S>) {
             (hooks.open_gb_link)(s, kind, remote_id);
             return;
         }
-        Ok(Some(LinkTarget::GameBananaCollection { .. })) => {
+        Ok(Some(
+            LinkTarget::GameBananaCollection { .. }
+            | LinkTarget::RegistryDescriptor { .. }
+            | LinkTarget::SourceInstall { .. },
+        )) => {
             modal.error = Some(i18n::installed_err_unsupported_link().into());
+            return;
         }
         Ok(Some(LinkTarget::DeadlockerPage { slug })) => {
             modal.busy = true;

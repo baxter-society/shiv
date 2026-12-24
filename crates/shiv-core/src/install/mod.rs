@@ -23,6 +23,8 @@ pub(super) const TMP_DIR: &str = "tmp";
 mod archive;
 mod guard;
 mod place;
+
+use archive::StagedVpk;
 mod replace;
 
 pub use guard::{InstallGuard, InstallPermit};
@@ -35,8 +37,6 @@ pub use replace::{
     twin,
 };
 
-#[cfg(test)]
-use archive::StagedVpk;
 use archive::{Budget, Format, Staging, collect_vpks, detect_format, extract, extract_with_budget};
 use place::{
     clean_stale_staging, foreign_occupants, install_files_to, place_and_record,
@@ -449,6 +449,14 @@ pub fn install_archives_with_cancel(
     )
 }
 
+/// An archive path and optional archive-relative VPK paths to extract from it.
+/// When `selected_paths` is `None`, every VPK in the archive is installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSelection {
+    pub archive: PathBuf,
+    pub selected_paths: Option<Vec<String>>,
+}
+
 /// [`install_archives_with_cancel`] with explicit extraction limits shared
 /// across all archives in the batch.
 ///
@@ -468,6 +476,71 @@ pub fn install_archives_with_limits_cancel(
     game_running: impl Fn() -> bool,
     limits: Limits,
     cancel: &AtomicBool,
+    permit: InstallPermit<'_>,
+) -> Result<Sidecar, InstallError> {
+    let selections: Vec<ArchiveSelection> = archives
+        .iter()
+        .cloned()
+        .map(|archive| ArchiveSelection {
+            archive,
+            selected_paths: None,
+        })
+        .collect();
+    install_selected_archives_with_limits_cancel(
+        &selections,
+        meta,
+        mode,
+        paths,
+        game_running,
+        limits,
+        cancel,
+        permit,
+    )
+}
+
+/// Install selected VPK paths from one or more archives as a single mod entry.
+///
+/// # Errors
+///
+/// As [`install_archives_with_limits_cancel`], plus [`InstallError::NoVpk`] when
+/// any requested archive-relative VPK path is missing.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public multi-archive selective install entrypoint"
+)]
+pub fn install_selected_archives_with_cancel(
+    selections: &[ArchiveSelection],
+    meta: ModMeta,
+    mode: InstallMode,
+    paths: &GamePaths,
+    game_running: impl Fn() -> bool,
+    cancel: &AtomicBool,
+    permit: InstallPermit<'_>,
+) -> Result<Sidecar, InstallError> {
+    install_selected_archives_with_limits_cancel(
+        selections,
+        meta,
+        mode,
+        paths,
+        game_running,
+        Limits::default(),
+        cancel,
+        permit,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal multi-archive install implementation"
+)]
+fn install_selected_archives_with_limits_cancel(
+    selections: &[ArchiveSelection],
+    meta: ModMeta,
+    mode: InstallMode,
+    paths: &GamePaths,
+    game_running: impl Fn() -> bool,
+    limits: Limits,
+    cancel: &AtomicBool,
     _permit: InstallPermit<'_>,
 ) -> Result<Sidecar, InstallError> {
     if cancel.load(Ordering::Relaxed) {
@@ -476,12 +549,12 @@ pub fn install_archives_with_limits_cancel(
     if game_running() {
         return Err(InstallError::GameRunning);
     }
-    if archives.is_empty() {
+    if selections.is_empty() {
         return Err(InstallError::NoVpk);
     }
-    let formats: Vec<Format> = archives
+    let formats: Vec<Format> = selections
         .iter()
-        .map(|archive| detect_format(archive))
+        .map(|sel| detect_format(&sel.archive))
         .collect::<Result<Vec<_>, _>>()?;
 
     let addons_dir = paths.addons.as_path();
@@ -496,23 +569,61 @@ pub fn install_archives_with_limits_cancel(
         exceeded: false,
     };
     let mut staged = Vec::new();
-    for (idx, (archive, format)) in archives.iter().zip(formats).enumerate() {
+    for (idx, (sel, format)) in selections.iter().zip(formats).enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(InstallError::Cancelled);
         }
         let sub = staging.path().join(format!("{idx:04}"));
         fs::create_dir_all(&sub).map_err(io_err(&sub))?;
-        extract_with_budget(format, archive, &sub, limits, &mut budget, cancel)?;
+        extract_with_budget(format, &sel.archive, &sub, limits, &mut budget, cancel)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(InstallError::Cancelled);
         }
         let found = collect_vpks(&sub)?;
-        if found.is_empty() {
+        let selected = match sel.selected_paths.as_deref() {
+            Some(paths) => filter_selected_vpks(&sub, found, paths)?,
+            None => found,
+        };
+        if selected.is_empty() {
             return Err(InstallError::NoVpk);
         }
-        staged.extend(found);
+        staged.extend(selected);
     }
     place_and_record_with_mode(addons_dir, &staged, meta, None, None, old, mode)
+}
+
+fn normalize_rel_vpk_path(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return None;
+        };
+        parts.push(seg.to_str()?);
+    }
+    Some(parts.join("/"))
+}
+
+fn filter_selected_vpks(
+    sub: &Path,
+    found: Vec<StagedVpk>,
+    selected_paths: &[String],
+) -> Result<Vec<StagedVpk>, InstallError> {
+    let want: std::collections::HashSet<&str> = selected_paths.iter().map(String::as_str).collect();
+    let mut matched = std::collections::HashSet::with_capacity(want.len());
+    let mut kept = Vec::new();
+    for vpk in found {
+        if let Some(rel) = normalize_rel_vpk_path(sub, &vpk.file)
+            && want.contains(rel.as_str())
+        {
+            matched.insert(rel);
+            kept.push(vpk);
+        }
+    }
+    if kept.is_empty() || matched.len() != want.len() {
+        return Err(InstallError::NoVpk);
+    }
+    Ok(kept)
 }
 
 /// Install several plain VPK files (already extracted, for example from an

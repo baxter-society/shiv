@@ -16,6 +16,7 @@ mod gamebanana;
 mod github;
 mod http;
 mod native;
+mod native_components;
 mod query;
 mod signature;
 
@@ -51,6 +52,7 @@ pub use native::{
     ResolvedDownload, SourceDescriptor, from_json_bytes, is_https_or_loopback, is_safe_basename,
     is_trusted_share_download_url, origin_allowed, origin_of, resolve_url,
 };
+pub use native_components::{ChoiceGroup, ComponentFile, ComponentPlan, InstallComponent};
 pub use query::{
     CatalogIndex, ModPage, ModQuery, ModQueryRef, SortKey, apply_query, query_indices,
 };
