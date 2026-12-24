@@ -8,27 +8,37 @@ use std::time::{Duration, Instant};
 
 use rune::AppHandle;
 use shiv_api::{
-    Client, DownloadFile, GameBananaClient, ModDto, NativeListing, SubmissionKind, from_json_bytes,
-    is_safe_basename, origin_allowed,
+    Client, ComponentPlan, DownloadFile, GameBananaClient, ModDto, NativeListing, NativeRelease,
+    SubmissionKind, from_json_bytes, is_safe_basename, origin_allowed,
 };
 use shiv_app::game_locator::locate_game;
 use shiv_app::runtime::spawn_worker;
 use shiv_app::thumbs::is_raster_image_url;
 use shiv_core::game;
-use shiv_core::install::{InstallGuard, InstallMode, ModMeta, install_archives_with_cancel};
+use shiv_core::install::{
+    ArchiveSelection, InstallGuard, InstallMode, ModMeta, install_selected_archives_with_cancel,
+};
 use shiv_core::link::is_web_link;
-use shiv_core::registry::{AddedSource, DownloadTrust, check_download};
+use shiv_core::registry::{
+    AddedSource, DownloadTrust, check_download, load_component_choices, save_component_choices,
+};
 use shiv_core::sidecar;
 
 use super::{
-    ActiveInstall, DetailOrigin, DownloadPickerEntry, DownloadPickerModal, Hooks, InstallPhase,
-    PickerInstallMode,
+    ActiveInstall, ComponentPickerModal, DetailOrigin, DownloadPickerEntry, DownloadPickerModal,
+    Hooks, InstallPhase, PickerInstallMode,
 };
 use crate::activity::RetryTarget;
 use crate::conflict::ConflictOffer;
 use crate::detail_tabs::{TabStatus, TabTarget};
 use crate::i18n;
 use crate::ui_kit::Tone;
+
+type InstalledScan = (
+    BTreeSet<String>,
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, Vec<String>>,
+);
 
 pub(crate) fn refresh_installed_ids<S: 'static>(s: &mut S, hooks: Hooks<S>) {
     let Some(handle) = (hooks.handle_of)(s) else {
@@ -37,9 +47,9 @@ pub(crate) fn refresh_installed_ids<S: 'static>(s: &mut S, hooks: Hooks<S>) {
     let write = hooks.write;
     spawn_worker(
         "shiv-rune-browse-installed",
-        || -> (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>) {
+        || -> InstalledScan {
             let Ok(paths) = locate_game() else {
-                return (BTreeSet::new(), BTreeMap::new());
+                return (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
             };
             let mut ids = BTreeSet::new();
             let mut files_by_id = BTreeMap::new();
@@ -58,16 +68,18 @@ pub(crate) fn refresh_installed_ids<S: 'static>(s: &mut S, hooks: Hooks<S>) {
                     ids.insert(sc.mod_id);
                 }
             }
-            (ids, files_by_id)
+            let choices = load_component_choices(&paths.addons);
+            (ids, files_by_id, choices)
         },
         move |res| {
-            let Ok((ids, files_by_id)) = res else {
+            let Ok((ids, files_by_id, choices)) = res else {
                 return;
             };
             handle.update(move |app, _| {
                 let b = write(app);
                 b.installed_ids = ids;
                 b.installed_files_by_id = files_by_id;
+                b.component_choices_by_id = choices;
                 if let Some(id) = b.selected_id.clone()
                     && b.detail_tabs.installed_id.is_none()
                     && b.installed_ids.contains(&id)
@@ -164,11 +176,20 @@ pub(crate) fn open_catalog_detail<S: 'static>(
 }
 
 pub(crate) fn start_install<S: 'static>(s: &mut S, mod_id: String, hooks: Hooks<S>) {
-    start_install_with_mode(s, mod_id, PickerInstallMode::Replace, hooks);
+    start_install_with_mode(s, mod_id, PickerInstallMode::Replace, None, hooks);
+}
+
+pub(crate) fn start_install_artifact<S: 'static>(
+    s: &mut S,
+    mod_id: String,
+    artifact_id: Option<&str>,
+    hooks: Hooks<S>,
+) {
+    start_install_with_mode(s, mod_id, PickerInstallMode::Replace, artifact_id, hooks);
 }
 
 pub(crate) fn start_add_files<S: 'static>(s: &mut S, mod_id: String, hooks: Hooks<S>) {
-    start_install_with_mode(s, mod_id, PickerInstallMode::Add, hooks);
+    start_install_with_mode(s, mod_id, PickerInstallMode::Add, None, hooks);
 }
 
 /// Worker body: fetches mod downloads from Deadlock Mods API with `GameBanana` fallback.
@@ -206,6 +227,7 @@ fn start_install_with_mode<S: 'static>(
     s: &mut S,
     mod_id: String,
     mode: PickerInstallMode,
+    target_artifact: Option<&str>,
     hooks: Hooks<S>,
 ) {
     let read = hooks.read;
@@ -222,7 +244,7 @@ fn start_install_with_mode<S: 'static>(
     }
 
     if let Some((source, listing)) = read(s).registry_listings.get(&mod_id).cloned() {
-        start_registry_install(s, mod_dto, &source, listing, mode, hooks);
+        start_registry_install(s, mod_dto, &source, listing, mode, target_artifact, hooks);
         return;
     }
 
@@ -260,6 +282,7 @@ fn start_install_with_mode<S: 'static>(
                                 file,
                                 sha256: None,
                                 resolver: None,
+                                selected_paths: None,
                             };
                             download_and_install_files(
                                 app,
@@ -278,6 +301,7 @@ fn start_install_with_mode<S: 'static>(
                                 file,
                                 sha256: None,
                                 resolver: None,
+                                selected_paths: None,
                             })
                             .collect();
                         let st = write(app);
@@ -307,12 +331,119 @@ fn start_install_with_mode<S: 'static>(
     );
 }
 
+fn component_entries(
+    rel: &NativeRelease,
+    plan: &ComponentPlan,
+    chosen_ids: &[String],
+) -> Vec<DownloadPickerEntry> {
+    let mut paths_by_artifact: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for file in plan.selected_files(chosen_ids) {
+        let list = paths_by_artifact
+            .entry(file.artifact_id.as_str())
+            .or_default();
+        if !list.contains(&file.path) {
+            list.push(file.path.clone());
+        }
+    }
+    rel.artifacts
+        .iter()
+        .filter_map(|art| {
+            let paths = paths_by_artifact.remove(art.id.as_str())?;
+            Some(DownloadPickerEntry {
+                file: DownloadFile {
+                    url: art.download_url(),
+                    name: art.filename.clone(),
+                    size: art.size,
+                    md5_checksum: art.md5.clone(),
+                },
+                sha256: art.sha256.clone(),
+                resolver: art.resolver_url.clone(),
+                selected_paths: Some(paths),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn confirm_component_picker<S: 'static>(s: &mut S, hooks: Hooks<S>) {
+    let Some(picker) = (hooks.read)(s).component_picker().cloned() else {
+        return;
+    };
+    let chosen = picker.selected_vec();
+    let Some(valid) = picker.plan.validate_saved_selection(&chosen) else {
+        return;
+    };
+    let entries = component_entries(&picker.release, &picker.plan, &valid);
+    download_and_install_with_components(
+        s,
+        picker.mod_dto,
+        entries,
+        picker.mode,
+        picker.allowed_origins,
+        Some(valid),
+        hooks,
+    );
+}
+
+fn start_registry_component_install<S: 'static>(
+    s: &mut S,
+    mod_dto: ModDto,
+    rel: NativeRelease,
+    plan: ComponentPlan,
+    mode: PickerInstallMode,
+    allowed_origins: Option<Vec<String>>,
+    hooks: Hooks<S>,
+) {
+    let read = hooks.read;
+    let write = hooks.write;
+    let already_installed = read(s).installed_ids.contains(&mod_dto.id);
+    let saved = already_installed
+        .then(|| read(s).component_choices_by_id.get(&mod_dto.id).cloned())
+        .flatten();
+    if mode == PickerInstallMode::Replace
+        && let Some(valid) = saved.and_then(|ids| plan.validate_saved_selection(&ids))
+    {
+        let entries = component_entries(&rel, &plan, &valid);
+        download_and_install_with_components(
+            s,
+            mod_dto,
+            entries,
+            mode,
+            allowed_origins,
+            Some(valid),
+            hooks,
+        );
+        return;
+    }
+    if plan.choice_groups.is_empty() {
+        let defaults = plan.default_selection();
+        let entries = component_entries(&rel, &plan, &defaults);
+        download_and_install_with_components(
+            s,
+            mod_dto,
+            entries,
+            mode,
+            allowed_origins,
+            Some(defaults),
+            hooks,
+        );
+        return;
+    }
+    write(s).open_component_picker(ComponentPickerModal::new(
+        mod_dto,
+        rel,
+        plan,
+        mode,
+        allowed_origins,
+    ));
+}
+
 fn start_registry_install<S: 'static>(
     s: &mut S,
     mod_dto: ModDto,
     source: &AddedSource,
     listing: NativeListing,
     mode: PickerInstallMode,
+    target_artifact: Option<&str>,
     hooks: Hooks<S>,
 ) {
     let read = hooks.read;
@@ -332,21 +463,37 @@ fn start_registry_install<S: 'static>(
         write(s).banner = Some((Tone::Warn, i18n::browse_err_no_artifacts().into()));
         return;
     }
+    let allowed_origins = Some(source.download_origins.clone());
+    if let Some(plan) = rel.installation.clone() {
+        start_registry_component_install(s, mod_dto, rel, plan, mode, allowed_origins, hooks);
+        return;
+    }
+    let already_installed = read(s).installed_ids.contains(&mod_dto.id);
     let entries: Vec<DownloadPickerEntry> = rel
         .artifacts
         .into_iter()
+        .filter(|art| target_artifact.is_none_or(|aid| art.id == aid))
         .map(|art| DownloadPickerEntry {
             file: DownloadFile {
                 url: art.download_url(),
                 name: art.filename,
                 size: art.size,
-                md5_checksum: None,
+                md5_checksum: art.md5,
             },
             sha256: art.sha256,
             resolver: art.resolver_url,
+            selected_paths: None,
         })
         .collect();
-    let allowed_origins = Some(source.download_origins.clone());
+    if let Some(aid) = target_artifact
+        && entries.is_empty()
+    {
+        write(s).banner = Some((
+            Tone::Warn,
+            format!("Artifact {aid} was not found in the current release."),
+        ));
+        return;
+    }
     if entries.len() == 1 && mode == PickerInstallMode::Replace {
         download_and_install_files(s, mod_dto, entries, mode, allowed_origins, hooks);
         return;
@@ -356,7 +503,6 @@ fn start_registry_install<S: 'static>(
         .get(&mod_dto.id)
         .cloned()
         .unwrap_or_default();
-    let already_installed = read(s).installed_ids.contains(&mod_dto.id);
     write(s).open_download_picker(DownloadPickerModal::new(
         mod_dto.id,
         mod_dto.name,
@@ -614,6 +760,7 @@ fn run_download_install_blocking<S: 'static>(
     entries: &[DownloadPickerEntry],
     mode: PickerInstallMode,
     allowed_origins: Option<&[String]>,
+    chosen_components: Option<&[String]>,
     cancel: &Arc<AtomicBool>,
     handle: &AppHandle<S>,
     hooks: Hooks<S>,
@@ -670,9 +817,18 @@ fn run_download_install_blocking<S: 'static>(
         PickerInstallMode::Replace => InstallMode::Replace,
         PickerInstallMode::Add => InstallMode::Append,
     };
+    let selections: Vec<ArchiveSelection> = batch
+        .archive_paths
+        .iter()
+        .zip(entries)
+        .map(|(archive, entry)| ArchiveSelection {
+            archive: archive.clone(),
+            selected_paths: entry.selected_paths.clone(),
+        })
+        .collect();
     let guard = InstallGuard::acquire(&paths.addons).map_err(|e| e.to_string())?;
-    let sc = install_archives_with_cancel(
-        &batch.archive_paths,
+    let sc = install_selected_archives_with_cancel(
+        &selections,
         meta,
         core_mode,
         &paths,
@@ -681,6 +837,10 @@ fn run_download_install_blocking<S: 'static>(
         guard.permit(),
     )
     .map_err(|e| e.to_string())?;
+
+    if let Some(chosen) = chosen_components {
+        let _ = save_component_choices(&paths.addons, &sc.mod_id, chosen);
+    }
 
     let _ = sidecar::record_files(
         &paths.addons,
@@ -709,6 +869,7 @@ fn apply_install_result<S: 'static>(
     app: &mut S,
     mod_dto_done: ModDto,
     mode: PickerInstallMode,
+    chosen_components: Option<Vec<String>>,
     res: Result<Result<InstallOutcome, String>, String>,
     hooks: Hooks<S>,
 ) {
@@ -720,6 +881,10 @@ fn apply_install_result<S: 'static>(
         Ok(Ok(outcome)) => {
             let b = write(app);
             b.installed_ids.insert(mod_dto_done.id.clone());
+            if let Some(chosen) = chosen_components {
+                b.component_choices_by_id
+                    .insert(mod_dto_done.id.clone(), chosen);
+            }
             let entry = b
                 .installed_files_by_id
                 .entry(mod_dto_done.id.clone())
@@ -774,6 +939,18 @@ pub(super) fn download_and_install_files<S: 'static>(
     allowed_origins: Option<Vec<String>>,
     hooks: Hooks<S>,
 ) {
+    download_and_install_with_components(s, mod_dto, entries, mode, allowed_origins, None, hooks);
+}
+
+fn download_and_install_with_components<S: 'static>(
+    s: &mut S,
+    mod_dto: ModDto,
+    entries: Vec<DownloadPickerEntry>,
+    mode: PickerInstallMode,
+    allowed_origins: Option<Vec<String>>,
+    chosen_components: Option<Vec<String>>,
+    hooks: Hooks<S>,
+) {
     if entries.is_empty() {
         return;
     }
@@ -808,6 +985,7 @@ pub(super) fn download_and_install_files<S: 'static>(
     let mod_dto_done = mod_dto;
     let api_base = (hooks.api_url)(s);
     let ui_h = handle.clone();
+    let chosen_work = chosen_components.clone();
 
     spawn_worker(
         "shiv-rune-mod-install",
@@ -818,6 +996,7 @@ pub(super) fn download_and_install_files<S: 'static>(
                 &entries,
                 mode,
                 allowed_origins.as_deref(),
+                chosen_work.as_deref(),
                 &cancel,
                 &handle,
                 hooks,
@@ -825,7 +1004,7 @@ pub(super) fn download_and_install_files<S: 'static>(
         },
         move |res| {
             ui_h.update(move |app, _| {
-                apply_install_result(app, mod_dto_done, mode, res, hooks);
+                apply_install_result(app, mod_dto_done, mode, chosen_components, res, hooks);
             });
         },
     );

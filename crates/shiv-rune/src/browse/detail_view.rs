@@ -20,7 +20,7 @@ use shiv_app::thumbs::thumb_url_cow;
 use shiv_core::link::is_web_link;
 
 use super::list_view::install_control;
-use super::worker::download_and_install_files;
+use super::worker::{confirm_component_picker, download_and_install_files};
 use super::{BrowseState, DETAIL_TITLE, DetailOrigin, Hooks, LocalDetailMeta, PickerInstallMode};
 use crate::detail_tabs;
 use crate::i18n;
@@ -1146,6 +1146,143 @@ pub(crate) fn download_picker_modal<S: 'static>(
         .mount(paint, &mut layer);
     Some(
         el().key("download-picker-dlg")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .children(layer),
+    )
+}
+
+fn component_group_section<S: 'static>(
+    picker: &super::ComponentPickerModal,
+    g_idx: usize,
+    group: &shiv_api::ChoiceGroup,
+    p: &Palette,
+    kit: &Kit,
+    write: fn(&mut S) -> &mut BrowseState,
+) -> El {
+    let mut group_col = col()
+        .w_full()
+        .gap(6.0)
+        .child(text(&group.label).font(type_::LABEL).color(p.text));
+    for cid in &group.component_ids {
+        let Some(comp) = picker.plan.components.iter().find(|c| c.id == *cid) else {
+            continue;
+        };
+        let checked = picker.selected.contains(cid);
+        let cid_toggle = cid.clone();
+        let cid_row = cid.clone();
+        let item = row()
+            .key(format!("comp-row-{g_idx}-{cid}"))
+            .w_full()
+            .padding(10.0)
+            .gap(10.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .radius(radius::SM)
+            .fill(if checked { p.accent_soft } else { p.sunken })
+            .border(1.0, if checked { p.accent } else { p.border })
+            .hover_fill(if checked {
+                p.accent_soft
+            } else {
+                p.surface_raised
+            })
+            .on_press(move |s: &mut S| {
+                if let Some(m) = write(s).component_picker_mut() {
+                    m.toggle(g_idx, &cid_row);
+                }
+            })
+            .child(
+                el().key(format!("comp-check-{g_idx}-{cid}")).child(
+                    Checkbox::new(checked)
+                        .on_toggle(move |s: &mut S| {
+                            if let Some(m) = write(s).component_picker_mut() {
+                                m.toggle(g_idx, &cid_toggle);
+                            }
+                        })
+                        .build(kit),
+                ),
+            )
+            .child(
+                text(&comp.label)
+                    .font(type_::LABEL)
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
+            );
+        group_col = group_col.child(item);
+    }
+    group_col
+}
+
+/// Renders the `ComponentPicker` modal for `dmm-source` `mode: "components"` releases.
+pub(crate) fn component_picker_modal<S: 'static>(
+    state: &BrowseState,
+    p: &Palette,
+    kit: &Kit,
+    hooks: Hooks<S>,
+) -> Option<El> {
+    let picker = state.component_picker()?;
+    let write = hooks.write;
+    let paint = paint_from_palette(p);
+
+    let mut list = col().w_full().gap(12.0);
+    for (g_idx, group) in picker.plan.choice_groups.iter().enumerate() {
+        list = list.child(component_group_section(picker, g_idx, group, p, kit, write));
+    }
+
+    let scroll_y = Arc::clone(&picker.scroll_y_bits);
+    let max_scroll = Arc::clone(&picker.max_scroll_bits);
+    let list_viewport = col()
+        .key("component-picker-scroll")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .max_h(360.0)
+        .focusable(true)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_scroll_offset(move |pos: ScrollPos| {
+            scroll_y.store(pos.offset[1].to_bits(), Ordering::Relaxed);
+            max_scroll.store(pos.max[1].to_bits(), Ordering::Relaxed);
+        })
+        .child(list.pr(14.0))
+        .scroll_bar_styled(ui_kit::scrollbar_style(p, kit));
+
+    let valid = picker.is_valid();
+    let install_btn = UiButton::new(i18n::install_label())
+        .key("component-picker-install")
+        .tone(ButtonTone::Primary)
+        .size(ButtonSize::Regular)
+        .disabled(!valid)
+        .on_press(move |s: &mut S| confirm_component_picker(s, hooks))
+        .build(paint);
+
+    let built = ModalPanel::new(
+        "component-picker-panel",
+        picker.mod_dto.name.clone(),
+        ModalWidth::Wide,
+    )
+    .description(i18n::browse_detail_choose_file())
+    .body(list_viewport)
+    .button(
+        UiButton::new(i18n::cancel())
+            .tone(ButtonTone::Ghost)
+            .size(ButtonSize::Regular)
+            .on_press(move |s: &mut S| write(s).close_modal())
+            .build(paint),
+    )
+    .button(install_btn)
+    .build(paint);
+
+    let mut layer = Vec::with_capacity(2);
+    ModalSheet::new("component-picker-dlg", built)
+        .bounds(ScrimBounds::Window)
+        .on_close(move |s: &mut S| write(s).close_modal())
+        .mount(paint, &mut layer);
+    Some(
+        el().key("component-picker-dlg")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .children(layer),
     )

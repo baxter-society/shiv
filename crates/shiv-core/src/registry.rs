@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::addons;
+use crate::fs_util;
 use crate::game::GamePaths;
 use crate::install::{self, InstallError};
 use crate::sidecar::{self, Sidecar};
@@ -704,4 +705,42 @@ pub fn installed_from(mods: &[sidecar::InstalledMod]) -> BTreeMap<String, &Sidec
             Some((listing, s))
         })
         .collect()
+}
+
+fn component_choices_path(addons: &Path) -> PathBuf {
+    addons.join(".shiv").join("components.json")
+}
+
+/// Load saved component choices (`mod_id -> component_ids`) from `<addons>/.shiv/components.json`.
+#[must_use]
+pub fn load_component_choices(addons: &Path) -> BTreeMap<String, Vec<String>> {
+    let path = component_choices_path(addons);
+    let Ok(bytes) = fs::read(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// Persist the user's chosen component IDs for `mod_id` under `<addons>/.shiv/components.json`.
+///
+/// # Errors
+///
+/// Returns [`RegistryError::Io`] if the file cannot be serialized or written atomically.
+pub fn save_component_choices(
+    addons: &Path,
+    mod_id: &str,
+    components: &[String],
+) -> Result<(), RegistryError> {
+    let mut map = load_component_choices(addons);
+    if components.is_empty() {
+        map.remove(mod_id);
+    } else {
+        map.insert(mod_id.to_owned(), components.to_vec());
+    }
+    let dir = addons.join(".shiv");
+    fs::create_dir_all(&dir).map_err(|source| RegistryError::Io { path: dir, source })?;
+    let path = component_choices_path(addons);
+    let bytes = serde_json::to_vec_pretty(&map).map_err(RegistryError::Parse)?;
+    fs_util::write_atomic(&path, &bytes).map_err(|source| RegistryError::Io { path, source })?;
+    Ok(())
 }

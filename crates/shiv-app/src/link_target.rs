@@ -47,6 +47,12 @@ const NOT_AN_INSTALL_LINK: &str =
     "That Deadlock Mod Manager or Grimoire link does not name a mod to install.";
 const NOT_A_GAMEBANANA_DOWNLOAD: &str =
     "That install link names a download outside gamebanana.com, which Shiv does not install.";
+const NOT_A_SOURCE_ADD_LINK: &str =
+    "That Deadlock Mod Manager add-source link is missing a valid source URL.";
+const NOT_A_SOURCE_ADD_URL: &str =
+    "That add-source link must point to an https:// (or loopback) descriptor URL.";
+const NOT_A_SOURCE_INSTALL_LINK: &str =
+    "That Deadlock Mod Manager source-install link is missing required parameters.";
 
 /// What the install dialog does with pasted text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +74,16 @@ pub enum LinkTarget {
         archive_url: String,
         kind: SubmissionKind,
         mod_id: Option<String>,
+    },
+    /// A DMM 1-click `sources/add?url=...` link to review a custom registry.
+    RegistryDescriptor { url: String },
+    /// A DMM 1-click `sources/install?url=...&source=...&listing=...` link.
+    SourceInstall {
+        url: String,
+        source: String,
+        listing: String,
+        release: Option<String>,
+        artifact: Option<String>,
     },
 }
 
@@ -156,21 +172,9 @@ fn is_gamebanana_download_url(url: &str) -> bool {
     host_is(host, "gamebanana.com") && path.starts_with("/dl/")
 }
 
-fn parse_file_uri(raw: &str) -> Option<String> {
-    let rest = after_scheme(raw, "file://")?;
-    let raw_path = if rest.starts_with('/') {
-        rest
-    } else if rest
-        .get(..10)
-        .is_some_and(|head| head.eq_ignore_ascii_case("localhost/"))
-    {
-        &rest["localhost".len()..]
-    } else {
-        return None;
-    };
-    let raw_path = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
-    let mut bytes = Vec::with_capacity(raw_path.len());
-    let raw_bytes = raw_path.as_bytes();
+fn percent_decode(raw: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let raw_bytes = raw.as_bytes();
     let mut i = 0;
     while i < raw_bytes.len() {
         if raw_bytes[i] == b'%' {
@@ -187,6 +191,23 @@ fn parse_file_uri(raw: &str) -> Option<String> {
     if decoded.chars().any(char::is_control) {
         return None;
     }
+    Some(decoded)
+}
+
+fn parse_file_uri(raw: &str) -> Option<String> {
+    let rest = after_scheme(raw, "file://")?;
+    let raw_path = if rest.starts_with('/') {
+        rest
+    } else if rest
+        .get(..10)
+        .is_some_and(|head| head.eq_ignore_ascii_case("localhost/"))
+    {
+        &rest["localhost".len()..]
+    } else {
+        return None;
+    };
+    let raw_path = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+    let decoded = percent_decode(raw_path)?;
     let d_bytes = decoded.as_bytes();
     if d_bytes.len() >= 4
         && d_bytes[0] == b'/'
@@ -261,6 +282,9 @@ pub fn classify_clipboard(text: &str) -> Option<ClipboardTarget> {
             mod_id: Some(remote_id),
             ..
         } => Some(ClipboardTarget::GameBananaPage { kind, remote_id }),
+        LinkTarget::RegistryDescriptor { url } if shiv_api::is_https_or_loopback(&url) => {
+            Some(ClipboardTarget::RegistryDescriptor { url })
+        }
         LinkTarget::Download { url } if shiv_api::is_https_or_loopback(&url) => {
             if is_registry_descriptor_url(&url) {
                 Some(ClipboardTarget::RegistryDescriptor { url })
@@ -270,7 +294,10 @@ pub fn classify_clipboard(text: &str) -> Option<ClipboardTarget> {
                 Some(ClipboardTarget::WebUrl { url })
             }
         }
-        LinkTarget::ManagerInstall { mod_id: None, .. } | LinkTarget::Download { .. } => None,
+        LinkTarget::ManagerInstall { mod_id: None, .. }
+        | LinkTarget::RegistryDescriptor { .. }
+        | LinkTarget::SourceInstall { .. }
+        | LinkTarget::Download { .. } => None,
     }
 }
 
@@ -343,9 +370,114 @@ fn web_target(url: &str, rest: &str) -> Result<LinkTarget, String> {
     })
 }
 
+fn validate_source_descriptor_url(raw: &str) -> Result<String, String> {
+    let decoded = percent_decode(raw).ok_or_else(|| NOT_A_SOURCE_ADD_LINK.to_owned())?;
+    let url = decoded.trim();
+    if url.is_empty()
+        || url.len() > MAX_CLIPBOARD_BYTES
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !shiv_api::is_https_or_loopback(url)
+    {
+        return Err(NOT_A_SOURCE_ADD_URL.to_owned());
+    }
+    Ok(url.to_owned())
+}
+
+/// Parse a `sources/add?url=...` 1-click payload, holding the target URL to
+/// `https://` or loopback without control characters or whitespace.
+fn source_add_target(query: Option<&str>) -> Result<LinkTarget, String> {
+    let query = query.ok_or_else(|| NOT_A_SOURCE_ADD_LINK.to_owned())?;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("url") {
+            return Ok(LinkTarget::RegistryDescriptor {
+                url: validate_source_descriptor_url(value)?,
+            });
+        }
+    }
+    Err(NOT_A_SOURCE_ADD_LINK.to_owned())
+}
+
+/// Parse a `sources/install?url=...&source=...&listing=...` 1-click payload.
+fn source_install_target(query: Option<&str>) -> Result<LinkTarget, String> {
+    let query = query.ok_or_else(|| NOT_A_SOURCE_INSTALL_LINK.to_owned())?;
+    let mut url: Option<String> = None;
+    let mut source: Option<String> = None;
+    let mut listing: Option<String> = None;
+    let mut release: Option<String> = None;
+    let mut artifact: Option<String> = None;
+
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("url") {
+            url = Some(validate_source_descriptor_url(value)?);
+        } else if key.eq_ignore_ascii_case("source") {
+            let decoded =
+                percent_decode(value).ok_or_else(|| NOT_A_SOURCE_INSTALL_LINK.to_owned())?;
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                source = Some(trimmed.to_owned());
+            }
+        } else if key.eq_ignore_ascii_case("listing") {
+            let decoded =
+                percent_decode(value).ok_or_else(|| NOT_A_SOURCE_INSTALL_LINK.to_owned())?;
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                listing = Some(trimmed.to_owned());
+            }
+        } else if key.eq_ignore_ascii_case("release") {
+            let decoded =
+                percent_decode(value).ok_or_else(|| NOT_A_SOURCE_INSTALL_LINK.to_owned())?;
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                release = Some(trimmed.to_owned());
+            }
+        } else if key.eq_ignore_ascii_case("artifact") {
+            let decoded =
+                percent_decode(value).ok_or_else(|| NOT_A_SOURCE_INSTALL_LINK.to_owned())?;
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                artifact = Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    match (url, source, listing) {
+        (Some(url), Some(source), Some(listing)) => Ok(LinkTarget::SourceInstall {
+            url,
+            source,
+            listing,
+            release,
+            artifact,
+        }),
+        _ => Err(NOT_A_SOURCE_INSTALL_LINK.to_owned()),
+    }
+}
+
 /// A DMM or Grimoire 1-click payload after the scheme. Only a GameBanana
-/// archive passes, as both managers enforce on their own links.
+/// archive, `sources/add?url=...`, or `sources/install?...` passes.
 fn manager_target(payload: &str) -> Result<LinkTarget, String> {
+    let trimmed = payload.trim();
+    let without_slashes = trimmed.strip_prefix("//").unwrap_or(trimmed);
+    let path_and_query = without_slashes
+        .split_once('#')
+        .map_or(without_slashes, |(head, _)| head);
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    let normalized_path = path.trim_end_matches('/');
+    if normalized_path.eq_ignore_ascii_case("sources/add") {
+        return source_add_target(query);
+    }
+    if normalized_path.eq_ignore_ascii_case("sources/install") {
+        return source_install_target(query);
+    }
+
     let parts: Vec<&str> = payload.split(',').collect();
     if parts.len() > 3 {
         return Err(NOT_AN_INSTALL_LINK.into());
@@ -919,5 +1051,94 @@ mod tests {
         assert!(!is_hierarchical_manager_uri(
             "https://gamebanana.com/mods/1"
         ));
+    }
+
+    #[test]
+    fn manager_sources_add_links_parse_and_validate_url() {
+        assert_eq!(
+            classify(
+                "deadlock-mod-manager://sources/add?url=https%3A%2F%2Fwoflo.dev%2Fdeadlock-skins%2Fdmm-source.json"
+            ),
+            Ok(Some(LinkTarget::RegistryDescriptor {
+                url: "https://woflo.dev/deadlock-skins/dmm-source.json".into(),
+            }))
+        );
+        assert_eq!(
+            classify(
+                "dlmm://sources/add/?name=Test&url=https://luxus.github.io/deadlock-mods/dmm-source.json#top"
+            ),
+            Ok(Some(LinkTarget::RegistryDescriptor {
+                url: "https://luxus.github.io/deadlock-mods/dmm-source.json".into(),
+            }))
+        );
+        assert_eq!(
+            classify(
+                "deadlock-mod-manager:sources/add?url=http%3A%2F%2F127.0.0.1%3A8080%2Fdmm-source.json"
+            ),
+            Ok(Some(LinkTarget::RegistryDescriptor {
+                url: "http://127.0.0.1:8080/dmm-source.json".into(),
+            }))
+        );
+        assert_eq!(
+            classify_clipboard(
+                "deadlock-mod-manager://sources/add?url=https%3A%2F%2Fwoflo.dev%2Fdeadlock-skins%2Fdmm-source.json"
+            ),
+            Some(ClipboardTarget::RegistryDescriptor {
+                url: "https://woflo.dev/deadlock-skins/dmm-source.json".into(),
+            })
+        );
+
+        for invalid in [
+            "deadlock-mod-manager://sources/add",
+            "deadlock-mod-manager://sources/add?",
+            "deadlock-mod-manager://sources/add?name=only",
+            "deadlock-mod-manager://sources/add?url=",
+            "deadlock-mod-manager://sources/add?url=%zz",
+            "deadlock-mod-manager://sources/add?url=http%3A%2F%2Fevil.com%2Fdmm-source.json",
+            "deadlock-mod-manager://sources/add?url=file%3A%2F%2F%2Fetc%2Fpasswd",
+            "deadlock-mod-manager://sources/add?url=https%3A%2F%2Fuser%40evil.com%2Fdmm-source.json",
+            "deadlock-mod-manager://sources/add?url=https%3A%2F%2Fexample.com%2Fa%20b.json",
+        ] {
+            let refused = classify(invalid);
+            assert!(refused.is_err(), "{invalid} was not refused: {refused:?}");
+            assert_eq!(classify_clipboard(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn manager_sources_install_links_parse_and_validate() {
+        assert_eq!(
+            classify(
+                "deadlock-mod-manager://sources/install?url=https%3A%2F%2Fwoflo.dev%2Fdeadlock-skins%2Fdmm-source.json&source=woflo-skins&listing=venator-grey-sweatpants&release=1.0.1-2f679735&artifact=release-zip"
+            ),
+            Ok(Some(LinkTarget::SourceInstall {
+                url: "https://woflo.dev/deadlock-skins/dmm-source.json".into(),
+                source: "woflo-skins".into(),
+                listing: "venator-grey-sweatpants".into(),
+                release: Some("1.0.1-2f679735".into()),
+                artifact: Some("release-zip".into()),
+            }))
+        );
+        assert_eq!(
+            classify(
+                "dlmm://sources/install?url=https%3A%2F%2Fexample.org%2Fdmm-source.json&source=my-source&listing=mod-1"
+            ),
+            Ok(Some(LinkTarget::SourceInstall {
+                url: "https://example.org/dmm-source.json".into(),
+                source: "my-source".into(),
+                listing: "mod-1".into(),
+                release: None,
+                artifact: None,
+            }))
+        );
+        for invalid in [
+            "deadlock-mod-manager://sources/install",
+            "deadlock-mod-manager://sources/install?url=https%3A%2F%2Fexample.org%2Fd.json",
+            "deadlock-mod-manager://sources/install?url=https%3A%2F%2Fexample.org%2Fd.json&source=s",
+            "deadlock-mod-manager://sources/install?url=http%3A%2F%2Fevil.com%2Fd.json&source=s&listing=l",
+            "deadlock-mod-manager://sources/install?url=https%3A%2F%2Fexample.org%2Fd.json&source=&listing=l",
+        ] {
+            assert!(classify(invalid).is_err(), "{invalid} was not refused");
+        }
     }
 }

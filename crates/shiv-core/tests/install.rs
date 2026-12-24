@@ -1240,3 +1240,60 @@ fn install_archives_refuses_invalid_batches_without_touching_existing_files() {
         sidecar_before
     );
 }
+
+#[test]
+fn install_selected_archives_extracts_only_chosen_component_vpks() {
+    use std::sync::atomic::AtomicBool;
+    let e = env();
+    let archive = zip_in(
+        &e,
+        &[
+            ("base/notice.vpk", b"base-bytes"),
+            ("blue/choice.vpk", b"blue-bytes"),
+            ("red/choice.vpk", b"red-bytes"),
+        ],
+    );
+    let cancel = AtomicBool::new(false);
+    let guard = shiv_core::install::InstallGuard::acquire(&e.paths.addons).unwrap();
+    let sc = install::install_selected_archives_with_cancel(
+        &[install::ArchiveSelection {
+            archive: archive.clone(),
+            selected_paths: Some(vec![
+                "base/notice.vpk".to_owned(),
+                "red/choice.vpk".to_owned(),
+            ]),
+        }],
+        meta("choices-mod"),
+        install::InstallMode::Replace,
+        &e.paths,
+        not_running,
+        &cancel,
+        guard.permit(),
+    )
+    .unwrap();
+    assert_eq!(sc.vpks.len(), 2);
+    assert_eq!(
+        fs::read(e.paths.addons.join("pak01_dir.vpk")).unwrap(),
+        b"red-bytes"
+    );
+    assert_eq!(
+        fs::read(e.paths.addons.join("pak02_dir.vpk")).unwrap(),
+        b"base-bytes"
+    );
+    assert!(!e.paths.addons.join("pak03_dir.vpk").exists());
+
+    let missing = install::install_selected_archives_with_cancel(
+        &[install::ArchiveSelection {
+            archive,
+            selected_paths: Some(vec!["missing/choice.vpk".to_owned()]),
+        }],
+        meta("choices-mod"),
+        install::InstallMode::Replace,
+        &e.paths,
+        not_running,
+        &cancel,
+        guard.permit(),
+    )
+    .unwrap_err();
+    assert!(matches!(missing, InstallError::NoVpk), "{missing}");
+}

@@ -639,3 +639,245 @@ fn is_trusted_share_download_url_pins_domains_and_rejects_userinfo_or_downgrades
         "https://files.gamebanana.com/mod.zip\n"
     ));
 }
+
+#[test]
+fn component_installation_plans_validate_and_select_files() {
+    let client = NativeSourceClient::new();
+    let served = origin_stub(|origin, req| match req.url() {
+        "/d.json" => json(descriptor(origin, "static", "indexUrl")),
+        "/catalog.json" => json(format!(
+            r#"{{
+                "snapshotId": "snap-1",
+                "items": [
+                    {{
+                        "id": "choices-mod",
+                        "title": "Choices Mod",
+                        "availability": "available",
+                        "detailUrl": "{origin}/choices.json"
+                    }},
+                    {{
+                        "id": "bad-path",
+                        "title": "Bad Path",
+                        "availability": "available",
+                        "detailUrl": "{origin}/bad.json"
+                    }}
+                ]
+            }}"#
+        )),
+        "/choices.json" => json(format!(
+            r#"{{
+                "id": "choices-mod",
+                "title": "Choices Mod",
+                "availability": "available",
+                "release": {{
+                    "id": "r1",
+                    "contentRevision": "rev1",
+                    "artifacts": [
+                        {{
+                            "id": "choices-archive",
+                            "filename": "choices.zip",
+                            "format": "zip",
+                            "download": {{"url": "{origin}/choices.zip"}}
+                        }}
+                    ],
+                    "installation": {{
+                        "mode": "components",
+                        "components": [
+                            {{
+                                "id": "base",
+                                "label": "Required base",
+                                "files": [{{"artifactId": "choices-archive", "path": "base/notice.vpk"}}]
+                            }},
+                            {{
+                                "id": "blue",
+                                "label": "Blue",
+                                "files": [{{"artifactId": "choices-archive", "path": "blue/choice.vpk"}}]
+                            }},
+                            {{
+                                "id": "red",
+                                "label": "Red",
+                                "files": [{{"artifactId": "choices-archive", "path": "red/choice.vpk"}}]
+                            }}
+                        ],
+                        "requiredComponents": ["base"],
+                        "choiceGroups": [
+                            {{
+                                "id": "color",
+                                "label": "Notice color",
+                                "minSelections": 1,
+                                "maxSelections": 1,
+                                "componentIds": ["blue", "red"],
+                                "defaultComponentIds": ["blue"]
+                            }}
+                        ]
+                    }}
+                }}
+            }}"#
+        )),
+        "/bad.json" => json(format!(
+            r#"{{
+                "id": "bad-path",
+                "title": "Bad Path",
+                "availability": "available",
+                "release": {{
+                    "id": "r2",
+                    "contentRevision": "rev2",
+                    "artifacts": [
+                        {{
+                            "id": "a1",
+                            "filename": "a.zip",
+                            "format": "zip",
+                            "download": {{"url": "{origin}/a.zip"}}
+                        }}
+                    ],
+                    "installation": {{
+                        "mode": "components",
+                        "components": [
+                            {{
+                                "id": "base",
+                                "label": "Base",
+                                "files": [{{"artifactId": "a1", "path": "../evil.vpk"}}]
+                            }}
+                        ],
+                        "requiredComponents": ["base"]
+                    }}
+                }}
+            }}"#
+        )),
+        _ => json("").with_status_code(404),
+    });
+
+    let src = client
+        .fetch_descriptor(&format!("{served}/d.json"))
+        .unwrap();
+    let listings = client.fetch_catalog(&src).unwrap();
+    assert_eq!(listings.len(), 2);
+
+    let good = &listings[0];
+    assert!(
+        good.installable(),
+        "problem={:?} available={} removed={} release={:?}",
+        good.problem,
+        good.available,
+        good.removed,
+        good.release
+    );
+    let plan = good
+        .release
+        .as_ref()
+        .unwrap()
+        .installation
+        .as_ref()
+        .unwrap();
+    assert_eq!(plan.default_selection(), vec!["base", "blue"]);
+    let files: Vec<&str> = plan
+        .selected_files(&["red".into()])
+        .into_iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(files, vec!["base/notice.vpk", "red/choice.vpk"]);
+    assert_eq!(
+        plan.validate_saved_selection(&["base".into(), "red".into()]),
+        Some(vec!["base".into(), "red".into()])
+    );
+    assert_eq!(
+        plan.validate_saved_selection(&["base".into(), "removed".into()]),
+        None
+    );
+
+    let bad = &listings[1];
+    assert!(!bad.installable());
+    assert!(bad.problem.as_deref().unwrap().contains("invalid VPK path"));
+}
+
+#[test]
+fn inline_listings_md5_description_format_and_history_template_work() {
+    let client = NativeSourceClient::new();
+    let served = origin_stub(|origin, req| match req.url() {
+        "/d.json" => json(format!(
+            r#"{{
+                "format": "dmm-source",
+                "protocolVersion": "1.0",
+                "sourceId": "inline-source",
+                "name": "Inline Source",
+                "gameId": "deadlock",
+                "catalog": {{
+                    "kind": "static",
+                    "indexUrl": "{origin}/catalog.json",
+                    "releaseHistoryUrlTemplate": "{origin}/mods/{{id}}/releases.json"
+                }},
+                "networkOrigins": {{
+                    "api": ["{origin}"],
+                    "downloads": ["{origin}"],
+                    "media": ["{origin}"]
+                }}
+            }}"#
+        )),
+        "/catalog.json" => json(format!(
+            r##"{{
+                "snapshotId": "snap-inline",
+                "items": [
+                    {{
+                        "id": "inline-mod",
+                        "title": "Inline Mod",
+                        "availability": "available",
+                        "description": "# Hello",
+                        "descriptionFormat": "markdown",
+                        "release": {{
+                            "id": "r1",
+                            "contentRevision": "rev1",
+                            "artifacts": [
+                                {{
+                                    "id": "a1",
+                                    "filename": "inline.vpk",
+                                    "format": "vpk",
+                                    "download": {{"url": "{origin}/inline.vpk"}},
+                                    "hashes": {{"md5": "D41D8CD98F00B204E9800998ECF8427E"}}
+                                }}
+                            ]
+                        }}
+                    }},
+                    {{
+                        "id": "both-releases",
+                        "title": "Both",
+                        "availability": "available",
+                        "releaseUrl": "{origin}/r.json",
+                        "release": {{
+                            "id": "r2",
+                            "contentRevision": "rev2",
+                            "artifacts": []
+                        }}
+                    }}
+                ]
+            }}"##
+        )),
+        _ => json("").with_status_code(404),
+    });
+
+    let src = client
+        .fetch_descriptor(&format!("{served}/d.json"))
+        .unwrap();
+    let listings = client.fetch_catalog(&src).unwrap();
+    assert_eq!(listings.len(), 2);
+
+    let inline = &listings[0];
+    assert!(inline.installable(), "problem={:?}", inline.problem);
+    assert_eq!(inline.description_format.as_deref(), Some("markdown"));
+    assert_eq!(
+        inline.release_history_url.as_deref(),
+        Some(format!("{served}/mods/inline-mod/releases.json").as_str())
+    );
+    assert_eq!(
+        inline.release.as_ref().unwrap().artifacts[0].md5.as_deref(),
+        Some("d41d8cd98f00b204e9800998ecf8427e")
+    );
+
+    let both = &listings[1];
+    assert!(!both.installable());
+    assert!(
+        both.problem
+            .as_deref()
+            .unwrap()
+            .contains("both release and releaseUrl")
+    );
+}
