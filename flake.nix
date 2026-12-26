@@ -63,7 +63,7 @@
     in
       (blood-nix.lib.${system}.buildBloodPackage {
         pname = "shiv";
-        version = "0.1.0";
+        version = "0.34.0";
         src = ./.;
         entry = "shiv_ui.main";
         release = true;
@@ -75,6 +75,7 @@
         postInstall = nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
           mkdir -p "$out/share/shiv"
           cp -r ${./blood/shiv_ui/assets} "$out/share/shiv/ui-assets"
+          cp -r ${./blood/shiv_repair/assets} "$out/share/shiv/assets"
           if [ -f ${./packaging/flatpak/io.github.baxter_society.shiv.128.png} ]; then
             install -Dm644 ${./packaging/flatpak/io.github.baxter_society.shiv.128.png} \
               "$out/share/icons/hicolor/128x128/apps/io.github.baxter_society.shiv.png"

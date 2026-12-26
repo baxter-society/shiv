@@ -249,16 +249,6 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                     if mode is .System {
                         out.push(.RefreshOmarchyTheme)
                     }
-                    out.push(.SavePrefs { prefs: s.prefs.clone_prefs() })
-                }
-                .SetFont { .. }
-                | .SetLang { .. }
-                | .ToggleSidebarCollapsed
-                | .ToggleBrowseListView
-                | .ThemePickerCommit { .. }
-                | .ThemePickerCommitActive
-                | .ResetPrefs => {
-                    out.push(.SavePrefs { prefs: s.prefs.clone_prefs() })
                 }
                 .ToggleDiscordRpc => {
                     out.push(.ToggleRpc { enabled: !s.settings.discord_rpc_enabled })
@@ -499,21 +489,119 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
         .OmarchyUpdated { system_dark, theme_name: _ } => {
             s.system_dark = system_dark
         }
+        .OmarchyThemeLoaded { system_dark, theme } => {
+            s.system_dark = system_dark
+            s.omarchy = theme
+        }
+        .CatalogError { detail } => {
+            s.browse.status = .Error { detail: detail.clone() }
+            s.toast.show(detail, .Danger)
+        }
+        .GameRunningChanged { running } => {
+            s.game_running = running
+            if running {
+                if !(s.launch.activity is .VanillaRunning) {
+                    s.launch.activity = .Running
+                }
+            } else if s.launch.activity is .Running || s.launch.activity is .VanillaRunning {
+                s.launch.activity = .Idle
+            }
+        }
+        .LaunchHealthChecked { findings, repair_stale, fixable_mods } => {
+            s.launch.findings = findings
+            s.launch.repair_stale = repair_stale
+            s.launch.fixable_mods = fixable_mods
+            if !s.launch.findings.is_empty() || repair_stale {
+                s.launch.dialog_open = true
+            }
+        }
+        .ClipboardResolved { raw: _, summary } => {
+            s.toast.show(summary, .Info)
+        }
+        .LocalFilePicked { path } => {
+            s.installed.install_modal.input = path
+            s.installed.install_modal.mode_url = false
+        }
+        .AppSettingsLoaded { settings } => {
+            s.app_settings = settings
+        }
+        .SteamAccountsLoaded { accounts: _, resolved_id: _, label } => {
+            s.settings.steam_account_label = label
+        }
+        .UriHandlerChanged { registered } => {
+            let msg = if registered { "Registered deadlock:// URI handler." } else { "Unregistered deadlock:// URI handler." }
+            s.toast.show(msg, .Ok)
+        }
+        .DangerPeeked { for_configs: _, mod_count: _, has_gameinfo_backup: _, has_autoexec: _ } => {}
+        .CompLockPackLoaded { pack: _, installed_packs: _, builder_hpbars: _, builder_hitsound: _, can_restore, outdated: _, notice } => {
+            s.complock.can_restore = can_restore
+            if notice is .Some(n) {
+                s.complock.notice = .Some(n)
+            }
+        }
+        .BuilderBridgeReady { kind: _, port: _, url: _ } => {}
+        .BuilderUploadPending { kind: _, staged_path: _, byte_len: _, existing_mod: _ } => {}
+        .PerfCatalogLoaded { catalog: _, current: _ } => {}
+        .LaunchOptionsStatusLoaded { in_steam: _, in_sync: _, steam_running: _, steam_found: _, account_label } => {
+            s.settings.steam_account_label = account_label
+        }
+        .RepairBackupsLoaded { backups: _, health_issues: _ } => {}
+        .ConflictsReportScanned { report: _ } => {}
+        .ProfileSharePreview { name: _, total_mods: _, resolved_mods: _, in_vault: _, unresolvable: _, has_gameinfo: _, has_crosshair: _, raw_input: _, is_file: _, error } => {
+            if error is .Some(e) {
+                s.toast.show(e, .Danger)
+            }
+        }
+        .DetailFilesLoaded { mod_id: _, files: _ } => {}
+        .DetailChangelogLoaded { mod_id: _, entries: _ } => {}
+        .DetailCommentsLoaded { mod_id: _, comments: _ } => {}
+        .ModPaksInspected { mod_id: _, files: _ } => {}
+        .HeroIconsLoaded { urls: _ } => {}
+        .RegistriesLoaded { registries, gamebanana_enabled } => {
+            s.browse.registries = registries
+            s.browse.gamebanana_enabled = gamebanana_enabled
+        }
+        .RegistryReviewed { url: _, name: _, origins: _, error } => {
+            if error is .Some(e) {
+                s.browse.registry_error = .Some(e)
+            }
+        }
         .PrefsSaved { ok: _, path: _, notice } => {
             s.settings.status_note = notice
         }
         .Notice { message } => {
             s.settings.status_note = message.clone()
+            s.toast.show(message.clone(), .Info)
             push_activity(mut s, .Info, message)
         }
         .ErrorToast { context, detail } => {
             let line = "$context: $detail"
             s.settings.status_note = line.clone()
+            s.toast.show(line.clone(), .Danger)
             push_activity(mut s, .Error, line)
         }
         .RpcStatusChanged { status: _, detail } => {
             s.settings.status_note = detail
         }
+    }
+}
+
+priv fn is_prefs_saving_msg(msg: ShellMsg) -> bool {
+    match msg {
+        .ToggleSidebar | .ToggleQuickPolarity => true
+        .Browse { msg: bmsg } => bmsg is .ToggleViewMode
+        .Settings { msg: smsg } => match smsg {
+            .SetColorMode { .. }
+            | .SetFont { .. }
+            | .SetLang { .. }
+            | .ToggleSidebarCollapsed
+            | .ToggleBrowseListView
+            | .ThemePickerCommit { .. }
+            | .ThemePickerCommitActive
+            | .ResetPrefs => true
+            _ => false
+        }
+        _ => false
     }
 }
 
@@ -531,8 +619,13 @@ priv fn on_live_shell(
     move msg: ShellMsg,
     move cmds: ui.Cmds<ShellMsg>,
 ) -> ui.Cmds<ShellMsg> {
+    let want_save_prefs = is_prefs_saving_msg(msg)
     emit_effects_for_msg(s.shell, msg, mut s.pending.items)
     update_shell(mut s.shell, move msg)
+    // Emit SavePrefs after update_shell so disk persistence always reflects post-click UiPrefs.
+    if want_save_prefs {
+        s.pending.items.push(.SavePrefs { prefs: s.shell.prefs.clone_prefs() })
+    }
     move cmds
 }
 
