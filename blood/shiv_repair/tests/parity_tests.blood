@@ -1,0 +1,87 @@
+/// Hermetic tests for `shiv_repair` bundled asset loaders, material interface/minion glow,
+/// animation clip track order, masks/poses, model rig rebase, and camera attachment helpers.
+namespace shiv_repair
+
+test "repair_asset_bytes_from_dir reads file and rejects traversal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_rep_asset_")?
+        defer tmp.close_quiet()
+        let data: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        shiv_core.write_atomic(std.path.join(tmp.path(), ASSET_HERO_MODEL_BINDINGS), data.view_of())?
+        let got = repair_asset_bytes_from_dir(tmp.path(), ASSET_HERO_MODEL_BINDINGS, MAX_HERO_BINDINGS_BYTES)?
+        assert(got.len() == 4u64)
+        assert((try repair_asset_bytes_from_dir(tmp.path(), "../secret", 1024u64)).is_err())
+    }
+}
+
+test "minion_glow_source_role and dynamic emission guard" {
+    assert(minion_glow_source_role("models/npc/trooper/materials/candle_trooper_wax_amber.vmat_c") == .Some("amber"))
+    assert(minion_glow_source_role("models/npc/trooper/materials/candle_trooper_wax_sapphire.vmat_c") == .Some("sapphire"))
+    assert(minion_glow_source_role("models/other.vmat_c").is_none())
+    assert(minion_glow_targets().len() == 3u64)
+
+    let dyn_mat = source2.Kv3Value.Object([
+        source2.Kv3Pair {
+            key: "m_dynamicParams"
+            value: .Array([
+                .Object([source2.Kv3Pair { key: "m_name", value: .String("g_flSelfIllumScale1") }]),
+            ])
+        },
+    ])
+    assert(material_drives_dynamic_emission(dyn_mat))
+    assert(!material_drives_dynamic_emission(.Object([])))
+}
+
+test "validate_clip_track_order and clip_track_remap" {
+    let src: Vec<str> = ["root", "spine", "head"]
+    assert(validate_clip_track_order(src.view_of(), ["root", "spine", "head"]) == TrackOrderStatus.Aligned)
+    assert(validate_clip_track_order(["spine", "root"], src.view_of()) == (TrackOrderStatus.Reordered { count: 1u64 }))
+    assert(validate_clip_track_order(["root", "tail"], src.view_of()) == (TrackOrderStatus.MissingBone { name: "tail" }))
+    let remap = clip_track_remap(src.view_of(), ["head", "root", "spine"])
+    assert(remap == .Some([2u64, 0u64, 1u64]))
+    let tracks: Vec<source2.Kv3Value> = [.String("A"), .String("B"), .String("C")]
+    let rw = rewrite_clip_tracks(tracks.view_of(), [2u64, 0u64, 1u64])
+    assert(rw.is_some())
+    if rw is .Some(rw_items) {
+        assert(rw_items.len() == 3u64)
+        assert(rw_items[0u64].as_str() == .Some("C"))
+        assert(rw_items[1u64].as_str() == .Some("A"))
+        assert(rw_items[2u64].as_str() == .Some("B"))
+    }
+}
+
+test "compute_pose_delta and check_rig_rebase" {
+    let p0 = source2.Kv3Value.Array([.Double(0.0), .Double(0.0), .Double(0.0), .Double(1.0), .Double(0.0), .Double(0.0), .Double(0.0), .Double(1.0)])
+    let p1 = source2.Kv3Value.Array([.Double(0.0005), .Double(0.0), .Double(0.0), .Double(1.0), .Double(0.0), .Double(0.0), .Double(0.0), .Double(1.0)])
+    let d = compute_pose_delta(p0, p1)
+    assert(d.is_some())
+    let rig = source2.Kv3Value.Object([
+        source2.Kv3Pair { key: "m_boneIDs", value: .Array([.String("root")]) },
+        source2.Kv3Pair { key: "m_parentSpaceReferencePose", value: .Array([p0]) },
+    ])
+    let rig2 = source2.Kv3Value.Object([
+        source2.Kv3Pair { key: "m_boneIDs", value: .Array([.String("root")]) },
+        source2.Kv3Pair { key: "m_parentSpaceReferencePose", value: .Array([p1]) },
+    ])
+    assert(check_rig_rebase(rig, rig2) == RigRebaseStatus.Compatible)
+}
+
+test "camera_attachment_frame and extend_camera_controls" {
+    let model = source2.Kv3Value.Object([
+        source2.Kv3Pair {
+            key: "m_attachments"
+            value: .Array([
+                .Object([
+                    source2.Kv3Pair { key: "m_name", value: .String("camera_attach") },
+                    source2.Kv3Pair { key: "m_influenceNames", value: .Array([.String("head")]) },
+                    source2.Kv3Pair { key: "m_vInfluenceOffsets", value: .Array([.Array([.Double(0.0), .Double(1.0), .Double(2.0)])]) },
+                ]),
+            ])
+        },
+    ])
+    let frame = find_camera_attachment_frame(model, "CAMERA_ATTACH")
+    assert(frame.is_some())
+    assert(camera_attachment_influence_matches(model, model, "camera_attach"))
+    let ext = extend_camera_controls(["zoom", "fov"], ["fov", "shoulder"])
+    assert(ext == ["zoom", "fov", "shoulder"])
+}

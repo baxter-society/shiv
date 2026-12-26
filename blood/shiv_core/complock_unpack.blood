@@ -5,6 +5,9 @@ namespace shiv_core
 /// GitHub mirror repository publishing verified CompLock packs and releases.
 pub const COMPLOCK_MIRROR_REPO: str = "baxter-society/complock"
 
+/// Hard cap on any single CompLock part, compressed or decompressed (512 MiB).
+pub const COMPLOCK_MAX_PART_BYTES: u64 = 536_870_912u64
+
 priv const VPK_MAGIC_0: u8 = 0x34u8
 priv const VPK_MAGIC_1: u8 = 0x12u8
 priv const VPK_MAGIC_2: u8 = 0xAAu8
@@ -86,11 +89,22 @@ pub fn complock_assemble(pieces: [Vec<u8>]) -> Vec<u8> {
 }
 
 /// Inflate a raw-DEFLATE (`wbits = -15`) stream via `shiv_platform.inflate_raw`,
-/// bounded by `max_out` bytes.
+/// bounded by `max_out` bytes; `max_out` must be in `1..=COMPLOCK_MAX_PART_BYTES`.
+/// Validate that an inflate/part byte bound is within `1..=COMPLOCK_MAX_PART_BYTES`.
+pub fn complock_validate_inflate_bound(max_out: u64) -> () fails { FsError } {
+    if max_out == 0u64 || max_out > COMPLOCK_MAX_PART_BYTES {
+        fail .InvalidInput {
+            path: "deflate-stream"
+            detail: "inflate bound $max_out outside 1..=$COMPLOCK_MAX_PART_BYTES"
+        }
+    }
+}
+
 pub fn complock_inflate(
     stream: [u8],
     max_out: u64,
 ) -> Vec<u8> needs { shiv_platform.PlatformSys } fails { FsError } {
+    complock_validate_inflate_bound(max_out)?
     shiv_platform.inflate_raw(stream, max_out) catch {
         e => fail .InvalidInput { path: "deflate-stream", detail: std.text.show(e) },
     }
@@ -101,11 +115,9 @@ pub fn complock_crc32(bytes: [u8]) -> u32 {
     std.hash.crc32(bytes)
 }
 
-/// IEEE CRC-32 of the file at `path`.
+/// IEEE CRC-32 of the regular non-symlink file at `path` (at most `COMPLOCK_MAX_PART_BYTES`).
 pub fn complock_crc32_file(path: str) -> u32 needs { std.sys.Fs } fails { FsError } {
-    let bytes = std.sys.Fs.read(path) catch {
-        e => fail fs_err_from_io(path, e),
-    }
+    let bytes = read_regular_bytes_limited(path, COMPLOCK_MAX_PART_BYTES)?
     std.hash.crc32(bytes.view_of())
 }
 
@@ -182,6 +194,18 @@ pub fn complock_unpack_pak(
     url: str,
     expected_sha256: Option<str>,
 ) -> () needs { shiv_platform.PlatformSys, std.sys.Fs } fails { FsError } {
+    if size == 0u64 || size > COMPLOCK_MAX_PART_BYTES {
+        fail .InvalidInput {
+            path: dest.clone()
+            detail: "declared part size $size outside 1..=$COMPLOCK_MAX_PART_BYTES"
+        }
+    }
+    if csize == 0u64 || csize > COMPLOCK_MAX_PART_BYTES {
+        fail .InvalidInput {
+            path: dest.clone()
+            detail: "declared compressed size $csize outside 1..=$COMPLOCK_MAX_PART_BYTES"
+        }
+    }
     if expected_sha256 is .Some(raw_sha) {
         if !is_sha256_hex(raw_sha) {
             fail .InvalidInput {
@@ -204,9 +228,7 @@ pub fn complock_unpack_pak(
             }
         }
         total_compressed += st.len
-        let data = std.sys.Fs.read(p) catch {
-            e => fail fs_err_from_io(p, e),
-        }
+        let data = read_regular_bytes_limited(p, st.len)?
         piece_buf.push_bytes(data.view_of())
     }
     if total_compressed != csize {
@@ -276,7 +298,8 @@ pub struct ReusedPart {
 }
 
 priv fn matches_part_file(path: str, part: Part) -> bool needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+    if part.size == 0u64 || part.size > COMPLOCK_MAX_PART_BYTES { return false }
+    let bytes = read_regular_bytes_limited(path, part.size) catch { FsError.NotFound { .. } => return false, FsError.InvalidInput { .. } => return false, FsError.TooLarge { .. } => return false, FsError.Io { .. } => return false }
     if bytes.len() != part.size { return false }
     if std.hash.crc32(bytes.view_of()) != part.crc { return false }
     if (part.sha256) is .Some(want) {
@@ -402,7 +425,6 @@ pub fn complock_claim_reusable(
     part: Part,
     permit: InstallPermit,
 ) -> Option<ReusedPart> needs { std.sys.Fs } fails { FsError } {
-    let _p = permit
     let .Some(found) = complock_locate_reusable(addons, part)? else {
         return .None
     }
@@ -417,7 +439,7 @@ pub fn complock_claim_reusable(
         let target = std.path.join(addons, ch.name)
         moves.push(FileMove { from: ch.path.clone(), to: target })
     }
-    apply_moves(moves.view_of()) catch {
+    apply_moves(moves.view_of(), permit) catch {
         e => fail .Io { path: dest.clone(), detail: e.message() },
     }
     .Some(ReusedPart { path: dest, moved_from: .Some(from_name), chunks: [] })

@@ -58,14 +58,17 @@ test "pak_slot occupancy respects sidecars and complock reserved band" {
         defer tmp.close_quiet()
         let addons = std.path.join(tmp.path(), "addons")
         ensure_dir(addons)?
+        let guard = InstallGuard.acquire(addons)?
+        let permit = guard.permit()
+        defer guard.release()
         // Empty addons -> slot 1 free.
-        let s0 = pak_slot_free_slots(addons, 1u64)?
+        let s0 = pak_slot_free_slots(addons, 1u64, permit)?
         assert(s0[0u64] == 1u32)
 
         // File at pak01 + disabled pak02 -> next free is 3.
         write_atomic(std.path.join(addons, "pak01_dir.vpk"), [1u8])?
         write_atomic(std.path.join(addons, "pak02_dir.vpk.disabled"), [1u8])?
-        let s1 = pak_slot_free_slots(addons, 1u64)?
+        let s1 = pak_slot_free_slots(addons, 1u64, permit)?
         assert(s1[0u64] == 3u32)
 
         // Sidecar reserving pak03 even when file is absent -> pak_slot skips 3!
@@ -73,13 +76,13 @@ test "pak_slot occupancy respects sidecars and complock reserved band" {
         sidecar_write(addons, ghost)?
         let occ = pak_slot_occupied(addons)?
         assert(occ.contains(3u32))
-        let s2 = pak_slot_free_slots(addons, 1u64)?
+        let s2 = pak_slot_free_slots(addons, 1u64, permit)?
         assert(s2[0u64] == 4u32)
 
         // CompLock sidecar reserves slots 1..=20 -> normal mod gets >= 21.
         let cl = Sidecar { mod_id: "complock-core", name: "CompLock", vpks: ["pak05_dir.vpk"] }
         sidecar_write(addons, cl)?
-        let s3 = pak_slot_free_slots(addons, 1u64)?
+        let s3 = pak_slot_free_slots(addons, 1u64, permit)?
         assert(s3[0u64] > COMPLOCK_LAST_SLOT)
     }
 }
@@ -356,11 +359,21 @@ test "reset backup/restore and danger delete_all_mods" {
         let sc = Sidecar { mod_id: "m-one", name: "Mod One", version: .Some("1.0"), vpks: ["pak01_dir.vpk"] }
         sidecar_write(gp.addons, sc)?
 
-        let mods = list_mods(gp.addons)?
-        let _bak = backup_mod_aside(gp.addons, mods[0u64])?
+        let guard = InstallGuard.acquire(gp.addons)?
+        let mods_res = try list_mods(gp.addons)
+        let bak_res = match mods_res {
+            .Ok(mods) => try backup_mod_aside(gp.addons, mods[0u64], guard.permit())
+            .Err(e) => {
+                guard.release()
+                fail e
+            }
+        }
+        if bak_res is .Err(e) {
+            guard.release()
+            fail e
+        }
         assert(latest_backup(gp.addons, "m-one").is_some())
 
-        let guard = InstallGuard.acquire(gp.addons)?
         let restored_res = try restore_previous(gp, "m-one", false, guard.permit())
         let exists_after_restore = is_file_path(std.path.join(gp.addons, "pak01_dir.vpk"))
         let preview = danger_peek(gp)

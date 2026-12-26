@@ -40,7 +40,6 @@ pub fn capture_live_into_profile(
     id: str,
     permit: InstallPermit,
 ) -> ModProfileDoc needs { std.sys.Clock, std.sys.Fs } fails { ProfileError } {
-    let _p = permit
     if store_profile_file(paths, id).is_none() {
         fail .Unknown
     }
@@ -91,7 +90,6 @@ pub fn materialize_profile(
     id: str,
     permit: InstallPermit,
 ) -> () needs { std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
-    let _p = permit
     let citadel = profile_citadel_dir(paths)?
     ensure_plain_shard_dirs(paths.addons)?
 
@@ -120,7 +118,7 @@ pub fn materialize_profile(
         e => fail .Io { path: paths.addons.clone(), detail: e.message() },
     }
     prune_all_shards(paths.addons, plan)?
-    materialize_planned_mods(citadel, paths.addons, local_mods.view_of(), plan)?
+    materialize_planned_mods(citadel, paths.addons, local_mods.view_of(), plan, permit)?
     remove_empty_overflow_shards(paths.addons)
 
     let _ = try apply_target_gameinfo(paths, id)
@@ -169,7 +167,14 @@ pub fn materialize_doc_into_temp(
     }
     validate_profile_blobs(citadel, local_mods.view_of())?
     let plan = build_materialization_plan(out_dir, local_mods.view_of())?
-    materialize_planned_mods(citadel, out_dir, local_mods.view_of(), plan)?
+    let guard = InstallGuard.acquire(out_dir) catch {
+        e => fail .Install { err: e },
+    }
+    let res = try materialize_planned_mods(citadel, out_dir, local_mods.view_of(), plan, guard.permit())
+    guard.release()
+    if res is .Err(e) {
+        fail e
+    }
     out_dir
 }
 
@@ -695,6 +700,7 @@ priv fn materialize_planned_mods(
     addons: str,
     local_mods: [LocalModRecord],
     plan: MaterializationPlan,
+    permit: InstallPermit,
 ) -> () needs { std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
     let placed_slots: Vec<Vec<Option<PlacedBlob>>> = []
     for i in 0u64..local_mods.len() {
@@ -736,9 +742,9 @@ priv fn materialize_planned_mods(
     }
 
     // Pass 2: CompLock unslotted mods first so `pak_slot_free_slots` sees `.shiv/complock-*.json`.
-    materialize_unslotted_pass(citadel, addons, local_mods, plan, mut placed_slots, true)?
+    materialize_unslotted_pass(citadel, addons, local_mods, plan, mut placed_slots, true, permit)?
     // Pass 3: remaining unslotted mods.
-    materialize_unslotted_pass(citadel, addons, local_mods, plan, mut placed_slots, false)?
+    materialize_unslotted_pass(citadel, addons, local_mods, plan, mut placed_slots, false, permit)?
 }
 
 priv fn materialize_unslotted_pass(
@@ -748,6 +754,7 @@ priv fn materialize_unslotted_pass(
     plan: MaterializationPlan,
     mut placed_slots: Vec<Vec<Option<PlacedBlob>>>,
     only_complock: bool,
+    permit: InstallPermit,
 ) -> () needs { std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
     for i in 0u64..plan.items.len() {
         let it = plan.items[i]
@@ -760,7 +767,7 @@ priv fn materialize_unslotted_pass(
         for k in 0u64..order.len() {
             let shard = order[k]
             let .Some(sdir) = shard_dir(addons, shard) else { continue }
-            let slot = match (try pak_slot_free_slots(sdir, 1u64)) {
+            let slot = match (try pak_slot_free_slots(sdir, 1u64, permit)) {
                 .Ok(slots) => {
                     if slots.is_empty() { continue }
                     slots[0u64]
