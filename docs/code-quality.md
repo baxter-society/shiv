@@ -1,9 +1,9 @@
 # How Shiv stays correct
 
 This document is Shiv's project-specific bug-to-enforcer registry on top of
-`docs/engineering-core.md` (`Exemplar` profile), adapted to the **Blood `v0.0.23`**
+`docs/engineering-core.md` (`Exemplar` profile), adapted to the **Blood `v0.0.24`**
 workspace (`blood/*` + vendored `pkg/*`). Run all checks inside `nix develop`
-(Blood `v0.0.23` + `blood-ui` `wgpu-native v29.0.1.1`).
+(Blood `v0.0.24` + `blood-ui` `wgpu-native v29.0.1.1`).
 
 Every rule names the mechanism that enforces it (type system, capability check,
 compiler lint, static guard, or test) so a future change that weakens the
@@ -28,7 +28,7 @@ mechanism is visible in review.
 | C-shim safety (`O_CLOEXEC`, `EINTR`, `lstat`/`O_NOFOLLOW`, parent `fsync`, `sd_bus_error_free`) | Code review + `clang -std=c11 -Wall -Wextra -Werror` on `blood/shiv_platform/platform_shim.c` and `-std=c23 -Wall -Wextra` on `pkg/ui/linux/shell_linux.c` |
 | File size (`<= 1500` lines `.blood`/`.c`) & folder shape (`<= 40` `.blood` files/dir) | `shiv_tool guards` *(Wave 4)*. Known Wave 1 debt: `blood/shiv_platform/platform_shim.c` is 1,698 lines (tracked in `docs/blood-ui-gaps.md`) |
 | Private paths / hostnames / CGNAT IPs forbidden | `shiv_tool guards` *(Wave 4)* |
-| Single Blood `v0.0.23` (`f3fc22cb`) / `blood-nix` (`40f6e6e`) pin | `workspace.blood` (`toolchain: "0.0.23"`), `flake.nix`, `flake.lock` |
+| Single Blood `v0.0.24` / `blood-nix` (`999e0a1`) pin | `workspace.blood` (`toolchain: "0.0.24"`), `flake.nix`, `flake.lock` |
 | Headless UI & showcase screenshot integrity | `ui.Scene` tests + `target/shiv --scene <name> --headless-render <png>` + `docs/screenshots.md` |
 | Honest `default-features = false` dependency surface | Optional Mod Foundry codecs (`symphonia`, `bcdec_rs`, `intel_tex_2`, `meshopt`, `texture2ddecoder`) excluded by design from `source2` and `shiv_repair` |
 

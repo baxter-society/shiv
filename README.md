@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-c9a84c?labelColor=121110"></a>
-  <img alt="Built with Blood v0.0.23" src="https://img.shields.io/badge/built%20with-Blood%20v0.0.23-c9a84c?labelColor=121110">
+  <img alt="Built with Blood v0.0.24" src="https://img.shields.io/badge/built%20with-Blood%20v0.0.24-c9a84c?labelColor=121110">
   <img alt="UI: pkg/ui (wgpu)" src="https://img.shields.io/badge/UI-pkg%2Fui%20(wgpu)-c9a84c?labelColor=121110">
   <img alt="Platform: Linux, Windows, and macOS (Experimental)" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS%20(Exp.)-c9a84c?labelColor=121110">
 </p>
@@ -12,7 +12,7 @@
 **Shiv** is a native GPU mod manager for
 [Deadlock](https://store.steampowered.com/app/1422450/Deadlock/) (Linux, Windows, and experimental macOS; best tested on Linux). No Electron or WebView — just a fast native GPU app focused on installing mods, built-in CompLock integration, and low resource usage.
 
-On branch `feat/blood-rewrite`, Shiv is migrating from its shipped Rust + Rune codebase (`crates/`, read-only reference) to pure **Blood `v0.0.23`** (`blood/*`) using the vendored **`pkg/ui`** (`wgpu-native v29.0.1.1`) toolkit via `grisetio/blood-nix` (`40f6e6e`). See [docs/blood-ui-gaps.md](docs/blood-ui-gaps.md) for live Wave 1–4 rewrite status.
+On branch `feat/blood-rewrite`, Shiv is migrating from its shipped Rust + Rune codebase (`crates/`, read-only reference) to pure **Blood `v0.0.24`** (`blood/*`) using the vendored **`pkg/ui`** (`wgpu-native v29.0.1.1`) toolkit via `grisetio/blood-nix` (`999e0a1`). See [docs/blood-ui-gaps.md](docs/blood-ui-gaps.md) for live Wave 1–4 rewrite status.
 
 > **Project maturity:** Shiv started in November 2026 and is much newer than Deadlock Mod Manager and Grimoire, so it can still have occasional bugs — though it ships with a comprehensive automated test suite and bugs get fixed quickly. There is no 3D model viewer or mature skin tooling (use Grimoire for skins), and the Vault-backed profiles have less real-world field mileage than DMM and Grimoire. See [docs/comparison.md](docs/comparison.md) for an honest breakdown.
 
@@ -29,7 +29,7 @@ On branch `feat/blood-rewrite`, Shiv is migrating from its shipped Rust + Rune c
 
 Historical DMM (`2.4.0`), Grimoire (`1.35.1`), and Rust/Rune Shiv (`0.28.0–0.31.0`) rows come from [`docs/perf-results.md`](docs/perf-results.md) (3-run medians via [`scripts/bench_compare.py`](scripts/bench_compare.py)). Blood Shiv (`0.1.0`) and Rust Shiv (`0.33.1` binary/CLI) rows were measured locally on `lea` (Ryzen 7 9800X3D, RTX 4090, driver `620.85.02`); full methodology and caveats are in [docs/perf-results-blood.md](docs/perf-results-blood.md).
 
-| Metric | DMM (`2.4.0`)* | Grimoire (`1.35.1`)* | Rust/Rune Shiv (`0.28–0.33.1`) | **Blood Shiv (`0.1.0`, `v0.0.23`)** |
+| Metric | DMM (`2.4.0`)* | Grimoire (`1.35.1`)* | Rust/Rune Shiv (`0.28–0.33.1`) | **Blood Shiv (`0.1.0`, `v0.0.24`)** |
 | --- | --- | --- | --- | --- |
 | Stripped ELF / gzipped | `76 MB` pkg* | `163 MB` pkg* | `53.46 MB` / `23.72 MB` (`0.33.1` local) | **`8.91 MB` / `4.25 MB`** (`6.0×` smaller w/ 5.6 MB assets) |
 | Package / Nix runtime closure | `76 MB` / `1.2 GiB`* | `163 MB` / `1.6 GiB`* | `150.9 MiB` (`0.33.1` local) | **`~122.3 MiB`** (`117.7 MiB` `ldd` + ELF) |
@@ -139,7 +139,7 @@ For a declarative NixOS or Home Manager setup, add Shiv as a flake input:
 }
 ```
 
-The flake exports `packages.<system>.default` (alias `packages.<system>.shiv`) for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` (built via `grisetio/blood-nix` `40f6e6e` on `feat/blood-rewrite`). Update later with `nix flake update shiv`.
+The flake exports `packages.<system>.default` (alias `packages.<system>.shiv`) for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` (built via `grisetio/blood-nix` `999e0a1` on `feat/blood-rewrite`). Update later with `nix flake update shiv`.
 
 To follow the latest unreleased commits on `main` instead, pin `github:baxter-society/shiv`. Those commits may not be cached yet, so you may rebuild.
 
@@ -185,9 +185,9 @@ shiv self-update                         # Check for and apply the latest Shiv r
 
 Run `shiv --help` for all commands and flags.
 
-## Development (Blood `v0.0.23`)
+## Development (Blood `v0.0.24`)
 
-> **Toolchain trap:** if your host `PATH` has Blood `0.0.22`, always run commands inside `nix develop` (provides Blood `v0.0.23` + `blood-ui` `wgpu-native v29.0.1.1` via `grisetio/blood-nix` `40f6e6e`).
+> **Toolchain trap:** if your host `PATH` has Blood `0.0.22`, always run commands inside `nix develop` (provides Blood `v0.0.24` + `blood-ui` `wgpu-native v29.0.1.1` via `grisetio/blood-nix` `999e0a1`).
 
 ```sh
 git clone https://github.com/baxter-society/shiv.git

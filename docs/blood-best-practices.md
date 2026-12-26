@@ -1,8 +1,8 @@
-# Blood `v0.0.23` Systems, Memory & UI Best Practices
+# Blood `v0.0.24` Systems, Memory & UI Best Practices
 
 Engineering reference companion to [`AGENTS.md`](../AGENTS.md) and
 [`docs/engineering-core.md`](engineering-core.md) (`Exemplar`). Adapted from
-`docs/rust-best-practices.md` for Shiv's pure Blood `v0.0.23` workspace
+`docs/rust-best-practices.md` for Shiv's pure Blood `v0.0.24` workspace
 (`blood/*` + vendored `pkg/*`).
 
 ## 1. Zero-copy, borrowing & allocation discipline

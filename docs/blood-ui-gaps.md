@@ -1,8 +1,8 @@
 # Blood Rewrite Ledger and `pkg/ui` Platform Gaps
 
-Live status of **Shiv**'s rewrite to **Blood `v0.0.23`** (`f3fc22cb`) with
-`grisetio/blood-nix` **`40f6e6e`** (`40f6e6e652f96ac43daf1692b8e2359e31df7a5c`,
-providing `blood` `0.0.23` and `blood-ui` with `wgpu-native v29.0.1.1`).
+Live status of **Shiv**'s rewrite to **Blood `v0.0.24`** (`store vintage #e480e909`) with
+`grisetio/blood-nix` **`999e0a1`** (`999e0a1abf1d38da02fd526a6f5d6033cc507404`,
+providing `blood` `0.0.24` and `blood-ui` with `wgpu-native v29.0.1.1`).
 
 > [!NOTE]
 > This document supersedes the earlier pre-implementation audit
@@ -12,15 +12,15 @@ providing `blood` `0.0.23` and `blood-ui` with `wgpu-native v29.0.1.1`).
 
 ## Pins and toolchain
 
-- **Workspace toolchain:** `workspace.blood` specifies `toolchain: "0.0.23"`.
-- **Nix flake:** `flake.nix` pins `github:grisetio/blood-nix/40f6e6e652f96ac43daf1692b8e2359e31df7a5c`
-  (`blood` `0.0.23` + `blood-ui` `wgpu-native v29.0.1.1`). `blood-ui` lives in
+- **Workspace toolchain:** `workspace.blood` specifies `toolchain: "0.0.24"`.
+- **Nix flake:** `flake.nix` pins `github:grisetio/blood-nix/999e0a1abf1d38da02fd526a6f5d6033cc507404`
+  (`blood` `0.0.24` + `blood-ui` `wgpu-native v29.0.1.1`). `blood-ui` lives in
   `buildInputs` alongside `zstd`, `zlib`, `libarchive`, `dbus.lib`, and
   `vulkan-loader`.
 - **Toolchain trap:** Host `PATH` may carry Blood `0.0.22`; run every `blood`,
   `just`, and build command inside `nix develop`.
-- **Vendored `pkg/*`:** 25 workspace packages under `pkg/` (`abi`, `color`,
-  `fuzzy`, `html`, `http`, `http.tls`, `image`, `log`, `lz4`, `motion`,
+- **Vendored `pkg/*`:** 26 workspace packages under `pkg/` (`abi`, `color`,
+  `fuzzy`, `gpu`, `html`, `http`, `http.tls`, `image`, `log`, `lz4`, `motion`,
   `schedule`, `semver`, `time`, `tls`, `tls.io`, `ui`, `ui.app`, `ui.authority`,
   `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`, `verify`, `xz`, `zip`).
 
@@ -50,7 +50,7 @@ providing `blood` `0.0.23` and `blood-ui` with `wgpu-native v29.0.1.1`).
 - **Caller capabilities:** live HTTP functions require `needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }`.
 
 ### Pure-Blood codecs eliminate planned FFI
-- Contrary to the earlier `v0.0.19` gap audit, Blood `v0.0.23`'s stdlib includes pure-Blood **`std.compress.zstd`** (`decompress`, `decompress_into`, `decompress_with_dict`, `compress`, `scan_frame`) and **`std.hash.crc32`**, so `blood/source2` needed **zero C FFI** (no `libzstd` wrapper, no `allow_ffi: true` on dependents).
+- Contrary to the earlier `v0.0.19` gap audit, Blood `v0.0.24`'s stdlib includes pure-Blood **`std.compress.zstd`** (`decompress`, `decompress_into`, `decompress_with_dict`, `compress`, `scan_frame`) and **`std.hash.crc32`**, so `blood/source2` needed **zero C FFI** (no `libzstd` wrapper, no `allow_ffi: true` on dependents).
 - Archive extraction (`.zip`/`.7z`/`.rar`/`.rar5`/`.tar`) and raw-DEFLATE still use `libarchive` + `zlib` inside `blood/shiv_platform/platform_shim.c`.
 
 ## Local `pkg/*` Patches
@@ -76,7 +76,7 @@ Matching shipped Rust `shiv` (`default-features = false`), these optional featur
 
 ## Upstream Sync Checklist
 
-When bumping Blood beyond `v0.0.23` (`f3fc22cb`) / `grisetio/blood-nix` (`40f6e6e`):
+When bumping Blood beyond `v0.0.24` / `grisetio/blood-nix` (`999e0a1`):
 
 1. Re-apply the `pkg/ui/linux/wayland_linux.c` `blood_linux_drain_file_drops` patch (or drop it if upstream promotes `CAP_FILE_DROP` in `pkg/ui/window/caps.blood` and implements `wl_data_device` URI drop).
 2. Re-check `pkg/tls` for TLS 1.2 fallback, session resumption, and security audit status.

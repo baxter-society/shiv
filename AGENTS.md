@@ -3,7 +3,7 @@
 **Shiv — Native Deadlock Mod Manager written in Blood.**
 
 This file is the entry point for any LLM (or human) picking up work here.
-Shiv is migrating to pure **Blood `v0.0.23`** (`.blood`) with the vendored
+Shiv is migrating to pure **Blood `v0.0.24`** (`.blood`) with the vendored
 `pkg/ui` GPU toolkit (`wgpu-native v29.0.1.1`).
 
 Profile: **`docs/engineering-core.md` (`Exemplar`)**.
@@ -11,23 +11,23 @@ Profile: **`docs/engineering-core.md` (`Exemplar`)**.
 > [!WARNING]
 > **Toolchain trap:** the host `PATH` may contain an older `blood` (e.g.
 > `0.0.22`). Run **every** `blood`, `just`, and build command inside
-> `nix develop`, which provides Blood **`v0.0.23`** (`f3fc22cb`) and `blood-ui`
+> `nix develop`, which provides Blood **`v0.0.24`** (`store vintage #e480e909`) and `blood-ui`
 > (`wgpu-native v29.0.1.1`) via `grisetio/blood-nix`
-> (`40f6e6e652f96ac43daf1692b8e2359e31df7a5c`).
+> (`999e0a1abf1d38da02fd526a6f5d6033cc507404`).
 
 ## Read these first, in order
 
 1. **`docs/engineering-core.md`** — reusable rule core (`Exemplar` profile, ownership, zero-alloc discipline, C-shim hardening, explicit state machines).
 2. **`docs/code-quality.md`** — Shiv's bug-to-enforcer registry and trust boundaries.
-3. **`docs/blood-ui-gaps.md`** — live Blood `v0.0.23` (`f3fc22cb`) migration ledger, Wave 1 status, `pkg/tls` findings, and remaining Linux `pkg/ui` gaps.
+3. **`docs/blood-ui-gaps.md`** — live Blood `v0.0.24` migration ledger, Wave 1 status, `pkg/tls` findings, and remaining Linux `pkg/ui` gaps.
 4. **`docs/proof-plan.md`** — performance gates, proof obligations, and review protocol.
 5. **`docs/design.md`** — UI design system (palette tokens, typography, Settings kit, anchored popovers, motion, radii).
-6. **`docs/blood-best-practices.md`** — Blood `v0.0.23` systems, zero-alloc, layout, `pkg/ui`, and C-shim patterns.
+6. **`docs/blood-best-practices.md`** — Blood `v0.0.24` systems, zero-alloc, layout, `pkg/ui`, and C-shim patterns.
 7. **On demand (before perf work or releases):** **`docs/perf-results.md`** (historical Rust/DMM/Grimoire baseline; Wave 4 `perf-bench` will add Blood numbers) and **`docs/perf-history.md`**.
 
 ## Workspace map
 
-Active Blood `v0.0.23` workspace (`workspace.blood`):
+Active Blood `v0.0.24` workspace (`workspace.blood`):
 
 | Package | Tier | Responsibility |
 |---|---|---|
@@ -41,7 +41,7 @@ Active Blood `v0.0.23` workspace (`workspace.blood`):
 | `vpk_parser` (`blood/vpk_parser`) | First-Party (`strict`, pure Blood) | VPK v1/v2 header & directory tree parser, CRC32/XXH64/SHA-256 verification, entry lookup and extraction. |
 | `kv_parser` (`blood/kv_parser`) | First-Party (`strict`, pure Blood) | KeyValues (VDF) tokenizer (1024 B default limit), AST, parser, serializer preserving formatting/comments, Valve condition evaluator, diff engine, `gameinfo.gi` helpers. |
 | `shiv_tool` *(planned Wave 4)* | First-Party (`strict`) | Repository guardrails CLI (`guards`: boundaries, rev pin, empty lint allowlist, UI event-loop guard, file/folder caps, private-string scan, dep budget). |
-| `pkg/*` | Vendored | `ui`, `ui.app`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`, `abi`, `verify`, `http`, `http.tls`, `tls`, `tls.io`, `lz4`, `zip`, `xz`, `image`, `color`, `motion`, `fuzzy`, `semver`, `time`, `log`, `html`, `schedule`. Synced from Blood `v0.0.23` (`f3fc22cb`) plus local `pkg/ui/linux/wayland_linux.c` DnD patch. |
+| `pkg/*` | Vendored | `ui`, `ui.app`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`, `abi`, `verify`, `http`, `http.tls`, `tls`, `tls.io`, `lz4`, `zip`, `xz`, `image`, `color`, `gpu`, `motion`, `fuzzy`, `semver`, `time`, `log`, `html`, `schedule`. Synced from Blood `v0.0.24` (`blood-nix` `999e0a1`) plus local `pkg/ui/linux/*.c` patches. |
 
 > [!NOTE]
 > Legacy Rust crates (`crates/`) remain in the tree as **read-only port
@@ -92,7 +92,7 @@ Pick one issue or one coherent concern per PR, with its own proof.
 | Bounded archives & HTTP/TLS (reject `..`, symlinks, userinfo, HTTPS→HTTP downgrade, oversize bodies, hop cap `<= 5`) | `shiv_platform/archive.blood` + `platform_shim.c`, `shiv_api/http.blood`, hermetic tests |
 | Signed updates & CompLock feeds (Minisign + raw Ed25519 + SHA-256) | `shiv_api/signature.blood` + `shiv_api/github.blood` + vector tests |
 | No blocking I/O, FFI/net calls, or `sleep` on the UI event loop | `shiv_tool guards` *(Wave 4)*; review rule meanwhile |
-| Strict package boundaries, single Blood `v0.0.23` pin, no private paths/hosts/CGNAT IPs, file/folder caps (`<= 1500` / `<= 40`) | `workspace.blood`, `flake.nix`, `shiv_tool guards` *(Wave 4)* |
+| Strict package boundaries, single Blood `v0.0.24` pin, no private paths/hosts/CGNAT IPs, file/folder caps (`<= 1500` / `<= 40`) | `workspace.blood`, `flake.nix`, `shiv_tool guards` *(Wave 4)* |
 | Zero-alloc hot paths & parser/invariant proofs | `blood test` (`@budget(max_heap_allocs: 0)`, `pkg/verify`, hermetic `std.r#test.TempDir` tests) |
 | Visual/UI parity & showcase screenshots | Headless `ui.Scene` + `target/shiv --scene <name> --headless-render <png>` + `docs/screenshots.md` |
 
@@ -100,7 +100,7 @@ Full provenance and trust-boundary details are in `docs/code-quality.md`.
 
 ## Verification
 
-Run inside `nix develop` (Blood `v0.0.23` + `blood-ui` `wgpu-native v29.0.1.1` via `grisetio/blood-nix` `40f6e6e`):
+Run inside `nix develop` (Blood `v0.0.24` + `blood-ui` `wgpu-native v29.0.1.1` via `grisetio/blood-nix` `999e0a1`):
 
 ```sh
 nix develop -c blood check
