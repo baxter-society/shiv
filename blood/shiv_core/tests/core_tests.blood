@@ -444,3 +444,115 @@ test "plan_reorder throughput for 25, 50, and 99 mods" {
         }
     }
 }
+
+test "sidecar edit, mark_unverified, record_files, plan_reorder_mods, apply_reorder, move_mod" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_reord_")?
+        defer tmp.close_quiet()
+        let gp = GamePaths.from_root(tmp.path())
+        ensure_dir(gp.addons)?
+        write_atomic(std.path.join(gp.addons, "pak01_dir.vpk"), std.bytes.of_str("a").view_of())?
+        write_atomic(std.path.join(gp.addons, "pak02_dir.vpk"), std.bytes.of_str("b").view_of())?
+        write_atomic(std.path.join(gp.addons, "pak03_dir.vpk"), std.bytes.of_str("c").view_of())?
+        sidecar_write(gp.addons, Sidecar { mod_id: "m1", name: "First", vpks: ["pak01_dir.vpk"], position_locked: .Some(true) })?
+        sidecar_write(gp.addons, Sidecar { mod_id: "m2", name: "Second", vpks: ["pak02_dir.vpk"] })?
+        sidecar_write(gp.addons, Sidecar { mod_id: "m3", name: "Third", vpks: ["pak03_dir.vpk"] })?
+
+        // sidecar_edit, mark_unverified, record_files, find_mod_dir, shard_dir_of
+        let edited = sidecar_edit(gp.addons, "m2", "Second Renamed", .Some("custom note"))?
+        assert edited.name == "Second Renamed"
+        assert edited.notes == .Some("custom note")
+        mark_unverified(gp.addons, "m2")?
+        record_files(gp.addons, "m2", ["second.zip", "extra.vpk"], false)?
+        record_files(gp.addons, "m2", ["extra.vpk", "patch.zip"], true)?
+        let r2 = sidecar_read(gp.addons, "m2")?
+        assert r2 is .Some(sc2) && sc2.unverified == .Some(true) && sc2.files == .Some(["second.zip", "extra.vpk", "patch.zip"])
+        assert find_mod_dir(gp.addons, "m2") == gp.addons
+
+        // plan_reorder_mods pins m1 at pak01 while swapping m2 and m3
+        let mods = list_mods(gp.addons)?
+        assert mods.len() == 3u64
+        assert shard_dir_of(gp.addons, mods[0u64]) == gp.addons
+        let pins: Map<u64, Vec<u32>> = Map.new()
+        pins.insert(0u64, [1u32])
+        let previews = plan_reorder_mods(gp.addons, mods.view_of(), [0u64, 2u64, 1u64], pins)?
+        assert previews.len() == 2u64
+        assert previews[0u64].mod_id == "m3" && previews[0u64].from_pak == 3u32 && previews[0u64].to_pak == 2u32
+        assert previews[1u64].mod_id == "m2" && previews[1u64].from_pak == 2u32 && previews[1u64].to_pak == 3u32
+
+        let guard = InstallGuard.acquire(gp.addons)?
+        let applied_res = try apply_reorder(gp.addons, mods.view_of(), [0u64, 2u64, 1u64], pins, guard.permit())
+        let after_res = try list_mods(gp.addons)
+        let move_res: Result<(), SidecarError> = match after_res {
+            .Ok(after_apply) => try move_mod(gp.addons, after_apply.view_of(), 2u64, .Top, guard.permit())
+            .Err(e) => .Err(e)
+        }
+        guard.release()
+        let applied = applied_res?
+        assert applied.len() == 2u64
+        move_res?
+        let final_mods = list_mods(gp.addons)?
+        assert final_mods[0u64].sidecar is .Some(sc0) && sc0.mod_id == "m2"
+    }
+}
+
+test "unmanaged VPK uninstall, shard mount sync, and update target matching" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_unman_")?
+        defer tmp.close_quiet()
+        let gp = GamePaths.from_root(tmp.path())
+        ensure_dir(gp.addons)?
+        let gi_text = "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame\t\t\t\tcitadel\n\t\t}\n\t}\n}\n"
+        write_atomic(gp.gameinfo, std.bytes.of_str(gi_text).view_of())?
+
+        // Create an unmanaged VPK + chunk and uninstall via file:*.vpk
+        let unman_dir = std.path.join(gp.addons, "pak05_dir.vpk")
+        let unman_ch = std.path.join(gp.addons, "pak05_000.vpk")
+        write_atomic(unman_dir, std.bytes.of_str("dir").view_of())?
+        write_atomic(unman_ch, std.bytes.of_str("chunk").view_of())?
+        let src_vpk = std.path.join(tmp.path(), "sample.vpk")
+        write_atomic(src_vpk, std.bytes.of_str("payload").view_of())?
+
+        let guard = InstallGuard.acquire(gp.addons)?
+        let del_res = try uninstall_mod(gp.addons, "file:pak05_dir.vpk", guard.permit())
+        let place_res = try place_vpk_groups_copy(
+            gp.addons,
+            [ExtractedVpkGroup { dir_vpk: src_vpk, chunks: [] }],
+            InstallMeta { mod_id: "local-100", name: "Cool Skin", source: .Some("cool_skin_v1.zip") },
+            guard.permit(),
+        )
+        guard.release()
+        assert del_res?
+        assert !is_file_path(unman_dir)
+        assert !is_file_path(unman_ch)
+        let _ = place_res?
+        let gi_after = std.sys.Fs.read_text(gp.gameinfo)?
+        assert gi_after.contains("citadel/addons")
+
+        // Name key, overlap, look_alike, and find_update_target
+        assert update_name_key("Cool Skin v12.zip") == "coolskin"
+        assert update_name_key("ab.vpk") == ""
+        let s1: Set<str> = Set.new()
+        let _ = s1.insert("a/1")
+        let _ = s1.insert("a/2")
+        let s2: Set<str> = Set.new()
+        let _ = s2.insert("a/1")
+        let _ = s2.insert("a/2")
+        let _ = s2.insert("a/3")
+        assert paths_alike(s1, s2)
+        assert paths_twin(s1, s2)
+        assert paths_look_alike(s1, s2)
+        assert vpk_paths_overlap(s1, s2) > OVERLAP_THRESHOLD
+
+        let installed = list_mods(gp.addons)?
+        let insp = Inspected {
+            source: "cool_skin_v2.zip"
+            name: "cool_skin_v2"
+            vpk_count: 1u64
+            paths: Set.new()
+            builder_pak: .None
+        }
+        let m = find_update_target(installed.view_of(), insp)
+        assert m is .Some(um) && um.index == 0u64 && um.reason == .SameSource
+    }
+}

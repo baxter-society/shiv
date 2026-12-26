@@ -1,7 +1,8 @@
-/// VPK file conflict inspector modal backed by `shiv_core.sidecar_conflicts`.
+/// VPK file-level conflict inspector modal backed by `shiv_core.ConflictReport`,
+/// plus window-wide hero-conflict and CompLock slot-collision modal helpers.
 namespace shiv_ui
 
-/// One overlapping file or sidecar conflict surfaced in the inspector.
+/// One overlapping file or sidecar conflict surfaced in the legacy inspector list.
 @derive(Eq, Show)
 pub struct ConflictItem {
     pub mod_id: str
@@ -18,6 +19,50 @@ pub struct ConflictInspectorState {
     pub target_mod_id: str
     pub target_name: str
     pub items: Vec<ConflictItem> = []
+    pub report: Option<shiv_core.ConflictReport> = .None
+    pub scanning: bool = false
+    pub game_running: bool = false
+}
+
+/// Resolution choice for a window-wide same-hero conflict offer.
+@derive(Copy, Eq, Show)
+pub enum HeroConflictChoice {
+    Swap
+    EnableBoth
+    BothNewFirst
+    Cancel
+}
+
+/// Window-wide same-hero conflict prompt payload.
+@derive(Eq, Show)
+pub struct HeroConflictOffer {
+    pub incoming_id: str
+    pub incoming_name: str
+    pub existing_names: Vec<str> = []
+    pub is_new_install: bool = false
+}
+
+/// Resolution choice for a CompLock fixed pak slot collision.
+@derive(Copy, Eq, Show)
+pub enum SlotCollisionChoice {
+    Replace
+    KeepBoth
+    Cancel
+}
+
+/// One existing file occupying a fixed CompLock pak slot.
+@derive(Eq, Show)
+pub struct SlotCollisionItem {
+    pub label: str
+    pub file_name: str
+    pub looks_like_pack: bool = false
+}
+
+/// Window-wide CompLock slot collision prompt payload.
+@derive(Eq, Show)
+pub struct SlotCollisionPrompt {
+    pub occupants: Vec<SlotCollisionItem> = []
+    pub any_look_alike: bool = false
 }
 
 /// Build conflict entries from live `shiv_core.InstalledMod` sidecars via `shiv_core.sidecar_conflicts`.
@@ -31,55 +76,112 @@ pub fn conflict_from_sidecars(
     let clashes = shiv_core.sidecar_conflicts(installed, mod_id, hero, category)
     let items: Vec<ConflictItem> = []
     for sc in clashes {
-        let first_vpk = if !sc.vpks.is_empty() { sc.vpks[0].clone() } else { "unknown.vpk" }
+        let first_vpk = if !sc.vpks.is_empty() { sc.vpks[0].clone() } else { "" }
         items.push(ConflictItem {
             mod_id: sc.mod_id.clone()
             mod_name: sc.name.clone()
             hero: match sc.hero { .Some(h) => h.clone(), .None => "" }
-            category: match sc.category { .Some(c) => c.clone(), .None => "Mods" }
-            winner_label: "Lower pak slot wins load order"
+            category: match sc.category { .Some(c) => c.clone(), .None => "" }
+            winner_label: ""
             shadowed_path: first_vpk
         })
     }
     ConflictInspectorState { target_mod_id: mod_id.clone(), target_name: target_name.clone(), items }
 }
 
-/// Build realistic showcase conflicts for offline previews and tests.
+/// Build a real file-level conflict inspector state from a scanned `shiv_core.ConflictReport`.
+pub fn conflict_from_report(
+    report: shiv_core.ConflictReport,
+    filter_mod_id: Option<str>,
+    target_name: str,
+    game_running: bool,
+) -> ConflictInspectorState {
+    let tid = match filter_mod_id {
+        .Some(m) => m.clone()
+        .None => ""
+    }
+    ConflictInspectorState {
+        target_mod_id: tid
+        target_name: target_name.clone()
+        items: []
+        report: .Some(report.clone())
+        scanning: false
+        game_running
+    }
+}
+
+/// Build showcase conflicts for offline previews and unit tests (never used by live UI actions).
 pub fn conflict_sample_for(mod_id: str, target_name: str) -> ConflictInspectorState {
     ConflictInspectorState {
         target_mod_id: mod_id.clone()
         target_name: target_name.clone()
-        items: [
-            ConflictItem {
-                mod_id: "complock-hud"
-                mod_name: "CompLock HUD++ Base"
-                hero: ""
-                category: "HUD"
-                winner_label: "pak01 wins over pak06"
-                shadowed_path: "panorama/layout/hud_healthbar.vxml_c"
-            },
-            ConflictItem {
-                mod_id: "seven-storm-fx"
-                mod_name: "Seven High-Clarity Storm FX"
-                hero: "Seven"
-                category: "Abilities"
-                winner_label: "pak03 overrides shared emitter"
-                shadowed_path: "scripts/abilities.vdata_c"
-            },
-        ]
+        items: []
+        report: .Some(shiv_core.ConflictReport {
+            scanned_mods: 6u64
+            conflicts: []
+            pairs: [
+                shiv_core.ConflictPairSummary {
+                    winner_id: "complock-hud"
+                    winner_name: "CompLock HUD++ Base"
+                    winner_pak: .Some(1u32)
+                    loser_id: mod_id.clone()
+                    loser_name: target_name.clone()
+                    loser_pak: .Some(6u32)
+                    file_count: 3u64
+                    sample_paths: [
+                        "panorama/layout/hud_healthbar.vxml_c",
+                        "panorama/styles/unit_status_v2.vcss_c",
+                        "scripts/abilities.vdata_c",
+                    ]
+                },
+            ]
+        })
     }
 }
 
-/// Draw the VPK conflict inspector modal (`DialogSize.Large`).
-pub fn draw_conflict_modal<Msg: std.Clone>(
+priv fn format_pak_tag(pak: Option<u32>, lang: Locale) -> str {
+    match pak {
+        .Some(n) => {
+            let pad = if n < 10u32 { "0$n" } else { "$n" }
+            tr_1(lang, "profiles.mod_pak", "pak", pad)
+        }
+        .None => ""
+    }
+}
+
+priv fn filter_report_pairs(
+    report: shiv_core.ConflictReport,
+    target_mod_id: str,
+) -> Vec<shiv_core.ConflictPairSummary> {
+    if target_mod_id.is_empty() {
+        return report.pairs.clone()
+    }
+    let out: Vec<shiv_core.ConflictPairSummary> = []
+    for i in 0u64..report.pairs.len() {
+        let pair = report.pairs[i]
+        if pair.winner_id == target_mod_id || pair.loser_id == target_mod_id {
+            out.push(pair.clone())
+        }
+    }
+    out
+}
+
+/// Action emitted by the conflict inspector modal (`Prioritize`, `Disable`, or `Reveal`).
+@derive(Eq, Show)
+pub enum ConflictModalAction {
+    Prioritize { loser_id: str, winner_id: str }
+    Disable { loser_id: str }
+    OpenMod { mod_id: str }
+}
+
+priv fn draw_conflict_modal_core<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     state: ConflictInspectorState,
     p: Palette,
     lang: Locale,
     move on_close: Msg,
-    on_open_mod: |str| -> Msg,
+    on_action: |ConflictModalAction| -> Msg,
 ) {
-    let _ = lang
     let close_msg = on_close.clone()
     let scrim = v.style(ui.Style {
         overlay: true
@@ -102,10 +204,16 @@ pub fn draw_conflict_modal<Msg: std.Clone>(
     })
     let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
     let title_st = scr_text_style(mut v, 16.0, ui.FACE_SEMIBOLD, p.text)
+    let header_title = if state.target_name.is_empty() {
+        tr(lang, "installed.conflicts.modal_title")
+    } else {
+        "${tr(lang, "installed.conflicts.modal_title")} — ${state.target_name}"
+    }
     v.stack("conflict-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }, |mut v| {
         v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
         v.on_click(close_msg.clone())
         v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
         v.col("sheet", ui.Box {
             w: .Fixed { pt: DialogSize.Large.width() }
             max_h: 720.0
@@ -115,39 +223,255 @@ pub fn draw_conflict_modal<Msg: std.Clone>(
             v.describe_dialog()
             v.key(.Escape, ui.Mods {}, close_msg.clone())
             v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-                v.text("title", "Conflicts — ${state.target_name}", title_st)
-                scr_btn(mut v, "close", "Close", p, .Ghost, false, close_msg.clone())
+                v.text("title", header_title, title_st)
+                scr_btn(mut v, "close", tr(lang, "common.close"), p, .Ghost, false, close_msg.clone())
             })
             scr_divider_h(mut v, "hdr-div", p)
+            if state.game_running {
+                scr_notice(mut v, "gr-warn", tr(lang, "installed.game_running_locked"), p, 2u8)
+            }
             let muted_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
             let item_title_st = scr_text_style(mut v, 13.0, ui.FACE_SEMIBOLD, p.text)
-            let mono_st = scr_mono_style(mut v, 11.5, p.text_subtle)
-            v.text("intro", "Lower pak numbers take precedence in Deadlock's addon mount order. Reorder rows to change which asset wins.", muted_st)
+            let mono_st = scr_mono_style(mut v, 11.0, p.text_subtle)
+            v.text("intro", tr(lang, "installed.reorder.hint"), muted_st)
             let panel_st = v.style(ui.Style {
                 bg: .Some(p.sunken)
                 radius: 10.0
                 pad: ui.Insets.all(12.0)
             })
-            v.col("items", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: panel_st }, |mut v| {
-                if state.items.is_empty() {
-                    scr_pill_ok(mut v, "clean", "No overlapping files detected", p)
-                } else {
-                    for i in 0u64..state.items.len() {
-                        let it = state.items[i]
-                        v.row("ci-$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
-                                v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                    v.text("name", it.mod_name, item_title_st)
-                                    scr_pill_warn(mut v, "win", it.winner_label, p)
+            v.scroll("conflict-scroll", ui.Box { w: .Fill, h: .Hug, max_h: 460.0 }, |mut v| {
+                v.col("items", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: panel_st }, |mut v| {
+                    if state.report is .Some(rep) {
+                        let pairs = filter_report_pairs(rep, state.target_mod_id)
+                        if pairs.is_empty() {
+                            scr_pill_ok(mut v, "clean", tr_1(lang, "installed.conflicts.none", "count", "${rep.scanned_mods}"), p)
+                        } else {
+                            for i in 0u64..pairs.len() {
+                                let pair = pairs[i]
+                                let w_pak = format_pak_tag(pair.winner_pak, lang)
+                                let l_pak = format_pak_tag(pair.loser_pak, lang)
+                                let w_lbl = if w_pak.is_empty() { pair.winner_name.clone() } else { "${pair.winner_name} ($w_pak)" }
+                                let l_lbl = if l_pak.is_empty() { pair.loser_name.clone() } else { "${pair.loser_name} ($l_pak)" }
+                                let summary = tr_2(lang, "installed.conflicts.summary", "winner", w_lbl, "loser", l_lbl)
+                                let files_lbl = tr_plural(lang, "installed.conflicts.files", pair.file_count)
+                                v.col("cp-$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                                        v.row("lhs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                            v.text("sum", summary, item_title_st)
+                                            scr_pill_warn(mut v, "fc", files_lbl, p)
+                                        })
+                                        v.row("rhs", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                            scr_btn(
+                                                mut v,
+                                                "prio",
+                                                tr(lang, "installed.conflicts.move_above"),
+                                                p,
+                                                .Neutral,
+                                                state.game_running,
+                                                on_action(.Prioritize { loser_id: pair.loser_id.clone(), winner_id: pair.winner_id.clone() }),
+                                            )
+                                            scr_btn(
+                                                mut v,
+                                                "dis",
+                                                tr(lang, "installed.conflicts.disable_loser"),
+                                                p,
+                                                .Danger,
+                                                state.game_running,
+                                                on_action(.Disable { loser_id: pair.loser_id.clone() }),
+                                            )
+                                        })
+                                    })
+                                    let max_paths = std.num.min<u64>(pair.sample_paths.len(), 5u64)
+                                    for j in 0u64..max_paths {
+                                        v.text("sp-$j", pair.sample_paths[j], mono_st)
+                                    }
                                 })
-                                v.text("path", it.shadowed_path, mono_st)
+                                if i + 1u64 < pairs.len() {
+                                    scr_divider_h(mut v, "pdiv-$i", p)
+                                }
+                            }
+                        }
+                    } else if state.scanning {
+                        v.text("scan", tr(lang, "installed.conflicts.scan"), muted_st)
+                    } else if state.items.is_empty() {
+                        scr_pill_ok(mut v, "clean", tr_1(lang, "installed.conflicts.none", "count", "0"), p)
+                    } else {
+                        for i in 0u64..state.items.len() {
+                            let it = state.items[i]
+                            v.row("ci-$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                                    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                        v.text("name", it.mod_name, item_title_st)
+                                        if !it.winner_label.is_empty() {
+                                            scr_pill_warn(mut v, "win", it.winner_label, p)
+                                        }
+                                    })
+                                    if !it.shadowed_path.is_empty() {
+                                        v.text("path", it.shadowed_path, mono_st)
+                                    }
+                                })
+                                scr_btn(mut v, "inspect", tr(lang, "installed.edit"), p, .Neutral, false, on_action(.OpenMod { mod_id: it.mod_id.clone() }))
                             })
-                            scr_btn(mut v, "inspect", "Reveal", p, .Neutral, false, on_open_mod(it.mod_id.clone()))
-                        })
-                        if i + 1u64 < state.items.len() {
-                            scr_divider_h(mut v, "cdiv-$i", p)
+                            if i + 1u64 < state.items.len() {
+                                scr_divider_h(mut v, "cdiv-$i", p)
+                            }
                         }
                     }
+                })
+            })
+        })
+        })
+    })
+}
+
+/// Draw the full file-level `ConflictReport` inspector modal with `Prioritize` and `Disable` actions.
+pub fn draw_conflict_report_modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    state: ConflictInspectorState,
+    p: Palette,
+    lang: Locale,
+    move on_close: Msg,
+    on_action: |ConflictModalAction| -> Msg,
+) {
+    draw_conflict_modal_core(mut v, state, p, lang, move on_close, on_action)
+}
+
+/// Draw the VPK conflict inspector modal (`DialogSize.Large`, compatible wrapper).
+pub fn draw_conflict_modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    state: ConflictInspectorState,
+    p: Palette,
+    lang: Locale,
+    move on_close: Msg,
+    on_open_mod: |str| -> Msg,
+) {
+    draw_conflict_modal_core(mut v, state, p, lang, move on_close, |act| {
+        match act {
+            .Prioritize { loser_id, .. } => on_open_mod(loser_id)
+            .Disable { loser_id } => on_open_mod(loser_id)
+            .OpenMod { mod_id } => on_open_mod(mod_id)
+        }
+    })
+}
+
+/// Draw the window-wide same-hero conflict offer modal (`conflict.hero_*`).
+pub fn draw_hero_conflict_modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    offer: HeroConflictOffer,
+    p: Palette,
+    lang: Locale,
+    on_choice: |HeroConflictChoice| -> Msg,
+) {
+    let msg_cancel = on_choice(.Cancel)
+    let msg_both = on_choice(.EnableBoth)
+    let msg_first = on_choice(.BothNewFirst)
+    let msg_swap = on_choice(.Swap)
+    let scrim = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(if p.is_dark { ui.Color.srgb(0, 0, 0, 0.58) } else { ui.Color.with_alpha(p.text, 0.32) })
+        pad: ui.Insets.all(24.0)
+    })
+    let sheet_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.surface_raised)
+        border: .Some(p.border_strong)
+        border_w: 1.0
+        radius: 12.0
+        squircle: true
+        pad: ui.Insets.all(20.0)
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let title_st = scr_text_style(mut v, 16.0, ui.FACE_SEMIBOLD, p.text)
+    let muted_st = scr_text_style(mut v, 12.5, ui.FACE_REGULAR, p.text_muted)
+    let row_st = scr_text_style(mut v, 12.5, ui.FACE_MEDIUM, p.text)
+    let swap_lbl = if offer.is_new_install { tr(lang, "conflict.swap_for_new") } else { tr(lang, "conflict.swap") }
+    v.stack("hero-conflict-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }, |mut v| {
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(msg_cancel.clone())
+        v.decorative()
+        v.col("sheet", ui.Box { w: .Fixed { pt: DialogSize.Normal.width() }, gap: 14.0, style: sheet_st }, |mut v| {
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, msg_cancel.clone())
+            v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                v.text("title", tr(lang, "conflict.hero_title"), title_st)
+                scr_btn(mut v, "close", tr(lang, "common.close"), p, .Ghost, false, msg_cancel.clone())
+            })
+            scr_divider_h(mut v, "hdr-div", p)
+            v.text("body", tr_1(lang, "conflict.hero_body", "name", offer.incoming_name), muted_st)
+            for i in 0u64..offer.existing_names.len() {
+                v.text("ex-$i", "• ${offer.existing_names[i]}", row_st)
+            }
+            v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                scr_btn(mut v, "cancel", tr(lang, "common.cancel"), p, .Ghost, false, msg_cancel.clone())
+                scr_btn(mut v, "both", tr(lang, "conflict.enable_both"), p, .Neutral, false, msg_both.clone())
+                scr_btn(mut v, "first", tr(lang, "conflict.both_new_first"), p, .Neutral, false, msg_first.clone())
+                scr_btn(mut v, "swap", swap_lbl, p, .Primary, false, msg_swap.clone())
+            })
+        })
+    })
+}
+
+/// Draw the window-wide CompLock fixed pak slot collision modal (`conflict.slot_*`).
+pub fn draw_slot_collision_modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    prompt: SlotCollisionPrompt,
+    p: Palette,
+    lang: Locale,
+    on_choice: |SlotCollisionChoice| -> Msg,
+) {
+    let msg_cancel = on_choice(.Cancel)
+    let msg_keep = on_choice(.KeepBoth)
+    let msg_rep = on_choice(.Replace)
+    let scrim = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(if p.is_dark { ui.Color.srgb(0, 0, 0, 0.58) } else { ui.Color.with_alpha(p.text, 0.32) })
+        pad: ui.Insets.all(24.0)
+    })
+    let sheet_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.surface_raised)
+        border: .Some(p.border_strong)
+        border_w: 1.0
+        radius: 12.0
+        squircle: true
+        pad: ui.Insets.all(20.0)
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let title_st = scr_text_style(mut v, 16.0, ui.FACE_SEMIBOLD, p.text)
+    let muted_st = scr_text_style(mut v, 12.5, ui.FACE_REGULAR, p.text_muted)
+    let row_st = scr_text_style(mut v, 12.5, ui.FACE_MEDIUM, p.text)
+    let keep_lbl = if prompt.any_look_alike { tr(lang, "conflict.keep_both") } else { tr(lang, "conflict.move_existing") }
+    v.stack("slot-collision-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }, |mut v| {
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(msg_cancel.clone())
+        v.decorative()
+        v.col("sheet", ui.Box { w: .Fixed { pt: DialogSize.Normal.width() }, gap: 14.0, style: sheet_st }, |mut v| {
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, msg_cancel.clone())
+            v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                v.text("title", tr(lang, "conflict.slot_title"), title_st)
+                scr_btn(mut v, "close", tr(lang, "common.close"), p, .Ghost, false, msg_cancel.clone())
+            })
+            scr_divider_h(mut v, "hdr-div", p)
+            v.text("body", tr(lang, "conflict.slot_body"), muted_st)
+            for i in 0u64..prompt.occupants.len() {
+                let occ = prompt.occupants[i]
+                let line = if occ.looks_like_pack {
+                    tr_2(lang, "conflict.looks_like_pack", "label", occ.label, "file", occ.file_name)
+                } else {
+                    "${occ.label} (${occ.file_name})"
+                }
+                v.text("occ-$i", "• $line", row_st)
+            }
+            v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                scr_btn(mut v, "cancel", tr(lang, "common.cancel"), p, .Ghost, false, msg_cancel.clone())
+                scr_btn(mut v, "keep", keep_lbl, p, .Neutral, false, msg_keep.clone())
+                if prompt.any_look_alike {
+                    scr_btn(mut v, "rep", tr(lang, "conflict.replace"), p, .Primary, false, msg_rep.clone())
                 }
             })
         })

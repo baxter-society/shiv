@@ -123,6 +123,7 @@ pub fn place_vpk_groups(
             conflicts = sidecar_conflicts(all_mods.view_of(), meta.mod_id, hero, meta.category)
         }
     }
+    try_sync_shard_mounts_for_addons(addons)
     InstallResult {
         sidecar: sc
         shard: alloc.shard
@@ -130,6 +131,21 @@ pub fn place_vpk_groups(
         placed_files
         conflicts
     }
+}
+
+priv fn try_sync_shard_mounts_for_addons(addons: str) needs { std.sys.Fs } {
+    if !is_live_addons_dir(addons) { return () }
+    let .Some(citadel) = path_parent(addons) else { return () }
+    let gameinfo = std.path.join(citadel, "gameinfo.gi")
+    if !is_file_path(gameinfo) { return () }
+    let root = path_parent(citadel).and_then { move g => path_parent(g) } ?? citadel.clone()
+    let gp = GamePaths {
+        root
+        addons: addons.clone()
+        gameinfo
+        autoexec: std.path.join(std.path.join(citadel, "cfg"), "autoexec.cfg")
+    }
+    let _ = try sync_shard_mounts(gp)
 }
 
 priv fn cleanup_placed(files: [str]) needs { std.sys.Fs } {
@@ -227,7 +243,7 @@ pub fn replace_installed_mod(
 
     // Preserve old pak slots when group count matches; otherwise remove old and place fresh.
     let res = if groups.len() == old_sc.vpks.len() {
-        try replace_in_same_slots(addons, target_dir, found_shard, old_sc, groups.view_of(), meta)
+        try replace_in_same_slots(addons, target_dir, found_shard, old_sc, groups.view_of(), meta, permit)
     } else {
         let _ = try uninstall_mod(addons, mod_id, permit)
         try place_vpk_groups(addons, groups.view_of(), meta, permit)
@@ -243,10 +259,31 @@ priv fn replace_in_same_slots(
     old_sc: Sidecar,
     groups: [ExtractedVpkGroup],
     meta: InstallMeta,
-) -> InstallResult needs { shiv_platform.PlatformSys, std.sys.Fs } fails { InstallError } {
+    permit: InstallPermit,
+) -> InstallResult needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } fails { InstallError } {
     let vpks = list_addons(target_dir) catch {
         e => fail .Addons { err: e },
     }
+    // Capture enabled state and old InstalledMod before backing up aside.
+    let was_enabled_list: Vec<bool> = []
+    let old_owned: Vec<InstalledVpk> = []
+    for i in 0u64..old_sc.vpks.len() {
+        let old_name = old_sc.vpks[i]
+        let en = true
+        for j in 0u64..vpks.len() {
+            if vpk_enabled_basename(vpks[j].file) == old_name {
+                en = vpks[j].enabled
+                old_owned.push(vpks[j].clone())
+                break
+            }
+        }
+        was_enabled_list.push(en)
+    }
+    if !old_owned.is_empty() {
+        let old_mod = InstalledMod { sidecar: .Some(old_sc.clone()), vpks: old_owned }
+        let _ = try backup_mod_aside(target_dir, old_mod, permit)
+    }
+
     let placed_files: Vec<str> = []
     let stamps: Vec<Stamp> = []
     let vpk_names: Vec<str> = []
@@ -254,13 +291,7 @@ priv fn replace_in_same_slots(
     for i in 0u64..groups.len() {
         let g = groups[i].clone()
         let old_name = old_sc.vpks[i].clone()
-        let was_enabled = true
-        for j in 0u64..vpks.len() {
-            if vpk_enabled_basename(vpks[j].file) == old_name {
-                was_enabled = vpks[j].enabled
-                break
-            }
-        }
+        let was_enabled = if i < was_enabled_list.len() { was_enabled_list[i] } else { true }
         let target_name = if was_enabled { old_name.clone() } else { "${old_name}${DISABLED_EXT}" }
         let dst = std.path.join(target_dir, target_name)
         clone_or_link(g.dir_vpk, dst) catch {
@@ -270,6 +301,19 @@ priv fn replace_in_same_slots(
         let group_files: Vec<str> = [dst]
         if (parse_pak(old_name)) is .Some(pp) {
             let slot_str = pad_u64(pp.number.to_u64(), 2u64)
+            // Remove any leftover excess chunk files for this pak slot before/after writing new ones.
+            if (try std.sys.Fs.list(target_dir)) is .Ok(dir_ents) {
+                for d in 0u64..dir_ents.len() {
+                    let ename = dir_ents[d].name
+                    if (split_vpk_name(ename)) is .Some(sp) {
+                        if (parse_pak(sp.stem)) is .Some(cp) {
+                            if cp.number == pp.number && (cp.kind is .Chunk { .. }) {
+                                let _ = try remove_file_if_exists(std.path.join(target_dir, ename))
+                            }
+                        }
+                    }
+                }
+            }
             for k in 0u64..g.chunks.len() {
                 let ch_base = "pak${slot_str}_${pad_u64(k, 3u64)}.vpk"
                 let ch_name = if was_enabled { ch_base } else { "${ch_base}${DISABLED_EXT}" }
@@ -402,6 +446,7 @@ pub fn place_vpk_groups_copy(
             conflicts = sidecar_conflicts(all_mods.view_of(), meta.mod_id, hero, meta.category)
         }
     }
+    try_sync_shard_mounts_for_addons(addons)
     InstallResult {
         sidecar: sc
         shard: alloc.shard
@@ -411,13 +456,50 @@ pub fn place_vpk_groups_copy(
     }
 }
 
-/// Remove a managed mod (its VPKs, chunk files, and sidecar) across shards under `permit`.
+priv fn is_plain_vpk_basename(name: str) -> bool {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
+        return false
+    }
+    ascii_lower(name).ends_with(".vpk")
+}
+
+/// Remove a managed mod or unmanaged VPK (`file:<name>.vpk`) across shards under `permit`.
 pub fn uninstall_mod(
     addons: str,
     mod_id: str,
     permit: InstallPermit,
 ) -> bool needs { std.sys.Fs } fails { InstallError } {
     let _p = permit
+    if mod_id.starts_with("file:") {
+        let raw_name = mod_id[5u64..mod_id.len()].clone()
+        let base_target = vpk_enabled_basename(raw_name)
+        if !is_plain_vpk_basename(base_target) {
+            fail .Sidecar { err: .InvalidModId { mod_id: mod_id.clone() } }
+        }
+        let shards = existing_shards(addons)
+        let removed = false
+        for i in 0u64..shards.len() {
+            let dir = shards[i].path.clone()
+            let vpks = list_addons(dir) catch {
+                e => fail .Addons { err: e },
+            }
+            for j in 0u64..vpks.len() {
+                let v = vpks[j].clone()
+                if vpk_enabled_basename(v.file) == base_target {
+                    remove_file_if_exists(v.file) catch {
+                        e => fail .Io { path: v.file, detail: e.message() },
+                    }
+                    for k in 0u64..v.chunks.len() {
+                        remove_file_if_exists(v.chunks[k]) catch {
+                            e => fail .Io { path: v.chunks[k].clone(), detail: e.message() },
+                        }
+                    }
+                    removed = true
+                }
+            }
+        }
+        return removed
+    }
     validate_mod_id(mod_id) catch {
         e => fail .Sidecar { err: e },
     }
@@ -452,6 +534,34 @@ pub fn uninstall_mod(
         removed = true
     }
     removed
+}
+
+/// Remove a managed or unmanaged `InstalledMod` directly under `permit`.
+pub fn uninstall_installed_mod(
+    m: InstalledMod,
+    permit: InstallPermit,
+) -> () needs { std.sys.Fs } fails { InstallError } {
+    let _p = permit
+    for i in 0u64..m.vpks.len() {
+        let v = m.vpks[i].clone()
+        remove_file_if_exists(v.file) catch {
+            e => fail .Io { path: v.file, detail: e.message() },
+        }
+        for k in 0u64..v.chunks.len() {
+            remove_file_if_exists(v.chunks[k]) catch {
+                e => fail .Io { path: v.chunks[k].clone(), detail: e.message() },
+            }
+        }
+    }
+    if m.sidecar is .Some(sc) {
+        if !m.vpks.is_empty() {
+            if path_parent(m.vpks[0u64].file) is .Some(dir) {
+                sidecar_remove(dir, sc.mod_id) catch {
+                    e => fail .Sidecar { err: e },
+                }
+            }
+        }
+    }
 }
 
 pub const ARCHIVE_MAX_ENTRIES: u64 = 8_192u64
@@ -620,4 +730,237 @@ pub fn group_extracted_vpks(paths: [str]) -> Vec<ExtractedVpkGroup> {
         }
     }
     groups
+}
+
+/// Minimum Jaccard overlap of inner VPK paths to treat a dropped file as updating an installed mod.
+pub const OVERLAP_THRESHOLD: f64 = 0.5
+
+/// Summary of what a dropped local VPK or archive holds before modifying `addons`.
+@derive(Eq, Show)
+pub struct Inspected {
+    pub source: str
+    pub name: str
+    pub vpk_count: u64
+    pub paths: Set<str>
+    pub builder_pak: Option<BuilderPak>
+}
+
+/// Why a dropped file was matched to an existing installed mod.
+@derive(Copy, Eq, Show)
+pub enum MatchReason {
+    SameSource
+    SameName
+    SameFiles
+    BuilderPak { kind: BuilderPak }
+}
+
+/// Existing installed mod that a dropped file likely updates.
+@derive(Copy, Eq, Show)
+pub struct UpdateMatch {
+    pub index: u64
+    pub reason: MatchReason
+}
+
+priv fn file_stem_name(path: str) -> str {
+    let base = path_basename(path)
+    let low = ascii_lower(base)
+    if low.ends_with(".tar.gz") { return base[0u64..(base.len() - 7u64)].clone() }
+    if low.ends_with(".rar5") { return base[0u64..(base.len() - 5u64)].clone() }
+    if low.ends_with(".vpk") || low.ends_with(".zip") || low.ends_with(".rar") || low.ends_with(".tar") || low.ends_with(".tgz") {
+        return base[0u64..(base.len() - 4u64)].clone()
+    }
+    if low.ends_with(".7z") { return base[0u64..(base.len() - 3u64)].clone() }
+    base
+}
+
+/// Normalize a file or mod name for fuzzy update matching (strips extension, non-alnum, trailing `vN`).
+pub fn update_name_key(name: str) -> str {
+    let stem = ascii_lower(file_stem_name(name))
+    let buf = std.bytes.Bytes.with_capacity(stem.len())
+    for i in 0u64..stem.len() {
+        let b = stem.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8) {
+            buf.push_byte(b)
+        }
+    }
+    let key = buf.to_str() ?? ""
+    let end = key.len()
+    while end > 0u64 && key.byte(end - 1u64) >= 48u8 && key.byte(end - 1u64) <= 57u8 {
+        end -= 1u64
+    }
+    if end < key.len() {
+        key = key[0u64..end].clone()
+        if key.ends_with("v") {
+            key = key[0u64..(key.len() - 1u64)].clone()
+        }
+    }
+    if key.len() < 3u64 { "" } else { key }
+}
+
+priv fn count_common_paths(a: Set<str>, b: Set<str>) -> u64 {
+    let items = a.items_view()
+    let common: u64 = 0u64
+    for i in 0u64..items.len() {
+        if b.contains(items[i]) { common += 1u64 }
+    }
+    common
+}
+
+/// Jaccard index of two inner VPK path sets (`0.0` when both are empty).
+pub fn vpk_paths_overlap(a: Set<str>, b: Set<str>) -> f64 {
+    if a.len() == 0u64 && b.len() == 0u64 { return 0.0 }
+    let common = count_common_paths(a, b)
+    let union = a.len() + b.len() - common
+    if union == 0u64 { 0.0 } else { common.to_f64() / union.to_f64() }
+}
+
+/// True when `local` shares at least half of its paths with `incoming`.
+pub fn paths_alike(local: Set<str>, incoming: Set<str>) -> bool {
+    let common = count_common_paths(local, incoming)
+    common > 0u64 && common * 2u64 >= local.len()
+}
+
+/// True when each set shares at least 3/5 of the other's paths.
+pub fn paths_twin(local: Set<str>, incoming: Set<str>) -> bool {
+    let common = count_common_paths(local, incoming)
+    common > 0u64 && common * 5u64 >= local.len() * 3u64 && common * 5u64 >= incoming.len() * 3u64
+}
+
+/// True when `local` and `incoming` are `paths_alike` or `paths_twin`.
+pub fn paths_look_alike(local: Set<str>, incoming: Set<str>) -> bool {
+    if local.len() == 0u64 || incoming.len() == 0u64 { return false }
+    paths_alike(local, incoming) || paths_twin(local, incoming)
+}
+
+priv fn collect_vpk_inner_paths(vpk_path: str, mut out: Set<str>) needs { std.sys.Fs } {
+    let contents = inspect_vpk(vpk_path, true)
+    if contents.error.is_some() { return () }
+    for i in 0u64..contents.entries.len() {
+        let fp = contents.entries[i].full_path
+        if !is_non_conflicting_metadata(fp) {
+            let _ = out.insert(ascii_lower(fp))
+        }
+    }
+}
+
+/// Inspect a local `.vpk` or archive without mutating `addons`.
+pub fn inspect_drop_file(
+    file: str,
+    addons: str,
+    limits: shiv_platform.ArchiveLimits,
+) -> Inspected needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } fails { InstallError } {
+    let .Some(fmt) = detect_archive_format(file) else {
+        fail .UnsupportedFormat { name: path_basename(file) }
+    }
+    let src_name = path_basename(file)
+    let stem = file_stem_name(file)
+    if fmt == .Vpk {
+        let paths: Set<str> = Set.new()
+        collect_vpk_inner_paths(file, mut paths)
+        let insp = complock_inspect_vpk(file, .None)
+        return Inspected {
+            source: src_name
+            name: stem
+            vpk_count: 1u64
+            paths
+            builder_pak: insp.builder_pak
+        }
+    }
+    let stage = std.path.join(
+        std.path.join(std.path.join(addons, SIDECAR_DIR), "tmp"),
+        "insp-${compact_utc_now()}",
+    )
+    ensure_dir(stage) catch { e => fail .Io { path: stage.clone(), detail: e.message() } }
+    let ext_res = try extract_archive_vpks(file, stage, limits)
+    let vpk_paths = match ext_res {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = try remove_dir_all_readonly(stage)
+            fail e
+        }
+    }
+    let groups = group_extracted_vpks(vpk_paths.view_of())
+    let paths: Set<str> = Set.new()
+    let builder_pak: Option<BuilderPak> = .None
+    for i in 0u64..groups.len() {
+        let vp = groups[i].dir_vpk
+        collect_vpk_inner_paths(vp, mut paths)
+        if builder_pak.is_none() {
+            builder_pak = complock_inspect_vpk(vp, .None).builder_pak
+        }
+    }
+    let _ = try remove_dir_all_readonly(stage)
+    Inspected {
+        source: src_name
+        name: stem
+        vpk_count: groups.len()
+        paths
+        builder_pak
+    }
+}
+
+/// Match an inspected dropped file to an existing local/unmanaged/builder-pak installed mod.
+pub fn find_update_target(
+    mods: [InstalledMod],
+    incoming: Inspected,
+) -> Option<UpdateMatch> needs { std.sys.Fs } {
+    if incoming.builder_pak is .Some(inc_bp) {
+        for i in 0u64..mods.len() {
+            if mods[i].vpks.len() != incoming.vpk_count { continue }
+            for j in 0u64..mods[i].vpks.len() {
+                let insp = complock_inspect_vpk(mods[i].vpks[j].file, mods[i].sidecar)
+                if insp.builder_pak is .Some(ex_bp) && ex_bp.same_kind(inc_bp) {
+                    return .Some(UpdateMatch { index: i, reason: .BuilderPak { kind: inc_bp } })
+                }
+            }
+        }
+    }
+    let candidates: Vec<u64> = []
+    for i in 0u64..mods.len() {
+        if mods[i].vpks.len() != incoming.vpk_count { continue }
+        let eligible = match mods[i].sidecar {
+            .None => true
+            .Some(sc) => is_local_mod_id(sc.mod_id)
+        }
+        if eligible { candidates.push(i) }
+    }
+    let src_key = update_name_key(incoming.source)
+    if !src_key.is_empty() {
+        for c in 0u64..candidates.len() {
+            let idx = candidates[c]
+            if mods[idx].sidecar is .Some(sc) {
+                if sc.source is .Some(src) && update_name_key(src) == src_key {
+                    return .Some(UpdateMatch { index: idx, reason: .SameSource })
+                }
+            }
+        }
+    }
+    let stem_key = update_name_key(incoming.name)
+    if !stem_key.is_empty() {
+        for c in 0u64..candidates.len() {
+            let idx = candidates[c]
+            if mods[idx].sidecar is .Some(sc) && update_name_key(sc.name) == stem_key {
+                return .Some(UpdateMatch { index: idx, reason: .SameName })
+            }
+        }
+    }
+    if incoming.paths.len() == 0u64 { return .None }
+    let best_idx: Option<u64> = .None
+    let best_score: f64 = 0.0
+    for c in 0u64..candidates.len() {
+        let idx = candidates[c]
+        let old_paths: Set<str> = Set.new()
+        for j in 0u64..mods[idx].vpks.len() {
+            collect_vpk_inner_paths(mods[idx].vpks[j].file, mut old_paths)
+        }
+        let score = vpk_paths_overlap(old_paths, incoming.paths)
+        if score >= OVERLAP_THRESHOLD && score > best_score {
+            best_score = score
+            best_idx = .Some(idx)
+        }
+    }
+    match best_idx {
+        .Some(index) => .Some(UpdateMatch { index, reason: .SameFiles })
+        .None => .None
+    }
 }

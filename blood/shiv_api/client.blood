@@ -159,11 +159,21 @@ pub fn parse_shared_profile_bytes(bytes: [u8]) -> SharedProfile fails { ApiError
             })
         }
     }
+    let load_order: Vec<str> = []
+    if payload_node.get_view("loadOrder") is .Some(lo_arr) && lo_arr.is_array() {
+        for i in 0u64..lo_arr.len() {
+            if lo_arr.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    load_order.push(s)
+                }
+            }
+        }
+    }
     SharedProfile {
         id,
         name,
         description: desc,
-        payload: SharedProfilePayload { version, name: p_name, description: p_desc, mods },
+        payload: SharedProfilePayload { version, name: p_name, description: p_desc, mods, load_order },
     }
 }
 
@@ -184,4 +194,108 @@ pub fn Client.fetch_shared_profile(
     let url: str = "${client.base}/v2/profiles/${encode_segment(profile_id)}"
     let reply: HttpReply = http_get_bounded(url, [], .None, PROFILE_JSON_LIMIT, client.allow_http)?
     parse_shared_profile_bytes(reply.body.view_of())?
+}
+
+priv fn push_shared_download_json(mut out: std.bytes.Bytes, dl: SharedProfileDownload) {
+    out.push_str("{\"remoteId\":")
+    std.json.push_str_with(mut out, dl.remote_id, std.json.PutStrOptions {})
+    out.push_str(",\"file\":")
+    std.json.push_str_with(mut out, dl.file, std.json.PutStrOptions {})
+    out.push_str(",\"url\":")
+    std.json.push_str_with(mut out, dl.url, std.json.PutStrOptions {})
+    out.push_str(",\"size\":")
+    out.push_u64(dl.size)
+    out.push_byte(125u8)
+}
+
+/// Serialize a DMM v3 `POST /v2/profiles` request body (uses constant non-identifying `hardwareId: "shiv"`).
+pub fn encode_share_profile_request(
+    name: str,
+    mods: [SharedProfileMod],
+    load_order: [str],
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + mods.len() * 128u64)
+    out.push_str("{\"hardwareId\":\"shiv\",\"name\":")
+    std.json.push_str_with(mut out, name, std.json.PutStrOptions {})
+    out.push_str(",\"version\":\"3\",\"profile\":{\"version\":\"3\",\"payload\":{\"mods\":[")
+    for i in 0u64..mods.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m: SharedProfileMod = mods[i]
+        out.push_str("{\"remoteId\":")
+        std.json.push_str_with(mut out, m.remote_id, std.json.PutStrOptions {})
+        if m.submission_type is .Some(st) {
+            out.push_str(",\"submissionType\":")
+            std.json.push_str_with(mut out, st, std.json.PutStrOptions {})
+        }
+        if m.selected_download is .Some(dl) {
+            out.push_str(",\"selectedDownload\":")
+            push_shared_download_json(mut out, dl)
+        }
+        if !m.selected_downloads.is_empty() {
+            out.push_str(",\"selectedDownloads\":[")
+            for j in 0u64..m.selected_downloads.len() {
+                if j > 0u64 { out.push_byte(44u8) }
+                push_shared_download_json(mut out, m.selected_downloads[j])
+            }
+            out.push_byte(93u8)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"loadOrder\":[")
+    for i in 0u64..load_order.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str_with(mut out, load_order[i], std.json.PutStrOptions {})
+    }
+    out.push_str("]}}}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Parse a `POST /v2/profiles` JSON response and return the created share ID.
+pub fn parse_share_profile_response(bytes: [u8]) -> str fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid share profile response JSON" },
+    }
+    let status: str = root.get_view("status").and_then { move v => v.as_str() } ?? ""
+    if status == "success" {
+        let id_opt: Option<str> = root.get_view("id").and_then { move v => v.as_str() }
+        if id_opt is .Some(id) {
+            let trimmed: str = id.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        }
+    }
+    let err_msg: str = root.get_view("error").and_then { move v => v.as_str() } ?? "profile sharing failed"
+    fail .Network { detail: err_msg }
+}
+
+/// Upload a v3 profile snapshot to DMM's public sharing endpoint (`POST /v2/profiles`)
+/// and return its share ID. Uses constant non-identifying `hardwareId` (`"shiv"`).
+pub fn Client.share_profile(
+    client: Client,
+    name: str,
+    mods: Vec<SharedProfileMod>,
+    load_order: Vec<str>,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let trimmed: str = name.trim()
+    if trimmed.is_empty() || mods.is_empty() || mods.len() > MAX_SHARED_MODS {
+        fail .Parse { detail: "profile must have a non-empty name and at least one catalog mod" }
+    }
+    let body: str = encode_share_profile_request(trimmed, mods.view_of(), load_order.view_of())
+    let url: str = "${client.base}/v2/profiles"
+    let reply: HttpReply = http_post_json_bounded(url, body, [], PROFILE_JSON_LIMIT, client.allow_http)?
+    parse_share_profile_response(reply.body.view_of())?
+}
+
+/// Fetch the conditional CompLock / performance catalog (`GET /v2/perf-catalog`).
+/// Returns `.None` on HTTP `304 Not Modified`; otherwise `.Some((new_etag, body))`.
+pub fn Client.perf_catalog(
+    client: Client,
+    etag: Option<str>,
+) -> Option<(str, Vec<u8>)> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let url: str = "${client.base}/v2/perf-catalog"
+    match http_get_conditional(url, etag, DEFAULT_USER_AGENT, .None, CATALOG_JSON_LIMIT, client.allow_http)? {
+        .NotModified => .None,
+        .Modified { body, etag: next_etag } => .Some((next_etag ?? "", body)),
+    }
 }
