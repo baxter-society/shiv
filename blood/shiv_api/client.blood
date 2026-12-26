@@ -1,0 +1,187 @@
+/// Deadlock Mods API v2 client (`GET /v2/mods`, downloads, shared profiles, conditional ETag).
+namespace shiv_api
+
+pub const DMM_API_DEFAULT_BASE: str = "https://api.deadlockmods.app/api"
+priv const CATALOG_JSON_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+priv const PROFILE_JSON_LIMIT: u64 = 2u64 * 1024u64 * 1024u64
+priv const MAX_SHARED_MODS: u64 = 500u64
+priv const MAX_DOWNLOAD_BYTES: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
+
+/// Client for the Deadlock Mods API and artifact downloads.
+pub struct Client {
+    pub base: str,
+    pub allow_http: bool = false,
+}
+
+/// Construct a default `Client` targeting the production Deadlock Mods API.
+pub fn Client.default() -> Client {
+    Client { base: DMM_API_DEFAULT_BASE, allow_http: false }
+}
+
+/// Construct a `Client` targeting `base_url`.
+pub fn Client.new(base_url: str, allow_http: bool = false) -> Client {
+    let trimmed: str = base_url.clone()
+    while trimmed.ends_with("/") {
+        trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    }
+    Client { base: trimmed, allow_http }
+}
+
+/// Parse HTTP `Content-Range: bytes START-END/TOTAL` header into `(start, end, total)`.
+pub fn parse_content_range(header: str) -> Option<(u64, u64, u64)> {
+    let trimmed: str = header.trim()
+    if !trimmed.starts_with("bytes ") { return .None }
+    let rest: str = trimmed[6u64..trimmed.len()].trim()
+    let slash: u64 = rest.find("/") catch { NotFound { .. } => return .None }
+    let range_part: str = rest[0u64..slash].clone()
+    let total_part: str = rest[(slash + 1u64)..rest.len()].trim()
+    let dash: u64 = range_part.find("-") catch { NotFound { .. } => return .None }
+    let start_s: str = range_part[0u64..dash].trim()
+    let end_s: str = range_part[(dash + 1u64)..range_part.len()].trim()
+    let start: u64 = std.num.parse_u64(start_s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let end: u64 = std.num.parse_u64(end_s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let total: u64 = std.num.parse_u64(total_part) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if start > end || end >= total { return .None }
+    .Some((start, end, total))
+}
+
+/// Fetch the full catalog (`GET /v2/mods`) unconditionally.
+pub fn Client.list_mods(
+    client: Client,
+) -> Vec<ModDto> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    match client.list_mods_conditional(.None)? {
+        .Some(resp) => resp.mods,
+        .None => [],
+    }
+}
+
+/// Fetch the catalog with optional `If-None-Match` ETag revalidation.
+/// Returns `None` on HTTP `304 Not Modified`.
+pub fn Client.list_mods_conditional(
+    client: Client,
+    etag: Option<str>,
+) -> Option<CatalogResponse> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let url: str = "${client.base}/v2/mods"
+    match http_get_conditional(url, etag, DEFAULT_USER_AGENT, .None, CATALOG_JSON_LIMIT, client.allow_http)? {
+        .NotModified => .None,
+        .Modified { body, etag: next_etag } => {
+            let mods: Vec<ModDto> = parse_catalog_bytes(body.view_of())?
+            .Some(CatalogResponse { etag: next_etag, mods })
+        },
+    }
+}
+
+/// Fetch downloadable files for a mod (`GET /v2/mods/{id}/downloads`).
+pub fn Client.downloads(
+    client: Client,
+    id: str,
+) -> Vec<DownloadFile> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let url: str = "${client.base}/v2/mods/${encode_segment(id)}/downloads"
+    let reply: HttpReply = http_get_bounded(url, [], .None, CATALOG_JSON_LIMIT, client.allow_http)?
+    parse_downloads_bytes(reply.body.view_of())?
+}
+
+/// Resolve a download file's URL (absolute or relative to the client base URL) and validate it.
+pub fn Client.resolve_download_url(client: Client, file_url: str) -> str fails { ApiError } {
+    let resolved: str = resolve_url(client.base, file_url)
+    validate_safe_url(resolved)?
+    resolved
+}
+
+/// Download a file into memory up to `max_bytes` (defaults to 64 MiB for safety).
+pub fn Client.download_bytes(
+    client: Client,
+    url: str,
+    max_bytes: u64 = CATALOG_JSON_LIMIT,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let resolved: str = client.resolve_download_url(url)?
+    let reply: HttpReply = http_get_bounded(resolved, [], .None, max_bytes, client.allow_http)?
+    if reply.body.is_empty() {
+        fail .EmptyDownload
+    }
+    reply.body
+}
+
+/// Stream a file download into a caller callback under `MAX_DOWNLOAD_BYTES`.
+pub fn Client.download_stream(
+    client: Client,
+    url: str,
+    on_chunk: |[u8]| -> Result<(), ApiError>,
+    max_bytes: u64 = MAX_DOWNLOAD_BYTES,
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let resolved: str = client.resolve_download_url(url)?
+    let total: u64 = http_download_stream(resolved, [], max_bytes, on_chunk, client.allow_http)?
+    if total == 0u64 {
+        fail .EmptyDownload
+    }
+    total
+}
+
+/// Parse a shared profile JSON payload (`GET /v2/profiles/{id}`).
+pub fn parse_shared_profile_bytes(bytes: [u8]) -> SharedProfile fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid shared profile JSON" },
+    }
+    let id: str = root.get_view("id").and_then { move v => v.as_str() } ?? ""
+    let name: str = root.get_view("name").and_then { move v => v.as_str() } ?? ""
+    let desc: Option<str> = root.get_view("description").and_then { move v => v.as_str() }
+    let payload_node: view std.json.Value = root.get_view("payload") ?? root
+    let version: u64 = payload_node.get_view("version").and_then { move v => v.as_u64() } ?? 1u64
+    let p_name: Option<str> = payload_node.get_view("name").and_then { move v => v.as_str() }
+    let p_desc: Option<str> = payload_node.get_view("description").and_then { move v => v.as_str() }
+    let mods: Vec<SharedProfileMod> = []
+    if payload_node.get_view("mods") is .Some(arr) && arr.is_array() {
+        if arr.len() > MAX_SHARED_MODS {
+            fail .Parse { detail: "shared profile exceeds max mod count ($MAX_SHARED_MODS)" }
+        }
+        for i in 0u64..arr.len() {
+            let .Some(item) = arr.at_view(i) else { continue }
+            let .Some(rid) = item.get_view("remoteId").and_then { move v => v.as_str() } else { continue }
+            let sub_type: Option<str> = item.get_view("submissionType").and_then { move v => v.as_str() }
+            let sel_dl: Option<SharedProfileDownload> = match item.get_view("selectedDownload") {
+                .Some(d) => parse_shared_download(d),
+                .None => .None,
+            }
+            let sel_dls: Vec<SharedProfileDownload> = []
+            if item.get_view("selectedDownloads") is .Some(darr) && darr.is_array() {
+                for j in 0u64..darr.len() {
+                    if darr.at_view(j) is .Some(dv) && parse_shared_download(dv) is .Some(sd) {
+                        sel_dls.push(sd)
+                    }
+                }
+            }
+            mods.push(SharedProfileMod {
+                remote_id: rid,
+                submission_type: sub_type,
+                selected_download: sel_dl,
+                selected_downloads: sel_dls,
+                file_tree: .None,
+            })
+        }
+    }
+    SharedProfile {
+        id,
+        name,
+        description: desc,
+        payload: SharedProfilePayload { version, name: p_name, description: p_desc, mods },
+    }
+}
+
+priv fn parse_shared_download(v: view std.json.Value) -> Option<SharedProfileDownload> {
+    let .Some(rid) = v.get_view("remoteId").and_then { move x => x.as_str() } else { return .None }
+    let .Some(file) = v.get_view("file").and_then { move x => x.as_str() } else { return .None }
+    let .Some(url) = v.get_view("url").and_then { move x => x.as_str() } else { return .None }
+    if !is_trusted_share_download_url(url) { return .None }
+    let size: u64 = v.get_view("size").and_then { move x => x.as_u64() } ?? 0u64
+    .Some(SharedProfileDownload { remote_id: rid, file, url, size })
+}
+
+/// Fetch a shared profile (`GET /v2/profiles/{id}`).
+pub fn Client.fetch_shared_profile(
+    client: Client,
+    profile_id: str,
+) -> SharedProfile needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let url: str = "${client.base}/v2/profiles/${encode_segment(profile_id)}"
+    let reply: HttpReply = http_get_bounded(url, [], .None, PROFILE_JSON_LIMIT, client.allow_http)?
+    parse_shared_profile_bytes(reply.body.view_of())?
+}

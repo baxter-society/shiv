@@ -1,0 +1,529 @@
+/// Wire types and zero-DOM streaming JSON parser/writer for the Deadlock Mods API.
+namespace shiv_api
+
+/// One mod entry from `GET /v2/mods`.
+pub struct ModDto {
+    pub remote_id: str = "",
+    pub id: str = "",
+    pub name: str = "",
+    pub description: Option<str> = .None,
+    pub remote_url: Option<str> = .None,
+    pub category: Option<str> = .None,
+    pub author: Option<str> = .None,
+    pub likes: u64 = 0u64,
+    pub download_count: u64 = 0u64,
+    pub downloadable: bool = false,
+    pub images: Vec<str> = [],
+    pub thumbnail_url: Option<str> = .None,
+    pub hero: Option<str> = .None,
+    pub is_audio: bool = false,
+    pub is_wip: bool = false,
+    pub is_nsfw: bool = false,
+    pub remote_added_at: Option<str> = .None,
+    pub remote_updated_at: Option<str> = .None,
+    pub files_updated_at: Option<str> = .None,
+    pub mod_author_id: Option<str> = .None,
+    pub metadata: Option<ModMetadata> = .None,
+}
+
+/// Author metadata entry for mods grouped under `/v2/mod-authors/{id}`.
+@derive(std.Eq, std.Show)
+pub struct ModAuthor {
+    pub id: str = "",
+    pub name: str = "",
+    pub profile_url: Option<str> = .None,
+}
+
+/// Extra per-mod metadata; leniently parsed so bad entries never invalidate a row.
+pub struct ModMetadata {
+    pub donation_links: Vec<DonationLink> = [],
+}
+
+/// Author donation link entry.
+@derive(std.Eq, std.Show)
+pub struct DonationLink {
+    pub url: Option<str> = .None,
+    pub platform: Option<str> = .None,
+}
+
+/// One downloadable file from `GET /v2/mods/{id}/downloads`.
+@derive(std.Eq, std.Show)
+pub struct DownloadFile {
+    pub url: str = "",
+    pub name: str = "",
+    pub size: Option<u64> = .None,
+    pub md5_checksum: Option<str> = .None,
+}
+
+/// Conditional catalog response (`GET /v2/mods`).
+pub struct CatalogResponse {
+    pub etag: Option<str> = .None,
+    pub mods: Vec<ModDto> = [],
+}
+
+/// On-disk/wire catalog cache bundle carrying ETag, fetch timestamp, and parsed mods.
+pub struct CatalogBundle {
+    pub etag: Option<str> = .None,
+    pub fetched_at: Option<str> = .None,
+    pub mods: Vec<ModDto> = [],
+}
+
+/// Selected download metadata inside a DMM shared profile payload.
+@derive(std.Eq, std.Show)
+pub struct SharedProfileDownload {
+    pub remote_id: str = "",
+    pub file: str = "",
+    pub url: str = "",
+    pub size: u64 = 0u64,
+}
+
+/// One file inside a shared mod's multi-file selection tree.
+@derive(std.Eq, std.Show)
+pub struct SharedProfileModFile {
+    pub name: str = "",
+    pub path: str = "",
+    pub size: u64 = 0u64,
+    pub is_selected: bool = false,
+    pub archive_name: str = "",
+}
+
+/// Selected VPK file tree stored alongside a shared profile mod.
+pub struct SharedProfileFileTree {
+    pub files: Vec<SharedProfileModFile> = [],
+    pub total_files: u64 = 0u64,
+    pub has_multiple_files: bool = false,
+}
+
+/// One mod reference in a shared profile (`v1`/`v2`/`v3`).
+pub struct SharedProfileMod {
+    pub remote_id: str = "",
+    pub submission_type: Option<str> = .None,
+    pub selected_download: Option<SharedProfileDownload> = .None,
+    pub selected_downloads: Vec<SharedProfileDownload> = [],
+    pub file_tree: Option<SharedProfileFileTree> = .None,
+}
+
+/// Top-level shared profile payload returned by `GET /v2/profiles/{id}`.
+pub struct SharedProfilePayload {
+    pub version: u64 = 1u64,
+    pub name: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub mods: Vec<SharedProfileMod> = [],
+}
+
+/// Shared profile wrapper matching DMM API response.
+pub struct SharedProfile {
+    pub id: str = "",
+    pub name: str = "",
+    pub description: Option<str> = .None,
+    pub payload: SharedProfilePayload = SharedProfilePayload {},
+}
+
+/// True for an `https://` URL on a known donation host (`www.` prefix allowed).
+/// Ports, credentials, whitespace, backslashes, and control characters are refused.
+pub fn is_donation_url(url: str) -> bool {
+    if url.is_empty() || has_control_or_ws(url) || !is_https(url) {
+        return false
+    }
+    let .Some(auth) = url_authority(url) else { return false }
+    if auth.contains("@") || auth.contains(":") || auth.contains("\\") {
+        return false
+    }
+    let host: str = lowercase_ascii(auth)
+    if host.starts_with("www.") {
+        host = host[4u64..host.len()].clone()
+    }
+    host == "ko-fi.com"
+        || host == "patreon.com"
+        || host == "buymeacoffee.com"
+        || host == "paypal.com"
+        || host == "paypal.me"
+        || host == "liberapay.com"
+}
+
+/// True when `url` points to a `gamebanana.com/wips/...` submission page.
+pub fn is_gamebanana_wip_url(url: str) -> bool {
+    let trimmed: str = url.trim()
+    if trimmed.is_empty() || has_control_or_ws(trimmed) || !has_http_scheme(trimmed) {
+        return false
+    }
+    let .Some(auth) = url_authority(trimmed) else { return false }
+    if auth.contains("@") || auth.contains(":") || auth.contains("\\") {
+        return false
+    }
+    let host: str = lowercase_ascii(auth)
+    let is_gb_host: bool = host == "gamebanana.com" || host.ends_with(".gamebanana.com")
+    if !is_gb_host { return false }
+    let start: u64 = if is_https(trimmed) { 8u64 } else { 7u64 }
+    let path_start: u64 = trimmed.len()
+    for i in start..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b == 47u8 { path_start = i; break }
+        if b == 63u8 || b == 35u8 { return false }
+    }
+    if path_start == trimmed.len() { return false }
+    let path_end: u64 = trimmed.len()
+    for i in path_start..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b == 63u8 || b == 35u8 { path_end = i; break }
+    }
+    let path: str = lowercase_ascii(trimmed[path_start..path_end].clone())
+    path.len() > 6u64 && path.starts_with("/wips/")
+}
+
+priv fn non_empty_opt(move opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) },
+        .None => .None,
+    }
+}
+
+/// Preferred thumbnail URL, falling back to the first gallery image.
+pub fn ModDto.effective_thumbnail_url(m: ModDto) -> Option<str> {
+    match non_empty_opt(m.thumbnail_url.clone()) {
+        .Some(t) => .Some(t),
+        .None => {
+            if m.images.len() > 0u64 && !m.images[0u64].is_empty() {
+                .Some(m.images[0u64].clone())
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// First valid donation link `(platform, url)` on a known host.
+pub fn ModDto.donation_link(m: ModDto) -> Option<(str, str)> {
+    let .Some(meta) = m.metadata else { return .None }
+    for i in 0u64..meta.donation_links.len() {
+        let link: DonationLink = meta.donation_links[i]
+        let .Some(raw_url) = link.url else { continue }
+        let url: str = raw_url.trim()
+        if !is_donation_url(url) { continue }
+        let platform: str = match link.platform {
+            .Some(p) => {
+                let t: str = p.trim()
+                if t.is_empty() { "Support the author" } else { t }
+            },
+            .None => "Support the author",
+        }
+        return .Some((platform, url))
+    }
+    .None
+}
+
+/// File version string (`files_updated_at`, else `remote_updated_at`).
+pub fn ModDto.version(m: ModDto) -> Option<str> {
+    match non_empty_opt(m.files_updated_at.clone()) {
+        .Some(v) => .Some(v),
+        .None => non_empty_opt(m.remote_updated_at.clone()),
+    }
+}
+
+/// Most recent modification timestamp (`remote_updated_at`, else `files_updated_at`).
+pub fn ModDto.last_updated(m: ModDto) -> Option<str> {
+    match non_empty_opt(m.remote_updated_at.clone()) {
+        .Some(v) => .Some(v),
+        .None => non_empty_opt(m.files_updated_at.clone()),
+    }
+}
+
+/// True when this mod represents a GameBanana WIP submission.
+pub fn ModDto.is_wip_submission(m: ModDto) -> bool {
+    if m.is_wip { return true }
+    match m.remote_url {
+        .Some(u) => is_gamebanana_wip_url(u),
+        .None => false,
+    }
+}
+
+/// Canonical GameBanana submission namespace (`Mod`, `Sound`, or `Wip`).
+pub fn ModDto.submission_kind(m: ModDto) -> SubmissionKind {
+    if m.is_wip_submission() {
+        .Wip
+    } else if m.is_audio {
+        .Sound
+    } else {
+        .Mod
+    }
+}
+
+priv fn pull_opt_str(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    let k: std.json.Kind = p.peek_kind()?
+    if k == .Null {
+        p.read_null()?
+        return .None
+    }
+    if k == .Str {
+        return .Some(p.read_str()?)
+    }
+    p.skip_value()?
+    .None
+}
+
+priv fn pull_u64_or_zero(mut p: std.json.Pull) -> u64 fails { std.json.Bad } {
+    let k: std.json.Kind = p.peek_kind()?
+    if k == .Number {
+        return p.read_u64() catch { std.json.Bad { .. } => 0u64 }
+    }
+    p.skip_value()?
+    0u64
+}
+
+priv fn pull_bool_or_false(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    let k: std.json.Kind = p.peek_kind()?
+    if k == .Bool {
+        return p.read_bool()?
+    }
+    p.skip_value()?
+    false
+}
+
+priv fn pull_str_vec(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if p.peek_kind()? != .Array {
+        p.skip_value()?
+        return out
+    }
+    p.enter_array()?
+    loop () {
+        let .Some(ek) = p.next_elem_kind()? else { break }
+        if ek == .Str {
+            out.push(p.read_str()?)
+        } else {
+            p.skip_value()?
+        }
+        continue()
+    }
+    out
+}
+
+priv fn pull_metadata(mut p: std.json.Pull) -> Option<ModMetadata> fails { std.json.Bad } {
+    if p.peek_kind()? != .Object {
+        p.skip_value()?
+        return .None
+    }
+    let links: Vec<DonationLink> = []
+    p.enter_object()?
+    loop () {
+        let .Some(key_raw) = p.next_field_key()? else { break }
+        if std.json.key_eq(key_raw, "donationLinks") && p.peek_kind()? == .Array {
+            p.enter_array()?
+            loop () {
+                let .Some(ek) = p.next_elem_kind()? else { break }
+                if ek == .Object {
+                    let link_url: Option<str> = .None
+                    let link_plat: Option<str> = .None
+                    p.enter_object()?
+                    loop () {
+                        let .Some(lk) = p.next_field_key()? else { break }
+                        if std.json.key_eq(lk, "url") {
+                            link_url = pull_opt_str(mut p)?
+                        } else if std.json.key_eq(lk, "platform") {
+                            link_plat = pull_opt_str(mut p)?
+                        } else {
+                            p.skip_value()?
+                        }
+                        continue()
+                    }
+                    links.push(DonationLink { url: link_url, platform: link_plat })
+                } else {
+                    p.skip_value()?
+                }
+                continue()
+            }
+        } else {
+            p.skip_value()?
+        }
+        continue()
+    }
+    if links.is_empty() { .None } else { .Some(ModMetadata { donation_links: links }) }
+}
+
+/// Parse one `ModDto` from a streaming `Pull` parser positioned at an object.
+/// Returns `None` when required fields (`id`, `remoteId`, `name`) are missing or null.
+priv fn pull_mod_dto(mut p: std.json.Pull) -> Option<ModDto> fails { std.json.Bad } {
+    if p.peek_kind()? != .Object {
+        p.skip_value()?
+        return .None
+    }
+    let m: ModDto = ModDto {}
+    let has_id: bool = false
+    let has_remote_id: bool = false
+    let has_name: bool = false
+    let valid: bool = true
+    p.enter_object()?
+    loop () {
+        let .Some(k) = p.next_field_key()? else { break }
+        if std.json.key_eq(k, "id") {
+            match pull_opt_str(mut p)? {
+                .Some(s) => { m.id = s; has_id = true },
+                .None => { valid = false },
+            }
+        } else if std.json.key_eq(k, "remoteId") {
+            match pull_opt_str(mut p)? {
+                .Some(s) => { m.remote_id = s; has_remote_id = true },
+                .None => { valid = false },
+            }
+        } else if std.json.key_eq(k, "name") {
+            match pull_opt_str(mut p)? {
+                .Some(s) => { m.name = s; has_name = true },
+                .None => { valid = false },
+            }
+        } else if std.json.key_eq(k, "description") {
+            m.description = pull_opt_str(mut p)?
+        } else if std.json.key_eq(k, "remoteUrl") {
+            m.remote_url = pull_opt_str(mut p)?
+        } else if std.json.key_eq(k, "category") {
+            m.category = pull_opt_str(mut p)?
+        } else if std.json.key_eq(k, "author") {
+            m.author = pull_opt_str(mut p)?
+        } else if std.json.key_eq(k, "likes") {
+            m.likes = pull_u64_or_zero(mut p)?
+        } else if std.json.key_eq(k, "downloadCount") {
+            m.download_count = pull_u64_or_zero(mut p)?
+        } else if std.json.key_eq(k, "downloadable") {
+            m.downloadable = pull_bool_or_false(mut p)?
+        } else if std.json.key_eq(k, "images") {
+            m.images = pull_str_vec(mut p)?
+        } else if std.json.key_eq(k, "thumbnailUrl") {
+            m.thumbnail_url = pull_opt_str(mut p)?
+        } else if std.json.key_eq(k, "hero") {
+            m.hero = pull_opt_str(mut p)?
+        } else if std.json.key_eq(k, "isAudio") {
+            m.is_audio = pull_bool_or_false(mut p)?
+        } else if std.json.key_eq(k, "isWip") {
+            m.is_wip = pull_bool_or_false(mut p)?
+        } else if std.json.key_eq(k, "isNSFW") {
+            m.is_nsfw = pull_bool_or_false(mut p)?
+        } else if std.json.key_eq(k, "remoteAddedAt") {
+            m.remote_added_at = pull_opt_str(mut p)?
+        } else if std.json.key_eq(k, "remoteUpdatedAt") {
+            m.remote_updated_at = pull_opt_str(mut p)?
+        } else if std.json.key_eq(k, "filesUpdatedAt") {
+            m.files_updated_at = pull_opt_str(mut p)?
+        } else if std.json.key_eq(k, "modAuthorId") {
+            m.mod_author_id = pull_opt_str(mut p)?
+        } else if std.json.key_eq(k, "metadata") {
+            m.metadata = pull_metadata(mut p)?
+        } else {
+            p.skip_value()?
+        }
+        continue()
+    }
+    if valid && has_id && has_remote_id && has_name { .Some(m) } else { .None }
+}
+
+/// Zero-DOM streaming parser for `GET /v2/mods` JSON arrays.
+/// Invalid rows (missing required fields or null in required fields) are skipped cleanly.
+pub fn parse_catalog_bytes(bytes: [u8]) -> Vec<ModDto> fails { ApiError } {
+    let p: std.json.Pull = std.json.Pull.new(bytes)
+    let first_kind: std.json.Kind = p.peek_kind() catch {
+        _ => fail .Parse { detail: "invalid catalog JSON" },
+    }
+    if first_kind != .Array {
+        fail .Parse { detail: "expected JSON array for catalog" }
+    }
+    p.enter_array() catch {
+        _ => fail .Parse { detail: "invalid catalog JSON array" },
+    }
+    let hint: u64 = bytes.len() / 900u64
+    if hint < 64u64 { hint = 64u64 }
+    if hint > 32_768u64 { hint = 32_768u64 }
+    let mods: Vec<ModDto> = Vec.with_capacity<ModDto>(hint)
+    loop () {
+        let elem_opt: Option<std.json.Kind> = p.next_elem_kind() catch {
+            _ => fail .Parse { detail: "malformed catalog entry" },
+        }
+        let .Some(_) = elem_opt else { break }
+        let row_opt: Option<ModDto> = pull_mod_dto(mut p) catch {
+            _ => fail .Parse { detail: "malformed catalog row" },
+        }
+        if row_opt is .Some(m) { mods.push(m) }
+        continue()
+    }
+    mods
+}
+
+/// Parse a catalog JSON string into `Vec<ModDto>`.
+pub fn parse_catalog_json(json: str) -> Vec<ModDto> fails { ApiError } {
+    parse_catalog_bytes(std.bytes.of_str(json).view_of())?
+}
+
+/// Parse `GET /v2/mods/{id}/downloads` JSON response.
+pub fn parse_downloads_bytes(bytes: [u8]) -> Vec<DownloadFile> fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid downloads JSON" },
+    }
+    let out: Vec<DownloadFile> = []
+    let .Some(arr) = root.get_view("downloads") else { return out }
+    if !arr.is_array() { return out }
+    for i in 0u64..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        let .Some(url) = item.get_view("url").and_then { move v => v.as_str() } else { continue }
+        let name: str = item.get_view("name").and_then { move v => v.as_str() } ?? ""
+        let size: Option<u64> = item.get_view("size").and_then { move v => v.as_u64() }
+        let md5: Option<str> = item.get_view("md5Checksum").and_then { move v => v.as_str() }
+        out.push(DownloadFile { url, name, size, md5_checksum: md5 })
+    }
+    out
+}
+
+priv fn push_json_opt_str_field(mut out: std.bytes.Bytes, key: str, val: Option<str>) {
+    match val {
+        .Some(s) => {
+            out.push_str(",\"")
+            out.push_str(key)
+            out.push_str("\":")
+            std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+        },
+        .None => (),
+    }
+}
+
+/// Serialize `Vec<ModDto>` back to compact JSON array (used for disk caching).
+pub fn write_catalog_json(mods: [ModDto]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(mods.len() * 256u64 + 16u64)
+    out.push_byte(91u8)
+    for i in 0u64..mods.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m: ModDto = mods[i]
+        out.push_str("{\"id\":")
+        std.json.push_str_with(mut out, m.id, std.json.PutStrOptions {})
+        out.push_str(",\"remoteId\":")
+        std.json.push_str_with(mut out, m.remote_id, std.json.PutStrOptions {})
+        out.push_str(",\"name\":")
+        std.json.push_str_with(mut out, m.name, std.json.PutStrOptions {})
+        push_json_opt_str_field(mut out, "description", m.description)
+        push_json_opt_str_field(mut out, "remoteUrl", m.remote_url)
+        push_json_opt_str_field(mut out, "category", m.category)
+        push_json_opt_str_field(mut out, "author", m.author)
+        out.push_str(",\"likes\":")
+        out.push_u64(m.likes)
+        out.push_str(",\"downloadCount\":")
+        out.push_u64(m.download_count)
+        out.push_str(",\"downloadable\":")
+        out.push_str(if m.downloadable { "true" } else { "false" })
+        out.push_str(",\"images\":[")
+        for j in 0u64..m.images.len() {
+            if j > 0u64 { out.push_byte(44u8) }
+            std.json.push_str_with(mut out, m.images[j], std.json.PutStrOptions {})
+        }
+        out.push_byte(93u8)
+        push_json_opt_str_field(mut out, "thumbnailUrl", m.thumbnail_url)
+        push_json_opt_str_field(mut out, "hero", m.hero)
+        out.push_str(",\"isAudio\":")
+        out.push_str(if m.is_audio { "true" } else { "false" })
+        out.push_str(",\"isWip\":")
+        out.push_str(if m.is_wip { "true" } else { "false" })
+        out.push_str(",\"isNSFW\":")
+        out.push_str(if m.is_nsfw { "true" } else { "false" })
+        push_json_opt_str_field(mut out, "remoteAddedAt", m.remote_added_at)
+        push_json_opt_str_field(mut out, "remoteUpdatedAt", m.remote_updated_at)
+        push_json_opt_str_field(mut out, "filesUpdatedAt", m.files_updated_at)
+        push_json_opt_str_field(mut out, "modAuthorId", m.mod_author_id)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    out.to_str() catch { std.Malformed { .. } => "[]" }
+}

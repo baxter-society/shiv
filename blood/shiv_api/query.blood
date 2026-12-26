@@ -1,0 +1,568 @@
+/// High-performance SoA `CatalogIndex` for 14,000+ mods:
+/// - Compact 36-byte fixed-stride `ModRow` metadata (`<= 40` bytes budget)
+/// - Contiguous UTF-8 display slab + contiguous pre-folded ASCII lowercase search slab
+/// - 128-bit ASCII character & letter-bigram bloom mask per row for fast rejection
+/// - Pre-sorted permutation vectors for all 5 `SortKey`s (zero sort cost per keystroke)
+/// - Zero-churn reusable result buffer (`query_into`)
+namespace shiv_api
+
+priv const INTERNED_NONE: u16 = 65_535u16
+priv const DESC_NONE: u32 = 4_294_967_295u32
+
+priv const FLAG_DOWNLOADABLE: u16 = 1u16
+priv const FLAG_AUDIO: u16 = 2u16
+priv const FLAG_WIP: u16 = 4u16
+priv const FLAG_NSFW: u16 = 8u16
+priv const FLAG_NONASCII_HOT: u16 = 16u16
+priv const FLAG_NONASCII_DESC: u16 = 32u16
+
+/// Sort order for catalog queries.
+@derive(std.Eq, std.Show, Copy)
+pub enum SortKey {
+    Newest,
+    Updated,
+    MostDownloaded,
+    MostLiked,
+    Name,
+}
+
+/// Filter, sort, and paging parameters.
+pub struct ModQuery {
+    pub search: Option<str> = .None,
+    pub sort: SortKey = .Newest,
+    pub category: Option<str> = .None,
+    pub heroes: Vec<str> = [],
+    pub author_id: Option<str> = .None,
+    pub page: u64 = 0u64,
+    pub page_size: u64 = 50u64,
+}
+
+/// One page of matching mods returned by `apply_query`.
+pub struct ModPage {
+    pub items: Vec<ModDto> = [],
+    pub total: u64 = 0u64,
+    pub page: u64 = 0u64,
+    pub page_count: u64 = 0u64,
+}
+
+/// Compact fixed-stride metadata record: exactly 36 bytes (4x u32 + 4x u32 + 4x u16).
+@derive(Copy)
+pub struct ModRow {
+    pub hot_off: u32,
+    pub name_len: u16,
+    pub author_len: u16,
+    pub desc_off: u32,
+    pub desc_len: u32,
+    pub downloads: u32,
+    pub likes: u32,
+    pub updated_ts: u32,
+    pub cat_id: u16,
+    pub hero_id: u16,
+    pub flags: u16,
+    pub reserved: u16,
+}
+
+/// SoA search index over a loaded catalog.
+pub struct CatalogIndex {
+    pub rows: Vec<ModRow> = [],
+    pub display_slab: Vec<u8> = [],
+    pub search_slab: Vec<u8> = [],
+    pub mask_lo: Vec<u64> = [],
+    pub mask_hi: Vec<u64> = [],
+    pub categories: Vec<str> = [],
+    pub heroes: Vec<str> = [],
+    pub authors: Vec<str> = [],
+    pub mod_author: Vec<u16> = [],
+    pub by_newest: Vec<u32> = [],
+    pub by_updated: Vec<u32> = [],
+    pub by_downloaded: Vec<u32> = [],
+    pub by_liked: Vec<u32> = [],
+    pub by_name: Vec<u32> = [],
+}
+
+priv fn sat_u32(v: u64) -> u32 {
+    if v > 4_294_967_295u64 { 4_294_967_295u32 } else { v.to_u32() }
+}
+
+priv fn sat_u16(v: u64) -> u16 {
+    if v > 65_535u64 { 65_535u16 } else { v.to_u16() }
+}
+
+priv fn char_class(b: u8) -> u64 {
+    let low: u8 = ascii_lower(b)
+    if low >= 97u8 && low <= 122u8 { return (low - 97u8).to_u64() }
+    if low >= 48u8 && low <= 57u8 { return 26u64 + (low - 48u8).to_u64() }
+    if low == 32u8 { return 36u64 }
+    if low == 45u8 { return 37u64 }
+    if low == 95u8 { return 38u64 }
+    if low == 46u8 { return 39u64 }
+    if low == 47u8 { return 40u64 }
+    if low == 58u8 { return 41u64 }
+    if low == 39u8 { return 42u64 }
+    255u64
+}
+
+@overflow(wrap)
+priv fn bigram_bit(prev: u64, cur: u64) -> u64 {
+    let prod: u32 = (prev.to_u32() * 26u32 + cur.to_u32()) * 0x9E37_79B1u32
+    ((prod >> 26) & 63u32).to_u64()
+}
+
+priv fn compute_mask(bytes: [u8]) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let prev: u64 = 255u64
+    for i in 0u64..bytes.len() {
+        let cls: u64 = char_class(bytes[i])
+        if cls < 43u64 {
+            lo = lo | (1u64 << cls)
+            if cls < 26u64 {
+                if prev < 26u64 {
+                    hi = hi | (1u64 << bigram_bit(prev, cls))
+                }
+                prev = cls
+            } else {
+                prev = 255u64
+            }
+        } else {
+            prev = 255u64
+        }
+    }
+    (lo, hi)
+}
+
+priv fn push_lower_bytes(mut slab: Vec<u8>, s: str) -> bool {
+    let has_nonascii: bool = false
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 128u8 {
+            has_nonascii = true
+            slab.push(b)
+        } else {
+            slab.push(ascii_lower(b))
+        }
+    }
+    has_nonascii
+}
+
+priv fn pack_iso_date_u32(opt: Option<str>) -> u32 {
+    let .Some(s) = opt else { return 0u32 }
+    // Parse leading YYYY-MM-DD[THH] into packed sortable integer (YYYYMMDDHH).
+    if s.len() < 10u64 { return 0u32 }
+    let acc: u32 = 0u32
+    let digits: u64 = 0u64
+    for i in 0u64..s.len() {
+        if digits >= 10u64 { break }
+        let b: u8 = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            acc = acc * 10u32 + (b - 48u8).to_u32()
+            digits += 1u64
+        }
+    }
+    while digits < 10u64 {
+        acc = acc * 10u32
+        digits += 1u64
+    }
+    acc
+}
+
+priv fn intern_ci(mut table: Vec<str>, opt: Option<str>) -> u16 {
+    let .Some(raw) = opt else { return INTERNED_NONE }
+    if raw.is_empty() { return INTERNED_NONE }
+    let low: str = lowercase_ascii(raw)
+    for i in 0u64..table.len() {
+        if table[i] == low {
+            return i.to_u16()
+        }
+    }
+    if table.len() >= INTERNED_NONE.to_u64() {
+        return INTERNED_NONE
+    }
+    let id: u16 = table.len().to_u16()
+    table.push(low)
+    id
+}
+
+priv fn find_interned_ci(table: [str], val: str) -> Option<u16> {
+    let low: str = lowercase_ascii(val)
+    for i in 0u64..table.len() {
+        if table[i] == low {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}
+
+priv fn find_author_exact(table: [str], val: str) -> Option<u16> {
+    for i in 0u64..table.len() {
+        if table[i] == val {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}
+
+priv fn intern_exact(mut table: Vec<str>, opt: Option<str>) -> u16 {
+    let .Some(raw) = opt else { return INTERNED_NONE }
+    if raw.is_empty() { return INTERNED_NONE }
+    for i in 0u64..table.len() {
+        if table[i] == raw {
+            return i.to_u16()
+        }
+    }
+    if table.len() >= INTERNED_NONE.to_u64() {
+        return INTERNED_NONE
+    }
+    let id: u16 = table.len().to_u16()
+    table.push(raw.clone())
+    id
+}
+
+priv fn slice_eq_ci_lower(hay: [u8], start: u64, needle: [u8]) -> bool {
+    for i in 0u64..needle.len() {
+        if hay[start + i] != needle[i] { return false }
+    }
+    true
+}
+
+priv fn rare_byte_index(needle: [u8]) -> u64 {
+    if needle.len() <= 1u64 { return 0u64 }
+    let best_i: u64 = 0u64
+    let best_rank: u8 = ascii_freq_rank(needle[0u64])
+    for i in 1u64..needle.len() {
+        let r: u8 = ascii_freq_rank(needle[i])
+        if r < best_rank {
+            best_rank = r
+            best_i = i
+        }
+    }
+    best_i
+}
+
+priv fn ascii_freq_rank(b: u8) -> u8 {
+    match b {
+        32u8 => 9u8,
+        101u8 | 116u8 | 97u8 => 8u8,
+        111u8 | 105u8 | 110u8 | 115u8 => 7u8,
+        104u8 | 114u8 | 100u8 => 6u8,
+        108u8 | 99u8 | 117u8 | 109u8 => 5u8,
+        119u8 | 102u8 | 103u8 | 121u8 => 4u8,
+        112u8 | 98u8 | 118u8 | 107u8 => 3u8,
+        106u8 | 120u8 | 113u8 | 122u8 => 2u8,
+        _ => 1u8,
+    }
+}
+
+priv fn contains_lower_bytes(hay: [u8], hay_off: u64, hay_len: u64, needle: [u8], rare_i: u64, rare_b: u8) -> bool {
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 { return true }
+    if nlen > hay_len { return false }
+    let limit: u64 = hay_off + hay_len - nlen
+    let pos: u64 = hay_off
+    while pos <= limit {
+        if hay[pos + rare_i] == rare_b {
+            if slice_eq_ci_lower(hay, pos, needle) { return true }
+        }
+        pos += 1u64
+    }
+    false
+}
+
+priv fn cmp_u64_desc(a: u64, b: u64, ia: u32, ib: u32) -> Ordering {
+    if a > b { return .Less }
+    if a < b { return .Greater }
+    if ia < ib { .Less } else if ia > ib { .Greater } else { .Equal }
+}
+
+priv fn cmp_name_slab(slab: [u8], off_a: u64, len_a: u64, off_b: u64, len_b: u64, ia: u32, ib: u32) -> Ordering {
+    let n: u64 = std.num.min<u64>(len_a, len_b)
+    for i in 0u64..n {
+        let ba: u8 = slab[off_a + i]
+        let bb: u8 = slab[off_b + i]
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if len_a < len_b { return .Less }
+    if len_a > len_b { return .Greater }
+    if ia < ib { .Less } else if ia > ib { .Greater } else { .Equal }
+}
+
+/// Build a compact SoA `CatalogIndex` from a slice of `ModDto` entries.
+pub fn CatalogIndex.build(mods: [ModDto]) -> CatalogIndex {
+    let count: u64 = mods.len()
+    let rows: Vec<ModRow> = Vec.with_capacity<ModRow>(count)
+    let display_slab: Vec<u8> = Vec.with_capacity<u8>(count * 32u64)
+    let search_slab: Vec<u8> = Vec.with_capacity<u8>(count * 96u64)
+    let mask_lo: Vec<u64> = Vec.with_capacity<u64>(count)
+    let mask_hi: Vec<u64> = Vec.with_capacity<u64>(count)
+    let categories: Vec<str> = []
+    let heroes: Vec<str> = []
+    let authors: Vec<str> = []
+    let mod_author: Vec<u16> = Vec.with_capacity<u16>(count)
+
+    let added_keys: Vec<u32> = Vec.with_capacity<u32>(count)
+    let updated_keys: Vec<u32> = Vec.with_capacity<u32>(count)
+
+    for i in 0u64..count {
+        let m: ModDto = mods[i]
+        let hot_off: u64 = search_slab.len()
+        let na_hot: bool = push_lower_bytes(mut search_slab, m.name)
+        let name_len: u16 = sat_u16(search_slab.len() - hot_off)
+        search_slab.push(0u8)
+        let auth_start: u64 = search_slab.len()
+        let auth_len: u16 = 0u16
+        match m.author {
+            .Some(a) => {
+                if push_lower_bytes(mut search_slab, a) { na_hot = true }
+                auth_len = sat_u16(search_slab.len() - auth_start)
+            },
+            .None => (),
+        }
+        search_slab.push(0u8)
+
+        let desc_off: u32 = DESC_NONE
+        let desc_len: u32 = 0u32
+        let na_desc: bool = false
+        match m.description {
+            .Some(d) => {
+                if !d.is_empty() {
+                    desc_off = sat_u32(search_slab.len())
+                    na_desc = push_lower_bytes(mut search_slab, d)
+                    desc_len = sat_u32(search_slab.len() - desc_off.to_u64())
+                }
+            },
+            .None => (),
+        }
+
+        // Compute 128-bit ASCII bloom filter across name + author + description.
+        let (mlo, mhi) = compute_mask(search_slab.view_of()[hot_off..search_slab.len()])
+        mask_lo.push(mlo)
+        mask_hi.push(mhi)
+
+        // Keep original UTF-8 name in display slab for zero-copy display lookup.
+        for j in 0u64..m.name.len() {
+            display_slab.push(m.name.byte(j))
+        }
+
+        let cat_id: u16 = intern_ci(mut categories, m.category)
+        let hero_id: u16 = intern_ci(mut heroes, m.hero)
+        let auth_id: u16 = intern_exact(mut authors, m.mod_author_id)
+        mod_author.push(auth_id)
+
+        let flags: u16 = 0u16
+        if m.downloadable { flags = flags | FLAG_DOWNLOADABLE }
+        if m.is_audio { flags = flags | FLAG_AUDIO }
+        if m.is_wip { flags = flags | FLAG_WIP }
+        if m.is_nsfw { flags = flags | FLAG_NSFW }
+        if na_hot { flags = flags | FLAG_NONASCII_HOT }
+        if na_desc { flags = flags | FLAG_NONASCII_DESC }
+
+        let added_ts: u32 = pack_iso_date_u32(m.remote_added_at)
+        let upd_ts: u32 = pack_iso_date_u32(m.last_updated())
+        added_keys.push(added_ts)
+        updated_keys.push(upd_ts)
+
+        rows.push(ModRow {
+            hot_off: sat_u32(hot_off),
+            name_len,
+            author_len: auth_len,
+            desc_off,
+            desc_len,
+            downloads: sat_u32(m.download_count),
+            likes: sat_u32(m.likes),
+            updated_ts: upd_ts,
+            cat_id,
+            hero_id,
+            flags,
+            reserved: 0u16,
+        })
+    }
+
+    let base: Vec<u32> = Vec.with_capacity<u32>(count)
+    for i in 0u64..count { base.push(i.to_u32()) }
+
+    let by_newest: Vec<u32> = base.clone()
+    by_newest.sort_by { a, b => cmp_u64_desc(added_keys[a.to_u64()].to_u64(), added_keys[b.to_u64()].to_u64(), a, b) }
+
+    let by_updated: Vec<u32> = base.clone()
+    by_updated.sort_by { a, b => cmp_u64_desc(updated_keys[a.to_u64()].to_u64(), updated_keys[b.to_u64()].to_u64(), a, b) }
+
+    let by_downloaded: Vec<u32> = base.clone()
+    by_downloaded.sort_by { a, b => cmp_u64_desc(rows[a.to_u64()].downloads.to_u64(), rows[b.to_u64()].downloads.to_u64(), a, b) }
+
+    let by_liked: Vec<u32> = base.clone()
+    by_liked.sort_by { a, b => cmp_u64_desc(rows[a.to_u64()].likes.to_u64(), rows[b.to_u64()].likes.to_u64(), a, b) }
+
+    let by_name: Vec<u32> = base
+    let sview: [u8] = search_slab.view_of()
+    by_name.sort_by { a, b =>
+        let ra: ModRow = rows[a.to_u64()]
+        let rb: ModRow = rows[b.to_u64()]
+        cmp_name_slab(sview, ra.hot_off.to_u64(), ra.name_len.to_u64(), rb.hot_off.to_u64(), rb.name_len.to_u64(), a, b)
+    }
+
+    CatalogIndex {
+        rows,
+        display_slab,
+        search_slab,
+        mask_lo,
+        mask_hi,
+        categories,
+        heroes,
+        authors,
+        mod_author,
+        by_newest,
+        by_updated,
+        by_downloaded,
+        by_liked,
+        by_name,
+    }
+}
+
+/// Number of indexed mods.
+pub fn CatalogIndex.len(idx: CatalogIndex) -> u64 {
+    idx.rows.len()
+}
+
+/// Query matching row indices into a caller-owned reusable buffer (zero heap churn per keystroke!).
+pub fn CatalogIndex.query_into(
+    idx: CatalogIndex,
+    q: ModQuery,
+    mut out: Vec<u32>,
+) {
+    out.clear()
+    let order: [u32] = match q.sort {
+        .Newest => idx.by_newest.view_of(),
+        .Updated => idx.by_updated.view_of(),
+        .MostDownloaded => idx.by_downloaded.view_of(),
+        .MostLiked => idx.by_liked.view_of(),
+        .Name => idx.by_name.view_of(),
+    }
+
+    // Resolve category filter once.
+    let want_cat: Option<u16> = match q.category {
+        .Some(c) => {
+            if c.is_empty() {
+                .None
+            } else {
+                let .Some(cid) = find_interned_ci(idx.categories.view_of(), c) else {
+                    return
+                }
+                .Some(cid)
+            }
+        },
+        .None => .None,
+    }
+
+    // Resolve author filter once.
+    let want_author: Option<u16> = match q.author_id {
+        .Some(a) => {
+            if a.is_empty() {
+                .None
+            } else {
+                let .Some(aid) = find_author_exact(idx.authors.view_of(), a) else {
+                    return
+                }
+                .Some(aid)
+            }
+        },
+        .None => .None,
+    }
+
+    // Resolve hero filters once.
+    let hero_ids: Vec<u16> = []
+    if q.heroes.len() > 0u64 {
+        for i in 0u64..q.heroes.len() {
+            if find_interned_ci(idx.heroes.view_of(), q.heroes[i]) is .Some(hid) {
+                hero_ids.push(hid)
+            }
+        }
+        if hero_ids.is_empty() { return }
+    }
+
+    // Prepare folded needle bytes + bloom mask once.
+    let needle_str: str = match q.search {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    let has_search: bool = !needle_str.is_empty()
+    let needle_bytes: Vec<u8> = []
+    let nlo: u64 = 0u64
+    let nhi: u64 = 0u64
+    let rare_i: u64 = 0u64
+    let rare_b: u8 = 0u8
+    if has_search {
+        push_lower_bytes(mut needle_bytes, needle_str)
+        let (lo, hi) = compute_mask(needle_bytes.view_of())
+        nlo = lo
+        nhi = hi
+        rare_i = rare_byte_index(needle_bytes.view_of())
+        rare_b = needle_bytes[rare_i]
+    }
+
+    let sview: [u8] = idx.search_slab.view_of()
+    let nview: [u8] = needle_bytes.view_of()
+    let has_cat_f: bool = want_cat is .Some(_)
+    let target_cat: u16 = want_cat ?? INTERNED_NONE
+    let has_auth_f: bool = want_author is .Some(_)
+    let target_auth: u16 = want_author ?? INTERNED_NONE
+    let has_hero_f: bool = hero_ids.len() > 0u64
+    let hview: [u16] = hero_ids.view_of()
+
+    for oi in 0u64..order.len() {
+        let row_id_u32: u32 = order[oi]
+        let ri: u64 = row_id_u32.to_u64()
+        let row: ModRow = idx.rows[ri]
+        if has_cat_f && row.cat_id != target_cat { continue }
+        if has_auth_f && idx.mod_author[ri] != target_auth { continue }
+        if has_hero_f {
+            let hero_ok: bool = for hi in 0u64..hview.len() {
+                if row.hero_id == hview[hi] { break true }
+            } else { false }
+            if !hero_ok { continue }
+        }
+        if has_search {
+            if (idx.mask_lo[ri] & nlo) != nlo || (idx.mask_hi[ri] & nhi) != nhi {
+                continue
+            }
+            let hot_off: u64 = row.hot_off.to_u64()
+            let hot_len: u64 = row.name_len.to_u64() + 1u64 + row.author_len.to_u64()
+            let matched: bool = contains_lower_bytes(sview, hot_off, hot_len, nview, rare_i, rare_b)
+            if !matched && row.desc_off != DESC_NONE {
+                matched = contains_lower_bytes(sview, row.desc_off.to_u64(), row.desc_len.to_u64(), nview, rare_i, rare_b)
+            }
+            if !matched { continue }
+        }
+        out.push(row_id_u32)
+    }
+}
+
+/// Convenience wrapper allocating a fresh result vector of matching row indices.
+pub fn CatalogIndex.query_indices(idx: CatalogIndex, q: ModQuery) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    idx.query_into(q, mut out)
+    out
+}
+
+/// Build an index, run `q`, and return the requested `ModPage`.
+pub fn apply_query(mods: [ModDto], q: ModQuery) -> ModPage {
+    let idx: CatalogIndex = CatalogIndex.build(mods)
+    let matched: Vec<u32> = idx.query_indices(q)
+    let total: u64 = matched.len()
+    let page_size: u64 = if q.page_size == 0u64 { 1u64 } else { q.page_size }
+    let page_count: u64 = if total == 0u64 { 1u64 } else { (total + page_size - 1u64) / page_size }
+    let start: u64 = q.page * page_size
+    let items: Vec<ModDto> = []
+    if start < total {
+        let end: u64 = std.num.min<u64>(start + page_size, total)
+        for i in start..end {
+            items.push(mods[matched[i].to_u64()].clone())
+        }
+    }
+    ModPage { items, total, page: q.page, page_count }
+}
+
+/// One-shot index-free row-order helper matching `crates/shiv-api/src/query.rs`.
+pub fn query_indices(mods: [ModDto], q: ModQuery) -> Vec<u32> {
+    CatalogIndex.build(mods).query_indices(q)
+}
