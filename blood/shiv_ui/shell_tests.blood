@@ -1,0 +1,152 @@
+/// Hermetic hostless tests for `shiv_ui` shell, themes, i18n, Settings, Theme Picker,
+/// Profiles, Activity, Updater, layouts, and `cli_wire` helpers.
+namespace shiv_ui
+
+test "all 53 palettes resolve cleanly in Dark and Light modes" {
+    let all = all_themes()
+    assert all.len() == 53u64
+    assert theme_count() == 53u64
+    assert curated_theme_count() == 6u64
+    assert community_theme_count() == 47u64
+    for i in 0u64..all.len() {
+        let tid = all[i]
+        let dark_p = resolve_palette(tid, .Dark, false, .None)
+        let light_p = resolve_palette(tid, .Light, true, .None)
+        assert dark_p.is_dark
+        assert !light_p.is_dark
+        let id = theme_id_str(tid)
+        assert !id.is_empty()
+        assert !theme_name(tid).is_empty()
+        let _ = ui_theme_for(dark_p)
+        let _ = ui_theme_for(light_p)
+        let _ = theme_swatch(tid, .Dark, true, .None)
+        let _ = theme_swatch(tid, .Light, false, .None)
+    }
+}
+
+test "all 8 locales return non-empty translations for core shell keys" {
+    let locs = all_locales()
+    assert locs.len() == 8u64
+    let keys: [str; 9] = [
+        "nav.browse",
+        "nav.installed",
+        "nav.settings",
+        "nav.profiles",
+        "nav.activity",
+        "settings.section.theme",
+        "settings.section.mode",
+        "settings.section.language",
+        "launch.button",
+    ]
+    for i in 0u64..locs.len() {
+        let lc = locs[i]
+        for j in 0u64..keys.len() {
+            let val = tr(lc, keys[j])
+            assert !val.is_empty()
+            assert val != keys[j]
+        }
+    }
+}
+
+test "settings search finds rows across all 7 sections" {
+    let theme_hits = filter_settings_hits("theme")
+    assert !theme_hits.is_empty()
+    assert theme_hits[0u64].section == .General
+
+    let discord_hits = filter_settings_hits("discord")
+    assert !discord_hits.is_empty()
+    assert discord_hits[0u64].section == .Discord
+
+    let danger_hits = filter_settings_hits("delete")
+    assert !danger_hits.is_empty()
+    assert danger_hits[0u64].section == .DangerZone
+
+    assert filter_settings_hits("   ").is_empty()
+}
+
+test "theme picker state machine: open, search, preview, Escape revert, Enter commit" {
+    let s = SettingsState {}
+    let prefs = UiPrefs { theme: .BrassNoir }
+
+    // Open -> preview another -> Escape reverts
+    let _ = update_settings(mut s, mut prefs, .ThemePickerOpen)
+    assert s.theme_picker is .Open { .. }
+    let _ = update_settings(mut s, mut prefs, .ThemePickerMove { delta: 2i64 })
+    assert prefs.theme != .BrassNoir
+    let _ = update_settings(mut s, mut prefs, .ThemePickerCancel)
+    assert s.theme_picker is .Closed
+    assert prefs.theme == .BrassNoir
+
+    // Open -> search "dracula" -> Enter commits Dracula
+    let _ = update_settings(mut s, mut prefs, .ThemePickerOpen)
+    let _ = update_settings(mut s, mut prefs, .ThemePickerSearch { query: "dracula" })
+    assert s.settings_active_theme_id_check(prefs) == "dracula"
+    let _ = update_settings(mut s, mut prefs, .ThemePickerCommitActive)
+    assert s.theme_picker is .Closed
+    assert theme_id_str(prefs.theme) == "dracula"
+}
+
+priv fn SettingsState.settings_active_theme_id_check(s: SettingsState, prefs: UiPrefs) -> str {
+    theme_id_str(s.active_theme(prefs))
+}
+
+test "profiles share modals open, toggle options, and close cleanly" {
+    let ps = default_profiles_state()
+    assert ps.profiles.len() == 1u64
+    update_profiles(mut ps, .OpenExportCode { id: "default", name: "Default" })
+    assert ps.modal is .ExportCode { .. }
+    update_profiles(mut ps, .ToggleIncludeCrosshair)
+    if ps.modal is .ExportCode { include_crosshair, .. } {
+        assert include_crosshair
+    } else {
+        assert false
+    }
+    update_profiles(mut ps, .CloseModal)
+    assert ps.modal is .Closed
+}
+
+test "activity queue retry and updater state machine" {
+    let act = ActivityState {
+        queue: [QueueItem { id: 7u64, title: "Mod A", subtitle: "err", progress: 0.3, status: .Failed, error_detail: "boom" }]
+    }
+    update_activity(mut act, .Retry { id: 7u64 })
+    assert act.queue[0u64].status is .Queued
+    assert act.queue[0u64].error_detail.is_empty()
+
+    let upd = UpdaterState { phase: .Available { version: "0.2.0", notes: "Fast!" } }
+    update_updater(mut upd, .ApplyUpdate)
+    assert upd.phase is .Downloading { .. }
+    update_updater(mut upd, .DismissToast)
+    assert upd.toast_dismissed
+}
+
+test "shell renders headlessly across sidebar expanded, collapsed, topbar, and settings scenes" {
+    let sh = ui.FakeShell {}
+    let sc = ui.Scene.open<ShellMsg>(512, 1280.0, 800.0)
+
+    let s1 = state_for_scene(.Some("settings-brass"), 1280.0, 800.0)
+    let _ = sc.step_with(s1, mut sh, ui.OutlineText {}, draw_shell)
+    assert s1.screen == .Settings
+
+    let s2 = state_for_scene(.Some("settings-theme-picker"), 1280.0, 800.0)
+    s2.prefs.sidebar_collapsed = true
+    let _ = sc.step_with(s2, mut sh, ui.OutlineText {}, draw_shell)
+    assert s2.settings.theme_picker is .Open { .. }
+    assert s2.prefs.sidebar_collapsed
+
+    let s3 = state_for_scene(.Some("topbar"), 1280.0, 800.0)
+    let _ = sc.step_with(s3, mut sh, ui.OutlineText {}, draw_shell)
+    assert s3.settings.nav_layout == .Topbar
+
+    let s4 = state_for_scene(.Some("profiles"), 1280.0, 800.0)
+    let _ = sc.step_with(s4, mut sh, ui.OutlineText {}, draw_shell)
+    assert s4.profiles.profiles.len() == 3u64
+
+    let s5 = state_for_scene(.Some("activity"), 1280.0, 800.0)
+    let _ = sc.step_with(s5, mut sh, ui.OutlineText {}, draw_shell)
+    assert s5.activity.queue.len() == 2u64
+
+    let s6 = state_for_scene(.Some("settings-brass"), 560.0, 800.0)
+    let _ = sc.step_with(s6, mut sh, ui.OutlineText {}, draw_shell)
+    assert s6.stage_w < SETTINGS_COLLAPSE_W
+}

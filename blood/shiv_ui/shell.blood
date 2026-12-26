@@ -1,0 +1,415 @@
+/// Primary application shell: expanded/collapsed sidebar, topbar, compact topbar,
+/// drag-and-drop overlay, update toast, global keyboard shortcuts, and screen routing.
+namespace shiv_ui
+
+pub const SIDEBAR_WIDTH_EXPANDED: f32 = 224.0
+pub const SIDEBAR_WIDTH_COLLAPSED: f32 = 64.0
+pub const TOPBAR_HEIGHT: f32 = 52.0
+
+/// Complete UI shell state (composes Settings, Profiles, Activity, Updater).
+@derive(Eq, Show)
+pub struct ShellState {
+    pub screen: Screen = .Browse,
+    pub boot: BootPhase = .Live,
+    pub prefs: UiPrefs = UiPrefs {},
+    pub system_dark: bool = true,
+    pub os_locale: str = "en",
+    pub settings: SettingsState = SettingsState {},
+    pub profiles: ProfilesState = default_profiles_state(),
+    pub activity: ActivityState = ActivityState {},
+    pub updater: UpdaterState = UpdaterState {},
+    pub drag_hovering: bool = false,
+    pub dropped_files: Vec<str> = [],
+    pub stage_w: f32 = 1280.0,
+    pub stage_h: f32 = 800.0,
+}
+
+/// Top-level messages dispatched through the shell.
+@derive(Eq, Show)
+pub enum ShellMsg {
+    Navigate { screen: Screen },
+    ToggleSidebar,
+    ToggleQuickPolarity,
+    LaunchGame,
+    Settings { msg: SettingsMsg },
+    Profiles { msg: ProfilesMsg },
+    Activity { msg: ActivityMsg },
+    Updater { msg: UpdaterMsg },
+    FilesDropped { paths: Vec<str> },
+    ClearDropOverlay,
+    EscapePressed,
+}
+
+/// Resolve the active `Palette` for the current shell frame (live preview aware).
+pub fn ShellState.palette(s: ShellState) -> Palette {
+    let tid = s.settings.active_theme(s.prefs)
+    resolve_palette(tid, s.prefs.mode, s.system_dark, .None)
+}
+
+/// Resolve the active `Locale`.
+pub fn ShellState.locale(s: ShellState) -> Locale {
+    resolve_lang(s.prefs.lang, s.os_locale)
+}
+
+/// Update `ShellState` in response to `msg` (zero blocking I/O on UI thread).
+pub fn update_shell(mut s: ShellState, msg: ShellMsg) {
+    match msg {
+        .Navigate { screen } => {
+            s.screen = screen
+            if screen != .Settings {
+                s.settings.close_popovers(mut s.prefs)
+            }
+        }
+        .ToggleSidebar => {
+            s.prefs.sidebar_collapsed = !s.prefs.sidebar_collapsed
+        }
+        .ToggleQuickPolarity => {
+            s.prefs.mode = if s.prefs.mode.is_dark(s.system_dark) { .Light } else { .Dark }
+        }
+        .LaunchGame => {
+            let next_id = s.activity.log.len() + 1u64
+            s.activity.log.push(ActivityLogEntry {
+                id: next_id
+                time_label: "now"
+                level: .Info
+                message: "Queued Deadlock launch request."
+            })
+        }
+        .Settings { msg: smsg } => {
+            let want_check = update_settings(mut s.settings, mut s.prefs, smsg)
+            if want_check {
+                s.updater.phase = .Checking
+                s.updater.toast_dismissed = false
+            }
+        }
+        .Profiles { msg: pmsg } => {
+            update_profiles(mut s.profiles, pmsg)
+        }
+        .Activity { msg: amsg } => {
+            update_activity(mut s.activity, amsg)
+        }
+        .Updater { msg: umsg } => {
+            update_updater(mut s.updater, umsg)
+        }
+        .FilesDropped { paths } => {
+            s.drag_hovering = false
+            for i in 0u64..paths.len() {
+                let p = paths[i]
+                let id = s.activity.queue.len() + 1u64
+                s.activity.queue.push(QueueItem {
+                    id: id
+                    title: shiv_core.path_basename(p)
+                    subtitle: "Dropped local archive/VPK queued for install"
+                    progress: 0.0
+                    status: .Queued
+                })
+                s.dropped_files.push(p.clone())
+            }
+        }
+        .ClearDropOverlay => {
+            s.drag_hovering = false
+        }
+        .EscapePressed => {
+            s.settings.close_popovers(mut s.prefs)
+            if !(s.profiles.modal is .Closed) {
+                s.profiles.modal = .Closed
+            }
+            s.drag_hovering = false
+        }
+    }
+}
+
+/// Drain any queued Wayland file drops from `shiv_platform` and feed them into `update_shell`.
+pub fn poll_dropped_files(mut s: ShellState) needs { shiv_platform.PlatformSys } {
+    let files = shiv_platform.drain_dropped_files()
+    if !files.is_empty() {
+        update_shell(mut s, .FilesDropped { paths: files })
+    }
+}
+
+priv fn screen_icon(sc: Screen) -> IconKind {
+    match sc {
+        .Browse => .Browse
+        .Installed => .Installed
+        .Crosshair => .Crosshair
+        .CompLock => .CompLock
+        .Performance => .Config
+        .Repair => .Repair
+        .Profiles => .Profiles
+        .Activity => .Activity
+        .Settings => .Settings
+    }
+}
+
+priv fn primary_screens() -> Vec<Screen> {
+    [.Browse, .Installed, .Crosshair, .CompLock, .Performance, .Repair, .Profiles, .Activity]
+}
+
+priv fn draw_nav_item(
+    mut v: ui.View<ShellMsg>,
+    sc: Screen,
+    active: bool,
+    collapsed: bool,
+    lang: Locale,
+    p: Palette,
+) {
+    let row_st = if active {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.with_alpha(p.accent, if p.is_dark { 0.16 } else { 0.14 }))
+            border: .Some(p.accent)
+            border_w: 1.0
+            radius: 8.0
+            squircle: true
+            pad: ui.Insets.xy(if collapsed { 0.0 } else { 10.0 }, 6.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(tint(p, 0.055))
+            radius: 8.0
+            pad: ui.Insets.xy(if collapsed { 0.0 } else { 10.0 }, 6.0)
+        })
+    }
+    let ic_ink = if active { p.accent } else { p.text_muted }
+    let lbl_st = text_style(mut v, if active { p.text } else { p.text_muted }, 13.0, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+    let align_mode: ui.Justify = if collapsed { .Center } else { .Start }
+    v.row("nav_${sc}", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center, justify: align_mode, style: row_st }) { mut v =>
+        v.on_click(.Navigate { screen: sc })
+        draw_icon(mut v, "ic", screen_icon(sc), 15.0, ic_ink)
+        if !collapsed {
+            v.text("lbl", tr_screen(lang, sc), lbl_st)
+        }
+    }
+}
+
+priv fn draw_sidebar(s: ShellState, lang: Locale, p: Palette, mut v: ui.View<ShellMsg>) {
+    let collapsed = s.prefs.sidebar_collapsed
+    let w = if collapsed { SIDEBAR_WIDTH_COLLAPSED } else { SIDEBAR_WIDTH_EXPANDED }
+    let sb_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        pad: ui.Insets { left: 10.0, top: 14.0, right: 10.0, bottom: 12.0 }
+    })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let brand_st = text_style(mut v, p.text, 15.0, ui.FACE_BOLD)
+
+    v.row("sb_wrap", ui.Box { w: .Fixed { pt: w + 1.0 }, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("sb", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 6.0, style: sb_st }) { mut v =>
+            // Brand header + collapse toggle
+            v.row("brand", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, justify: if collapsed { .Center } else { .SpaceBetween } }) { mut v =>
+                v.row("mark", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    shiv_logo(mut v, "logo", 22.0, p)
+                    if !collapsed {
+                        v.text("name", "Shiv", brand_st)
+                    }
+                }
+                if !collapsed {
+                    let tog_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(tint(p, 0.06))
+                        radius: 6.0
+                        pad: ui.Insets.all(4.0)
+                    })
+                    v.row("col_btn", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: tog_st }) { mut v =>
+                        v.on_click(.ToggleSidebar)
+                        draw_icon(mut v, "ic", .Sidebar, 14.0, p.text_muted)
+                    }
+                }
+            }
+            v.spacer("sp_top", .Fill, .Fixed { pt: 6.0 })
+            let screens = primary_screens()
+            for i in 0u64..screens.len() {
+                let sc = screens[i]
+                draw_nav_item(mut v, sc, sc == s.screen, collapsed, lang, p)
+            }
+            v.spacer("sp_flex", .Fill, .Fill)
+            draw_nav_item(mut v, .Settings, s.screen == .Settings, collapsed, lang, p)
+            if collapsed {
+                let tog_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(tint(p, 0.06))
+                    radius: 8.0
+                    pad: ui.Insets.all(6.0)
+                })
+                v.row("exp_btn", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: tog_st }) { mut v =>
+                    v.on_click(.ToggleSidebar)
+                    draw_icon(mut v, "ic", .Sidebar, 14.0, p.text_muted)
+                }
+            } else {
+                v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    primary_button(mut v, "launch", tr(lang, "launch.button"), p, .LaunchGame)
+                    let pol_st = v.style(ui.Style {
+                        bg: .Some(p.pill)
+                        hover_bg: .Some(p.pill_hover)
+                        border: .Some(p.border)
+                        border_w: 1.0
+                        radius: 8.0
+                        pad: ui.Insets.all(6.0)
+                    })
+                    v.row("pol", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: pol_st }) { mut v =>
+                        v.on_click(.ToggleQuickPolarity)
+                        draw_icon(mut v, "ic", if p.is_dark { .Sun } else { .Moon }, 14.0, p.text_muted)
+                    }
+                }
+            }
+        }
+        v.spacer_styled("sb_div", .Fixed { pt: 1.0 }, .Fill, div_st)
+    }
+}
+
+priv fn draw_topbar(s: ShellState, compact: bool, lang: Locale, p: Palette, mut v: ui.View<ShellMsg>) {
+    let tb_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        pad: ui.Insets.xy(14.0, 0.0)
+    })
+    let brand_st = text_style(mut v, p.text, 14.5, ui.FACE_BOLD)
+    let screens = primary_screens()
+    v.col("tb_wrap", ui.Box { w: .Fill, h: .Fixed { pt: TOPBAR_HEIGHT + 1.0 }, gap: 0.0 }) { mut v =>
+        v.row("tb", ui.Box { w: .Fill, h: .Fixed { pt: TOPBAR_HEIGHT }, gap: 10.0, align: .Center, justify: .SpaceBetween, style: tb_st }) { mut v =>
+            v.row("left", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                shiv_logo(mut v, "logo", 20.0, p)
+                if !compact {
+                    v.text("name", "Shiv", brand_st)
+                }
+                v.row("nav", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    for i in 0u64..screens.len() {
+                        let sc = screens[i]
+                        let active = sc == s.screen
+                        let st = if active {
+                            v.style(ui.Style {
+                                bg: .Some(ui.Color.with_alpha(p.accent, if p.is_dark { 0.16 } else { 0.14 }))
+                                border: .Some(p.accent)
+                                border_w: 1.0
+                                radius: 8.0
+                                color: .Some(p.text)
+                                pad: ui.Insets.xy(if compact { 8.0 } else { 10.0 }, 5.0)
+                                font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                            })
+                        } else {
+                            v.style(ui.Style {
+                                bg: .Some(ui.Color.clear())
+                                hover_bg: .Some(tint(p, 0.055))
+                                radius: 8.0
+                                color: .Some(p.text_muted)
+                                pad: ui.Insets.xy(if compact { 8.0 } else { 10.0 }, 5.0)
+                                font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                            })
+                        }
+                        if compact {
+                            v.row("tbi_$i", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+                                v.on_click(.Navigate { screen: sc })
+                                draw_icon(mut v, "ic", screen_icon(sc), 14.0, if active { p.accent } else { p.text_muted })
+                            }
+                        } else {
+                            v.button_styled("tb_$i", tr_screen(lang, sc), st, .Navigate { screen: sc })
+                        }
+                    }
+                }
+            }
+            v.row("right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                neutral_button(mut v, "set", tr(lang, "nav.settings"), p, .Navigate { screen: .Settings })
+                primary_button(mut v, "launch", tr(lang, "launch.button"), p, .LaunchGame)
+            }
+        }
+        hairline_divider(mut v, "tb_div", 0.0, p)
+    }
+}
+
+priv fn draw_screen_placeholder(sc: Screen, lang: Locale, p: Palette, mut v: ui.View<ShellMsg>) {
+    let _ = ui_theme_for(p)
+    v.col("ph", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: v.style(ui.Style { pad: ui.Insets.all(24.0) }) }) { mut v =>
+        section_header(mut v, "hdr", tr_screen(lang, sc), "Wave 3 screen slot — ready for ui-screens integration.", p)
+        empty_state(mut v, "box", screen_icon(sc), tr_screen(lang, sc), "Module slot ready to bind.", p)
+    }
+}
+
+priv fn draw_active_screen(s: ShellState, lang: Locale, p: Palette, mut v: ui.View<ShellMsg>) {
+    match s.screen {
+        .Settings => v.scope("scr_settings", { move m => ShellMsg.Settings { msg: m } }) { mut v =>
+            draw_settings(s.settings, s.prefs, s.stage_w, s.system_dark, .None, lang, p, mut v)
+        }
+        .Profiles => v.scope("scr_profiles", { move m => ShellMsg.Profiles { msg: m } }) { mut v =>
+            draw_profiles(s.profiles, lang, p, mut v)
+        }
+        .Activity => v.scope("scr_activity", { move m => ShellMsg.Activity { msg: m } }) { mut v =>
+            draw_activity(s.activity, lang, p, mut v)
+        }
+        other => draw_screen_placeholder(other, lang, p, mut v)
+    }
+}
+
+priv fn draw_drop_overlay(p: Palette, mut v: ui.View<ShellMsg>) {
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(p.accent, 0.14))
+        border: .Some(p.accent)
+        border_w: 2.0
+        radius: 16.0
+        pad: ui.Insets.all(32.0)
+    })
+    let t_st = text_style(mut v, p.text, 18.0, ui.FACE_SEMIBOLD)
+    let s_st = text_style(mut v, p.text_muted, 13.0, ui.FACE_REGULAR)
+    v.col("drop_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
+        draw_icon(mut v, "ic", .Import, 32.0, p.accent)
+        v.text("t", "Drop .vpk, .zip, .7z, or .rar to install", t_st)
+        v.text("s", "Archives are verified and bounded before extraction.", s_st)
+    }
+}
+
+/// Top-level draw function wired to `ui.run` / `ui.Scene`.
+pub fn draw_shell(s: ShellState, mut v: ui.View<ShellMsg>) {
+    let p = s.palette()
+    let lang = s.locale()
+    let root_st = v.style(ui.Style { bg: .Some(p.bg) })
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Global keyboard shortcuts
+        v.on_key(.Escape, ui.Mods {}, .EscapePressed)
+        v.on_key(.Char { ch: 98u32 }, ui.Mods { ctrl: true }, .ToggleSidebar)
+        v.on_key(.Char { ch: 44u32 }, ui.Mods { ctrl: true }, .Navigate { screen: .Settings })
+        v.on_key(.Char { ch: 49u32 }, ui.Mods { ctrl: true }, .Navigate { screen: .Browse })
+        v.on_key(.Char { ch: 50u32 }, ui.Mods { ctrl: true }, .Navigate { screen: .Installed })
+        v.on_key(.Char { ch: 51u32 }, ui.Mods { ctrl: true }, .Navigate { screen: .Crosshair })
+        v.on_key(.Char { ch: 52u32 }, ui.Mods { ctrl: true }, .Navigate { screen: .CompLock })
+        v.on_key(.Char { ch: 53u32 }, ui.Mods { ctrl: true }, .Navigate { screen: .Performance })
+        v.on_key(.Char { ch: 54u32 }, ui.Mods { ctrl: true }, .Navigate { screen: .Repair })
+        v.on_key(.Char { ch: 55u32 }, ui.Mods { ctrl: true }, .Navigate { screen: .Profiles })
+        v.on_key(.Char { ch: 56u32 }, ui.Mods { ctrl: true }, .Navigate { screen: .Activity })
+
+        match s.settings.nav_layout {
+            .Sidebar => {
+                v.row("shell_sb", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    draw_sidebar(s, lang, p, mut v)
+                    v.col("stage", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                        draw_active_screen(s, lang, p, mut v)
+                    }
+                }
+            }
+            .Topbar => {
+                v.col("shell_tb", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    draw_topbar(s, false, lang, p, mut v)
+                    v.col("stage", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                        draw_active_screen(s, lang, p, mut v)
+                    }
+                }
+            }
+            .TopbarCompact => {
+                v.col("shell_tbc", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    draw_topbar(s, true, lang, p, mut v)
+                    v.col("stage", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                        draw_active_screen(s, lang, p, mut v)
+                    }
+                }
+            }
+        }
+
+        // Update toast banner (bottom-right)
+        v.col("toast_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: v.style(ui.Style { pad: ui.Insets.all(16.0) }) }) { mut v =>
+            v.scope("upd_scope", { move m => ShellMsg.Updater { msg: m } }) { mut v =>
+                draw_update_toast(s.updater, p, mut v)
+            }
+        }
+
+        if s.drag_hovering {
+            draw_drop_overlay(p, mut v)
+        }
+    }
+}
