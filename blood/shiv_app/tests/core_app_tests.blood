@@ -468,3 +468,83 @@ priv fn zero_alloc_app_helpers() -> bool {
 test "complock math and zero-value formatters satisfy zero heap allocation budget" {
     assert zero_alloc_app_helpers()
 }
+
+test "persistent activity.json append, superseding key, relative time, and clear" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("shiv-act-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path: str = std.path.join(dir.path(), "activity.json")
+
+        let e1 = shiv_core.ActivityEntry {
+            id: "1"
+            kind: .Installed
+            title: "Brass Coat"
+            detail: "v1.0"
+            timestamp: 1000u64
+            target: .Some("gb-123")
+        }
+        let e2 = shiv_core.ActivityEntry {
+            id: "2"
+            kind: .Updated
+            title: "Brass Coat"
+            detail: "v2.0"
+            timestamp: 1060u64
+            target: .Some("gb-123")
+        }
+        let log1 = shiv_core.activity_append_to(path, e1)?
+        assert log1.len() == 1u64
+        let log2 = shiv_core.activity_append_to(path, e2)?
+        assert log2.len() == 2u64
+        let loaded = shiv_core.activity_load_from(path)
+        assert loaded.len() == 2u64
+        let sup = shiv_core.activity_superseded_ids(loaded.view_of())
+        assert sup.contains("1")
+        assert !sup.contains("2")
+        assert shiv_core.format_activity_relative(1000u64, 1060u64) == "1m ago"
+
+        shiv_core.activity_clear_at(path)?
+        assert shiv_core.activity_load_from(path).is_empty()
+    }
+}
+
+test "managed_channel_message and shiv_api gamebanana/native parsers" {
+    assert (managed_channel_message(.Managed(.Nix)) ?? "").contains("Nix")
+    assert (managed_channel_message(.Managed(.Flatpak)) ?? "").contains("Flatpak")
+    assert (managed_channel_message(.Dev) ?? "").contains("development")
+    assert managed_channel_message(.Swap("/opt/Shiv.AppImage")) is .None
+
+    // Opaque one-click URI parsing in shiv_api
+    let .Some(oc) = shiv_api.parse_one_click_uri("deadlock-mod-manager:https://gamebanana.com/dl/555,Wip,777") else {
+        assert false
+        return
+    }
+    assert oc.download_url == "https://gamebanana.com/dl/555"
+    assert oc.kind.is_wip()
+    assert oc.submission_id == "777"
+
+    // GameBanana summary + hydration + feed page + Native history page parsers
+    let sum_json = "{\"_sName\":\"Brass Coat\",\"_nDownloadCount\":42,\"_nLikeCount\":7,\"_aSubmitter\":{\"_sName\":\"Alice\"},\"_aCategory\":{\"_sName\":\"Skins\"},\"_aFiles\":[{\"_idRow\":1,\"_sFile\":\"coat.vpk\",\"_nFilesize\":1024,\"_sDownloadUrl\":\"https://files.gamebanana.com/coat.vpk\",\"_bIsArchived\":false}]}"
+    let dto = shiv_api.parse_gb_mod_summary_bytes("123", .Mod, std.bytes.of_str(sum_json).view_of())?
+    assert dto.name == "Brass Coat"
+    assert dto.author == .Some("Alice")
+    assert dto.downloadable
+
+    let hyd = shiv_api.parse_gb_profile_hydration_bytes(std.bytes.of_str(sum_json).view_of())?
+    assert hyd.download_count == .Some(42u64)
+
+    let feed_json = "{\"_aRecords\":[{\"_idRow\":99,\"_sName\":\"Wip Skin\",\"_aSubmitter\":{\"_sName\":\"Bob\"}}],\"_aMetadata\":{\"_bIsComplete\":true}}"
+    let (records, complete) = shiv_api.parse_gb_feed_page_bytes(std.bytes.of_str(feed_json).view_of(), true)?
+    assert complete
+    assert records.len() == 1u64
+    assert records[0].id == "gb-wip-99"
+
+    let src_desc = shiv_api.SourceDescriptor {
+        source_id: "demo", name: "Demo",
+        api_origins: ["https://example.com"],
+        download_origins: ["https://example.com"],
+    }
+    let hist_json = "{\"items\":[{\"id\":\"r1\",\"version\":\"2.0\",\"changelog\":\"Fixed shaders\",\"publishedAt\":\"2026-01-01\",\"artifacts\":[{\"id\":\"a1\",\"url\":\"https://example.com/a.vpk\",\"filename\":\"a.vpk\"}]}],\"nextUrl\":\"https://example.com/history?p=2\"}"
+    let (rels, next_url) = shiv_api.parse_native_history_page(src_desc, "https://example.com/history", "https://example.com/history", std.bytes.of_str(hist_json).view_of())?
+    assert rels.len() == 1u64
+    assert next_url == .Some("https://example.com/history?p=2")
+}

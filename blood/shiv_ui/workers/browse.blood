@@ -1,0 +1,490 @@
+/// Boot, Browse catalog, Detail tabs, Thumbnails, Hero icons, and Custom Registries worker handlers.
+namespace shiv_ui
+
+priv fn is_html_page_url(url: str) -> bool {
+    let low = shiv_core.ascii_lower(url.trim())
+    (low.contains("gamebanana.com/mods/")
+        || low.contains("gamebanana.com/sounds/")
+        || low.contains("gamebanana.com/wips/")
+        || low.contains("deadlocker.net/"))
+        && !low.contains("/dl/")
+        && !low.ends_with(".vpk")
+        && !low.ends_with(".zip")
+        && !low.ends_with(".7z")
+        && !low.ends_with(".rar")
+}
+
+/// Boot handler: loads `settings.json`, Omarchy theme, cached catalog, game/installed/profiles/config/crosshair,
+/// sweeps stale update artifacts, and kicks off initial network/catalog/CompLock/registry/perf/update tasks.
+pub fn worker_exec_boot_load(
+    api_url: str,
+    mut ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, shiv_platform.PlatformSys } {
+    if !api_url.trim().is_empty() { ctx.api_url = api_url.trim().clone() }
+
+    // Sweep stale .old/.new self-update artifacts on boot.
+    if (try std.sys.Process.self_path()) is .Ok(self_exe) {
+        shiv_app.sweep_stale_artifacts(self_exe)
+    }
+
+    // Load settings.json and emit AppSettingsLoaded before game discovery so game_path_override applies.
+    let settings = shiv_core.AppSettings.default()
+    if worker_effective_settings_path(ctx) is .Ok(sp) {
+        settings = shiv_core.settings_load_from(sp)
+        if settings.game_path_override is .Some(ovr) && !ovr.trim().is_empty() && ctx.game_root.is_none() {
+            ctx.game_root = .Some(ovr.trim().clone())
+        }
+        emit(.AppSettingsLoaded { settings: settings.clone() })
+    }
+
+    let scheme = shiv_app.detect_color_scheme()
+    let omarchy = shiv_app.load_omarchy_theme()
+    let is_dark = !(scheme is .Light)
+    emit(.OmarchyThemeLoaded { system_dark: is_dark, theme: omarchy.clone() })
+    emit(.OmarchyUpdated { system_dark: is_dark, theme_name: match omarchy { .Some(t) => t.name.clone(), .None => .None } })
+
+    let cat_count = 0u64
+    if worker_effective_cache_dir(ctx) is .Some(cdir) {
+        if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
+            cat_count = cached.mods.len()
+            state.catalog_etag = cached.etag.clone()
+            emit(.CatalogLoaded { mods: cached.mods, etag: cached.etag, from_cache: true, notice: .Some("Loaded $cat_count cached mod(s).") })
+        }
+    }
+
+    let inst_count = 0u64
+    let prof_count = 0u64
+    let found_root: Option<str> = .None
+    if worker_resolve_paths(ctx) is .Ok(paths) {
+        found_root = .Some(paths.root.clone())
+        worker_emit_game_detected(paths, emit)
+        if worker_collect_installed_entries(paths.addons) is .Ok(entries) {
+            inst_count = entries.len()
+            emit(.InstalledLoaded { entries, notice: .None })
+        }
+        if worker_collect_profile_cards(paths) is .Ok((cards, active_id)) {
+            prof_count = cards.len()
+            emit(.ProfilesLoaded { profiles: cards, active_id, notice: .None })
+        }
+        worker_emit_config_loaded(paths, ctx, emit)
+        worker_exec_load_registries(ctx, emit)
+        worker_exec_load_perf_catalog(ctx, emit)
+        worker_exec_reload_launch_options(ctx, emit)
+        let xh_dir_opt = worker_steam_deadlock_user_dir(ctx, .None)
+        let udir_res = worker_effective_user_dir(ctx)
+        if udir_res is .Ok(udir) {
+            let presets = shiv_core.crosshair_load_presets_from(std.path.join(udir, "crosshair-presets.json"))
+            let xh_dir = xh_dir_opt ?? udir
+            let cfg = match (try shiv_core.crosshair_load_state(paths, xh_dir)) {
+                .Ok(loaded) => loaded.config ?? shiv_core.crosshair_default_config()
+                .Err(_) => shiv_core.crosshair_default_config()
+            }
+            emit(.CrosshairLoaded { cfg, presets })
+        }
+    } else {
+        worker_exec_load_perf_catalog(ctx, emit)
+        worker_exec_reload_launch_options(ctx, emit)
+    }
+
+    // Queue follow-up network tasks (live catalog refresh, CompLock pack, hero icons, optional update check)
+    // unless running in a hermetic test context with no live network endpoint.
+    if !ctx.allow_http {
+        state.boot_followups.push(.RefreshCatalog { force: false })
+        state.boot_followups.push(.FetchCompLockFeed)
+        state.boot_followups.push(.FetchHeroIcons)
+        if settings.auto_check_updates {
+            state.boot_followups.push(.CheckSelfUpdate)
+        }
+    }
+
+    emit(.BootCompleted { game_root: found_root, catalog_count: cat_count, installed_count: inst_count, profile_count: prof_count })
+}
+
+pub fn worker_exec_refresh_catalog(
+    force: bool,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+    let etag: Option<str> = if force { .None } else { state.catalog_etag.clone() }
+    let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+    match (try client.list_mods_conditional(etag)) {
+        .Ok(.Some(resp)) => {
+            state.catalog_etag = resp.etag.clone()
+            if worker_effective_cache_dir(ctx) is .Some(cdir) {
+                let _: Option<()> = try shiv_app.catalog_cache_save_to(cdir, resp.etag, resp.mods.view_of())
+            }
+            let all_mods = resp.mods
+            let extra = merge_custom_registries(ctx, mut all_mods)
+            let count = all_mods.len()
+            let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
+            emit(.CatalogLoaded { mods: all_mods, etag: resp.etag, from_cache: false, notice: .Some("Synced ${count_noun(count, "catalog mod", "catalog mods")}$suffix.") })
+        }
+        .Ok(.None) => emit(.Notice { message: "Catalog is already up to date." })
+        .Err(err) => {
+            if worker_effective_cache_dir(ctx) is .Some(cdir) {
+                if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
+                    emit(.CatalogLoaded { mods: cached.mods, etag: cached.etag, from_cache: true, notice: .Some("Offline: showing cached catalog.") })
+                    return
+                }
+            }
+            // Fallback to GameBanana direct feed if primary API fails and no cache exists.
+            if !ctx.allow_http {
+                if (try shiv_api.GameBananaClient.default().list_deadlock_mods(2u32)) is .Ok(gb_mods) && !gb_mods.is_empty() {
+                    emit(.CatalogLoaded { mods: gb_mods, etag: .None, from_cache: false, notice: .Some("Primary API unreachable; showing GameBanana feed.") })
+                    return
+                }
+            }
+            let detail = worker_format_api_error(err)
+            emit(.CatalogError { detail: detail.clone() })
+            emit(.ErrorToast { context: "Catalog refresh", detail })
+        }
+    }
+}
+
+pub fn worker_exec_install_catalog_mod(
+    move mod_id: str,
+    url: str,
+    file_name: str,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+    let .Some(paths) = worker_require_paths(ctx, "Install", emit) else { return }
+    let dl_url = url.trim()
+    let dl_name = file_name.trim()
+
+    // Never download an HTML web page as a VPK: resolve real archive download URLs via client.downloads / GameBanana!
+    if dl_url.is_empty() || is_html_page_url(dl_url) {
+        let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+        let (kind, rid) = worker_parse_gb_id(mod_id)
+        let resolved_files = match (try client.downloads(rid)) {
+            .Ok(fs) if !fs.is_empty() => fs
+            _ => (try shiv_api.GameBananaClient.default().downloads(kind, rid)).ok() ?? []
+        }
+        if resolved_files.is_empty() {
+            emit(.ErrorToast { context: "Install", detail: "no downloadable archive found for '$mod_id'" })
+            return
+        }
+        dl_url = resolved_files[0].url.clone()
+        dl_name = resolved_files[0].name.clone()
+    }
+
+    if !worker_is_safe_http_url(dl_url, ctx.allow_http) {
+        emit(.ErrorToast { context: "Download", detail: "refused non-HTTPS download URL" })
+        return
+    }
+    let qid = state.next_queue_id
+    state.next_queue_id += 1u64
+    let safe_name = shiv_core.path_basename(if dl_name.is_empty() { shiv_core.path_basename(dl_url) } else { dl_name })
+    emit(.QueueProgress { id: qid, title: mod_id.clone(), subtitle: "Downloading $safe_name...", progress: 0.2, status: .Running, error_detail: "" })
+
+    let tmp_dir = worker_effective_cache_dir(ctx) ?? paths.addons
+    let tmp_path = std.path.join(tmp_dir, "dl-$qid-$safe_name")
+    let ua = "shiv/${ctx.app_version}"
+    let dl_res = worker_download_stream_to_file(dl_url, tmp_path, ua, 512u64 * 1024u64 * 1024u64, ctx.allow_http)
+    if dl_res is .Err(msg) {
+        emit(.QueueProgress { id: qid, title: mod_id, subtitle: "Download failed", progress: 0.0, status: .Failed, error_detail: msg.clone() })
+        emit(.ErrorToast { context: "Download", detail: msg })
+        return
+    }
+    defer { let _ = try std.sys.Fs.remove(tmp_path) }
+
+    emit(.QueueProgress { id: qid, title: mod_id.clone(), subtitle: "Installing $safe_name...", progress: 0.75, status: .Running, error_detail: "" })
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            emit(.ErrorToast { context: "Install lock", detail: e.message() })
+            return
+        }
+    }
+    defer { guard.release() }
+    let meta = shiv_core.InstallMeta { mod_id: mod_id.clone(), name: safe_name }
+    match (try shiv_core.install_from_path(paths.addons, tmp_path, meta, shiv_platform.ArchiveLimits.default(), guard.permit())) {
+        .Ok(res) => {
+            let _ = try shiv_core.sync_shard_mounts(paths)
+            emit(.QueueProgress { id: qid, title: mod_id.clone(), subtitle: "Installed ${res.placed_files.len()} file(s)", progress: 1.0, status: .Done, error_detail: "" })
+            emit(.ActivityAdded { level: .Ok, message: "Installed ${res.sidecar.name}." })
+            worker_record_activity(ctx, .Installed, res.sidecar.name, "Installed ${res.placed_files.len()} file(s)", .Some(mod_id.clone()), .Some(paths.addons.clone()))
+            worker_emit_installed_reload(paths.addons, .Some("Installed ${res.sidecar.name}."), emit)
+        }
+        .Err(e) => {
+            let msg = e.message()
+            emit(.QueueProgress { id: qid, title: mod_id, subtitle: "Install failed", progress: 0.0, status: .Failed, error_detail: msg.clone() })
+            emit(.ErrorToast { context: "Install", detail: msg })
+        }
+    }
+}
+
+pub fn worker_exec_install_selected_files(
+    mod_id: str,
+    files: [(str, str)],
+    replace_existing: bool,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+    if files.is_empty() {
+        emit(.ErrorToast { context: "Install", detail: "no files selected" })
+        return
+    }
+    if replace_existing {
+        if worker_resolve_paths(ctx) is .Ok(paths) {
+            if (try shiv_core.InstallGuard.acquire(paths.addons)) is .Ok(g) {
+                defer { g.release() }
+                let _ = try shiv_core.uninstall_mod(paths.addons, mod_id, g.permit())
+            }
+        }
+    }
+    for i in 0u64..files.len() {
+        let (url, fname) = files[i]
+        worker_exec_install_catalog_mod(mod_id.clone(), url, fname, ctx, mut state, emit)
+    }
+}
+
+pub fn worker_exec_fetch_detail_files(
+    mod_id: str,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+    let (kind, rid) = worker_parse_gb_id(mod_id)
+    match (try client.downloads(rid)) {
+        .Ok(files) if !files.is_empty() => {
+            emit(.DetailFilesLoaded { mod_id: mod_id.clone(), files })
+            return
+        }
+        _ => {}
+    }
+    match (try shiv_api.GameBananaClient.default().downloads(kind, rid)) {
+        .Ok(files) => emit(.DetailFilesLoaded { mod_id: mod_id.clone(), files })
+        .Err(err) => emit(.ErrorToast { context: "Mod files", detail: worker_format_api_error(err) })
+    }
+}
+
+pub fn worker_exec_fetch_detail_changelog(
+    mod_id: str,
+    page: u32,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let (kind, rid) = worker_parse_gb_id(mod_id)
+    let p = if page == 0u32 { 1u64 } else { page.to_u64() }
+    match (try shiv_api.GameBananaClient.default().changelog(kind, rid, p)) {
+        .Ok(pg) => {
+            let entries: Vec<(str, str, str)> = []
+            for i in 0u64..pg.items.len() {
+                let it = pg.items[i]
+                let ver = it.version.clone() ?? ""
+                let body = if !it.text.is_empty() {
+                    it.text.clone()
+                } else {
+                    let lines: Vec<str> = []
+                    for c in it.changes {
+                        lines.push("[${c.category}] ${c.text}")
+                    }
+                    std.text.join(lines, "\n")
+                }
+                entries.push((it.title.clone(), ver, body))
+            }
+            emit(.DetailChangelogLoaded { mod_id: mod_id.clone(), entries })
+        }
+        .Err(err) => emit(.ErrorToast { context: "Changelog", detail: worker_format_api_error(err) })
+    }
+}
+
+pub fn worker_exec_fetch_detail_comments(
+    mod_id: str,
+    page: u32,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let (kind, rid) = worker_parse_gb_id(mod_id)
+    let p = if page == 0u32 { 1u64 } else { page.to_u64() }
+    match (try shiv_api.GameBananaClient.default().comments(kind, rid, p)) {
+        .Ok(.Hidden) => emit(.DetailCommentsLoaded { mod_id: mod_id.clone(), comments: [] })
+        .Ok(.Page { page: pg }) => {
+            let out: Vec<(str, str, str)> = []
+            for i in 0u64..pg.items.len() {
+                let c = pg.items[i]
+                let ts = match c.added {
+                    .Some(t) if t > 0i64 => shiv_core.display_utc(t.to_u64())
+                    _ => ""
+                }
+                out.push((c.author.clone(), ts, c.text.clone()))
+            }
+            emit(.DetailCommentsLoaded { mod_id: mod_id.clone(), comments: out })
+        }
+        .Err(err) => emit(.ErrorToast { context: "Comments", detail: worker_format_api_error(err) })
+    }
+}
+
+pub fn worker_exec_inspect_mod_paks(
+    mod_id: str,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Inspect paks", emit) else { return }
+    let vpks = match worker_find_vpks_for_mod(paths.addons, mod_id) {
+        .Ok(v) => v
+        .Err(e) => {
+            emit(.ErrorToast { context: "Inspect paks", detail: e })
+            return
+        }
+    }
+    let files: Vec<str> = []
+    for i in 0u64..vpks.len() {
+        let info = shiv_core.inspect_vpk(vpks[i].file, vpks[i].enabled)
+        for j in 0u64..info.entries.len() {
+            files.push(info.entries[j].full_path.clone())
+        }
+    }
+    emit(.ModPaksInspected { mod_id: mod_id.clone(), files })
+}
+
+pub fn worker_exec_fetch_hero_icons(emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    match (try shiv_api.fetch_hero_icons()) {
+        .Ok(icons) => {
+            let urls: Map<str, str> = Map.new()
+            for i in 0u64..icons.len() {
+                let it = icons[i]
+                if !it.icon_url.is_empty() {
+                    urls.insert(it.name.clone(), it.icon_url.clone())
+                    urls.insert(it.class_name.clone(), it.icon_url.clone())
+                }
+            }
+            emit(.HeroIconsLoaded { urls })
+        }
+        .Err(_) => {}
+    }
+}
+
+pub fn worker_exec_load_registries(ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(paths) = worker_resolve_paths(ctx) else { return }
+    if (try shiv_core.Registry.load(paths)) is .Ok(reg) {
+        emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: true })
+    }
+}
+
+pub fn worker_exec_review_registry(url: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let clean = url.trim()
+    if !worker_is_safe_http_url(clean, ctx.allow_http) {
+        emit(.RegistryReviewed { url: clean, name: "", origins: [], error: .Some("Registry URL must use https://") })
+        return
+    }
+    match (try shiv_api.NativeSourceClient.new(ctx.allow_http).fetch_descriptor(clean)) {
+        .Ok(desc) => {
+            if (try desc.verify_origins()) is .Err(e) {
+                emit(.RegistryReviewed { url: clean, name: desc.name, origins: [], error: .Some(e.describe()) })
+                return
+            }
+            let origins: Vec<str> = []
+            for o in desc.api_origins { origins.push("API: $o") }
+            for o in desc.download_origins { origins.push("Downloads: $o") }
+            for o in desc.media_origins { origins.push("Media: $o") }
+            emit(.RegistryReviewed { url: clean, name: desc.name, origins, error: .None })
+        }
+        .Err(e) => emit(.RegistryReviewed { url: clean, name: "", origins: [], error: .Some(worker_format_api_error(e)) })
+    }
+}
+
+pub fn worker_exec_add_registry(url: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let clean = url.trim()
+    if !worker_is_safe_http_url(clean, ctx.allow_http) {
+        emit(.ErrorToast { context: "Registry", detail: "registry descriptor URL must use https://" })
+        return
+    }
+    let .Some(paths) = worker_require_paths(ctx, "Registry", emit) else { return }
+    let desc = match (try shiv_api.NativeSourceClient.new(ctx.allow_http).fetch_descriptor(clean)) {
+        .Ok(d) => d
+        .Err(e) => {
+            emit(.ErrorToast { context: "Registry fetch", detail: worker_format_api_error(e) })
+            return
+        }
+    }
+    if (try desc.verify_origins()) is .Err(e) {
+        emit(.ErrorToast { context: "Registry trust", detail: e.describe() })
+        return
+    }
+    let reg = match (try shiv_core.Registry.load(paths)) {
+        .Ok(r) => r
+        .Err(e) => {
+            emit(.ErrorToast { context: "Registry load", detail: e.message() })
+            return
+        }
+    }
+    let src_origin = shiv_api.origin_of(clean) ?? clean.clone()
+    let src = shiv_core.AddedSource {
+        descriptor_url: clean.clone(), origin: src_origin, source_id: desc.source_id.clone()
+        name: desc.name.clone(), api_origins: desc.api_origins.clone(), download_origins: desc.download_origins.clone(), enabled: true
+    }
+    if (try reg.add(src)) is .Err(e) {
+        emit(.ErrorToast { context: "Registry add", detail: e.message() })
+        return
+    }
+    match (try reg.save()) {
+        .Ok(()) => {
+            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: true })
+            emit(.Notice { message: "Added registry '${desc.name}'." })
+        }
+        .Err(e) => emit(.ErrorToast { context: "Registry save", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_toggle_registry(id: str, enabled: bool, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Registry", emit) else { return }
+    let reg = match (try shiv_core.Registry.load(paths)) {
+        .Ok(r) => r
+        .Err(e) => {
+            emit(.ErrorToast { context: "Registry load", detail: e.message() })
+            return
+        }
+    }
+    let updated = false
+    for i in 0u64..reg.sources.len() {
+        if reg.sources[i].source_id == id || reg.sources[i].descriptor_url == id {
+            updated = reg.set_enabled(reg.sources[i].origin.clone(), reg.sources[i].source_id.clone(), enabled)
+            break
+        }
+    }
+    if !updated {
+        emit(.ErrorToast { context: "Registry toggle", detail: "registry '$id' not found" })
+        return
+    }
+    match (try reg.save()) {
+        .Ok(()) => {
+            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: true })
+            emit(.Notice { message: if enabled { "Enabled registry '$id'." } else { "Disabled registry '$id'." } })
+        }
+        .Err(e) => emit(.ErrorToast { context: "Registry save", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_remove_registry(id: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Registry", emit) else { return }
+    let reg = match (try shiv_core.Registry.load(paths)) {
+        .Ok(r) => r
+        .Err(e) => {
+            emit(.ErrorToast { context: "Registry load", detail: e.message() })
+            return
+        }
+    }
+    let removed = false
+    for i in 0u64..reg.sources.len() {
+        if reg.sources[i].source_id == id || reg.sources[i].descriptor_url == id {
+            removed = reg.remove(reg.sources[i].origin.clone(), reg.sources[i].source_id.clone())
+            break
+        }
+    }
+    if !removed {
+        emit(.ErrorToast { context: "Registry remove", detail: "registry '$id' not found" })
+        return
+    }
+    match (try reg.save()) {
+        .Ok(()) => {
+            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: true })
+            emit(.Notice { message: "Removed registry '$id'." })
+        }
+        .Err(e) => emit(.ErrorToast { context: "Registry save", detail: e.message() })
+    }
+}

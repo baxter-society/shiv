@@ -3,6 +3,8 @@ namespace shiv_api
 
 priv const NATIVE_JSON_LIMIT: u64 = 10u64 * 1024u64 * 1024u64
 priv const NATIVE_MAX_CATALOG_PAGES: u64 = 100u64
+priv const HISTORY_PAGE_LIMIT: u64 = 50u64
+priv const HISTORY_RELEASE_LIMIT: u64 = 200u64
 
 /// Catalog transport mode declared by a `dmm-source.json` descriptor.
 @derive(std.Eq, std.Show)
@@ -340,6 +342,21 @@ pub fn parse_native_catalog_page(
             },
             .None => .None,
         }
+        let raw_hist: Option<str> = item.get_view("releaseHistoryUrl").and_then { move v => v.as_str() }
+        let release_history_url: Option<str> = match raw_hist {
+            .Some(hu) if !hu.trim().is_empty() => {
+                let resolved: str = resolve_url(page_url, hu.trim())
+                if origin_allowed(resolved, source.api_origins.view_of()) { .Some(resolved) } else { .None }
+            },
+            _ => match source.release_history_url_template {
+                .Some(tmpl) if !tmpl.trim().is_empty() => {
+                    let expanded: str = tmpl.replace("{id}", encode_segment(id))
+                    let resolved: str = resolve_url(source.descriptor_url, expanded)
+                    if origin_allowed(resolved, source.api_origins.view_of()) { .Some(resolved) } else { .None }
+                },
+                _ => .None,
+            },
+        }
         listings.push(NativeListing {
             id,
             title,
@@ -356,6 +373,7 @@ pub fn parse_native_catalog_page(
             images,
             updated_at,
             release,
+            release_history_url,
             problem,
         })
     }
@@ -468,4 +486,93 @@ pub fn NativeSourceClient.resolve_artifact_url(
         fail .Parse { detail: "resolved download is outside download origins: $resolved" }
     }
     resolved
+}
+
+/// Resolve an artifact into a `ResolvedDownload` carrying direct URL, safe filename, and optional SHA-256.
+pub fn NativeSourceClient.resolve_artifact(
+    client: NativeSourceClient,
+    source: SourceDescriptor,
+    artifact: NativeArtifact,
+) -> ResolvedDownload needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let url: str = client.resolve_artifact_url(source, artifact)?
+    ResolvedDownload {
+        url,
+        filename: artifact.filename.clone(),
+        sha256: artifact.sha256.clone(),
+    }
+}
+
+/// Parse one native release history page into `(releases, next_url_or_cursor)`.
+pub fn parse_native_history_page(
+    source: SourceDescriptor,
+    first_url: str,
+    page_url: str,
+    bytes: [u8],
+) -> (Vec<NativeRelease>, Option<str>) fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid release history JSON" },
+    }
+    let releases: Vec<NativeRelease> = []
+    if root.get_view("items") is .Some(arr) && arr.is_array() {
+        for i in 0u64..arr.len() {
+            let .Some(rv) = arr.at_view(i) else { continue }
+            releases.push(parse_release_value(rv, page_url, source)?)
+        }
+    }
+    let next_url_raw: Option<str> = root.get_view("nextUrl").and_then { move v => v.as_str() }
+    let next_cursor_raw: Option<str> = root.get_view("nextCursor").and_then { move v => v.as_str() }
+    let next: Option<str> = match next_url_raw {
+        .Some(nu) if !nu.trim().is_empty() => .Some(resolve_url(page_url, nu.trim())),
+        _ => match next_cursor_raw {
+            .Some(cur) if !cur.trim().is_empty() => {
+                let sep: str = if first_url.contains("?") { "&" } else { "?" }
+                .Some("${first_url}${sep}cursor=${encode_segment(cur.trim())}")
+            },
+            _ => .None,
+        },
+    }
+    (releases, next)
+}
+
+/// Fetch a listing's full release history, enforcing origin allowlists, cycle detection, and page/release caps.
+pub fn NativeSourceClient.fetch_release_history(
+    client: NativeSourceClient,
+    source: SourceDescriptor,
+    listing: NativeListing,
+) -> Vec<NativeRelease> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let .Some(first) = listing.release_history_url else {
+        return []
+    }
+    let releases: Vec<NativeRelease> = []
+    let seen_pages: Set<str> = Set.new<str>()
+    let next: Option<str> = .Some(first.clone())
+    loop () {
+        let .Some(url) = next else { break }
+        if !seen_pages.insert(url.clone()) {
+            fail .Parse { detail: "the release history of ${listing.title} cycles through the same pages" }
+        }
+        if seen_pages.len() > HISTORY_PAGE_LIMIT {
+            fail .Parse { detail: "the release history of ${listing.title} has more than $HISTORY_PAGE_LIMIT pages" }
+        }
+        if !origin_allowed(url, source.api_origins.view_of()) {
+            fail .RedirectRefused { detail: "a release-history page is outside the source's API origins: $url" }
+        }
+        let reply: HttpReply = http_get_bounded(
+            url,
+            [],
+            .Some(source.api_origins.clone()),
+            NATIVE_JSON_LIMIT,
+            client.allow_http,
+        )?
+        let (page_rels, next_opt) = parse_native_history_page(source, first, url, reply.body.view_of())?
+        for i in 0u64..page_rels.len() {
+            if releases.len() >= HISTORY_RELEASE_LIMIT {
+                fail .Parse { detail: "the release history of ${listing.title} has more than $HISTORY_RELEASE_LIMIT releases" }
+            }
+            releases.push(page_rels[i].clone())
+        }
+        next = next_opt
+        continue()
+    }
+    releases
 }

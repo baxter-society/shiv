@@ -232,6 +232,30 @@ int32_t shiv_plat_unix_listen(const uint8_t *path, uint64_t len, uint64_t *out_t
     (void)umask(old_mask);
     pthread_mutex_unlock(&g_umask_mu);
 
+    // Recover from a crashed prior instance: if EADDRINUSE and a probe connect() gets
+    // ECONNREFUSED on our own non-symlink socket file, unlink the stale socket and retry once.
+    if (br != 0 && bind_errno == EADDRINUSE) {
+        struct stat st;
+        if (lstat(addr.sun_path, &st) == 0 && S_ISSOCK(st.st_mode) && !S_ISLNK(st.st_mode) && st.st_uid == geteuid()) {
+            int probe = open_unix_stream_socket();
+            int stale = 0;
+            if (probe >= 0) {
+                if (connect(probe, (struct sockaddr *)&addr, sizeof(addr)) < 0 && errno == ECONNREFUSED) {
+                    stale = 1;
+                }
+                close(probe);
+            }
+            if (stale && unlink(addr.sun_path) == 0) {
+                pthread_mutex_lock(&g_umask_mu);
+                old_mask = umask(0077);
+                br = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+                bind_errno = errno;
+                (void)umask(old_mask);
+                pthread_mutex_unlock(&g_umask_mu);
+            }
+        }
+    }
+
     if (br != 0) {
         (void)bind_errno;
         close(fd);

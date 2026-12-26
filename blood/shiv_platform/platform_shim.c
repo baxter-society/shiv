@@ -971,8 +971,54 @@ int32_t shiv_plat_open_url(const uint8_t *url, uint64_t len) {
     int sr = posix_spawnp(&pid, "xdg-open", NULL, NULL, argv, environ);
     free(curl);
     if (sr != 0) return SHIV_ERR_FAILED;
+
+    // Wait up to 10s so fast opener failures surface; detach if xdg-open stays alive (foreground browser).
+    int status = 0;
+    for (int i = 0; i < 200; i++) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? SHIV_OK : SHIV_ERR_FAILED;
+        }
+        if (w < 0 && errno != EINTR) {
+            return SHIV_ERR_FAILED;
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+        (void)nanosleep(&ts, NULL);
+    }
     reap_child_async(pid);
     return SHIV_OK;
+}
+
+static size_t build_ext_globs(const char *cexts, char *buf, size_t cap) {
+    if (!cexts || cap < 2u) return 0u;
+    size_t pos = 0u;
+    const char *p = cexts;
+    while (*p != '\0') {
+        while (*p == '\n' || *p == '\r' || *p == ' ' || *p == '.') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        int valid = 1;
+        while (*p != '\0' && *p != '\n' && *p != '\r') {
+            unsigned char ch = (unsigned char)*p;
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-')) {
+                valid = 0;
+            }
+            p++;
+        }
+        size_t elen = (size_t)(p - start);
+        if (valid && elen > 0u && elen <= 32u) {
+            size_t need = (pos > 0u ? 1u : 0u) + 2u + elen;
+            if (pos + need + 1u >= cap) break;
+            if (pos > 0u) buf[pos++] = ' ';
+            buf[pos++] = '*';
+            buf[pos++] = '.';
+            memcpy(buf + pos, start, elen);
+            pos += elen;
+        }
+    }
+    buf[pos] = '\0';
+    return pos;
 }
 
 static int32_t run_picker_common(
@@ -992,14 +1038,16 @@ static int32_t run_picker_common(
     char *cdir = (dir_len > 0u) ? shiv_plat_i_cstr(start_dir, dir_len, SHIV_MAX_PATH_BYTES) : NULL;
     char *cname = (name_len > 0u) ? shiv_plat_i_cstr(default_name, name_len, 512u) : NULL;
     char *cexts = (exts_len > 0u) ? shiv_plat_i_cstr(exts_nl, exts_len, 1024u) : NULL;
-    (void)cexts;
 
-    char *argv[16];
+    char *argv[20];
     int argc = 0;
     char title_arg[600];
+    char filter_globs[1024];
+    char filter_arg[1100];
     // Sized for "--filename=" + SHIV_MAX_PATH_BYTES + "/" + 512 + NUL.
     char file_arg[SHIV_MAX_PATH_BYTES + 544u];
     file_arg[0] = '\0';
+    size_t filter_len = (mode != 2 && cexts) ? build_ext_globs(cexts, filter_globs, sizeof(filter_globs)) : 0u;
 
     if (cmd_exists("zenity")) {
         argv[argc++] = "zenity";
@@ -1019,6 +1067,13 @@ static int32_t run_picker_common(
                 return SHIV_ERR_INVALID_ARG;
             }
             argv[argc++] = title_arg;
+        }
+        if (filter_len > 0u) {
+            int fln = snprintf(filter_arg, sizeof(filter_arg), "--file-filter=Supported files | %s", filter_globs);
+            if (fln > 0 && (size_t)fln < sizeof(filter_arg)) {
+                argv[argc++] = filter_arg;
+                argv[argc++] = "--file-filter=All files | *";
+            }
         }
         int fn = 0;
         if (cdir && cname && mode == 1) {
@@ -1059,6 +1114,9 @@ static int32_t run_picker_common(
             argv[argc++] = cdir;
         } else {
             argv[argc++] = ".";
+        }
+        if (filter_len > 0u) {
+            argv[argc++] = filter_globs;
         }
         argv[argc] = NULL;
     } else {
@@ -1122,6 +1180,9 @@ int32_t shiv_plat_clipboard_write(const uint8_t *data, uint64_t len) {
     } else if (cmd_exists("xclip")) {
         char *argv[] = { "xclip", "-selection", "clipboard", NULL };
         rc = spawn_capture_stdout(argv, src, len, 0u, NULL, &exit_code);
+    } else if (cmd_exists("xsel")) {
+        char *argv[] = { "xsel", "--clipboard", "--input", NULL };
+        rc = spawn_capture_stdout(argv, src, len, 0u, NULL, &exit_code);
     } else {
         return SHIV_ERR_UNSUPPORTED;
     }
@@ -1141,6 +1202,9 @@ int32_t shiv_plat_clipboard_read(uint64_t *out_tok, uint64_t *out_len) {
         rc = spawn_capture_stdout(argv, NULL, 0u, SHIV_MAX_CLIP_BYTES, &out, &exit_code);
     } else if (cmd_exists("xclip")) {
         char *argv[] = { "xclip", "-selection", "clipboard", "-o", NULL };
+        rc = spawn_capture_stdout(argv, NULL, 0u, SHIV_MAX_CLIP_BYTES, &out, &exit_code);
+    } else if (cmd_exists("xsel")) {
+        char *argv[] = { "xsel", "--clipboard", "--output", NULL };
         rc = spawn_capture_stdout(argv, NULL, 0u, SHIV_MAX_CLIP_BYTES, &out, &exit_code);
     } else {
         return SHIV_ERR_UNSUPPORTED;

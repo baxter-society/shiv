@@ -254,3 +254,47 @@ test "thumbs LRU eviction, memory tiers, NSFW blur, and url helpers" {
     assert cache.has_failed("bad", 5_000_000_000u64)
     assert !cache.has_failed("bad", 35_000_000_000u64)
 }
+
+test "BuilderBridge.poll_once accepts live loopback VPK upload and stages atomically" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("shiv-bridge-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let origin = "https://deadlockconfig.com"
+        let bridge = BuilderBridge.bind(origin)?
+        defer { let _ = BuilderBridge.close(move bridge) }
+        let port = bridge.port()
+        let token = bridge.token()
+
+        // Connect loopback TCP client and send a minimal valid VPK upload.
+        let vpk: Vec<u8> = [
+            0x34u8, 0x12u8, 0xAAu8, 0x55u8,
+            2u8, 0u8, 0u8, 0u8,
+            1u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8,
+        ]
+        let req_head = "POST /v1/builder-pak HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: $origin\r\nAuthorization: Bearer $token\r\nX-Shiv-Kind: hpbars\r\nContent-Length: ${vpk.len()}\r\n\r\n"
+        let payload = std.bytes.Bytes.new()
+        payload.push_str(req_head)
+        payload.push_bytes(vpk.view_of())
+
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { let _ = try { std.sys.Net.close(move client)?; true } catch { std.sys.IoError => false } }
+        let _ = std.sys.Net.send(client, payload.view_of())?
+
+        let stage_dir = std.path.join(dir.path(), "stage")
+        let up_opt = bridge.poll_once(stage_dir)
+        let reply_buf = std.bytes.Bytes.with_capacity(512u64)
+        let _ = std.sys.Net.recv(client, mut reply_buf)?
+
+        let .Some(up) = up_opt else {
+            assert false
+            return
+        }
+        assert up.kind == .HpBars
+        assert up.byte_len == vpk.len()
+        assert std.sys.Fs.exists(up.staged_path)?
+        let reply_txt = std.text.from_utf8_slice(reply_buf.view_of())?
+        assert reply_txt.starts_with("HTTP/1.1 202")
+        assert discard_pending_upload(up)
+    }
+}
