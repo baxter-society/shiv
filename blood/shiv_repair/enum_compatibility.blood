@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Enum alias migration learned strictly from matching old/current vanilla VData fields.
+namespace shiv_repair
+
+priv struct EnumReplacement {
+    value: str
+    encoding: source2.Kv3Encoding
+}
+
+pub struct EnumCompatibility {
+    // Key is "<lower_field>\0<old_value>". `.None` marks an ambiguous alias.
+    aliases: Map<str, Option<EnumReplacement>>
+}
+
+pub fn EnumCompatibility.learn(
+    current_rows: [source2.Kv3Pair],
+    current_encodings: [source2.Kv3EncPair],
+    source_rows: [source2.Kv3Pair],
+) -> EnumCompatibility {
+    let compat = EnumCompatibility { aliases: Map.new() }
+    for pair in source_rows {
+        if kv3_obj_get_ci(current_rows, pair.key) is .Some(curr) {
+            if kv3_enc_get_ci(current_encodings, pair.key) is .Some(enc) {
+                enum_compare(mut compat, curr, enc, pair.value, "")
+            }
+        }
+    }
+    compat
+}
+
+priv fn is_enum_prefix(prefix: str) -> bool {
+    if !prefix.starts_with("E") || !prefix.ends_with("_") {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let b = prefix.byte(i)
+        if !is_ascii_alnum_byte(b) && b != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn enum_alias_key(field: str, old_val: str) -> str {
+    "${ascii_lower(field)}\0$old_val"
+}
+
+priv fn enum_compare(
+    mut compat: EnumCompatibility,
+    current: source2.Kv3Value,
+    encoding: source2.Kv3Encoding,
+    source: source2.Kv3Value,
+    field: str,
+) {
+    match (current, source) {
+        (.Object(curr_fields), .Object(src_fields)) => {
+            let .Object(enc_fields) = encoding.children else { return }
+            for sp in src_fields {
+                if eq_ascii_ci(sp.key, "_editor") { continue }
+                if kv3_obj_get_ci(curr_fields.view_of(), sp.key) is .Some(cv) {
+                    if kv3_enc_get_ci(enc_fields.view_of(), sp.key) is .Some(ce) {
+                        enum_compare(mut compat, cv, ce, sp.value, sp.key)
+                    }
+                }
+            }
+        }
+        (.Array(curr_arr), .Array(src_arr)) => {
+            if curr_arr.len() != src_arr.len() { return }
+            let .Array(enc_arr) = encoding.children else { return }
+            if enc_arr.len() != curr_arr.len() { return }
+            for i in 0..curr_arr.len() {
+                enum_compare(mut compat, curr_arr[i], enc_arr[i], src_arr[i], field)
+            }
+        }
+        (.String(curr_s), .String(old_s)) => {
+            if !field.starts_with("m_e") || curr_s.is_empty() { return }
+            let .Some(prefix) = strip_suffix(old_s, curr_s) else { return }
+            if !is_enum_prefix(prefix) { return }
+            let key = enum_alias_key(field, old_s)
+            let repl = EnumReplacement {
+                value: curr_s.clone(),
+                encoding: source2.kv3_encoding_clone(encoding),
+            }
+            match compat.aliases.get_view(key) {
+                .None => compat.aliases.insert(key, .Some(repl))
+                .Some(.Some(existing)) => {
+                    if existing.value != repl.value || !source2.kv3_encoding_eq(existing.encoding, repl.encoding) {
+                        compat.aliases.insert(key, .None)
+                    }
+                }
+                .Some(.None) => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Normalize enum aliases inside `(value, encoding)` in place. Returns number of rewritten values.
+pub fn EnumCompatibility.normalize(
+    compat: EnumCompatibility,
+    mut value: source2.Kv3Value,
+    mut encoding: source2.Kv3Encoding,
+) -> u64 fails { RepairError } {
+    if compat.aliases.len() == 0u64 { return 0u64 }
+    enum_normalize_field(compat, mut value, mut encoding, "")?
+}
+
+priv fn enum_normalize_field(
+    compat: EnumCompatibility,
+    mut value: source2.Kv3Value,
+    mut encoding: source2.Kv3Encoding,
+    field: str,
+) -> u64 fails { RepairError } {
+    match value {
+        .Object(fields) => {
+            let .Object(enc_fields) = encoding.children else {
+                fail .ModInvalid("Object lacks enum migration encoding metadata")
+            }
+            let count: u64 = 0u64
+            let new_fields: Vec<source2.Kv3Pair> = []
+            let new_encs: Vec<source2.Kv3EncPair> = []
+            for p in fields {
+                if eq_ascii_ci(p.key, "_editor") {
+                    new_fields.push(source2.Kv3Pair { key: p.key.clone(), value: source2.kv3_value_clone(p.value) })
+                    if kv3_enc_get_ci(enc_fields.view_of(), p.key) is .Some(ce) {
+                        new_encs.push(source2.Kv3EncPair { key: p.key.clone(), encoding: ce })
+                    }
+                    continue
+                }
+                let .Some(ce) = kv3_enc_get_ci(enc_fields.view_of(), p.key) else {
+                    fail .ModInvalid("Missing enum migration encoding for ${p.key}")
+                }
+                let child = source2.kv3_value_clone(p.value)
+                let child_enc = ce
+                count += enum_normalize_field(compat, mut child, mut child_enc, p.key)?
+                new_fields.push(source2.Kv3Pair { key: p.key.clone(), value: child })
+                new_encs.push(source2.Kv3EncPair { key: p.key.clone(), encoding: child_enc })
+            }
+            value = .Object(new_fields)
+            encoding.children = .Object(new_encs)
+            count
+        }
+        .Array(values) => {
+            let .Array(enc_arr) = encoding.children else {
+                fail .ModInvalid("Array lacks enum migration encoding metadata")
+            }
+            let count: u64 = 0u64
+            let new_vals: Vec<source2.Kv3Value> = []
+            let new_encs: Vec<source2.Kv3Encoding> = []
+            for i in 0..values.len() {
+                let child = source2.kv3_value_clone(values[i])
+                let child_enc = source2.kv3_encoding_clone(enc_arr[i])
+                count += enum_normalize_field(compat, mut child, mut child_enc, field)?
+                new_vals.push(child)
+                new_encs.push(child_enc)
+            }
+            value = .Array(new_vals)
+            encoding.children = .Array(new_encs)
+            count
+        }
+        .String(old_s) => {
+            let key = enum_alias_key(field, old_s)
+            match compat.aliases.get_view(key) {
+                .Some(.Some(repl)) => {
+                    value = .String(repl.value.clone())
+                    encoding = source2.kv3_encoding_clone(repl.encoding)
+                    1u64
+                }
+                _ => 0u64
+            }
+        }
+        _ => 0u64
+    }
+}

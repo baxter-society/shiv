@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Model camera interface checks, camera attachment frame helpers, and `CitadelCameraSettings_t` repair.
+namespace shiv_repair
+
+priv const CAMERA_SETTINGS_FIELD: str = "CitadelCameraSettings_t"
+priv const ATTACHMENT_CAMERA_FIELD: str = "AttachmentCameraData"
+
+/// True when `model` omits `CitadelCameraSettings_t` compared to `current`.
+pub fn model_missing_camera_interface(model: source2.Kv3Value, current: source2.Kv3Value) -> bool {
+    let .Some(cur_text) = model_kv_text(current) else { return false }
+    let .Some(cur_fields) = model_text_root_fields(cur_text) else { return false }
+    if model_text_field(cur_fields, CAMERA_SETTINGS_FIELD).is_none() {
+        return false
+    }
+    match model_kv_text(model) {
+        .Some(t) if !t.trim().is_empty() => {
+            match model_text_root_fields(t) {
+                .Some(mf) => model_text_field(mf, CAMERA_SETTINGS_FIELD).is_none()
+                .None => false
+            }
+        }
+        _ => true
+    }
+}
+
+/// True when `model` omits `AttachmentCameraData` compared to `current`.
+pub fn model_missing_camera_attachments(model: source2.Kv3Value, current: source2.Kv3Value) -> bool {
+    let .Some(cur_text) = model_kv_text(current) else { return false }
+    let .Some(cur_fields) = model_text_root_fields(cur_text) else { return false }
+    if model_text_field(cur_fields, ATTACHMENT_CAMERA_FIELD).is_none() {
+        return false
+    }
+    match model_kv_text(model) {
+        .Some(t) if !t.trim().is_empty() => {
+            match model_text_root_fields(t) {
+                .Some(mf) => model_text_field(mf, ATTACHMENT_CAMERA_FIELD).is_none()
+                .None => false
+            }
+        }
+        _ => true
+    }
+}
+
+/// Extract the legacy `anim_graph_resource` path from a model if present.
+pub fn model_legacy_animation_graph(model: source2.Kv3Value) -> Option<str> {
+    let text = model_kv_text(model)?
+    let fields = model_text_root_fields(text)?
+    let f = model_text_field(fields, "anim_graph_resource")?
+    let rhs = model_text_assigned_value(text[f.start..f.end])?
+    model_text_resource_name(rhs)
+}
+
+/// True when `assignment` contains only numeric/boolean/string settings with no external references.
+pub fn camera_settings_are_numeric(assignment: str) -> bool {
+    !assignment.contains("resource:") && !assignment.is_empty() && assignment.contains("=")
+}
+
+/// Repair missing `CitadelCameraSettings_t` (and safe `AttachmentCameraData`) fields in `source_bytes`.
+/// Returns `(repaired_bytes, repair_kind)` when a safe repair was applied.
+pub fn repair_model_camera(
+    source_bytes: [u8],
+    base_bytes: [u8],
+) -> Option<(Vec<u8>, AssetRepairKind)> {
+    let src_dec = (try decode_compiled_resource(source_bytes, "mod model camera")).ok()?
+    let base_dec = (try decode_compiled_resource(base_bytes, "current model camera")).ok()?
+    let old_text = model_kv_text(src_dec.root)?
+    let cur_text = model_kv_text(base_dec.root)?
+    let old_fields = model_text_root_fields(old_text)?
+    let cur_fields = model_text_root_fields(cur_text)?
+
+    let missing_settings = model_text_field(old_fields, CAMERA_SETTINGS_FIELD).is_none()
+        && model_text_field(cur_fields, CAMERA_SETTINGS_FIELD).is_some()
+    let missing_attach = model_text_field(old_fields, ATTACHMENT_CAMERA_FIELD).is_none()
+        && model_text_field(cur_fields, ATTACHMENT_CAMERA_FIELD).is_some()
+
+    if !missing_settings && !missing_attach {
+        return .None
+    }
+    let insert = ""
+    if missing_settings {
+        let .Some(sf) = model_text_field(cur_fields, CAMERA_SETTINGS_FIELD) else { return .None }
+        let slice = cur_text[sf.start..sf.end]
+        if !camera_settings_are_numeric(slice) { return .None }
+        insert.push("\n$slice\n")
+    }
+    if missing_attach {
+        let .Some(af) = model_text_field(cur_fields, ATTACHMENT_CAMERA_FIELD) else { return .None }
+        // Only copy AttachmentCameraData automatically when every bone name matches the current model.
+        if !compatible_model_rigs(src_dec.root, base_dec.root) {
+            return .None
+        }
+        let slice = cur_text[af.start..af.end]
+        insert.push("$slice\n")
+    }
+    let updated_text = "${old_text[0..old_fields.closing]}$insert${old_text[old_fields.closing..old_text.len()]}"
+    if model_text_root_fields(updated_text).is_none() {
+        return .None
+    }
+    let updated_root = source2.kv3_value_clone(src_dec.root)
+    if updated_root is .Object(pairs) {
+        let new_pairs = clone_kv3_pairs(pairs.view_of())
+        for i in 0..new_pairs.len() {
+            if eq_ascii_ci(new_pairs[i].key, "m_modelInfo") {
+                if new_pairs[i].value is .Object(info_pairs) {
+                    let new_info = clone_kv3_pairs(info_pairs.view_of())
+                    kv3_obj_set_ci(mut new_info, "m_keyValueText", .String(updated_text.clone()))
+                    new_pairs[i].value = .Object(new_info)
+                }
+            }
+        }
+        updated_root = .Object(new_pairs)
+    }
+    let encoded_data = (try source2.kv3_encode_preserving(updated_root, src_dec.encoding, src_dec.format)).ok()?
+    let res = (try source2.resource_parse(source_bytes)).ok()?
+    let rebuilt = (try res.rebuild_with_data_preserving(encoded_data.view_of())).ok()?
+    let kind: AssetRepairKind = if missing_attach { .CameraAttachmentFrame } else { .CameraInterface }
+    .Some((rebuilt, kind))
+}
+
+/// True when `mod_model` and `base_model` share identical bone names and parent indices.
+pub fn compatible_model_rigs(mod_model: source2.Kv3Value, base_model: source2.Kv3Value) -> bool {
+    let .Some(old_sk) = kv3_value_get_ci(mod_model, "m_modelSkeleton") else { return false }
+    let .Some(cur_sk) = kv3_value_get_ci(base_model, "m_modelSkeleton") else { return false }
+    let .Some(.Array(old_names)) = kv3_value_get_ci(old_sk, "m_boneName") else { return false }
+    let .Some(.Array(cur_names)) = kv3_value_get_ci(cur_sk, "m_boneName") else { return false }
+    let .Some(.Array(old_parents)) = kv3_value_get_ci(old_sk, "m_nParent") else { return false }
+    let .Some(.Array(cur_parents)) = kv3_value_get_ci(cur_sk, "m_nParent") else { return false }
+    if old_names.len() != cur_names.len() || old_parents.len() != cur_parents.len() || old_names.len() != old_parents.len() {
+        return false
+    }
+    for i in 0..old_names.len() {
+        if !source2.kv3_value_eq(old_names[i], cur_names[i]) { return false }
+        if !source2.kv3_value_eq(old_parents[i], cur_parents[i]) { return false }
+    }
+    true
+}
+
+/// Validate that a model's `m_modelSkeleton` hierarchy has valid bone names and non-cyclic parent indices.
+pub fn validate_model_skeleton(model: source2.Kv3Value) -> bool {
+    let .Some(sk) = kv3_value_get_ci(model, "m_modelSkeleton") else { return true }
+    let .Some(.Array(names)) = kv3_value_get_ci(sk, "m_boneName") else { return false }
+    let .Some(.Array(parents)) = kv3_value_get_ci(sk, "m_nParent") else { return false }
+    if names.len() != parents.len() { return false }
+    let seen: Set<str> = Set.new()
+    for i in 0u64..names.len() {
+        let .String(name) = names[i] else { return false }
+        if name.is_empty() || !seen.insert(name.clone()) { return false }
+        let p = match parents[i] {
+            .Int(n) => n
+            _ => return false
+        }
+        if p < -1i64 || p >= i.to_i64() { return false }
+    }
+    true
+}

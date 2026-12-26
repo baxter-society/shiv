@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Strips retired `m_mapStandardLevelUpUpgrades` modifier enum keys from `CitadelHeroData_t`.
+namespace shiv_repair
+
+priv const ENUM_MAP_FIELD: str = "m_mapStandardLevelUpUpgrades"
+priv const ENUM_MAP_CLASS: str = "CitadelHeroData_t"
+
+pub struct EnumMapCompatibility {
+    keys: Set<str>
+}
+
+pub fn EnumMapCompatibility.learn(rows: [source2.Kv3Pair]) -> EnumMapCompatibility {
+    let keys: Set<str> = Set.new()
+    for pair in rows {
+        if kv3_value_get_str_ci(pair.value, "_class") is .Some(cls) {
+            if cls != ENUM_MAP_CLASS { continue }
+            if kv3_value_get_ci(pair.value, ENUM_MAP_FIELD) is .Some(.Object(map_pairs)) {
+                for mp in map_pairs {
+                    let _ = keys.insert(mp.key.clone())
+                }
+            }
+        }
+    }
+    EnumMapCompatibility { keys }
+}
+
+/// Remove unsupported modifier keys from `m_mapStandardLevelUpUpgrades` and return removed keys.
+pub fn EnumMapCompatibility.normalize(
+    compat: EnumMapCompatibility,
+    mut value: source2.Kv3Value,
+    mut encoding: source2.Kv3Encoding,
+) -> Vec<str> fails { RepairError } {
+    if compat.keys.len() == 0u64 { return [] }
+    if !(kv3_value_get_str_ci(value, "_class") is .Some(cls) && cls == ENUM_MAP_CLASS) {
+        return []
+    }
+    let .Object(top_fields) = value else { return [] }
+    let removed: Vec<str> = []
+    let field_idx: Option<u64> = .None
+    for i in 0..top_fields.len() {
+        if eq_ascii_ci(top_fields[i].key, ENUM_MAP_FIELD) {
+            field_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = field_idx else { return [] }
+    let .Object(map_fields) = top_fields[fi].value else { return [] }
+    let kept_fields: Vec<source2.Kv3Pair> = []
+    for mp in map_fields {
+        if compat.keys.contains(mp.key) {
+            kept_fields.push(source2.Kv3Pair { key: mp.key.clone(), value: source2.kv3_value_clone(mp.value) })
+        } else {
+            removed.push(mp.key.clone())
+        }
+    }
+    if removed.is_empty() { return [] }
+    let .Object(top_encs) = encoding.children else {
+        fail .ModInvalid("Enum map lacks object encoding metadata")
+    }
+    let kept_encs: Vec<source2.Kv3EncPair> = []
+    let new_top_encs: Vec<source2.Kv3EncPair> = []
+    for ep in top_encs {
+        if eq_ascii_ci(ep.key, ENUM_MAP_FIELD) {
+            let .Object(map_encs) = ep.encoding.children else {
+                fail .ModInvalid("Enum map lacks object encoding metadata")
+            }
+            for me in map_encs {
+                if compat.keys.contains(me.key) {
+                    kept_encs.push(source2.Kv3EncPair { key: me.key.clone(), encoding: source2.kv3_encoding_clone(me.encoding) })
+                }
+            }
+            new_top_encs.push(source2.Kv3EncPair {
+                key: ep.key.clone(),
+                encoding: source2.Kv3Encoding {
+                    datatype: ep.encoding.datatype,
+                    flag: ep.encoding.flag,
+                    children: .Object(kept_encs.clone()),
+                },
+            })
+        } else {
+            new_top_encs.push(source2.Kv3EncPair { key: ep.key.clone(), encoding: source2.kv3_encoding_clone(ep.encoding) })
+        }
+    }
+    let new_top_fields: Vec<source2.Kv3Pair> = []
+    for i in 0..top_fields.len() {
+        if i == fi {
+            new_top_fields.push(source2.Kv3Pair { key: top_fields[i].key.clone(), value: .Object(kept_fields.clone()) })
+        } else {
+            new_top_fields.push(source2.Kv3Pair { key: top_fields[i].key.clone(), value: source2.kv3_value_clone(top_fields[i].value) })
+        }
+    }
+    value = .Object(new_top_fields)
+    encoding.children = .Object(new_top_encs)
+    removed
+}

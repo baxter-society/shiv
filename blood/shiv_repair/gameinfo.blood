@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Mounting the repair package through `gameinfo.gi`.
+///
+/// Places one `Game citadel/shiv_repair` line directly before the active
+/// `Game citadel/addons` line, stepping outside DMM SearchPaths v2 fences,
+/// and supports exact byte-for-byte reversal via `without_overlay`.
+namespace shiv_repair
+
+/// Folder under `game/citadel` that holds the repair package.
+pub const OVERLAY_DIR: str = "shiv_repair"
+/// Search path that mounts `OVERLAY_DIR`.
+pub const OVERLAY_SEARCH_PATH: str = "citadel/shiv_repair"
+/// Default addons search path matching `shiv_core::health::ADDONS_SEARCH_PATH`.
+pub const ADDONS_SEARCH_PATH: str = "citadel/addons"
+
+priv const DMM_V2_START: str = "// Deadlock Mod Manager - Start (SearchPaths v2)"
+priv const DMM_V2_INLINE_START: str = "// Deadlock Mod Manager - Start (SearchPaths v2, inline)"
+priv const DMM_V2_END: str = "// Deadlock Mod Manager (SearchPaths v2) - End"
+priv const DMM_V2_TAG: str = "// Deadlock Mod Manager (SearchPaths v2)"
+
+/// Default client condition symbol resolver matching `shiv_core::health::client_symbol`.
+/// Evaluates Windows/Proton (`WIN32`, `WINDOWS`) as active and Linux-only branches inactive.
+pub fn client_symbol(sym: str) -> Option<bool> {
+    let s = ascii_lower(sym)
+    if s == "win32" || s == "windows" || s == "win64" || s == "x64" || s == "pc" {
+        return .Some(true)
+    }
+    if s == "linux" || s == "osx" || s == "macos" || s == "posix" || s == "ps3" || s == "x360" || s == "xbox" || s == "ios" || s == "android" || s == "staging" || s == "debug" || s == "dev" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn parse_gameinfo(text: str) -> kv_parser.SourceDocument fails { RepairError } {
+    let opts = kv_parser.ParseOptions {
+        allow_escape_sequences: false,
+        allow_conditionals: true,
+        allow_includes: true,
+        max_token_length: .Some(1024),
+    }
+    kv_parser.SourceDocument.parse(text, opts) catch {
+        e => fail .Gameinfo("gameinfo.gi could not be parsed: ${kv_parser.KvError.message(e)}")
+    }
+}
+
+priv fn is_game_role(role: str) -> bool {
+    for part in role.split("+") {
+        if eq_ascii_ci(part, "Game") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn active_game_path(site: kv_parser.SourceSite) -> Option<str> fails { RepairError } {
+    if site.path.len() != 4u64 { return .None }
+    let .Scalar { value, value_range: _ } = site.kind else { return .None }
+    if !eq_ascii_ci(site.path[0], "GameInfo")
+        || !eq_ascii_ci(site.path[1], "FileSystem")
+        || !eq_ascii_ci(site.path[2], "SearchPaths")
+        || !is_game_role(site.path[3])
+    {
+        return .None
+    }
+    let applies = site.applies(client_symbol) catch {
+        e => fail .Gameinfo("gameinfo.gi condition: ${kv_parser.KvError.message(e)}")
+    }
+    if !applies { return .None }
+    let normalized = value.replace("\\", "/")
+    .Some(trim_end_char(normalized, 47u8))
+}
+
+priv struct GameinfoRange {
+    start: u64
+    end: u64
+}
+
+priv fn search_paths_body(doc: kv_parser.SourceDocument) -> Option<GameinfoRange> fails { RepairError } {
+    for site in doc.sites {
+        if site.path.len() != 3u64 { continue }
+        if eq_ascii_ci(site.path[0], "GameInfo")
+            && eq_ascii_ci(site.path[1], "FileSystem")
+            && eq_ascii_ci(site.path[2], "SearchPaths")
+        {
+            if site.kind is .Object { open, close } {
+                let applies = site.applies(client_symbol) catch {
+                    e => fail .Gameinfo("gameinfo.gi condition: ${kv_parser.KvError.message(e)}")
+                }
+                if applies {
+                    return .Some(GameinfoRange { start: open + 1u64, end: close })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn fence_start_name(text: str) -> Option<str> {
+    if strip_suffix(text, " BEGIN") is .Some(n) { return .Some(n) }
+    if strip_suffix(text, " START") is .Some(n) { return .Some(n) }
+    if strip_suffix(text, " - Start") is .Some(n) { return .Some(n) }
+    .None
+}
+
+priv fn fence_end_name(text: str) -> Option<str> {
+    if strip_suffix(text, " END") is .Some(n) { return .Some(n) }
+    if strip_suffix(text, " - End") is .Some(n) { return .Some(n) }
+    .None
+}
+
+priv struct FenceFrame {
+    name: str
+    start: u64
+}
+
+priv fn search_paths_fences(comments: [kv_parser.LineComment], body: GameinfoRange) -> Vec<GameinfoRange> {
+    let stack: Vec<FenceFrame> = []
+    let fences: Vec<GameinfoRange> = []
+    for comment in comments {
+        if comment.start < body.start || comment.start >= body.end { continue }
+        if comment.text == DMM_V2_START || comment.text == DMM_V2_INLINE_START {
+            stack.push(FenceFrame { name: DMM_V2_TAG, start: comment.start })
+        } else if comment.text == DMM_V2_END {
+            if !stack.is_empty() && stack[stack.len() - 1u64].name == DMM_V2_TAG {
+                let popped = stack.pop() catch { NotFound { .. } => continue }
+                if stack.is_empty() {
+                    fences.push(GameinfoRange { start: popped.start, end: comment.start })
+                }
+            }
+        } else if fence_start_name(comment.text) is .Some(name) {
+            stack.push(FenceFrame { name, start: comment.start })
+        } else if fence_end_name(comment.text) is .Some(name) {
+            if !stack.is_empty() && stack[stack.len() - 1u64].name == name {
+                let popped = stack.pop() catch { NotFound { .. } => continue }
+                if stack.is_empty() {
+                    fences.push(GameinfoRange { start: popped.start, end: comment.start })
+                }
+            }
+        }
+    }
+    if !stack.is_empty() {
+        fences.push(GameinfoRange { start: stack[0].start, end: body.end })
+    }
+    fences
+}
+
+priv fn step_outside_fence(fences: [GameinfoRange], at: u64) -> u64 {
+    for fence in fences {
+        if fence.start < at && at <= fence.end {
+            return fence.start
+        }
+    }
+    at
+}
+
+/// True when `text` mounts the repair package (`Game citadel/shiv_repair`).
+pub fn mounts_overlay(text: str) -> bool fails { RepairError } {
+    let doc = parse_gameinfo(text)?
+    for site in doc.sites {
+        if active_game_path(site)? is .Some(p) {
+            if eq_ascii_ci(p, OVERLAY_SEARCH_PATH) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return `text` with `Game citadel/shiv_repair` mounted directly before
+/// `citadel/addons`, or `.None` when it is already mounted.
+pub fn with_overlay(text: str) -> Option<str> fails { RepairError } {
+    let doc = parse_gameinfo(text)?
+    let addons: Option<u64> = .None
+    for site in doc.sites {
+        let .Some(path) = active_game_path(site)? else { continue }
+        if eq_ascii_ci(path, OVERLAY_SEARCH_PATH) {
+            return .None
+        }
+        if addons.is_none() && eq_ascii_ci(path, ADDONS_SEARCH_PATH) {
+            addons = .Some(site.key_start)
+        }
+    }
+    let .Some(raw_key_start) = addons else {
+        fail .Gameinfo("gameinfo.gi has no active `Game $ADDONS_SEARCH_PATH` search path, so mods do not load")
+    }
+    let fences = match search_paths_body(doc)? {
+        .Some(body) => search_paths_fences(doc.comments.view_of(), body)
+        .None => []
+    }
+    let key_start = step_outside_fence(fences.view_of(), raw_key_start)
+    let start = kv_parser.line_start(text, key_start)
+    let indent = text[start..key_start]
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64u64)
+    if all_ascii_whitespace(indent) {
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" }
+        out.push_str(text[0..start])
+        out.push_str(indent)
+        out.push_str("Game                ")
+        out.push_str(OVERLAY_SEARCH_PATH)
+        out.push_str(newline)
+        out.push_str(text[start..text.len()])
+    } else {
+        out.push_str(text[0..key_start])
+        out.push_str("Game ")
+        out.push_str(OVERLAY_SEARCH_PATH)
+        out.push_byte(32u8)
+        out.push_str(text[key_start..text.len()])
+    }
+    let result = out.to_str() catch { _ => fail .Gameinfo("gameinfo.gi produced invalid UTF-8") }
+    .Some(result)
+}
+
+/// Return `text` without the repair package mount, or `.None` when absent.
+/// Reverses `with_overlay` byte-for-byte on standalone lines and shared lines.
+pub fn without_overlay(text: str) -> Option<str> fails { RepairError } {
+    let doc = parse_gameinfo(text)?
+    let cuts: Vec<GameinfoRange> = []
+    for site in doc.sites {
+        let .Some(path) = active_game_path(site)? else { continue }
+        if !eq_ascii_ci(path, OVERLAY_SEARCH_PATH) { continue }
+        let .Scalar { value: _, value_range } = site.kind else { continue }
+        let start = kv_parser.line_start(text, site.key_start)
+        let end = kv_parser.line_end(text, value_range.end)
+        let before = text[start..site.key_start]
+        let raw_after = text[value_range.end..end].trim()
+        let after = match split_once(raw_after, "//") {
+            .Some((code, _)) => code.trim()
+            .None => raw_after
+        }
+        let own_condition = after.starts_with("[")
+            && after.ends_with("]")
+            && count_byte(after, 91u8) == 1u64
+            && count_byte(after, 93u8) == 1u64
+        if all_ascii_whitespace(before) && (after.is_empty() || own_condition) {
+            cuts.push(GameinfoRange { start, end })
+        } else if text[value_range.end..text.len()].trim_start().starts_with("[") {
+            fail .Gameinfo("gameinfo.gi mounts `$OVERLAY_SEARCH_PATH` with a condition on a shared line; remove that entry by hand")
+        } else {
+            let rest = text[value_range.end..text.len()]
+            let spaces = trim_start_spaces_tabs_len(rest)
+            cuts.push(GameinfoRange { start: site.key_start, end: value_range.end + spaces })
+        }
+    }
+    if cuts.is_empty() { return .None }
+    cuts.sort_by { a, b =>
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal }
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0u64
+    for cut in cuts {
+        if cut.start < at { continue }
+        out.push_str(text[at..cut.start])
+        at = cut.end
+    }
+    out.push_str(text[at..text.len()])
+    let result = out.to_str() catch { _ => fail .Gameinfo("gameinfo.gi produced invalid UTF-8") }
+    if mounts_overlay(result)? {
+        fail .Gameinfo("gameinfo.gi still mounts `$OVERLAY_SEARCH_PATH` after removing its entries; remove it by hand")
+    }
+    .Some(result)
+}

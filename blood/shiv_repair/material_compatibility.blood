@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Material shader interface inspection and RERL dependency validation.
+namespace shiv_repair
+
+/// Compare two decoded material KV3 trees and return human-readable shader/parameter differences.
+pub fn material_interface_differences(
+    source: source2.Kv3Value,
+    current: source2.Kv3Value,
+) -> Vec<str> {
+    let diffs: Vec<str> = []
+    let src_shader = kv3_value_get_str_ci(source, "m_shaderName") ?? ""
+    let cur_shader = kv3_value_get_str_ci(current, "m_shaderName") ?? ""
+    if !src_shader.is_empty() && !cur_shader.is_empty() && !eq_ascii_ci(src_shader, cur_shader) {
+        diffs.push("Shader changed from $src_shader to $cur_shader")
+    }
+    check_param_array_diff(source, current, "m_intParams", mut diffs)
+    check_param_array_diff(source, current, "m_floatParams", mut diffs)
+    check_param_array_diff(source, current, "m_vectorParams", mut diffs)
+    check_param_array_diff(source, current, "m_textureParams", mut diffs)
+    diffs
+}
+
+priv fn check_param_array_diff(
+    source: source2.Kv3Value,
+    current: source2.Kv3Value,
+    field: str,
+    mut diffs: Vec<str>,
+) {
+    let src_names: Set<str> = collect_param_names(source, field)
+    let cur_names: Set<str> = collect_param_names(current, field)
+    for name in cur_names.items_view() {
+        if !src_names.contains(name) {
+            diffs.push("Missing $field parameter: $name")
+        }
+    }
+}
+
+priv fn collect_param_names(mat: source2.Kv3Value, field: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if kv3_value_get_ci(mat, field) is .Some(.Array(items)) {
+        for item in items {
+            if kv3_value_get_str_ci(item, "m_name") is .Some(n) {
+                let _ = out.insert(n)
+            }
+        }
+    }
+    out
+}
+
+/// Inspect all mod-provided `.vmat_c` materials inside `scope` and append interface/dependency warnings.
+pub fn inspect_materials(
+    mut resources: ResourceSnapshot,
+    scope: RepairScope,
+    mut warnings: Vec<AssetWarning>,
+) -> () needs { std.sys.Fs } fails { RepairError } {
+    let paths = resources.mod_paths()
+    for path in paths {
+        if !path.ends_with(".vmat_c") { continue }
+        let .Some(prov) = resources.provider(path) else { continue }
+        let .Some(mid) = prov.mod_id else { continue }
+        if !scope.includes_mod(mid) || scope.protects(path) { continue }
+        let .Some((resolved_prov, bytes)) = resources.resolve(path)? else { continue }
+        let mod_id = resolved_prov.mod_id ?? mid
+        let source_vpk = path_file_name(resolved_prov.archive) ?? resolved_prov.archive.clone()
+        let src_res = try source2.mr_decode(bytes.view_of())
+        let .Ok((src_val, _, _)) = src_res else {
+            let err_msg = match src_res {
+                .Err(e) => source2.RepairError.message(e)
+                .Ok(_) => "Unreadable material"
+            }
+            warnings.push(AssetWarning {
+                mod_id,
+                source_vpk,
+                file_path: path.clone(),
+                kind: AssetWarningKind.UnreadableResource.as_str(),
+                detail: err_msg,
+            })
+            continue
+        }
+        if resources.game_bytes(path)? is .Some(cur_bytes) {
+            match (try source2.mr_decode(cur_bytes.view_of())) {
+                .Ok((cur_val, _, _)) => {
+                    let diffs = material_interface_differences(src_val, cur_val)
+                    for d in diffs {
+                        warnings.push(AssetWarning {
+                            mod_id: mod_id.clone(),
+                            source_vpk: source_vpk.clone(),
+                            file_path: path.clone(),
+                            kind: AssetWarningKind.MaterialInterface.as_str(),
+                            detail: d.clone(),
+                        })
+                    }
+                }
+                .Err(e) => {
+                    warnings.push(AssetWarning {
+                        mod_id: mod_id.clone(),
+                        source_vpk: source_vpk.clone(),
+                        file_path: path.clone(),
+                        kind: AssetWarningKind.MaterialInterface.as_str(),
+                        detail: "Current material interface could not be decoded: ${source2.RepairError.message(e)}",
+                    })
+                }
+            }
+        }
+        match (try source2.mr_references(bytes.view_of())) {
+            .Ok(refs) => {
+                for r in refs {
+                    if resources.resolve(r.path)?.is_none() {
+                        warnings.push(AssetWarning {
+                            mod_id: mod_id.clone(),
+                            source_vpk: source_vpk.clone(),
+                            file_path: path.clone(),
+                            kind: AssetWarningKind.MissingResource.as_str(),
+                            detail: r.path.clone(),
+                        })
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+}

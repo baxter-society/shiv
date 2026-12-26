@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Atomic backup creation, listing, pruning, and rollback restore for repair overlays.
+namespace shiv_repair
+
+pub const REPAIR_BACKUP_PREFIX: str = "addons-backup-repair-"
+priv const INDEX_VERSION: u32 = 2u32
+priv const INDEX_NAME: str = "repair.json"
+priv const MAX_INDEX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(std.Json, Eq, Show)
+pub struct BackupEntry {
+    pub name: str
+    pub target: str
+    pub existed: bool
+    pub target_existed: bool
+    pub modified_ns: Option<i64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RepairBackupIndex {
+    pub version: u32
+    pub files: Vec<str>
+    pub entries: Vec<BackupEntry>
+}
+
+/// Target specification `(dir, bare_file_name)` for `create_backup_set`.
+@derive(Eq, Show)
+pub struct BackupTarget {
+    pub dir: str
+    pub file: str
+}
+
+/// What `restore_backup_set` changed on disk.
+@derive(Eq, Show)
+pub struct RestoreOutcome {
+    pub restored: Vec<str>
+    pub removed: Vec<str>
+}
+
+/// Summary metadata for one restorable backup set on disk.
+@derive(Eq, Show)
+pub struct BackupSummary {
+    pub name: str
+    pub path: str
+    pub created_label: str
+    pub file_count: u64
+    pub total_bytes: u64
+    pub files: Vec<str>
+}
+
+/// A file as a `create_backup_set` backup recorded it.
+@derive(Eq, Show)
+pub struct SavedFile {
+    pub path: str
+    pub bytes: Option<Vec<u8>>
+    pub modified_ns: Option<i64>
+}
+
+/// Accept only a bare file name (`pak03_dir.vpk`), never a path or traversal segment.
+pub fn bare_file_name(value: str) -> str fails { RepairError } {
+    if value.is_empty() {
+        fail .InvalidInput("Invalid VPK file name: $value")
+    }
+    if value.contains("/") || value.contains("\\") || value == "." || value == ".." {
+        fail .InvalidInput("Invalid VPK file name: $value")
+    }
+    if path_file_name(value) is .Some(n) {
+        if n == value {
+            return value.clone()
+        }
+    }
+    fail .InvalidInput("Invalid VPK file name: $value")
+}
+
+/// Validate that `name` is a bare active repair backup directory name.
+pub fn validate_backup_name(name: str) -> str fails { RepairError } {
+    let bare = bare_file_name(name)?
+    if !bare.starts_with(REPAIR_BACKUP_PREFIX) {
+        fail .InvalidInput("Invalid backup directory name: $name")
+    }
+    bare
+}
+
+priv fn format_backup_label(name: str) -> str {
+    let suffix = strip_prefix(name, REPAIR_BACKUP_PREFIX) ?? name.clone()
+    if suffix.len() >= 15u64 && suffix.byte(8u64) == 84u8 {
+        let all_digits = true
+        for i in 0u64..8u64 {
+            if !is_ascii_digit_byte(suffix.byte(i)) { all_digits = false }
+        }
+        for i in 9u64..15u64 {
+            if !is_ascii_digit_byte(suffix.byte(i)) { all_digits = false }
+        }
+        if all_digits {
+            return "${suffix[0..4]}-${suffix[4..6]}-${suffix[6..8]} ${suffix[9..11]}:${suffix[11..13]}:${suffix[13..15]} UTC"
+        }
+    }
+    suffix
+}
+
+/// Copy `files` (bare names inside `addons`) into a new timestamped backup directory under `directory`.
+pub fn create_repair_backup(
+    addons: str,
+    directory: str,
+    files: [str],
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { RepairError } {
+    let targets: Vec<BackupTarget> = []
+    for f in files {
+        targets.push(BackupTarget { dir: addons.clone(), file: f.clone() })
+    }
+    write_backup(directory, targets.view_of(), true, [])?
+}
+
+/// Back up `targets` (which may live in different folders) into one new timestamped backup set.
+/// Missing files are recorded as absent so `restore_backup_set` removes them if later created.
+pub fn create_backup_set(
+    directory: str,
+    targets: [BackupTarget],
+    new_dirs: [str],
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { RepairError } {
+    write_backup(directory, targets, false, new_dirs)?
+}
+
+priv fn unique_backup_dir_name(directory: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let stamp = compact_utc_now()
+    let base = "$REPAIR_BACKUP_PREFIX$stamp"
+    if !path_exists(std.path.join(directory, base)) {
+        return base
+    }
+    let idx: u64 = 1u64
+    while idx < 1000u64 {
+        let candidate = "$base-$idx"
+        if !path_exists(std.path.join(directory, candidate)) {
+            return candidate
+        }
+        idx += 1u64
+    }
+    "$base-overflow"
+}
+
+priv fn write_backup(
+    directory: str,
+    targets: [BackupTarget],
+    require_existing: bool,
+    new_dirs: [str],
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { RepairError } {
+    std.sys.Fs.make_dir_all(directory) catch {
+        e => fail .Io("Failed to create backup directory $directory: $e")
+    }
+    let name = unique_backup_dir_name(directory)
+    let stamp = compact_utc_now()
+    let staging = std.path.join(directory, ".repair-stage-$stamp")
+    let files_dir = std.path.join(staging, "files")
+    std.sys.Fs.make_dir_all(files_dir) catch {
+        e => fail .Io("Failed to create staging dir $files_dir: $e")
+    }
+    errdefer {
+        let _ = try std.sys.Fs.remove_tree(staging)
+    }
+    let entries: Vec<BackupEntry> = []
+    let file_names: Vec<str> = []
+    for target in targets {
+        let file = bare_file_name(target.file)?
+        for existing in entries {
+            if existing.name == file {
+                fail .InvalidInput("Backup lists $file more than once")
+            }
+        }
+        let source = std.path.join(target.dir, file)
+        let meta_opt: Option<std.sys.Stat> = match (try std.sys.Fs.lstat(source)) {
+            .Ok(st) => {
+                if !(st.kind is .File) {
+                    fail .InvalidInput("$source is not a file")
+                }
+                .Some(st)
+            }
+            .Err(_) => {
+                if require_existing {
+                    fail .Io("Backup source file missing: $source")
+                }
+                .None
+            }
+        }
+        let existed = meta_opt.is_some()
+        let modified_ns: Option<i64> = match meta_opt {
+            .Some(st) => .Some(st.modified.ns)
+            .None => .None
+        }
+        if existed {
+            let dest = std.path.join(files_dir, file)
+            let data = std.sys.Fs.read(source) catch {
+                e => fail .Io("Failed to read $source for backup: $e")
+            }
+            write_durable_bytes(dest, data.view_of())?
+        }
+        let target_existed = is_dir(target.dir) && !vec_contains_str(new_dirs, target.dir)
+        entries.push(BackupEntry {
+            name: file.clone(),
+            target: target.dir.clone(),
+            existed,
+            target_existed,
+            modified_ns,
+        })
+        file_names.push(file)
+    }
+    let index = RepairBackupIndex {
+        version: INDEX_VERSION,
+        files: file_names,
+        entries,
+    }
+    let encoded = std.json.encode(index)
+    let index_path = std.path.join(staging, INDEX_NAME)
+    write_durable_bytes(index_path, std.bytes.of_str(encoded).view_of())?
+    let destination = std.path.join(directory, name)
+    std.sys.Fs.rename(staging, destination) catch {
+        e => fail .Io("Failed to finalize backup $destination: $e")
+    }
+    destination
+}
+
+/// Read `repair.json` from a backup folder, supporting both v2 and legacy v1 (`{"files":[...]}`).
+priv fn read_backup_index(backup: str) -> RepairBackupIndex needs { std.sys.Fs } fails { RepairError } {
+    let index_path = std.path.join(backup, INDEX_NAME)
+    let raw = read_regular_bytes_limited(index_path, MAX_INDEX_BYTES) catch {
+        e => fail .BackupRestoreFailed(RepairError.message(e))
+    }
+    let text = std.text.from_utf8(raw) catch {
+        _ => fail .BackupRestoreFailed("Backup index is not valid UTF-8")
+    }
+    // Fast path: v2 schema via std.json.decode.
+    let v2 = try std.json.decode<RepairBackupIndex>(text)
+    if v2 is .Ok(idx) {
+        return idx
+    }
+    // Legacy v1 schema: `{ "files": [...] }` without `version` or `entries`.
+    let v1 = try std.json.decode<LegacyBackupIndex>(text)
+    match v1 {
+        .Ok(idx) => RepairBackupIndex { version: 1u32, files: idx.files, entries: [] }
+        .Err(e) => fail .BackupRestoreFailed("Invalid backup index: $e")
+    }
+}
+
+@derive(std.Json, Eq, Show)
+priv struct LegacyBackupIndex {
+    pub files: Vec<str>
+}
+
+priv fn same_file_path(folder: str, name: str, path: str) -> bool {
+    let .Some(file) = path_file_name(path) else { return false }
+    if file != name { return false }
+    let parent = path_parent_opt(path) ?? ""
+    std.path.normalize(folder) == std.path.normalize(parent)
+}
+
+/// Read a single backed-up file entry from `backup`, or `.None` if not listed.
+pub fn saved_file(backup: str, path: str) -> Option<SavedFile> needs { std.sys.Fs } fails { RepairError } {
+    let index = read_backup_index(backup)?
+    for entry in index.entries {
+        let name = bare_file_name(entry.name)?
+        if !same_file_path(entry.target, name, path) { continue }
+        let bytes: Option<Vec<u8>> = if entry.existed {
+            let src = std.path.join(std.path.join(backup, "files"), name)
+            let data = std.sys.Fs.read(src) catch {
+                e => fail .Io("Failed to read backed-up file $src: $e")
+            }
+            .Some(data)
+        } else {
+            .None
+        }
+        return .Some(SavedFile {
+            path: std.path.join(entry.target, name),
+            bytes,
+            modified_ns: entry.modified_ns,
+        })
+    }
+    .None
+}
+
+/// Restore every file of a v2 `create_backup_set` backup atomically via temp siblings.
+pub fn restore_backup_set(backup: str) -> RestoreOutcome needs { std.sys.Fs } fails { RepairError } {
+    restore_backup_set_except(backup, [])?
+}
+
+/// Restore every file in `backup` except paths listed in `skip`.
+pub fn restore_backup_set_except(
+    backup: str,
+    skip: [str],
+) -> RestoreOutcome needs { std.sys.Fs } fails { RepairError } {
+    let index = read_backup_index(backup)?
+    if index.version < INDEX_VERSION || index.entries.is_empty() {
+        fail .BackupRestoreFailed("$backup does not record where its files belong")
+    }
+    let outcome = RestoreOutcome { restored: [], removed: [] }
+    let removals: Vec<str> = []
+    let staged_pairs: Vec<(str, str)> = []
+    let files_dir = std.path.join(backup, "files")
+
+    // Stage all replacements beside their targets before committing any rename.
+    for entry in index.entries {
+        let name = bare_file_name(entry.name)?
+        let dest = std.path.join(entry.target, name)
+        let should_skip = false
+        for s in skip {
+            if same_file_path(entry.target, name, s) {
+                should_skip = true
+                break
+            }
+        }
+        if should_skip { continue }
+        if !entry.existed {
+            if path_exists(dest) {
+                removals.push(dest)
+            }
+            continue
+        }
+        let source = std.path.join(files_dir, name)
+        if files_equal(source, dest) {
+            continue
+        }
+        std.sys.Fs.make_dir_all(entry.target) catch {
+            e => fail .Io("Failed to create directory ${entry.target}: $e")
+        }
+        let data = std.sys.Fs.read(source) catch {
+            e => fail .Io("Failed to read backup source $source: $e")
+        }
+        let tmp = std.path.join(entry.target, ".shiv-restore-tmp-$name")
+        write_durable_bytes(tmp, data.view_of())?
+        staged_pairs.push((tmp, dest))
+    }
+
+    for pair in staged_pairs {
+        let (tmp, dest) = pair
+        std.sys.Fs.rename(tmp, dest) catch {
+            e => fail .BackupRestoreFailed("Failed to persist $dest: $e")
+        }
+        outcome.restored.push(dest.clone())
+    }
+    for path in removals {
+        std.sys.Fs.remove(path) catch {
+            e => fail .Io("Failed to remove $path: $e")
+        }
+        outcome.removed.push(path.clone())
+    }
+    for entry in index.entries {
+        if !entry.target_existed {
+            // Only remove empty directories.
+            let listing = try std.sys.Fs.list(entry.target)
+            if listing is .Ok(items) {
+                if items.is_empty() {
+                    let _ = try std.sys.Fs.remove_tree(entry.target)
+                }
+            }
+        }
+    }
+    outcome
+}
+
+/// Legacy v1/v2 restore into a flat `addons` directory; refuses to overwrite existing files.
+pub fn restore_repair_backup(backup: str, addons: str) -> () needs { std.sys.Fs } fails { RepairError } {
+    let index = read_backup_index(backup)?
+    let files_dir = std.path.join(backup, "files")
+    let copies: Vec<(str, str)> = []
+    for file in index.files {
+        let bare = bare_file_name(file)?
+        let dest = std.path.join(addons, bare)
+        if path_exists(dest) {
+            fail .BackupRestoreFailed("Repair restore would overwrite $dest")
+        }
+        copies.push((std.path.join(files_dir, bare), dest))
+    }
+    std.sys.Fs.make_dir_all(addons) catch {
+        e => fail .Io("Failed to create $addons: $e")
+    }
+    let created: Vec<str> = []
+    errdefer {
+        for i in 0u64..created.len() {
+            let _ = try std.sys.Fs.remove(created[i])
+        }
+    }
+    for pair in copies {
+        let (src, dest) = pair
+        let data = std.sys.Fs.read(src) catch {
+            e => fail .Io("Failed to read $src: $e")
+        }
+        write_durable_bytes(dest, data.view_of())?
+        created.push(dest.clone())
+    }
+}
+
+/// The newest restorable v2 backup set under `directory`, or `.None` if absent.
+pub fn latest_backup_set(directory: str) -> Option<str> needs { std.sys.Fs } fails { RepairError } {
+    let listed = list_backup_sets(directory)?
+    if listed.is_empty() { .None } else { .Some(listed[0].path.clone()) }
+}
+
+/// List restorable v2 backup sets under `directory`, newest first.
+/// Ignores symlinks and legacy v1 backups.
+pub fn list_backup_sets(directory: str) -> Vec<BackupSummary> needs { std.sys.Fs } fails { RepairError } {
+    if !is_dir(directory) {
+        return []
+    }
+    let entries = std.sys.Fs.list(directory) catch {
+        e => fail .Io("Failed to list backup directory $directory: $e")
+    }
+    let items: Vec<BackupSummary> = []
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        if !entry.name.starts_with(REPAIR_BACKUP_PREFIX) { continue }
+        let path = std.path.join(directory, entry.name)
+        let idx_res = try read_backup_index(path)
+        let .Ok(index) = idx_res else { continue }
+        if index.version < INDEX_VERSION || index.entries.is_empty() { continue }
+        let files: Vec<str> = []
+        let files_dir = std.path.join(path, "files")
+        let total_bytes: u64 = 0u64
+        for e in index.entries {
+            let fpath = std.path.join(files_dir, e.name)
+            let st_res = try std.sys.Fs.lstat(fpath)
+            if st_res is .Ok(st) {
+                total_bytes += st.len
+            }
+            files.push(e.name.clone())
+        }
+        items.push(BackupSummary {
+            created_label: format_backup_label(entry.name),
+            name: entry.name.clone(),
+            path,
+            file_count: files.len(),
+            total_bytes,
+            files,
+        })
+    }
+    // Descending order by fixed-width UTC timestamp name.
+    items.sort_by { a, b =>
+        if a.name > b.name { .Less } else if a.name < b.name { .Greater } else { .Equal }
+    }
+    items
+}
+
+/// Delete a validated non-symlink backup directory inside `directory`.
+pub fn delete_backup_set(directory: str, name: str) -> () needs { std.sys.Fs } fails { RepairError } {
+    let bare = validate_backup_name(name)?
+    let target = std.path.join(directory, bare)
+    let st = std.sys.Fs.lstat(target) catch {
+        e => fail .Io("Backup directory missing or unreadable: $target: $e")
+    }
+    if !(st.kind is .Dir) {
+        fail .InvalidInput("$target is not a real backup directory")
+    }
+    std.sys.Fs.remove_tree(target) catch {
+        e => fail .Io("Failed to delete backup $target: $e")
+    }
+}
+
+/// Remove `restored-*` directories and prune active backups down to the newest `keep` sets.
+pub fn prune_backups(directory: str, keep: u64) -> () needs { std.sys.Fs } fails { RepairError } {
+    if !is_dir(directory) { return }
+    let entries = std.sys.Fs.list(directory) catch {
+        e => fail .Io("Failed to list backup directory $directory: $e")
+    }
+    let active: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        let path = std.path.join(directory, entry.name)
+        if entry.name.starts_with("restored-") {
+            let _ = try std.sys.Fs.remove_tree(path)
+        } else if entry.name.starts_with(REPAIR_BACKUP_PREFIX) {
+            active.push(path)
+        }
+    }
+    sort_strings(mut active)
+    if active.len() <= keep { return }
+    let drop_count = active.len() - keep
+    for i in 0u64..drop_count {
+        let _ = try std.sys.Fs.remove_tree(active[i])
+    }
+}

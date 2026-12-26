@@ -1,0 +1,960 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// VData history index decoding (`DMMVDH01` / `DMMVDH02` / `DMMVDH03`),
+/// raw-LZMA2-to-XZ decoding via `pkg/xz`, baseline matching, and signed cache helpers.
+namespace shiv_repair
+
+pub const VDATA_HISTORY_ASSET_NAME: str = "vdata-history.bin.lzma2"
+pub const VDATA_HISTORY_SIG_NAME: str = "vdata-history.bin.lzma2.minisig"
+pub const MAX_VDATA_HISTORY_PACKED_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_VDATA_HISTORY_SIG_BYTES: u64 = 1024u64
+priv const MAX_VDATA_HISTORY_RAW_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const MAX_VDATA_HISTORY_DICT_BYTES: u32 = 32u32 * 1024u32 * 1024u32
+
+priv const VDH_MAGIC_V3: [u8; 8] = [68u8, 77u8, 77u8, 86u8, 68u8, 72u8, 48u8, 51u8]
+priv const VDH_MAGIC_V2: [u8; 8] = [68u8, 77u8, 77u8, 86u8, 68u8, 72u8, 48u8, 50u8]
+priv const VDH_MAGIC_V1: [u8; 8] = [68u8, 77u8, 77u8, 86u8, 68u8, 72u8, 48u8, 49u8]
+priv const FINGERPRINT_SIZE: u64 = 32u64
+priv const MIN_COMPARABLE_ROWS: u64 = 32u64
+priv const MAX_CHANGED_PERCENT: u64 = 10u64
+
+@derive(Eq, Show, Copy)
+pub enum BaselineStatus {
+    Matched
+    LegacyApproximate
+    Ambiguous
+    Unavailable
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BaselineEvidence {
+    pub status: str
+    pub build_versions: Vec<u32>
+    pub comparable_rows: u64
+    pub changed_rows: u64
+}
+
+pub fn BaselineStatus.as_str(s: BaselineStatus) -> str {
+    match s {
+        .Matched => "matched"
+        .LegacyApproximate => "legacyApproximate"
+        .Ambiguous => "ambiguous"
+        .Unavailable => "unavailable"
+    }
+}
+
+pub fn BaselineEvidence.unavailable() -> BaselineEvidence {
+    BaselineEvidence {
+        status: BaselineStatus.Unavailable.as_str(),
+        build_versions: [],
+        comparable_rows: 0u64,
+        changed_rows: 0u64,
+    }
+}
+
+pub fn BaselineEvidence.status_enum(e: BaselineEvidence) -> BaselineStatus {
+    if e.status == "matched" { .Matched }
+    else if e.status == "legacyApproximate" { .LegacyApproximate }
+    else if e.status == "ambiguous" { .Ambiguous }
+    else { .Unavailable }
+}
+
+priv struct FingerprintChange {
+    key: str
+    value: Option<str>
+}
+
+priv struct BuildDelta {
+    version: u32
+    rows: Vec<FingerprintChange>
+    exact_rows: Vec<FingerprintChange>
+    fields: Vec<FingerprintChange>
+}
+
+priv struct TableHistory {
+    exact: bool
+    builds: Vec<BuildDelta>
+}
+
+/// Immutable fingerprints of one observed game table.
+pub struct VdataSnapshot {
+    discovery: Map<str, str>
+    exact: Map<str, str>
+    fields: Map<str, str>
+    bindings: Map<str, str>
+}
+
+/// Decoded delta-compressed VData history index.
+pub struct VdataHistoryIndex {
+    tables: Map<str, TableHistory>
+    fallback: Map<str, TableHistory>
+    observed_strings: Set<str>
+    fallback_strings: Set<str>
+}
+
+/// A matched historical vanilla baseline for one VData table.
+pub struct VdataBaselineMatch {
+    pub build_version: u32
+    pub comparable_rows: u64
+    pub changed_rows: u64
+    rows: Map<str, str>
+    fields: Map<str, str>
+    exact: bool
+}
+
+/// Create an empty `VdataHistoryIndex`.
+pub fn VdataHistoryIndex.empty() -> VdataHistoryIndex {
+    VdataHistoryIndex {
+        tables: Map.new(),
+        fallback: Map.new(),
+        observed_strings: Set.new(),
+        fallback_strings: Set.new(),
+    }
+}
+
+/// True when the index has no recorded tables or string bindings.
+pub fn VdataHistoryIndex.is_empty(idx: VdataHistoryIndex) -> bool {
+    idx.tables.len() == 0u64 && idx.fallback.len() == 0u64
+}
+
+/// Wrap a raw LZMA2 stream (`raw_len`, `dict_size`, `stream`) into a minimal XZ container
+/// (`Check.None`) so `pkg/xz` decodes it with zero code duplication.
+priv fn wrap_raw_lzma2_as_xz(stream: [u8], raw_len: u64, dict_size: u32) -> Vec<u8> fails { RepairError } {
+    let dict_prop = xz.lzma2_dict_prop(dict_size.to_u64()) catch {
+        e => fail .InvalidInput("Invalid LZMA2 dictionary size $dict_size: $e")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(stream.len + 64u64)
+
+    // Stream header (12 bytes): magic (6) + flags [0, Check.None=0] (2) + CRC32 (4).
+    let magic: [u8; 6] = [0xfdu8, 0x37u8, 0x7au8, 0x58u8, 0x5au8, 0x00u8]
+    out.push_bytes(magic)
+    let flags: [u8; 2] = [0u8, 0u8]
+    out.push_bytes(flags)
+    push_u32_le_vec(mut out, xz.crc32(flags))
+
+    // Block header: size_byte, flags(has_usz=0x80, 1 filter), vli(raw_len), filter_id(0x21), props_len(1), dict_prop, pad, crc32.
+    let body: Vec<u8> = [0x80u8]
+    push_vli(mut body, raw_len)
+    push_vli(mut body, 0x21u64)
+    push_vli(mut body, 1u64)
+    body.push(dict_prop)
+    // Total header size = 1 + body.len + pad + 4 must be multiple of 4.
+    while (1u64 + body.len() + 4u64) % 4u64 != 0u64 {
+        body.push(0u8)
+    }
+    let block_header_size = 1u64 + body.len() + 4u64
+    let hdr_bytes: Vec<u8> = [((block_header_size / 4u64) - 1u64).to_u8()]
+    hdr_bytes.push_bytes(body.view_of())
+    let bh_crc = xz.crc32(hdr_bytes.view_of())
+    out.push_bytes(hdr_bytes.view_of())
+    push_u32_le_vec(mut out, bh_crc)
+
+    // Compressed LZMA2 payload + 0..3 bytes of zero padding to 4-byte alignment.
+    let unpadded = block_header_size + stream.len
+    out.push_bytes(stream)
+    while (out.len() % 4u64) != 0u64 {
+        out.push(0u8)
+    }
+
+    // Index: indicator(0) + num_records(1) + unpadded_size + uncompressed_size + pad + crc32.
+    let idx: Vec<u8> = [0u8]
+    push_vli(mut idx, 1u64)
+    push_vli(mut idx, unpadded)
+    push_vli(mut idx, raw_len)
+    while ((idx.len() + 4u64) % 4u64) != 0u64 {
+        idx.push(0u8)
+    }
+    let idx_crc = xz.crc32(idx.view_of())
+    let index_size = idx.len() + 4u64
+    out.push_bytes(idx.view_of())
+    push_u32_le_vec(mut out, idx_crc)
+
+    // Stream footer (12 bytes): crc32(backward_size + flags) + backward_size(4) + flags(2) + "YZ".
+    let footer_body: Vec<u8> = []
+    let backward_size = ((index_size / 4u64) - 1u64).to_u32()
+    push_u32_le_vec(mut footer_body, backward_size)
+    footer_body.push(0u8)
+    footer_body.push(0u8)
+    let ft_crc = xz.crc32(footer_body.view_of())
+    push_u32_le_vec(mut out, ft_crc)
+    out.push_bytes(footer_body.view_of())
+    out.push(89u8)
+    out.push(90u8)
+    out
+}
+
+priv fn push_u32_le_vec(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le_vec(mut out: Vec<u8>, v: u64) {
+    push_u32_le_vec(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    push_u32_le_vec(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn push_vli(mut out: Vec<u8>, v_in: u64) {
+    let v = v_in
+    while v >= 0x80u64 {
+        out.push(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push(v.to_u8())
+}
+
+/// Decode an 8-byte header + raw LZMA2 `vdata-history.bin.lzma2` payload.
+pub fn decode_packed_lzma2(packed: [u8]) -> VdataHistoryIndex fails { RepairError } {
+    if packed.len < 8u64 {
+        fail .InvalidInput("VData history asset is shorter than its 8-byte header")
+    }
+    let raw_len = read_u32_le(packed, 0u64).to_u64()
+    let dict_size = read_u32_le(packed, 4u64)
+    if raw_len == 0u64 || raw_len > MAX_VDATA_HISTORY_RAW_BYTES {
+        fail .InvalidInput("VData history unpacked size $raw_len is outside 1..=$MAX_VDATA_HISTORY_RAW_BYTES")
+    }
+    if dict_size == 0u32 || dict_size > MAX_VDATA_HISTORY_DICT_BYTES {
+        fail .InvalidInput("VData history dictionary size $dict_size is outside 1..=$MAX_VDATA_HISTORY_DICT_BYTES")
+    }
+    let xz_bytes = wrap_raw_lzma2_as_xz(packed[8..packed.len], raw_len, dict_size)?
+    let opts = xz.Options {
+        max_out: MAX_VDATA_HISTORY_RAW_BYTES,
+        max_dict: MAX_VDATA_HISTORY_DICT_BYTES.to_u64(),
+        max_blocks: 16u64,
+    }
+    let raw = xz.decompress_with(xz_bytes.view_of(), opts) catch {
+        e => fail .InvalidInput("Failed to decompress VData history LZMA2 stream: $e")
+    }
+    VdataHistoryIndex.from_bytes(raw.view_of())?
+}
+
+/// True when both `cache_path` and `sig_path` are regular files within bounds
+/// and `verify` accepts the cached payload under the cached signature.
+pub fn has_valid_signed_vdata_history(
+    cache_path: str,
+    sig_path: str,
+    verify: ([u8], str) -> bool,
+) -> bool needs { std.sys.Fs } {
+    let .Some(sig) = read_cached_sig(sig_path) else { return false }
+    let .Ok(bytes) = (try read_regular_bytes_limited(cache_path, MAX_VDATA_HISTORY_PACKED_BYTES)) else { return false }
+    verify(bytes.view_of(), sig)
+}
+
+/// Remove `cache_path` and `sig_path` if either exists without a valid signature.
+pub fn remove_unverified_vdata_history(
+    cache_path: str,
+    sig_path: str,
+    verify: ([u8], str) -> bool,
+) needs { std.sys.Fs } {
+    if (path_exists(cache_path) || path_exists(sig_path))
+        && !has_valid_signed_vdata_history(cache_path, sig_path, verify)
+    {
+        let _ = try std.sys.Fs.remove(cache_path)
+        let _ = try std.sys.Fs.remove(sig_path)
+    }
+}
+
+/// Synchronize `cache_path` and `sig_path` against a remote signature.
+/// Returns `true` when a new verified cache was written.
+pub fn sync_signed_vdata_history_at(
+    cache_path: str,
+    sig_path: str,
+    fetch_sig: || -> Result<str, RepairError>,
+    fetch_packed: || -> Result<Vec<u8>, RepairError>,
+    verify: ([u8], str) -> bool,
+) -> bool needs { std.sys.Fs } fails { RepairError } {
+    let raw_sig = fetch_sig()?
+    let remote_sig = raw_sig.trim()
+    if remote_sig.is_empty() || remote_sig.len() > MAX_VDATA_HISTORY_SIG_BYTES {
+        fail .InvalidInput("VData history signature is empty or exceeds size limit")
+    }
+    if read_cached_sig(sig_path) is .Some(cached_sig) {
+        if cached_sig == remote_sig {
+            let cached = try read_regular_bytes_limited(cache_path, MAX_VDATA_HISTORY_PACKED_BYTES)
+            if cached is .Ok(bytes) {
+                if verify(bytes.view_of(), remote_sig) {
+                    return false
+                }
+            }
+        }
+    }
+    let packed = fetch_packed()?
+    if packed.len() > MAX_VDATA_HISTORY_PACKED_BYTES {
+        fail .InvalidInput("VData history download is ${packed.len()} bytes, above limit $MAX_VDATA_HISTORY_PACKED_BYTES")
+    }
+    if !verify(packed.view_of(), remote_sig) {
+        fail .InvalidInput("VData history signature verification failed")
+    }
+    let _ = decode_packed_lzma2(packed.view_of())?
+    write_atomic_bytes(cache_path, packed.view_of())?
+    write_atomic_text(sig_path, remote_sig)?
+    true
+}
+
+priv fn read_cached_sig(sig_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(raw) = (try read_regular_bytes_limited(sig_path, MAX_VDATA_HISTORY_SIG_BYTES)) else { return .None }
+    let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv struct VdhReader {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn VdhReader.remaining(r: VdhReader) -> u64 {
+    if r.data.len() >= r.pos { r.data.len() - r.pos } else { 0u64 }
+}
+
+priv fn VdhReader.take_u8(mut r: VdhReader) -> u8 fails { RepairError } {
+    if r.pos >= r.data.len() { fail .InvalidInput("VData history index is truncated") }
+    let b = r.data[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn VdhReader.take_u32(mut r: VdhReader) -> u32 fails { RepairError } {
+    if r.remaining() < 4u64 { fail .InvalidInput("VData history index is truncated") }
+    let v = read_u32_le(r.data.view_of(), r.pos)
+    r.pos += 4u64
+    v
+}
+
+priv fn VdhReader.take_fp(mut r: VdhReader) -> str fails { RepairError } {
+    if r.remaining() < FINGERPRINT_SIZE { fail .InvalidInput("VData history index is truncated") }
+    let s = hex_lower(r.data.view_of()[r.pos..(r.pos + FINGERPRINT_SIZE)])
+    r.pos += FINGERPRINT_SIZE
+    s
+}
+
+priv fn VdhReader.take_string(mut r: VdhReader) -> str fails { RepairError } {
+    let len = r.take_u32()?.to_u64()
+    if len > r.remaining() { fail .InvalidInput("VData history string exceeds payload") }
+    let slice = r.data.view_of()[r.pos..(r.pos + len)]
+    r.pos += len
+    std.text.from_utf8_slice(slice) catch { _ => fail .InvalidInput("VData history string is not UTF-8") }
+}
+
+priv fn VdhReader.take_changes(mut r: VdhReader) -> Vec<FingerprintChange> fails { RepairError } {
+    let count = r.take_u32()?.to_u64()
+    if count > r.remaining() / (FINGERPRINT_SIZE + 1u64) {
+        fail .InvalidInput("VData history change count exceeds payload")
+    }
+    let out: Vec<FingerprintChange> = Vec.with_capacity<FingerprintChange>(count)
+    for _ in 0u64..count {
+        let key = r.take_fp()?
+        let present = r.take_u8()?
+        let value: Option<str> = if present != 0u8 {
+            .Some(r.take_fp()?)
+        } else {
+            .None
+        }
+        out.push(FingerprintChange { key, value })
+    }
+    out
+}
+
+/// Decode an uncompressed `DMMVDH01`/`02`/`03` binary VData history index.
+pub fn VdataHistoryIndex.from_bytes(bytes: [u8]) -> VdataHistoryIndex fails { RepairError } {
+    if bytes.len < 8u64 {
+        fail .InvalidInput("VData history index is shorter than 8 bytes")
+    }
+    let magic = bytes[0..8]
+    let is_v3 = bytes_eq(magic, VDH_MAGIC_V3)
+    let is_v2 = bytes_eq(magic, VDH_MAGIC_V2)
+    let is_v1 = bytes_eq(magic, VDH_MAGIC_V1)
+    if !is_v3 && !is_v2 && !is_v1 {
+        fail .InvalidInput("VData history index has an invalid magic header")
+    }
+    let exact = !is_v1
+    let buf: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+    buf.push_bytes(bytes)
+    let r = VdhReader { data: buf, pos: 8u64 }
+    let table_count = r.take_u32()?.to_u64()
+    let tables: Map<str, TableHistory> = Map.new()
+    let observed_strings: Set<str> = Set.new()
+    for _ in 0u64..table_count {
+        let path = r.take_string()?
+        let norm = normalize_rel_path(path)
+        let build_count = r.take_u32()?.to_u64()
+        if build_count > r.remaining() / 12u64 {
+            fail .InvalidInput("VData history build count exceeds payload")
+        }
+        let builds: Vec<BuildDelta> = Vec.with_capacity<BuildDelta>(build_count)
+        for _ in 0u64..build_count {
+            let version = r.take_u32()?
+            let rows = r.take_changes()?
+            let exact_rows: Vec<FingerprintChange> = if exact { r.take_changes()? } else { [] }
+            let fields = r.take_changes()?
+            if !is_v3 {
+                for ch in fields {
+                    if ch.value is .Some(v) {
+                        let bk = binding_key_hex(norm, ch.key)
+                        let _ = observed_strings.insert("$bk:$v")
+                    }
+                }
+            }
+            builds.push(BuildDelta { version, rows, exact_rows, fields })
+        }
+        tables.insert(norm, TableHistory { exact, builds })
+    }
+    if is_v3 {
+        let count = r.take_u32()?.to_u64()
+        if count > r.remaining() / 36u64 {
+            fail .InvalidInput("String binding count exceeds payload")
+        }
+        for _ in 0u64..count {
+            let key = r.take_fp()?
+            let val_count = r.take_u32()?.to_u64()
+            if val_count > r.remaining() / FINGERPRINT_SIZE {
+                fail .InvalidInput("String binding value count exceeds payload")
+            }
+            for _ in 0u64..val_count {
+                let v = r.take_fp()?
+                let _ = observed_strings.insert("$key:$v")
+            }
+        }
+    }
+    if r.remaining() != 0u64 {
+        fail .InvalidInput("VData history index has trailing bytes")
+    }
+    VdataHistoryIndex {
+        tables,
+        fallback: Map.new(),
+        observed_strings,
+        fallback_strings: Set.new(),
+    }
+}
+
+/// Serialize this index back into `DMMVDH03` bytes (supports `observed-history.bin` persistence).
+pub fn VdataHistoryIndex.to_bytes(idx: VdataHistoryIndex) -> Vec<u8> fails { RepairError } {
+    let out: Vec<u8> = []
+    out.push_bytes(VDH_MAGIC_V3)
+    let keys_view = idx.tables.keys_view()
+    let sorted_keys: Vec<str> = []
+    for k in keys_view { sorted_keys.push(k.clone()) }
+    sort_strings(mut sorted_keys)
+    push_u32_le_vec(mut out, sorted_keys.len().to_u32())
+    for path in sorted_keys {
+        let table = idx.tables.get(path) catch { NotFound { .. } => continue }
+        if !table.exact {
+            fail .InvalidInput("Approximate history cannot be written as exact history")
+        }
+        push_u32_le_vec(mut out, path.len().to_u32())
+        out.push_bytes(std.bytes.of_str(path).view_of())
+        push_u32_le_vec(mut out, table.builds.len().to_u32())
+        for b in table.builds {
+            push_u32_le_vec(mut out, b.version)
+            push_changes_vec(mut out, b.rows.view_of())
+            push_changes_vec(mut out, b.exact_rows.view_of())
+            push_changes_vec(mut out, b.fields.view_of())
+        }
+    }
+    // Group observed + fallback string bindings by key hex.
+    let grouped: Map<str, Vec<str>> = Map.new()
+    for pair in idx.observed_strings.items_view() {
+        insert_binding_group(mut grouped, pair)
+    }
+    for pair in idx.fallback_strings.items_view() {
+        insert_binding_group(mut grouped, pair)
+    }
+    let gkeys: Vec<str> = []
+    for k in grouped.keys_view() { gkeys.push(k.clone()) }
+    sort_strings(mut gkeys)
+    push_u32_le_vec(mut out, gkeys.len().to_u32())
+    for k in gkeys {
+        push_hex_32(mut out, k)?
+        let vals = grouped.get_cloned(k) ?? []
+        sort_strings(mut vals)
+        dedup_sorted_strings(mut vals)
+        push_u32_le_vec(mut out, vals.len().to_u32())
+        for v in vals {
+            push_hex_32(mut out, v)?
+        }
+    }
+    out
+}
+
+priv fn insert_binding_group(mut grouped: Map<str, Vec<str>>, pair: str) {
+    let .Some((k, v)) = split_once(pair, ":") else { return }
+    match grouped.get_cloned(k) {
+        .Some(existing) => {
+            existing.push(v)
+            grouped.insert(k, existing)
+        }
+        .None => grouped.insert(k, [v])
+    }
+}
+
+priv fn hex_nibble(b: u8) -> u8 fails { RepairError } {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 87u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 55u8 }
+    fail .InvalidInput("Invalid hex digit in fingerprint")
+}
+
+priv fn push_hex_32(mut out: Vec<u8>, hex: str) fails { RepairError } {
+    if hex.len() != 64u64 {
+        fail .InvalidInput("Expected 64-char hex fingerprint")
+    }
+    for i in 0u64..32u64 {
+        let hi = hex_nibble(hex.byte(i * 2u64))?
+        let lo = hex_nibble(hex.byte(i * 2u64 + 1u64))?
+        out.push((hi << 4u8) | lo)
+    }
+}
+
+priv fn push_changes_vec(mut out: Vec<u8>, changes: [FingerprintChange]) {
+    push_u32_le_vec(mut out, changes.len.to_u32())
+    for ch in changes {
+        let _ = try push_hex_32(mut out, ch.key)
+        match ch.value {
+            .Some(v) => {
+                out.push(1u8)
+                let _ = try push_hex_32(mut out, v)
+            }
+            .None => out.push(0u8)
+        }
+    }
+}
+
+/// SHA-256 length-prefixed hashing helpers matching `crates/shiv-repair/src/vdata_history.rs`.
+priv fn hash_part(mut h: std.crypto.Sha256, part: [u8]) {
+    let len_buf: Vec<u8> = []
+    push_u64_le_vec(mut len_buf, part.len)
+    h.update(len_buf.view_of())
+    h.update(part)
+}
+
+priv fn hash_part_lower(mut h: std.crypto.Sha256, s: str) {
+    let lower = ascii_lower(s)
+    hash_part(mut h, std.bytes.of_str(lower).view_of())
+}
+
+priv fn row_key_hex(row_name: str) -> str {
+    let h = std.crypto.Sha256.new()
+    hash_part(mut h, std.bytes.of_str("row").view_of())
+    hash_part_lower(mut h, row_name)
+    hex_lower(h.finish())
+}
+
+priv fn field_key_hex(row_name: str, path: [source2.Kv3Seg]) -> str {
+    let h = std.crypto.Sha256.new()
+    hash_part(mut h, std.bytes.of_str("field").view_of())
+    hash_part_lower(mut h, row_name)
+    for seg in path {
+        match seg {
+            .Key(k) => {
+                hash_part(mut h, std.bytes.of_str("key").view_of())
+                hash_part_lower(mut h, k)
+            }
+            .Index(idx) => {
+                hash_part(mut h, std.bytes.of_str("index").view_of())
+                let ibuf: Vec<u8> = []
+                push_u64_le_vec(mut ibuf, idx)
+                hash_part(mut h, ibuf.view_of())
+            }
+        }
+    }
+    hex_lower(h.finish())
+}
+
+priv fn binding_key_hex(file_path: str, field_hex: str) -> str {
+    let h = std.crypto.Sha256.new()
+    hash_part(mut h, std.bytes.of_str(normalize_rel_path(file_path)).view_of())
+    let fb: Vec<u8> = []
+    let _ = try push_hex_32(mut fb, field_hex)
+    hash_part(mut h, fb.view_of())
+    hex_lower(h.finish())
+}
+
+priv fn hash_kv3_value(mut h: std.crypto.Sha256, v: source2.Kv3Value, exact: bool) {
+    match v {
+        .Null => hash_part(mut h, std.bytes.of_str("null").view_of())
+        .Bool(b) => {
+            hash_part(mut h, std.bytes.of_str("bool").view_of())
+            let bb: [u8; 1] = [if b { 1u8 } else { 0u8 }]
+            hash_part(mut h, bb)
+        }
+        .Int(n) => {
+            hash_part(mut h, std.bytes.of_str("int").view_of())
+            let buf: Vec<u8> = []
+            push_u64_le_vec(mut buf, n.to_u64())
+            hash_part(mut h, buf.view_of())
+        }
+        .UInt(n) => {
+            hash_part(mut h, std.bytes.of_str("uint").view_of())
+            let buf: Vec<u8> = []
+            push_u64_le_vec(mut buf, n)
+            hash_part(mut h, buf.view_of())
+        }
+        .Double(d) => {
+            hash_part(mut h, std.bytes.of_str("double").view_of())
+            let chosen = if exact { d } else { d }
+            let buf: Vec<u8> = []
+            push_u64_le_vec(mut buf, std.f64.to_bits(chosen))
+            hash_part(mut h, buf.view_of())
+        }
+        .String(s) => {
+            hash_part(mut h, std.bytes.of_str("string").view_of())
+            hash_part(mut h, std.bytes.of_str(s).view_of())
+        }
+        .Binary(bs) => {
+            hash_part(mut h, std.bytes.of_str("binary").view_of())
+            hash_part(mut h, bs.view_of())
+        }
+        .Array(items) => {
+            hash_part(mut h, std.bytes.of_str("array").view_of())
+            let lbuf: Vec<u8> = []
+            push_u64_le_vec(mut lbuf, items.len())
+            hash_part(mut h, lbuf.view_of())
+            for item in items {
+                hash_kv3_value(mut h, item, exact)
+            }
+        }
+        .Object(pairs) => {
+            hash_part(mut h, std.bytes.of_str("object").view_of())
+            let filtered: Vec<source2.Kv3Pair> = []
+            for p in pairs {
+                if !eq_ascii_ci(p.key, "_editor") {
+                    filtered.push(source2.Kv3Pair { key: p.key.clone(), value: source2.kv3_value_clone(p.value) })
+                }
+            }
+            filtered.sort_by { a, b =>
+                let la = ascii_lower(a.key)
+                let lb = ascii_lower(b.key)
+                if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+            }
+            let lbuf: Vec<u8> = []
+            push_u64_le_vec(mut lbuf, filtered.len())
+            hash_part(mut h, lbuf.view_of())
+            for p in filtered {
+                hash_part_lower(mut h, p.key)
+                hash_kv3_value(mut h, p.value, exact)
+            }
+        }
+    }
+}
+
+priv fn value_fp_hex(v: source2.Kv3Value, exact: bool) -> str {
+    let h = std.crypto.Sha256.new()
+    hash_kv3_value(mut h, v, exact)
+    hex_lower(h.finish())
+}
+
+priv fn collect_fields_fp(
+    row_name: str,
+    v: source2.Kv3Value,
+    mut path: Vec<source2.Kv3Seg>,
+    mut out: Map<str, str>,
+    exact: bool,
+) {
+    if v is .Object(pairs) {
+        for p in pairs {
+            if eq_ascii_ci(p.key, "_editor") { continue }
+            path.push(.Key(p.key.clone()))
+            collect_fields_fp(row_name, p.value, mut path, mut out, exact)
+            let _ = try path.pop()
+        }
+    } else {
+        out.insert(field_key_hex(row_name, path.view_of()), value_fp_hex(v, exact))
+    }
+}
+
+priv fn collect_string_bindings(
+    file_path: str,
+    row_name: str,
+    v: source2.Kv3Value,
+    mut path: Vec<source2.Kv3Seg>,
+    mut out: Map<str, str>,
+) {
+    match v {
+        .Object(pairs) => {
+            for p in pairs {
+                if eq_ascii_ci(p.key, "_editor") { continue }
+                path.push(.Key(p.key.clone()))
+                collect_string_bindings(file_path, row_name, p.value, mut path, mut out)
+                let _ = try path.pop()
+            }
+        }
+        .String(_) => {
+            let fk = field_key_hex(row_name, path.view_of())
+            out.insert(binding_key_hex(file_path, fk), value_fp_hex(v, true))
+        }
+        _ => {}
+    }
+}
+
+/// Snapshot an observed game VData table into compact fingerprints.
+pub fn VdataSnapshot.new(file_path: str, root: source2.Kv3Value) -> VdataSnapshot fails { RepairError } {
+    let .Object(rows) = root else {
+        fail .InvalidInput("Observed VData root is not an object")
+    }
+    let discovery: Map<str, str> = Map.new()
+    let exact: Map<str, str> = Map.new()
+    let fields: Map<str, str> = Map.new()
+    let bindings: Map<str, str> = Map.new()
+    let path: Vec<source2.Kv3Seg> = []
+    for p in rows {
+        let rk = row_key_hex(p.key)
+        discovery.insert(rk.clone(), value_fp_hex(p.value, false))
+        exact.insert(rk, value_fp_hex(p.value, true))
+        path.clear()
+        collect_fields_fp(p.key, p.value, mut path, mut fields, true)
+        path.clear()
+        collect_string_bindings(file_path, p.key, p.value, mut path, mut bindings)
+    }
+    VdataSnapshot { discovery, exact, fields, bindings }
+}
+
+/// True when `value` was observed at `(file_path, row_name, field_name)` in history.
+pub fn VdataHistoryIndex.observed_string_field(
+    idx: VdataHistoryIndex,
+    file_path: str,
+    row_name: str,
+    field_name: str,
+    value: str,
+) -> bool {
+    let fk = field_key_hex(row_name, [.Key(field_name.clone())])
+    let bk = binding_key_hex(file_path, fk)
+    let vf = value_fp_hex(.String(value.clone()), true)
+    let pair = "$bk:$vf"
+    idx.observed_strings.contains(pair) || idx.fallback_strings.contains(pair)
+}
+
+/// True when the matched baseline contains `row_name`.
+pub fn VdataBaselineMatch.contains_row(m: VdataBaselineMatch, row_name: str) -> bool {
+    m.rows.contains(row_key_hex(row_name))
+}
+
+/// True when `value` matches the baseline row fingerprint for `row_name`.
+pub fn VdataBaselineMatch.row_matches(m: VdataBaselineMatch, row_name: str, value: source2.Kv3Value) -> bool {
+    m.rows.get_cloned(row_key_hex(row_name)) is .Some(known) && known == value_fp_hex(value, true)
+}
+
+/// True when `value` matches the baseline field fingerprint for `(row_name, path)`.
+pub fn VdataBaselineMatch.field_matches(
+    m: VdataBaselineMatch,
+    row_name: str,
+    path: [source2.Kv3Seg],
+    value: source2.Kv3Value,
+) -> bool {
+    m.fields.get_cloned(field_key_hex(row_name, path)) is .Some(known) && known == value_fp_hex(value, true)
+}
+
+priv fn apply_fp_changes(mut target: Map<str, str>, changes: [FingerprintChange]) {
+    for ch in changes {
+        match ch.value {
+            .Some(v) => target.insert(ch.key.clone(), v.clone())
+            .None => { let _ = target.remove(ch.key) }
+        }
+    }
+}
+
+priv fn diff_fp_maps(prev: Map<str, str>, curr: Map<str, str>) -> Vec<FingerprintChange> {
+    let out: Vec<FingerprintChange> = []
+    for k in curr.keys_view() {
+        let cv = curr.get_cloned(k) ?? ""
+        match prev.get_cloned(k) {
+            .Some(pv) if pv == cv => {}
+            _ => out.push(FingerprintChange { key: k.clone(), value: .Some(cv) })
+        }
+    }
+    for k in prev.keys_view() {
+        if !curr.contains(k) {
+            out.push(FingerprintChange { key: k.clone(), value: .None })
+        }
+    }
+    out
+}
+
+/// Combine an observed index (primary) with a fallback baseline index.
+pub fn VdataHistoryIndex.with_observed(base: VdataHistoryIndex, observed: VdataHistoryIndex) -> VdataHistoryIndex {
+    let obs_strings: Set<str> = Set.new()
+    for s in observed.observed_strings.items_view() { let _ = obs_strings.insert(s.clone()) }
+    for s in observed.fallback_strings.items_view() { let _ = obs_strings.insert(s.clone()) }
+    let fb_strings: Set<str> = Set.new()
+    for s in base.observed_strings.items_view() { let _ = fb_strings.insert(s.clone()) }
+    for s in base.fallback_strings.items_view() { let _ = fb_strings.insert(s.clone()) }
+    let tables: Map<str, TableHistory> = Map.new()
+    for k in observed.tables.keys_view() {
+        if observed.tables.get_view(k) is .Some(t) {
+            tables.insert(k.clone(), clone_table_history(t))
+        }
+    }
+    let fallback: Map<str, TableHistory> = Map.new()
+    for k in base.tables.keys_view() {
+        if base.tables.get_view(k) is .Some(t) {
+            fallback.insert(k.clone(), clone_table_history(t))
+        }
+    }
+    VdataHistoryIndex {
+        tables,
+        fallback,
+        observed_strings: obs_strings,
+        fallback_strings: fb_strings,
+    }
+}
+
+priv fn clone_table_history(t: view TableHistory) -> TableHistory {
+    let builds: Vec<BuildDelta> = []
+    for b in t.builds {
+        builds.push(BuildDelta {
+            version: b.version,
+            rows: clone_fp_changes(b.rows.view_of()),
+            exact_rows: clone_fp_changes(b.exact_rows.view_of()),
+            fields: clone_fp_changes(b.fields.view_of()),
+        })
+    }
+    TableHistory { exact: t.exact, builds }
+}
+
+priv fn clone_fp_changes(src: [FingerprintChange]) -> Vec<FingerprintChange> {
+    let out: Vec<FingerprintChange> = []
+    for ch in src {
+        let val: Option<str> = match ch.value {
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        }
+        out.push(FingerprintChange { key: ch.key.clone(), value: val })
+    }
+    out
+}
+
+/// Record an observed game VData snapshot into this history index. Returns `true` if updated.
+pub fn VdataHistoryIndex.record_snapshot(
+    mut idx: VdataHistoryIndex,
+    file_path: str,
+    version: u32,
+    snap: VdataSnapshot,
+) -> bool fails { RepairError } {
+    let changed = false
+    for k in snap.bindings.keys_view() {
+        let v = snap.bindings.get_cloned(k) ?? ""
+        let pair = "$k:$v"
+        if !idx.observed_strings.contains(pair) && !idx.fallback_strings.contains(pair) {
+            let _ = idx.observed_strings.insert(pair)
+            changed = true
+        }
+    }
+    let norm = normalize_rel_path(file_path)
+    let table = match idx.tables.remove(norm) {
+        .Some(t) => t
+        .None => TableHistory { exact: true, builds: [] }
+    }
+    if !table.exact {
+        fail .InvalidInput("Observed history must use exact fingerprints")
+    }
+    let prev_rows: Map<str, str> = Map.new()
+    let prev_exact: Map<str, str> = Map.new()
+    let prev_fields: Map<str, str> = Map.new()
+    for b in table.builds {
+        apply_fp_changes(mut prev_rows, b.rows.view_of())
+        apply_fp_changes(mut prev_exact, b.exact_rows.view_of())
+        apply_fp_changes(mut prev_fields, b.fields.view_of())
+    }
+    let exact_diff = diff_fp_maps(prev_exact, snap.exact)
+    let field_diff = diff_fp_maps(prev_fields, snap.fields)
+    if exact_diff.is_empty() && field_diff.is_empty() {
+        idx.tables.insert(norm, table)
+        return changed
+    }
+    let row_diff = diff_fp_maps(prev_rows, snap.discovery)
+    table.builds.push(BuildDelta {
+        version,
+        rows: row_diff,
+        exact_rows: exact_diff,
+        fields: field_diff,
+    })
+    idx.tables.insert(norm, table)
+    true
+}
+
+/// Match a candidate VData table against primary and fallback build histories.
+pub fn VdataHistoryIndex.match_with_evidence(
+    idx: VdataHistoryIndex,
+    file_path: str,
+    candidate_root: source2.Kv3Value,
+) -> (Option<VdataBaselineMatch>, BaselineEvidence) {
+    let norm = normalize_rel_path(file_path)
+    let p_res = match_table(idx.tables.get_view(norm), candidate_root)
+    let f_res = match_table(idx.fallback.get_view(norm), candidate_root)
+    let (_, pe) = p_res
+    let (_, fe) = f_res
+    if pe.status_enum() is .Unavailable { return f_res }
+    if fe.status_enum() is .Unavailable { return p_res }
+    let lhs = pe.changed_rows * fe.comparable_rows
+    let rhs = fe.changed_rows * pe.comparable_rows
+    if lhs < rhs { return p_res }
+    if lhs > rhs { return f_res }
+    if pe.comparable_rows >= fe.comparable_rows { p_res } else { f_res }
+}
+
+priv fn match_table(
+    table_opt: Option<view TableHistory>,
+    candidate_root: source2.Kv3Value,
+) -> (Option<VdataBaselineMatch>, BaselineEvidence) {
+    let .Some(table) = table_opt else { return (.None, BaselineEvidence.unavailable()) }
+    let .Object(cand_pairs) = candidate_root else { return (.None, BaselineEvidence.unavailable()) }
+    let cand_rows: Map<str, str> = Map.new()
+    for p in cand_pairs {
+        cand_rows.insert(row_key_hex(p.key), value_fp_hex(p.value, false))
+    }
+    let rows: Map<str, str> = Map.new()
+    let best_comp: u64 = 0u64
+    let best_chg: u64 = 0u64
+    let has_best = false
+    let best_idx: u64 = 0u64
+    for bi in 0u64..table.builds.len() {
+        apply_fp_changes(mut rows, table.builds[bi].rows.view_of())
+        let comparable: u64 = 0u64
+        let changed: u64 = 0u64
+        for rk in cand_rows.keys_view() {
+            if rows.get_cloned(rk) is .Some(known) {
+                comparable += 1u64
+                if known != (cand_rows.get_cloned(rk) ?? "") {
+                    changed += 1u64
+                }
+            }
+        }
+        if comparable < MIN_COMPARABLE_ROWS || changed * 100u64 > comparable * MAX_CHANGED_PERCENT {
+            continue
+        }
+        let better = !has_best
+            || changed * best_comp < best_chg * comparable
+            || (changed * best_comp == best_chg * comparable && comparable > best_comp)
+        if better {
+            has_best = true
+            best_comp = comparable
+            best_chg = changed
+            best_idx = bi
+        }
+    }
+    if !has_best { return (.None, BaselineEvidence.unavailable()) }
+    let out_rows: Map<str, str> = Map.new()
+    let out_fields: Map<str, str> = Map.new()
+    for bi in 0u64..=best_idx {
+        let b = table.builds[bi]
+        apply_fp_changes(mut out_rows, if table.exact { b.exact_rows.view_of() } else { b.rows.view_of() })
+        apply_fp_changes(mut out_fields, b.fields.view_of())
+    }
+    let status = if table.exact { BaselineStatus.Matched } else { BaselineStatus.LegacyApproximate }
+    let version = table.builds[best_idx].version
+    (
+        .Some(VdataBaselineMatch {
+            build_version: version,
+            comparable_rows: best_comp,
+            changed_rows: best_chg,
+            rows: out_rows,
+            fields: out_fields,
+            exact: table.exact,
+        }),
+        BaselineEvidence {
+            status: status.as_str(),
+            build_versions: [version],
+            comparable_rows: best_comp,
+            changed_rows: best_chg,
+        },
+    )
+}
