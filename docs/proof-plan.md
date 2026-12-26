@@ -4,190 +4,135 @@ Every rule this repository follows exists because a bug happened here. This
 plan does the same for performance: Shiv will not be "as fast as" the webview
 managers — it will be measurably faster by a margin, and every performance,
 memory, dependency, or architecture decision has a proof that it is the best
-available one. (See `docs/engineering-core.md` for the reusable core rules.)
+available one. (See `docs/engineering-core.md` for the reusable core rules and
+`docs/blood-best-practices.md` for Blood `v0.0.23` patterns.)
 
 ## The three laws of a decision
 
 1. **A performance or architecture decision without a measurement is an
-   opinion.** Before a design is accepted, the alternative candidates are named
-   and the measurement or benchmark that picked the winner is committed beside
-   the code. Obvious choices say so in one line.
+   opinion.** Before a design is accepted, alternative candidates are named and
+   the measurement or benchmark that picked the winner is committed beside the
+   code. Obvious choices say so in one line.
 2. **The proof lives in the repository.** A claim like "this avoids the
-   allocation" is a comment away from being wrong; a `criterion` benchmark, a
-   counting-allocator ceiling, a static guard, or an invariant test is not.
+   allocation" is a comment away from being wrong; a `@budget(max_heap_allocs: 0)`
+   test, a `pkg/verify` invariant proof, a static guard, or a benchmark is not.
 3. **The target is the gap, not the tie.** Each measured dimension names the
-   competitor number and the margin Shiv holds over it (idle RSS, cold start,
-   scroll frame budget, install wall clock), and a regression that closes the
-   margin fails the build.
+   competitor number and the margin Shiv holds over it (idle RSS/PSS, cold
+   start, scroll frame budget, catalog search latency), and a regression that
+   closes the margin fails the build.
 
 ## What "best" means, measured
 
-| Dimension | Metric | Instrument | The margin to hold |
+| Dimension | Metric | Blood Instrument | Target / Margin to hold |
 | --- | --- | --- | --- |
-| Memory (idle) | RSS after catalog load, 10 min idle | `/proc/<pid>/status` VmRSS, repeated runs | DMM idles in the gigabytes; Shiv holds **< 150 MB** loaded, **< 90 MB** on a cold Browse |
-| Memory (work) | RSS after a 60 s full-list scroll, and after Repair | peak VmHWM and post-`malloc_trim` RSS | scrolling may not leak: post-scroll RSS within **10 %** of loaded; Repair releases back |
-| Start-up | cold start -> first paint with catalog | probe in `docs/perf-results.md` | **< 1.5 s** cold, **< 600 ms** warm, DMM-class apps measured beside |
-| Scroll | frame budget while flinging the list | `SHIV_FRAME_PROBE` + `SHIV_SCROLL_SECS` (recorded in `docs/perf-results.md`) | **no frame > 16 ms** on a mid-range laptop at 144 Hz |
-| Install | wall clock for a 100 MB archive | `shiv-core/tests/install_probe.rs` | extraction at **> 60 %** of cold disk-read speed (warm copy ceiling is ~50 %); download & extraction cancel **< 50 ms** (`install_with_cancel`) |
-| Search | keystroke -> list updated | `SHIV_SEARCH_PROBE` | **< 16 ms** per keystroke on 10k mods, no main-thread stall |
-| Binary | release size, link time | `ls`, CI log | the AppImage stays **< 22 MB**; every heavy dependency added needs a justification below |
-| Battery | idle CPU over 10 min | `utime+stime` ticks | **0 ticks in 10 min** idle; a poll is a bug, timers are for user-scale waits |
+| Memory (idle) | PSS / RSS / `anon_kb` after catalog load | `shiv_platform.self_memory_stats()` (`/proc/self/smaps_rollup`) | Hold **< 150 MB** PSS loaded (pending Wave 4 `perf-bench`; Rust baseline `~140–156 MB` PSS vs DMM `752 MB` / Grimoire `594 MB`) |
+| Memory (work) | `vm_hwm_kb` and post-`malloc_trim_zero()` RSS/PSS | `shiv_platform.self_memory_stats()` | Scrolling may not leak: post-scroll within **10 %** of loaded; Repair releases back |
+| Start-up | cold/warm start → first mapped window | Wave 4 `perf-bench` on `lea` | **< 1.5 s** cold, **< 600 ms** warm (Rust baseline `45 ms` vs DMM `203 ms` / Grimoire `529 ms`) |
+| Scroll | frame budget while flinging virtualized lists | `ui.Scene` + live frame probe on `lea` | **no frame > 16 ms** at 144 Hz (pending Wave 4) |
+| Search | 14,000-mod filter/sort latency | `shiv_api` SoA `CatalogIndex` `--release` test | **`< 0.2 ms`** — **verified `0.021–0.032 ms`** in Wave 1 (`7fb60e9`) |
+| Install | wall clock for bounded archive extraction & cancel | `shiv_platform` + `shiv_core` tests | Streaming single-pass write; zero double-writes; cancel **< 50 ms** |
+| Binary | stripped binary size & Nix closure | `ls` / `nix build` | Pending Wave 4 Blood build (no optional codecs linked) |
+| Battery | idle CPU over 60 s | cgroup `cpu.stat` on `lea` | Near-zero idle CPU; no polling loops or idle `< 10 s` wake timers |
 
-These numbers are not aspirations; they are gates. CI runs the container-safe
-gates (criterion A/B bench diffs, allocation ceilings, static guards, unit and
-integration suites), and the hardware-profile numbers are recorded on **lea**
-in `docs/perf-results.md` before a release tag.
-
-### Justified dependencies
-
-- In-app CompLock builders (`rquickjs`, `symphonia` in `shiv-core`) were removed in #88 in favour of web-builder VPK detection and direct links to `deadlockconfig.com`, shrinking the release binary.
-- Repair's compressed `vdata-history.bin.lzma2` (~5.4 MiB) is published to the rolling `repair-data` release, downloaded on demand, verified against `UPDATE_PUBLIC_KEY` (minisign), and cached under the user's cache directory instead of being embedded in the binary — allowing live updates without an app release.
+Historical Rust/Rune, DMM, and Grimoire baselines are recorded in
+`docs/perf-results.md` (with older baselines in `docs/perf-history.md`). Full
+Blood `v0.0.23` hardware measurements on **lea** are pending Wave 4
+(`perf-bench`).
 
 ## The proof obligations, by area
 
-### UI thread (`shiv-rune`)
+### Type checking, lints & capabilities (`blood`)
 
-- **Nothing blocks the event loop.** Proof: `crates/shiv-rune/tests/guards.rs`
-  scans `src/main.rs` and every controller module (and submodule directory)
-  recursively, failing on raw I/O/dialog/network/sleep calls, blocking
-  `shiv_core` wrappers, `CatalogIndex::build`, and unqualified `/// Worker body`
-  calls outside `spawn_worker`/`spawn_save`/`spawn_open_link`/`spawn_conflict`
-  closures or `/// Worker body` functions, and bans `thread_local!` `.with(`
-  inside worker regions.
-- **Rows are virtualized and O(1) to render.** Proof: `browse` and `installed`
-  drive virtualized row lists directly from shared `Arc<Vec<ModDto>>` slices
-  and borrowed `CatalogIndex::query_ref` queries rather than cloning the
-  catalog per filter change. (`SHIV_FRAME_PROBE` + `SHIV_SCROLL_SECS` records
-  per-frame encode, update, wall, and cadence times on `lea` in
-  `docs/perf-results.md`.)
-- **Scroll thumbnail backlog stays bounded.** Proof: `thumbs_pool::ThumbQueue`
-  caps queued completed buffers (`MAX_COMPLETED = 24`) and evicts oldest entries,
-  while `BrowseState::build_row` defers new fetches until scrolling settles.
+- **Zero warnings and zero suppressions.** Proof: `nix develop -c blood check`
+  and `nix develop -c blood lint ...` with `blood-lint.json` pinned at
+  `"allow": []`.
+- **Minimal capabilities & FFI confinement.** Proof: `package.blood` declares
+  only needed `caps`; `kv_parser` (`caps: []`), `vpk_parser`, `source2`, and
+  `shiv_api` are pure Blood (zero FFI). `shiv_platform` isolates all C FFI
+  (`platform_shim.c`) and requires `allow_ffi: true` on every dependent.
 
-### Worker threads
+### Zero-alloc & invariants (`blood test` + `pkg/verify`)
 
-- **One allocation profile per flow.** Proof:
-  `crates/shiv-core/tests/alloc_ceilings.rs` runs core user flows (install,
-  `set_pak`, interchange export/import) under `CountingAlloc` with explicit
-  ceilings; a regression above the ceiling fails `cargo test --locked --workspace`
-  and the `perf` job in `.github/workflows/ci.yml`.
-- **Threads sleep on a `Condvar`, never poll.** Proof:
-  `crates/shiv-rune/tests/guards.rs` and `crates/shiv-app/tests/guards.rs` fail
-  on any loop that re-checks locked shared state on a `sleep` timer instead of
-  parking on `Condvar::wait` / `wait_timeout`.
+- **Hot helpers do not allocate.** Proof: `@budget(max_heap_allocs: 0)` tests
+  across core/API/overlay hot paths.
+- **Wave 1 verified (`69/69` tests):**
+  - `kv_parser`: `27/27` (tokenizer limits, Valve conditions, comment/order
+    roundtrip, diff engine, `gameinfo.gi`).
+  - `vpk_parser`: `8/8` (v1/v2 parsing, CRC32/XXH64/SHA-256, extraction).
+  - `source2`: `8/8` (pure-Blood `std.compress.zstd` + `pkg/lz4` KV3 v1–v5,
+    `Resource`, `pack_directory`, `material_repair`, `VpkArchive`).
+  - `shiv_platform`: `11/11` (bounded `libarchive` traversal/symlink/zip-bomb
+    rejection, `open_url` scheme allowlist, atomic write, `reflink_or_copy`,
+    `AF_UNIX` IPC + Discord framing, `self_memory_stats`, Omarchy parser).
+  - `shiv_api`: `15/15` (Minisign + raw Ed25519 + NIST SHA-256 vectors, URL
+    userinfo/downgrade/hop-cap/byte-ceiling security tests, streaming catalog
+    roundtrip, 14k-mod SoA `CatalogIndex` correctness + `0.021–0.032 ms`
+    latency, GameBanana, native `ComponentPlan`, GitHub Releases, Deadlock
+    assets, Deadlocker, crosshair codes).
+- **Hermetic filesystem tests.** Proof: tests create and clean up their own
+  temp directories via `std.r#test.TempDir` (never shared fixed paths or live
+  user config directories).
 
-### Core paths
+### UI thread & visual verification (`shiv_ui` + `pkg/ui`)
 
-- **`set_pak`/`move_mod` stay flat across the realizable domain (1..=99 paks).**
-  Proof: `crates/shiv-core/benches/reorder.rs` benchmarks `move_mod` and
-  `set_pak` at 25/50/99 movable mods (99 is the engine's `PAK_CAPACITY`) and
-  `group` at 100/500/1000 rows, gated by the `perf` job in `ci.yml`.
-- **Install staging never double-writes.** Proof:
-  `install_writes_each_archive_byte_once` and
-  `install_writes_are_counted_and_placement_renames` (`shiv-core/tests/install.rs`)
-  pin `disk_bytes_written` to the archive's VPK bytes exactly.
-- **Interchange import streams.** Proof:
-  `crates/shiv-core/tests/interchange_import_peak.rs` imports and adopts a
-  90-mod bundle (near the 99-pak engine limit) with a 12 MiB largest VPK and
-  asserts total allocation stays <= 1.2x the largest VPK.
+- **Nothing blocks the UI event loop.** Proof: `shiv_tool guards` *(planned
+  Wave 4)* scans `shiv_ui` view/widget/theme modules for filesystem, process,
+  HTTP/TLS, archive, C FFI, and `sleep` calls.
+- **Virtualized rows stay O(1) and wake-free at rest.** Proof: memoized lists
+  (`v.col_rev` / `v.list`) over shared `CatalogIndex` slabs; decorative
+  animations settle to a zero-wake resting state.
+- **UI correctness without a display server.** Proof: headless `ui.Scene`
+  tests and `./target/shiv --scene <name> --headless-render <png>` captures
+  (see `docs/screenshots.md`).
 
-### Network
+### Trust boundaries & signatures
 
-- **The catalog is parsed in one pass.** Proof: `crates/shiv-api/benches/catalog.rs`
-  feeds a 10k-row catalog through `list_mods` using the chunked streaming
-  `parse_catalog_reader` / `StreamingRow` deserializer (no intermediate
-  `serde_json::Value` or `untagged` DOM buffering) and reports throughput, gated
-  by the `perf` job in `ci.yml`.
-- **Thumbnails are decoded once, at display size.** Proof:
-  `a_large_source_lands_in_the_cache_at_display_bytes` (`crates/shiv-app/src/thumbs.rs`)
-  asserts cached RGBA bytes equal `width * height * 4` at display dimensions.
-- **Redirects are followed once and checked per hop.** Proof: stub tests in
-  `crates/shiv-api/tests/{client,native}.rs` and `crates/shiv-app/src/thumbs.rs` pin
-  exact request counts and refuse cross-origin redirects and HTTPS->HTTP
+- **Archives & local paths:** `shiv_platform/archive.blood` + `platform_shim.c`
+  reject `..`, absolute/drive paths, control chars, symlinks, hardlinks, FIFOs,
+  devices, sockets, oversize entry counts, and oversize streamed bytes.
+- **HTTP/TLS & redirects:** `shiv_api/http.blood` disables unsafe redirects
+  (`MAX_REDIRECTS = 5`), enforces explicit byte ceilings on every buffered and
+  streaming read loop, rejects userinfo (`user:pass@`), and rejects HTTPS→HTTP
   downgrades.
-- **CompLock live fetch & mirror artifacts are pinned, size-capped, SHA-256 verified, and model-gated.**
-  Proof: `complock_mirror_text` and `release_asset_text` enforce `COMPLOCK_MIRROR_ORIGIN`
-  (`https://baxter-society.github.io`) and `ASSET_ORIGINS` on every hop plus
-  `MAX_META_BYTES` (16 KiB), `MAX_ENHANCED_BYTES` (64 KiB), and `MAX_PACK_BYTES`
-  (2 MiB) caps (`release_asset_text_and_pinned_text_enforce_origins_redirects_and_size_caps`
-  in `shiv-api`); `complock::load_pack` fetches from the `baxter-society/complock`
-  GitHub Pages mirror (`MIRROR_META_URL` + `MIRROR_PACK_URL`) first (event-driven
-  5-minute refresh on startup, screen entry, and focus with a 30 s failure backoff
-  via `PackStore`), falls back to `baxter-society/complock` GitHub Releases
-  (`ARTIFACT_META_URL` + `ARTIFACT_PACK_URL`, and `part_url_for_tag` / `part_url` for `.z`
-  binaries), gates every source on `schema`, `model <= MODEL_LEVEL`, `source_sha256`,
-  pak completeness, `app_min <= PACK_APP_VERSION` (`PACK_APP_VERSION = 3`), and a
-  no-downgrade guard against newer cached data, leaving the disk cache untouched when
-  refused or waiting (`live_pack_data_loads_from_mirror_worker_caches_and_skips_rewrite_when_unchanged`,
-  `live_pack_data_uses_the_artifact_then_the_cache_then_the_baked_copy`,
-  `app_min_above_the_pack_app_version_asks_for_an_update`,
-  `newer_model_or_schema_refuses_without_clobbering_cache`,
-  `malformed_or_oversized_artifacts_are_refused_without_touching_cache` in
-  `crates/shiv-core/tests/complock.rs`); `shiv-rune` keeps non-semver tags out of
-  self-updates and prompts update notices only once a supporting release tag exists.
+- **Cryptographic verification:** `shiv_api/signature.blood` verifies Minisign
+  (`std.crypto.ed25519` + `std.crypto.blake2b`), raw Ed25519, and SHA-256
+  before accepting release binaries or CompLock pack data.
+- **Pak slots & `InstallPermit`:** `shiv_core/pak_slot.blood` keeps raw
+  file-only listing private; `InstallGuard` mints `InstallPermit` required for
+  pak renames and slot allocations.
 
-### Native & release profile
+### Justified native dependencies
 
-- **Zero unproved panics in production paths.** `deny(clippy::unwrap_used,
-  clippy::expect_used)` holds across `shiv-core`, `shiv-api`, `shiv-repair`,
-  `shiv-app`, and `shiv-rune`.
-- **Release profile decisions are measured (`docs/perf-results.md`, issue #8):**
-  `panic = "unwind"` stays (abort saves 3.55 MB / 10.7 % with no cold-start
-  win while turning any worker panic into a whole-app crash), `lto = true`
-  stays (saves 2.04 MB over thin LTO), and `strip = true` stays (saves 4.15 MB).
+- **`libarchive` + `zlib`** (`blood/shiv_platform/package.blood`): needed for
+  `.7z`, `.rar`, `.rar5`, `.tar`, and raw-DEFLATE CompLock parts with bounded
+  streaming extraction.
+- **Pure-Blood `std.compress.zstd` + `std.hash.crc32` + `pkg/lz4`**: eliminated
+  any `libzstd` C dependency from `blood/source2`.
+- **Optional Mod Foundry codecs excluded:** `symphonia`, `bcdec_rs`,
+  `intel_tex_2`, `meshopt`, and `texture2ddecoder` are not linked into shipped
+  Shiv.
+- **`vdata-history.bin.lzma2`** (~5.4 MiB): downloaded on demand from the
+  rolling `repair-data` release, Minisign-verified against `UPDATE_PUBLIC_KEY`,
+  and cached locally rather than embedded in the binary.
 
 ## The review protocol
 
-1. **Naming pass.** Queries and constructors name what they return; side-effecting
-   functions carry a verb; types name the concept. A name that needs a comment
-   to clarify is fixed instead of commented.
-2. **Comment pass.** No "what" inline comments, section banners, or commented-out
-   code. Inline comments are restricted to 1–2 lines of non-obvious **why**
-   (`SAFETY`, OS/allocator/protocol quirks). Doc comments state contracts on
-   public items (and private items only when read by a guard like
-   `/// Worker body`).
-3. **Outcome & purpose pass.** Every symbol earns its place with minimal
-   visibility; every function reads cleanly toward one outcome with early
-   returns for refusals and nesting <= 3 deep; no magic numbers.
-4. **Proof & boundary pass.** Performance/architecture choices cite alternatives
-   and measurements (or state in one line why they are obvious); trust
-   boundaries (paths, symlinks, URLs/redirects, stream caps) have explicit
+1. **Naming pass.** Queries and constructors name what they return;
+   side-effecting functions carry a verb; types name the concept.
+2. **Comment pass.** No "what" inline comments, section banners, or
+   commented-out code. Inline comments are restricted to 1–2 lines of
+   non-obvious **why**. Doc comments state contracts on public items.
+3. **Outcome & purpose pass.** Minimal visibility, early returns for refusals,
+   nesting `<= 3` deep, explicit `enum` state machines, no magic numbers.
+4. **Proof & boundary pass.** Performance/architecture choices cite
+   alternatives and measurements; trust boundaries have explicit hermetic
    tests.
-5. **Rules pass.** `cargo clippy --workspace --all-targets -- -D warnings`,
-   `cargo fmt --check`, allocation ceilings, static guards, and invariant tests
-   all end green.
-
-## Deliverables
-
-- `.github/workflows/ci.yml` — unified `check` (scripts, dependency budget,
-  pak occupancy, format, clippy, workspace/scoped tests including
-  `guards.rs`, `pak_occupancy.rs`, `install_permit.rs`, `alloc_ceilings.rs`,
-  `interchange_import_peak.rs`, and `bench_diff_summary.py` unit tests),
-  Windows (`windows-2022`) on releases/Windows changes/labeled PRs, and
-  `perf` (same-runner A/B criterion bench diffs failing closed on missing base
-  logs or >25 % significant regressions plus allocation gates on releases,
-  `workflow_dispatch`, and `perf`-labeled PRs).
-- `docs/perf-results.md` — recorded baselines, experiments, and verdicts with
-  date, machine, method, and commands.
-
-## Memory & performance PR checklist
-
-When a PR alters caches, catalog/model structs, animations, or allocator behavior:
-
-- Measure OS-native private memory (`RssAnon` + `AnonHugePages` / THP on Linux,
-  `Private WS` on Windows, `phys_footprint` on macOS) and GPU VRAM before/after,
-  not `VmRSS` alone.
-- Verify new or modified caches enforce explicit item/byte bounds, participate in
-  `on_active_trim` / `on_rest` / `on_memory_warning`, offload heavy drops with
-  `drop_off_ui`, and report Rust-heap bytes via `procwatch::Gauge::heap`.
-- Verify any `size_of` layout lock passes (`ModDto`, `Sidecar`, `RowMeta`, error
-  types) and no idle `< 10 s` `tx.wake_after` loop blocks Rune `on_rest`.
-- A release checklist item: refresh hardware-profile numbers in
-  `docs/perf-results.md` on **lea** before tagging a release.
+5. **Rules pass.** `blood check`, `blood lint` (`"allow": []`), `blood test`,
+   and (Wave 4) `shiv_tool guards` all exit green inside `nix develop`.
 
 ## Verification & PR notes
 
 Keep PR notes concise and signal-only: list the concrete proof or checks that
-ran (tests, guards, or measurements). Include speed, memory, or binary-size
-numbers only when the change affects hot paths, dependencies, memory, or build
-profiles — skip boilerplate when not applicable.
+ran (tests, guards, headless renders, or measurements). Include speed, memory,
+or binary-size numbers only when the change affects hot paths, dependencies,
+memory, or build profiles.
