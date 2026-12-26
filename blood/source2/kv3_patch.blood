@@ -1,0 +1,1002 @@
+namespace source2
+
+priv const LANE_B1: u64 = 0u64
+priv const LANE_B2: u64 = 1u64
+priv const LANE_B4: u64 = 2u64
+priv const LANE_B8: u64 = 3u64
+
+/// One step of a KV3 path: an object member key or an array element index.
+@derive(Eq, Show)
+pub enum Kv3Seg {
+    Key(str),
+    Index(u64),
+}
+
+/// Clone a `Kv3Seg`.
+pub fn kv3_seg_clone(s: Kv3Seg) -> Kv3Seg {
+    match s {
+        .Key(k) => .Key(k.clone()),
+        .Index(i) => .Index(i),
+    }
+}
+
+/// Compare two `Kv3Seg` slices for equality.
+priv fn kv3_path_eq(a: [Kv3Seg], b: [Kv3Seg]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let same: bool = match a[i] {
+            .Key(ka) => match b[i] { .Key(kb) => ka == kb, _ => false },
+            .Index(ia) => match b[i] { .Index(ib) => ia == ib, _ => false },
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// `(scene_object_index, draw_call_index)` target for `kv3_neutralize_draw_calls`.
+@derive(Eq, Show, Copy)
+pub struct DrawCallTarget {
+    pub scene_object: u64
+    pub draw_call: u64
+}
+
+/// `(path, value)` edit for `kv3_set_scalars`.
+pub struct Kv3ScalarEdit {
+    pub path: Vec<Kv3Seg>
+    pub value: i64
+}
+
+/// `(path, value)` edit for `kv3_set_doubles`.
+pub struct Kv3DoubleEdit {
+    pub path: Vec<Kv3Seg>
+    pub value: f64
+}
+
+/// `(path, value)` edit for `kv3_set_floats`.
+pub struct Kv3FloatEdit {
+    pub path: Vec<Kv3Seg>
+    pub value: f32
+}
+
+/// `(path, value)` edit for `kv3_set_bools`.
+pub struct Kv3BoolEdit {
+    pub path: Vec<Kv3Seg>
+    pub value: bool
+}
+
+/// `(path, value)` edit for `kv3_set_strings` / `kv3_set_strings_adding`.
+pub struct Kv3StringEdit {
+    pub path: Vec<Kv3Seg>
+    pub value: str
+}
+
+@derive(Eq, Show, Copy)
+priv struct Kv3Lane {
+    pub base: u64
+    pub pos: u64
+}
+
+priv fn kv3_lane_at(l: Kv3Lane) -> u64 { l.base + l.pos }
+
+priv struct Kv3Lanes {
+    pub types: Kv3Lane
+    pub obj_lengths: Kv3Lane
+    pub main: [Kv3Lane; 4]
+    pub aux: [Kv3Lane; 4]
+    pub strings: Vec<str>
+}
+
+priv fn kv3_patch_lane(off: u64, count: u64, elem: u64) -> (u64, u64, u64) {
+    if count == 0u64 { return (off, 0u64, off) }
+    let aligned: u64 = align_up(off, elem)
+    let len: u64 = count * elem
+    (aligned, len, aligned + len)
+}
+
+priv fn kv3_i32_at_checked(b: [u8], o: u64) -> i32 fails { DecodeError } {
+    let _e: u64 = checked_end(b.len(), o, 4u64)?
+    read_i32_le(b, o)
+}
+
+priv fn kv3_u32_at_checked(b: [u8], o: u64) -> u32 fails { DecodeError } {
+    let _e: u64 = checked_end(b.len(), o, 4u64)?
+    read_u32_le(b, o)
+}
+
+priv fn kv3_lanes_v4(block: [u8]) -> Kv3Lanes fails { DecodeError } {
+    let buf: u64 = 72u64
+    let count_b1: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 28u64)?)?
+    let count_b4: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 32u64)?)?
+    let count_b8: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 36u64)?)?
+    let count_b2: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 64u64)?)?
+
+    let off: u64 = count_b1
+    let (b2_start, _b2_len, off2) = kv3_patch_lane(off, count_b2, 2u64)
+    let (b4_start, _b4_len, off3) = kv3_patch_lane(off2, count_b4, 4u64)
+    let (b8_start, _b8_len, off4) = if count_b8 > 0u64 {
+        kv3_patch_lane(off3, count_b8, 8u64)
+    } else {
+        let a8: u64 = align_up(off3, 8u64)
+        (a8, 0u64, a8)
+    }
+
+    let str_count: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, buf + b4_start)?)?
+    let sp: u64 = buf + off4
+    let strings: Vec<str> = Vec.with_capacity<str>(str_count)
+    for _ in 0..str_count {
+        let (s, next_sp) = read_cstr_at(block, sp)?
+        strings.push(s)
+        sp = next_sp
+    }
+
+    let empty: Kv3Lane = Kv3Lane { base: 0u64, pos: 0u64 }
+    let main: [Kv3Lane; 4] = [
+        Kv3Lane { base: buf, pos: 0u64 },
+        Kv3Lane { base: buf + b2_start, pos: 0u64 },
+        Kv3Lane { base: buf + b4_start + 4u64, pos: 0u64 },
+        Kv3Lane { base: buf + b8_start, pos: 0u64 },
+    ]
+    Kv3Lanes {
+        types: Kv3Lane { base: sp, pos: 0u64 },
+        obj_lengths: empty,
+        main: main,
+        aux: [empty, empty, empty, empty],
+        strings: move strings,
+    }
+}
+
+priv fn kv3_lanes_v5(block: [u8]) -> Kv3Lanes fails { DecodeError } {
+    let aux_b1: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 28u64)?)?
+    let aux_b4: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 32u64)?)?
+    let aux_b8: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 36u64)?)?
+    let aux_b2: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 64u64)?)?
+    let unc_buf1: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 72u64)?)?
+    let main_b1: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 88u64)?)?
+    let main_b2: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 92u64)?)?
+    let main_b4: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 96u64)?)?
+    let main_b8: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 100u64)?)?
+    let main_obj: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 108u64)?)?
+
+    let buf1: u64 = 120u64
+    let buf2: u64 = buf1 + unc_buf1
+
+    let (a_b2_start, _a_b2_len, aoff2) = kv3_patch_lane(aux_b1, aux_b2, 2u64)
+    let (a_b4_start, _a_b4_len, aoff3) = kv3_patch_lane(aoff2, aux_b4, 4u64)
+    let (a_b8_start, _a_b8_len, _aoff4) = kv3_patch_lane(aoff3, aux_b8, 8u64)
+    let str_count: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, buf1 + a_b4_start)?)?
+    let sp: u64 = buf1
+    let strings: Vec<str> = Vec.with_capacity<str>(str_count)
+    for _ in 0..str_count {
+        let (s, next_sp) = read_cstr_at(block, sp)?
+        strings.push(s)
+        sp = next_sp
+    }
+    let aux: [Kv3Lane; 4] = [
+        Kv3Lane { base: sp, pos: 0u64 },
+        Kv3Lane { base: buf1 + a_b2_start, pos: 0u64 },
+        Kv3Lane { base: buf1 + a_b4_start + 4u64, pos: 0u64 },
+        Kv3Lane { base: buf1 + a_b8_start, pos: 0u64 },
+    ]
+
+    let ol_len: u64 = main_obj * 4u64
+    let m_b1_start: u64 = ol_len
+    let (m_b2_start, _m_b2_len, moff2) = kv3_patch_lane(m_b1_start + main_b1, main_b2, 2u64)
+    let (m_b4_start, _m_b4_len, moff3) = kv3_patch_lane(moff2, main_b4, 4u64)
+    let (m_b8_start, _m_b8_len, moff4) = kv3_patch_lane(moff3, main_b8, 8u64)
+    let main: [Kv3Lane; 4] = [
+        Kv3Lane { base: buf2 + m_b1_start, pos: 0u64 },
+        Kv3Lane { base: buf2 + m_b2_start, pos: 0u64 },
+        Kv3Lane { base: buf2 + m_b4_start, pos: 0u64 },
+        Kv3Lane { base: buf2 + m_b8_start, pos: 0u64 },
+    ]
+    Kv3Lanes {
+        types: Kv3Lane { base: buf2 + moff4, pos: 0u64 },
+        obj_lengths: Kv3Lane { base: buf2, pos: 0u64 },
+        main: main,
+        aux: aux,
+        strings: move strings,
+    }
+}
+
+priv fn kv3_compute_lanes(block: [u8], version: u32) -> Kv3Lanes fails { DecodeError } {
+    if version == 5u32 { return kv3_lanes_v5(block)? }
+    if version == 4u32 { return kv3_lanes_v4(block)? }
+    fail .Kv3("KV3 in-place patch supports only v4/v5")
+}
+
+@derive(Eq, Show, Copy)
+priv struct Kv3Hit {
+    pub edit: u64
+    pub offset: u64
+    pub datatype: u8
+}
+
+@derive(Eq, Show, Copy)
+priv enum Kv3BoolKind {
+    TypeByte,
+    ValueByte,
+}
+
+@derive(Eq, Show, Copy)
+priv struct Kv3BoolHit {
+    pub edit: u64
+    pub offset: u64
+    pub kind: Kv3BoolKind
+}
+
+@derive(Eq, Show, Copy)
+priv struct Kv3IntTypeHit {
+    pub edit: u64
+    pub offset: u64
+}
+
+priv struct Kv3PathWalk {
+    pub version: u32
+    pub types: Kv3Lane
+    pub obj_lengths: Kv3Lane
+    pub main: [Kv3Lane; 4]
+    pub aux: [Kv3Lane; 4]
+    pub strings: Vec<str>
+    pub path: Vec<Kv3Seg>
+    pub hits: Vec<Kv3Hit>
+    pub int_type_hits: Vec<Kv3IntTypeHit>
+    pub bool_hits: Vec<Kv3BoolHit>
+    pub double_hits: Vec<Kv3Hit>
+    pub float_hits: Vec<Kv3Hit>
+    pub string_hits: Vec<Kv3Hit>
+}
+
+priv fn kv3_pw_new(block: [u8]) -> Kv3PathWalk fails { DecodeError } {
+    let version: u32 = kv3_u32_at_checked(block, 0u64)? & 0xFFu32
+    let l: Kv3Lanes = kv3_compute_lanes(block, version)?
+    Kv3PathWalk {
+        version: version,
+        types: l.types,
+        obj_lengths: l.obj_lengths,
+        main: l.main,
+        aux: l.aux,
+        strings: move l.strings,
+        path: [],
+        hits: [],
+        int_type_hits: [],
+        bool_hits: [],
+        double_hits: [],
+        float_hits: [],
+        string_hits: [],
+    }
+}
+
+priv fn kv3_pw_read_type(block: [u8], mut w: Kv3PathWalk) -> u8 fails { DecodeError } {
+    let at: u64 = kv3_lane_at(w.types)
+    if at >= block.len() { fail .Kv3("type stream underrun") }
+    let t: u8 = block[at]
+    w.types.pos += 1u64
+    if (t & 0x80u8) != 0u8 {
+        t = t & 0x3Fu8
+        w.types.pos += 1u64
+    }
+    t
+}
+
+priv fn kv3_pw_u32(block: [u8], mut w: Kv3PathWalk, lane_idx: u64) -> u32 fails { DecodeError } {
+    let v: u32 = kv3_u32_at_checked(block, kv3_lane_at(w.main[lane_idx]))?
+    w.main[lane_idx].pos += 4u64
+    v
+}
+
+priv fn kv3_pw_u8(block: [u8], mut w: Kv3PathWalk, lane_idx: u64) -> u8 fails { DecodeError } {
+    let at: u64 = kv3_lane_at(w.main[lane_idx])
+    if at >= block.len() { fail .Kv3("lane underrun") }
+    let v: u8 = block[at]
+    w.main[lane_idx].pos += 1u64
+    v
+}
+
+priv fn kv3_pw_obj_len(block: [u8], mut w: Kv3PathWalk) -> u32 fails { DecodeError } {
+    let v: u32 = kv3_u32_at_checked(block, kv3_lane_at(w.obj_lengths))?
+    w.obj_lengths.pos += 4u64
+    v
+}
+
+priv fn kv3_pw_key(w: Kv3PathWalk, id: u32) -> str {
+    if id == 0xFFFFFFFFu32 { return "" }
+    let idx: u64 = id.to_u64()
+    if idx < w.strings.len() { w.strings[idx].clone() } else { "" }
+}
+
+priv fn kv3_find_target(targets: [Vec<Kv3Seg>], path: [Kv3Seg]) -> Option<u64> {
+    for i in 0..targets.len() {
+        if kv3_path_eq(targets[i].view_of(), path) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn kv3_pw_swap_lanes(mut w: Kv3PathWalk) {
+    let tmp: [Kv3Lane; 4] = w.main
+    w.main = w.aux
+    w.aux = tmp
+}
+
+priv fn kv3_pw_walk(block: [u8], mut w: Kv3PathWalk, targets: [Vec<Kv3Seg>], datatype: u8) fails { DecodeError } {
+    if datatype == NODE_INT32 || datatype == NODE_UINT32 {
+        if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+            w.hits.push(Kv3Hit { edit: edit, offset: kv3_lane_at(w.main[LANE_B4]), datatype: datatype })
+        }
+        w.main[LANE_B4].pos += 4u64
+        return
+    }
+    if datatype == NODE_FLOAT {
+        if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+            w.float_hits.push(Kv3Hit { edit: edit, offset: kv3_lane_at(w.main[LANE_B4]), datatype: datatype })
+        }
+        w.main[LANE_B4].pos += 4u64
+        return
+    }
+    if datatype == NODE_STRING {
+        if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+            w.string_hits.push(Kv3Hit { edit: edit, offset: kv3_lane_at(w.main[LANE_B4]), datatype: datatype })
+        }
+        w.main[LANE_B4].pos += 4u64
+        return
+    }
+    if datatype == NODE_INT64 || datatype == NODE_UINT64 {
+        if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+            w.hits.push(Kv3Hit { edit: edit, offset: kv3_lane_at(w.main[LANE_B8]), datatype: datatype })
+        }
+        w.main[LANE_B8].pos += 8u64
+        return
+    }
+    if datatype == NODE_DOUBLE {
+        if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+            w.double_hits.push(Kv3Hit { edit: edit, offset: kv3_lane_at(w.main[LANE_B8]), datatype: datatype })
+        }
+        w.main[LANE_B8].pos += 8u64
+        return
+    }
+    if datatype == NODE_INT16 || datatype == NODE_UINT16 {
+        if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+            w.hits.push(Kv3Hit { edit: edit, offset: kv3_lane_at(w.main[LANE_B2]), datatype: datatype })
+        }
+        w.main[LANE_B2].pos += 2u64
+        return
+    }
+    if datatype == NODE_INT8 || datatype == NODE_INT32_AS_BYTE {
+        if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+            w.hits.push(Kv3Hit { edit: edit, offset: kv3_lane_at(w.main[LANE_B1]), datatype: datatype })
+        }
+        w.main[LANE_B1].pos += 1u64
+        return
+    }
+    if datatype == NODE_BOOLEAN {
+        if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+            w.bool_hits.push(Kv3BoolHit { edit: edit, offset: kv3_lane_at(w.main[LANE_B1]), kind: .ValueByte })
+        }
+        w.main[LANE_B1].pos += 1u64
+        return
+    }
+    if datatype == NODE_NULL
+        || datatype == NODE_BOOLEAN_TRUE
+        || datatype == NODE_BOOLEAN_FALSE
+        || datatype == NODE_INT64_ZERO
+        || datatype == NODE_INT64_ONE
+        || datatype == NODE_DOUBLE_ZERO
+        || datatype == NODE_DOUBLE_ONE
+        || datatype == NODE_UINT32_ZERO
+        || datatype == NODE_UINT32_ONE
+        || datatype == NODE_BINARY_BLOB {
+        return
+    }
+    if datatype == NODE_ARRAY {
+        let n: u64 = kv3_pw_u32(block, mut w, LANE_B4)?.to_u64()
+        for i in 0..n {
+            let type_off: u64 = kv3_lane_at(w.types)
+            let t: u8 = kv3_pw_read_type(block, mut w)?
+            w.path.push(.Index(i))
+            if t == NODE_BOOLEAN_TRUE || t == NODE_BOOLEAN_FALSE {
+                if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+                    w.bool_hits.push(Kv3BoolHit { edit: edit, offset: type_off, kind: .TypeByte })
+                }
+            }
+            if t == NODE_INT64_ZERO || t == NODE_INT64_ONE {
+                if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+                    w.int_type_hits.push(Kv3IntTypeHit { edit: edit, offset: type_off })
+                }
+            }
+            kv3_pw_walk(block, mut w, targets, t)?
+            let _ = w.path.pop() catch { NotFound => .Index(0u64) }
+        }
+        return
+    }
+    if datatype == NODE_ARRAY_TYPED {
+        let n: u64 = kv3_pw_u32(block, mut w, LANE_B4)?.to_u64()
+        let sub: u8 = kv3_pw_read_type(block, mut w)?
+        for i in 0..n {
+            w.path.push(.Index(i))
+            kv3_pw_walk(block, mut w, targets, sub)?
+            let _ = w.path.pop() catch { NotFound => .Index(0u64) }
+        }
+        return
+    }
+    if datatype == NODE_ARRAY_TYPE_BYTE_LENGTH {
+        let n: u64 = kv3_pw_u8(block, mut w, LANE_B1)?.to_u64()
+        let sub: u8 = kv3_pw_read_type(block, mut w)?
+        for i in 0..n {
+            w.path.push(.Index(i))
+            kv3_pw_walk(block, mut w, targets, sub)?
+            let _ = w.path.pop() catch { NotFound => .Index(0u64) }
+        }
+        return
+    }
+    if datatype == NODE_ARRAY_TYPE_AUXILIARY_BUFFER {
+        let n: u64 = kv3_pw_u8(block, mut w, LANE_B1)?.to_u64()
+        let sub: u8 = kv3_pw_read_type(block, mut w)?
+        kv3_pw_swap_lanes(mut w)
+        for i in 0..n {
+            w.path.push(.Index(i))
+            let res: Result<(), DecodeError> = try { kv3_pw_walk(block, mut w, targets, sub)? }
+            let _ = w.path.pop() catch { NotFound => .Index(0u64) }
+            if res is .Err(e) {
+                kv3_pw_swap_lanes(mut w)
+                fail e
+            }
+        }
+        kv3_pw_swap_lanes(mut w)
+        return
+    }
+    if datatype == NODE_OBJECT {
+        let n: u64 = if w.version >= 5u32 {
+            kv3_pw_obj_len(block, mut w)?.to_u64()
+        } else {
+            kv3_pw_u32(block, mut w, LANE_B4)?.to_u64()
+        }
+        for _ in 0..n {
+            let type_off: u64 = kv3_lane_at(w.types)
+            let vt: u8 = kv3_pw_read_type(block, mut w)?
+            let id: u32 = kv3_pw_u32(block, mut w, LANE_B4)?
+            let k: str = kv3_pw_key(w, id)
+            w.path.push(.Key(k))
+            if vt == NODE_BOOLEAN_TRUE || vt == NODE_BOOLEAN_FALSE {
+                if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+                    w.bool_hits.push(Kv3BoolHit { edit: edit, offset: type_off, kind: .TypeByte })
+                }
+            }
+            if vt == NODE_INT64_ZERO || vt == NODE_INT64_ONE {
+                if kv3_find_target(targets, w.path.view_of()) is .Some(edit) {
+                    w.int_type_hits.push(Kv3IntTypeHit { edit: edit, offset: type_off })
+                }
+            }
+            kv3_pw_walk(block, mut w, targets, vt)?
+            let _ = w.path.pop() catch { NotFound => .Index(0u64) }
+        }
+        return
+    }
+    fail .Kv3NodeType(datatype)
+}
+
+priv fn kv3_fit_scalar(value: i64, datatype: u8) -> Vec<u8> fails { DecodeError } {
+    let out: Vec<u8> = []
+    if datatype == NODE_INT8 {
+        if value < -128 || value > 127 { fail .Kv3("scalar value does not fit the field's on-disk width") }
+        out.push(value.to_i8().to_u8())
+        return out
+    }
+    if datatype == NODE_INT32_AS_BYTE {
+        if value < 0 || value > 255 { fail .Kv3("scalar value does not fit the field's on-disk width") }
+        out.push(value.to_u8())
+        return out
+    }
+    if datatype == NODE_INT16 {
+        if value < -32768 || value > 32767 { fail .Kv3("scalar value does not fit the field's on-disk width") }
+        push_u16_le(mut out, value.to_i16().to_u16())
+        return out
+    }
+    if datatype == NODE_UINT16 {
+        if value < 0 || value > 65535 { fail .Kv3("scalar value does not fit the field's on-disk width") }
+        push_u16_le(mut out, value.to_u16())
+        return out
+    }
+    if datatype == NODE_INT32 {
+        if value < -2147483648 || value > 2147483647 { fail .Kv3("scalar value does not fit the field's on-disk width") }
+        push_i32_le(mut out, value.to_i32())
+        return out
+    }
+    if datatype == NODE_UINT32 {
+        if value < 0 || value > 4294967295 { fail .Kv3("scalar value does not fit the field's on-disk width") }
+        push_u32_le(mut out, value.to_u32())
+        return out
+    }
+    if datatype == NODE_INT64 {
+        push_i64_le(mut out, value)
+        return out
+    }
+    if datatype == NODE_UINT64 {
+        if value < 0 { fail .Kv3("scalar value does not fit the field's on-disk width") }
+        push_u64_le(mut out, value.to_u64())
+        return out
+    }
+    fail .Kv3("target field is not a settable integer scalar")
+}
+
+priv fn kv3_count_hits(hits: [Kv3Hit], edit: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..hits.len() {
+        if hits[i].edit == edit { n += 1u64 }
+    }
+    n
+}
+
+priv fn kv3_count_int_type_hits(hits: [Kv3IntTypeHit], edit: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..hits.len() {
+        if hits[i].edit == edit { n += 1u64 }
+    }
+    n
+}
+
+priv fn kv3_count_bool_hits(hits: [Kv3BoolHit], edit: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..hits.len() {
+        if hits[i].edit == edit { n += 1u64 }
+    }
+    n
+}
+
+priv fn kv3_prepare_working(block: [u8]) -> (Vec<u8>, bool) fails { DecodeError } {
+    let blobbed: bool = is_blobbed_lz4_v5(block)
+    let out: Vec<u8> = if blobbed {
+        kv3_decompress_v5_working(block)?
+    } else {
+        kv3_rewrap_uncompressed(block)?
+    }
+    (move out, blobbed)
+}
+
+priv fn kv3_finish_working(orig: [u8], move out: Vec<u8>, blobbed: bool) -> Vec<u8> fails { DecodeError } {
+    if blobbed {
+        kv3_reassemble_blobbed_v5(orig, out.view_of())?
+    } else {
+        out
+    }
+}
+
+/// Set integer scalar fields in place by KV3 path on a byte-faithful v4/v5 re-wrap.
+pub fn kv3_set_scalars(block: [u8], edits: [Kv3ScalarEdit]) -> Vec<u8> fails { DecodeError } {
+    let (out, blobbed) = kv3_prepare_working(block)?
+    let version: u32 = kv3_u32_at_checked(out.view_of(), 0u64)? & 0xFFu32
+    let min_hdr: u64 = if version == 5u32 { 120u64 } else { 72u64 }
+    if out.len() < min_hdr || (version != 4u32 && version != 5u32) {
+        fail .Kv3("scalar patch requires KV3 v4 or v5")
+    }
+    let targets: Vec<Vec<Kv3Seg>> = Vec.with_capacity<Vec<Kv3Seg>>(edits.len())
+    for i in 0..edits.len() {
+        let p: Vec<Kv3Seg> = Vec.with_capacity<Kv3Seg>(edits[i].path.len())
+        for j in 0..edits[i].path.len() { p.push(kv3_seg_clone(edits[i].path[j])) }
+        targets.push(move p)
+    }
+    let w: Kv3PathWalk = kv3_pw_new(out.view_of())?
+    let root: u8 = kv3_pw_read_type(out.view_of(), mut w)?
+    kv3_pw_walk(out.view_of(), mut w, targets.view_of(), root)?
+
+    for i in 0..edits.len() {
+        let n: u64 = kv3_count_hits(w.hits.view_of(), i) + kv3_count_int_type_hits(w.int_type_hits.view_of(), i)
+        if n == 0u64 { fail .Kv3("scalar patch path not found or not an integer scalar") }
+        if n > 1u64 { fail .Kv3("scalar patch path is ambiguous (matched more than one field)") }
+    }
+    for i in 0..w.hits.len() {
+        let h: Kv3Hit = w.hits[i]
+        let bytes: Vec<u8> = kv3_fit_scalar(edits[h.edit].value, h.datatype)?
+        if h.offset > out.len() || bytes.len() > out.len() - h.offset {
+            fail .Kv3("scalar patch offset out of range")
+        }
+        copy_into(mut out, h.offset, bytes.view_of())
+    }
+    for i in 0..w.int_type_hits.len() {
+        let h: Kv3IntTypeHit = w.int_type_hits[i]
+        let val: i64 = edits[h.edit].value
+        let want: u8 = if val == 0 {
+            NODE_INT64_ZERO
+        } else if val == 1 {
+            NODE_INT64_ONE
+        } else {
+            fail .Kv3("tagless integer field can only be set to 0 or 1 in place")
+        }
+        if h.offset >= out.len() { fail .Kv3("scalar patch offset out of range") }
+        out[h.offset] = (out[h.offset] & 0xC0u8) | want
+    }
+    kv3_finish_working(block, move out, blobbed)?
+}
+
+/// Set real `DOUBLE` (f64) fields in place by KV3 path on a byte-faithful v4/v5 re-wrap.
+pub fn kv3_set_doubles(block: [u8], edits: [Kv3DoubleEdit]) -> Vec<u8> fails { DecodeError } {
+    let (out, blobbed) = kv3_prepare_working(block)?
+    let version: u32 = kv3_u32_at_checked(out.view_of(), 0u64)? & 0xFFu32
+    let min_hdr: u64 = if version == 5u32 { 120u64 } else { 72u64 }
+    if out.len() < min_hdr || (version != 4u32 && version != 5u32) {
+        fail .Kv3("double patch requires KV3 v4 or v5")
+    }
+    let targets: Vec<Vec<Kv3Seg>> = Vec.with_capacity<Vec<Kv3Seg>>(edits.len())
+    for i in 0..edits.len() {
+        let p: Vec<Kv3Seg> = Vec.with_capacity<Kv3Seg>(edits[i].path.len())
+        for j in 0..edits[i].path.len() { p.push(kv3_seg_clone(edits[i].path[j])) }
+        targets.push(move p)
+    }
+    let w: Kv3PathWalk = kv3_pw_new(out.view_of())?
+    let root: u8 = kv3_pw_read_type(out.view_of(), mut w)?
+    kv3_pw_walk(out.view_of(), mut w, targets.view_of(), root)?
+
+    for i in 0..edits.len() {
+        let n: u64 = kv3_count_hits(w.double_hits.view_of(), i)
+        if n == 0u64 { fail .Kv3("double patch path not found or not a real double") }
+        if n > 1u64 { fail .Kv3("double patch path is ambiguous (matched more than one field)") }
+    }
+    for i in 0..w.double_hits.len() {
+        let h: Kv3Hit = w.double_hits[i]
+        if h.offset > out.len() || 8u64 > out.len() - h.offset {
+            fail .Kv3("double patch offset out of range")
+        }
+        write_u64_le(mut out, h.offset, std.f64.to_bits(edits[h.edit].value))
+    }
+    kv3_finish_working(block, move out, blobbed)?
+}
+
+/// Set real `FLOAT` (f32) fields in place by KV3 path on a byte-faithful v4/v5 re-wrap.
+pub fn kv3_set_floats(block: [u8], edits: [Kv3FloatEdit]) -> Vec<u8> fails { DecodeError } {
+    let out: Vec<u8> = kv3_rewrap_uncompressed(block)?
+    let version: u32 = kv3_u32_at_checked(out.view_of(), 0u64)? & 0xFFu32
+    let min_hdr: u64 = if version == 5u32 { 120u64 } else { 72u64 }
+    if out.len() < min_hdr || (version != 4u32 && version != 5u32) {
+        fail .Kv3("float patch requires KV3 v4 or v5")
+    }
+    let targets: Vec<Vec<Kv3Seg>> = Vec.with_capacity<Vec<Kv3Seg>>(edits.len())
+    for i in 0..edits.len() {
+        let p: Vec<Kv3Seg> = Vec.with_capacity<Kv3Seg>(edits[i].path.len())
+        for j in 0..edits[i].path.len() { p.push(kv3_seg_clone(edits[i].path[j])) }
+        targets.push(move p)
+    }
+    let w: Kv3PathWalk = kv3_pw_new(out.view_of())?
+    let root: u8 = kv3_pw_read_type(out.view_of(), mut w)?
+    kv3_pw_walk(out.view_of(), mut w, targets.view_of(), root)?
+
+    for i in 0..edits.len() {
+        let n: u64 = kv3_count_hits(w.float_hits.view_of(), i)
+        if n == 0u64 { fail .Kv3("float patch path not found or not a float") }
+        if n > 1u64 { fail .Kv3("float patch path is ambiguous (matched more than one field)") }
+    }
+    for i in 0..w.float_hits.len() {
+        let h: Kv3Hit = w.float_hits[i]
+        if h.offset > out.len() || 4u64 > out.len() - h.offset {
+            fail .Kv3("float patch offset out of range")
+        }
+        write_u32_le(mut out, h.offset, std.f32.to_bits(edits[h.edit].value))
+    }
+    out
+}
+
+/// Set boolean fields in place by KV3 path on a byte-faithful v5 re-wrap.
+pub fn kv3_set_bools(block: [u8], edits: [Kv3BoolEdit]) -> Vec<u8> fails { DecodeError } {
+    let (out, blobbed) = kv3_prepare_working(block)?
+    if out.len() < 120u64 || (kv3_u32_at_checked(out.view_of(), 0u64)? & 0xFFu32) != 5u32 {
+        fail .Kv3("bool patch requires KV3 v5")
+    }
+    let targets: Vec<Vec<Kv3Seg>> = Vec.with_capacity<Vec<Kv3Seg>>(edits.len())
+    for i in 0..edits.len() {
+        let p: Vec<Kv3Seg> = Vec.with_capacity<Kv3Seg>(edits[i].path.len())
+        for j in 0..edits[i].path.len() { p.push(kv3_seg_clone(edits[i].path[j])) }
+        targets.push(move p)
+    }
+    let w: Kv3PathWalk = kv3_pw_new(out.view_of())?
+    let root: u8 = kv3_pw_read_type(out.view_of(), mut w)?
+    kv3_pw_walk(out.view_of(), mut w, targets.view_of(), root)?
+
+    for i in 0..edits.len() {
+        let n: u64 = kv3_count_bool_hits(w.bool_hits.view_of(), i)
+        if n == 0u64 { fail .Kv3("bool patch path not found or not a bool") }
+        if n > 1u64 { fail .Kv3("bool patch path is ambiguous (matched more than one field)") }
+    }
+    for i in 0..w.bool_hits.len() {
+        let h: Kv3BoolHit = w.bool_hits[i]
+        let want: bool = edits[h.edit].value
+        if h.offset >= out.len() { fail .Kv3("bool patch offset out of range") }
+        match h.kind {
+            .TypeByte => {
+                out[h.offset] = (out[h.offset] & 0xC0u8) | (if want { NODE_BOOLEAN_TRUE } else { NODE_BOOLEAN_FALSE })
+            },
+            .ValueByte => {
+                out[h.offset] = if want { 1u8 } else { 0u8 }
+            },
+        }
+    }
+    kv3_finish_working(block, move out, blobbed)?
+}
+
+priv fn kv3_redirect_interned_strings(mut out: Vec<u8>, edits: [Kv3StringEdit]) fails { DecodeError } {
+    let version: u32 = kv3_u32_at_checked(out.view_of(), 0u64)? & 0xFFu32
+    let min_hdr: u64 = if version == 5u32 { 120u64 } else { 72u64 }
+    if out.len() < min_hdr || (version != 4u32 && version != 5u32) {
+        fail .Kv3("string patch requires KV3 v4 or v5")
+    }
+    let targets: Vec<Vec<Kv3Seg>> = Vec.with_capacity<Vec<Kv3Seg>>(edits.len())
+    for i in 0..edits.len() {
+        let p: Vec<Kv3Seg> = Vec.with_capacity<Kv3Seg>(edits[i].path.len())
+        for j in 0..edits[i].path.len() { p.push(kv3_seg_clone(edits[i].path[j])) }
+        targets.push(move p)
+    }
+    let w: Kv3PathWalk = kv3_pw_new(out.view_of())?
+    let root: u8 = kv3_pw_read_type(out.view_of(), mut w)?
+    kv3_pw_walk(out.view_of(), mut w, targets.view_of(), root)?
+
+    for i in 0..edits.len() {
+        let n: u64 = kv3_count_hits(w.string_hits.view_of(), i)
+        if n == 0u64 { fail .Kv3("string patch path not found or not a string") }
+        if n > 1u64 { fail .Kv3("string patch path is ambiguous (matched more than one field)") }
+    }
+    for i in 0..w.string_hits.len() {
+        let h: Kv3Hit = w.string_hits[i]
+        let target: str = edits[h.edit].value
+        let id: u32 = if target.is_empty() {
+            0xFFFFFFFFu32
+        } else {
+            let found: Option<u64> = .None
+            for j in 0..w.strings.len() {
+                if w.strings[j] == target {
+                    found = .Some(j)
+                    break
+                }
+            }
+            let .Some(idx) = found else {
+                fail .Kv3("string patch target is not present in the KV3 string table")
+            }
+            if idx > 0xFFFFFFFFu64 { fail .Kv3("string table id does not fit u32") }
+            idx.to_u32()
+        }
+        if h.offset > out.len() || 4u64 > out.len() - h.offset {
+            fail .Kv3("string patch offset out of range")
+        }
+        write_u32_le(mut out, h.offset, id)
+    }
+}
+
+/// Set `STRING` fields in place by redirecting to strings already interned in the KV3 string table.
+pub fn kv3_set_strings(block: [u8], edits: [Kv3StringEdit]) -> Vec<u8> fails { DecodeError } {
+    let (out, blobbed) = kv3_prepare_working(block)?
+    kv3_redirect_interned_strings(mut out, edits)?
+    kv3_finish_working(block, move out, blobbed)?
+}
+
+priv fn kv3_append_strings_v5(block: [u8], wanted: [str]) -> Vec<u8> fails { DecodeError } {
+    let header: u64 = 120u64
+    if block.len() < header || (kv3_u32_at_checked(block, 0u64)? & 0xFFu32) != 5u32 {
+        fail .Kv3("string append requires an uncompressed KV3 v5 block")
+    }
+    let aux_b1: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 28u64)?)?
+    let aux_b4: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 32u64)?)?
+    let aux_b8: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 36u64)?)?
+    let aux_b2: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 64u64)?)?
+    let unc_buf1: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 72u64)?)?
+
+    let buf1_end: u64 = checked_end(block.len(), header, unc_buf1)?
+    let (a_b2_start, a_b2_len, off2) = kv3_patch_lane(aux_b1, aux_b2, 2u64)
+    let (a_b4_start, a_b4_len, off3) = kv3_patch_lane(off2, aux_b4, 4u64)
+    let (a_b8_start, a_b8_len, aux_content_end) = kv3_patch_lane(off3, aux_b8, 8u64)
+    if aux_content_end > unc_buf1 || a_b4_len < 4u64 {
+        fail .Kv3("aux lane layout out of range")
+    }
+    let tail_start: u64 = header + aux_content_end
+    let tail_len: u64 = buf1_end - tail_start
+
+    let str_count: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, header + a_b4_start)?)?
+    let sp: u64 = header
+    let existing: Vec<str> = Vec.with_capacity<str>(str_count)
+    for _ in 0..str_count {
+        let (s, next_sp) = read_cstr_at(block, sp)?
+        existing.push(s)
+        sp = next_sp
+    }
+    let strtab_end: u64 = sp
+    let b1_end: u64 = header + aux_b1
+    if strtab_end > b1_end { fail .Kv3("string table out of range") }
+
+    let to_add: Vec<str> = []
+    for i in 0..wanted.len() {
+        let s: str = wanted[i]
+        if s.is_empty() { continue }
+        let seen: bool = false
+        for j in 0..existing.len() { if existing[j] == s { seen = true; break } }
+        if !seen {
+            for j in 0..to_add.len() { if to_add[j] == s { seen = true; break } }
+        }
+        if !seen { to_add.push(s.clone()) }
+    }
+    if to_add.is_empty() {
+        return copy_slice(block, 0u64, block.len())
+    }
+
+    let new_strtab: Vec<u8> = copy_slice(block, header, strtab_end - header)
+    for i in 0..to_add.len() {
+        let s: str = to_add[i]
+        for j in 0..s.len() { new_strtab.push(s.byte(j)) }
+        new_strtab.push(0u8)
+    }
+    let b1_lane_len: u64 = b1_end - strtab_end
+    let new_count: u64 = str_count + to_add.len()
+    let new_aux_b1: u64 = new_strtab.len() + b1_lane_len
+
+    let (n_b2_start, _n_b2_len, noff2) = kv3_patch_lane(new_aux_b1, aux_b2, 2u64)
+    let (n_b4_start, _n_b4_len, noff3) = kv3_patch_lane(noff2, aux_b4, 4u64)
+    let (n_b8_start, _n_b8_len, new_content_end) = kv3_patch_lane(noff3, aux_b8, 8u64)
+    let new_buf1_len: u64 = new_content_end + tail_len
+
+    let nb: Vec<u8> = Vec.filled<u8>(new_buf1_len, 0u8)
+    copy_into(mut nb, 0u64, new_strtab.view_of())
+    copy_into(mut nb, new_strtab.len(), block[strtab_end..b1_end])
+    copy_into(mut nb, n_b2_start, block[header + a_b2_start..header + a_b2_start + a_b2_len])
+    write_u32_le(mut nb, n_b4_start, u64_to_i32_checked(new_count)?.to_u32())
+    if a_b4_len > 4u64 {
+        copy_into(mut nb, n_b4_start + 4u64, block[header + a_b4_start + 4u64..header + a_b4_start + a_b4_len])
+    }
+    copy_into(mut nb, n_b8_start, block[header + a_b8_start..header + a_b8_start + a_b8_len])
+    copy_into(mut nb, new_content_end, block[tail_start..buf1_end])
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(header + new_buf1_len + (block.len() - buf1_end))
+    append_bytes(mut out, block[0u64..header])
+    append_bytes(mut out, nb.view_of())
+    append_bytes(mut out, block[buf1_end..block.len()])
+
+    let grow: i32 = u64_to_i32_checked(new_buf1_len - unc_buf1)?
+    write_i32_le(mut out, 28u64, u64_to_i32_checked(new_aux_b1)?)
+    write_i32_le(mut out, 72u64, u64_to_i32_checked(new_buf1_len)?)
+    write_i32_le(mut out, 76u64, u64_to_i32_checked(new_buf1_len)?)
+    write_i32_le(mut out, 48u64, checked_add_i32(read_i32_le(block, 48u64), grow)?)
+    write_i32_le(mut out, 52u64, checked_add_i32(read_i32_le(block, 52u64), grow)?)
+    out
+}
+
+priv fn kv3_append_strings_v4(block: [u8], wanted: [str]) -> Vec<u8> fails { DecodeError } {
+    let buf: u64 = 72u64
+    if block.len() < buf || (kv3_u32_at_checked(block, 0u64)? & 0xFFu32) != 4u32 {
+        fail .Kv3("v4 string append requires an uncompressed KV3 v4 block")
+    }
+    let count_b1: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 28u64)?)?
+    let count_b4: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 32u64)?)?
+    let count_b8: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 36u64)?)?
+    let count_b2: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, 64u64)?)?
+
+    let (_b2_s, _b2_l, off2) = kv3_patch_lane(count_b1, count_b2, 2u64)
+    let (b4_start, b4_len, off3) = kv3_patch_lane(off2, count_b4, 4u64)
+    let off4: u64 = if count_b8 > 0u64 {
+        let (_b8_s, _b8_l, o4) = kv3_patch_lane(off3, count_b8, 8u64)
+        o4
+    } else {
+        align_up(off3, 8u64)
+    }
+    if b4_len < 4u64 { fail .Kv3("v4 b4 lane missing string count") }
+    let str_count: u64 = i32_to_u64_checked(kv3_i32_at_checked(block, buf + b4_start)?)?
+    let sp: u64 = buf + off4
+    let existing: Vec<str> = Vec.with_capacity<str>(str_count)
+    for _ in 0..str_count {
+        let (s, next_sp) = read_cstr_at(block, sp)?
+        existing.push(s)
+        sp = next_sp
+    }
+
+    let to_add: Vec<str> = []
+    for i in 0..wanted.len() {
+        let s: str = wanted[i]
+        if s.is_empty() { continue }
+        let seen: bool = false
+        for j in 0..existing.len() { if existing[j] == s { seen = true; break } }
+        if !seen {
+            for j in 0..to_add.len() { if to_add[j] == s { seen = true; break } }
+        }
+        if !seen { to_add.push(s.clone()) }
+    }
+    if to_add.is_empty() {
+        return copy_slice(block, 0u64, block.len())
+    }
+    let added: Vec<u8> = []
+    for i in 0..to_add.len() {
+        let s: str = to_add[i]
+        for j in 0..s.len() { added.push(s.byte(j)) }
+        added.push(0u8)
+    }
+    let new_count: u32 = u64_to_i32_checked(str_count + to_add.len())?.to_u32()
+    let grow: i32 = u64_to_i32_checked(added.len())?
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(block.len() + added.len())
+    append_bytes(mut out, block[0u64..sp])
+    append_bytes(mut out, added.view_of())
+    append_bytes(mut out, block[sp..block.len()])
+    write_u32_le(mut out, buf + b4_start, new_count)
+    write_i32_le(mut out, 40u64, checked_add_i32(read_i32_le(out.view_of(), 40u64), grow)?)
+    write_i32_le(mut out, 48u64, checked_add_i32(read_i32_le(out.view_of(), 48u64), grow)?)
+    write_i32_le(mut out, 52u64, checked_add_i32(read_i32_le(out.view_of(), 52u64), grow)?)
+    out
+}
+
+/// Set `STRING` fields by KV3 path, appending any non-empty target strings not yet in the string table.
+pub fn kv3_set_strings_adding(block: [u8], edits: [Kv3StringEdit]) -> Vec<u8> fails { DecodeError } {
+    let wanted: Vec<str> = Vec.with_capacity<str>(edits.len())
+    for i in 0..edits.len() { wanted.push(edits[i].value.clone()) }
+    let (working, blobbed) = kv3_prepare_working(block)?
+    let version: u32 = kv3_u32_at_checked(working.view_of(), 0u64)? & 0xFFu32
+    let grown: Vec<u8> = if version == 5u32 {
+        kv3_append_strings_v5(working.view_of(), wanted.view_of())?
+    } else if version == 4u32 {
+        kv3_append_strings_v4(working.view_of(), wanted.view_of())?
+    } else {
+        fail .Kv3("string patch requires KV3 v4 or v5")
+    }
+    kv3_redirect_interned_strings(mut grown, edits)?
+    kv3_finish_working(block, move grown, blobbed)?
+}
+
+/// Zero `m_nIndexCount` for each targeted `(scene_object, draw_call)` in a KV3 v5 model `MDAT` block.
+pub fn kv3_neutralize_draw_calls(block: [u8], targets: [DrawCallTarget]) -> Vec<u8> fails { DecodeError } {
+    let out: Vec<u8> = kv3_rewrap_uncompressed(block)?
+    if out.len() < 120u64 || (kv3_u32_at_checked(out.view_of(), 0u64)? & 0xFFu32) != 5u32 {
+        fail .Kv3("draw-call neutralize requires KV3 v5")
+    }
+    let dec: Kv3Value = kv3_decode(out.view_of())?
+    let edits: Vec<Kv3ScalarEdit> = []
+    if dec.get_cloned("m_sceneObjects") is .Some(so_val) {
+        if so_val is .Array(sos) {
+            for so in 0..sos.len() {
+                if sos[so].get_cloned("m_drawCalls") is .Some(dc_val) {
+                    if dc_val is .Array(dcs) {
+                        for dc in 0..dcs.len() {
+                            let hit: bool = false
+                            for t in 0..targets.len() {
+                                if targets[t].scene_object == so && targets[t].draw_call == dc {
+                                    hit = true
+                                    break
+                                }
+                            }
+                            if hit {
+                                let p: Vec<Kv3Seg> = [.Key("m_sceneObjects"), .Index(so), .Key("m_drawCalls"), .Index(dc), .Key("m_nIndexCount")]
+                                edits.push(Kv3ScalarEdit { path: move p, value: 0 })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        fail .Model("no targeted draw call had a patchable m_nIndexCount")
+    }
+    kv3_set_scalars(out.view_of(), edits.view_of())?
+}
+
+/// Replace a binary-blob value's bytes identified uniquely by `old` content.
+pub fn kv3_set_blob(block: [u8], old: [u8], new_blob: [u8]) -> Vec<u8> fails { DecodeError } {
+    if old.is_empty() { fail .Kv3("blob replace: empty blob") }
+    if is_blobbed_lz4_v5(block) {
+        return kv3_replace_blob_v5(block, new_blob, .Some(old))?
+    }
+    if old.len() != new_blob.len() {
+        fail .Kv3("blob replace requires equal length for a non-frame-compressed blob")
+    }
+    let out: Vec<u8> = kv3_rewrap_uncompressed(block)?
+    if old.len() > out.len() { fail .Kv3("blob not found in block") }
+    let limit: u64 = out.len() - old.len()
+    let found: Option<u64> = .None
+    for start in 0..=limit {
+        if bytes_eq(out.view_of()[start..start + old.len()], old) {
+            if found.is_some() { fail .Kv3("blob occurs more than once; ambiguous") }
+            found = .Some(start)
+        }
+    }
+    let .Some(s) = found else { fail .Kv3("blob not found in block") }
+    copy_into(mut out, s, new_blob)
+    out
+}
+
+/// Replace the sole binary blob of a blobbed LZ4 v5 block with `new_blob` of any length.
+pub fn kv3_set_sole_blob(block: [u8], new_blob: [u8]) -> Vec<u8> fails { DecodeError } {
+    if !is_blobbed_lz4_v5(block) {
+        fail .Kv3("set_sole_blob: not a blobbed LZ4 v5 block")
+    }
+    kv3_replace_blob_v5(block, new_blob, .None)?
+}

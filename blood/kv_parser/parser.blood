@@ -1,0 +1,477 @@
+namespace kv_parser
+
+/// KeyValues parser producing both extracted data and a lossless AST.
+pub struct Parser {
+    priv tokens: Vec<Token>
+    priv pos: u64
+    priv strict: bool
+}
+
+pub fn Parser.new(move tokens: Vec<Token>) -> Parser {
+    Parser {
+        tokens,
+        pos: 0,
+        strict: false,
+    }
+}
+
+/// Parse a KeyValues document (permissive mode matching Rust `Parser::parse`).
+pub fn Parser.parse(input: str, options: ParseOptions) -> ParseResult fails { KvError } {
+    let tokenizer = Tokenizer.with_options(
+        input,
+        options.allow_escape_sequences,
+        options.allow_conditionals,
+        options.allow_includes,
+    ).with_max_token_length(options.max_token_length)
+    let tokens = tokenizer.tokenize()?
+    let parser = Parser.new(move tokens)
+    let ast = parser.parse_document()?
+    let data = parser.ast_to_data(ast)
+    ParseResult { data, ast }
+}
+
+/// Parse a complete KeyValues document strictly, rejecting lexical errors,
+/// directives, unconsumed syntax, and malformed condition syntax.
+pub fn Parser.parse_strict(input: str, options: ParseOptions) -> ParseResult fails { KvError } {
+    let tokenizer = Tokenizer.with_options(
+        input,
+        options.allow_escape_sequences,
+        options.allow_conditionals,
+        options.allow_includes,
+    ).with_max_token_length(options.max_token_length)
+    let tokens = tokenizer.tokenize()?
+    let parser = Parser.new(move tokens)
+    let ast = parser.parse_document_strict()?
+    let data = parser.ast_to_data(ast)
+    ParseResult { data, ast }
+}
+
+/// Strict parsing for callers that already tokenized the document.
+pub fn Parser.parse_document_strict(mut p: Parser) -> DocumentNode fails { KvError } {
+    p.strict = true
+    p.parse_document()?
+}
+
+pub fn Parser.parse_document(mut p: Parser) -> DocumentNode fails { KvError } {
+    let start_token = parser_current_token(p).to_owned()
+    let children: Vec<AstNode> = []
+
+    while !parser_is_eof(p) {
+        let tt = parser_current_token(p).token_type
+        match tt {
+            .Whitespace => children.push(.Whitespace(parser_parse_whitespace(mut p)?))
+            .Comment => children.push(.Comment(parser_parse_comment(mut p)?))
+            .String => children.push(.KeyValue(Box.new(parser_parse_keyvalue(mut p)?)))
+            .Conditional if !p.strict => children.push(.Conditional(parser_parse_conditional(mut p)?))
+            .Include | .Base if !p.strict => parser_advance(mut p)
+            _ if p.strict => fail parser_unexpected_token(p)
+            _ => parser_advance(mut p)
+        }
+    }
+
+    let end_token = parser_current_token(p).to_owned()
+    DocumentNode {
+        node_type: .Document,
+        start: make_position(start_token),
+        end: make_position(end_token),
+        raw: "",
+        children,
+    }
+}
+
+priv fn parser_unexpected_token(p: Parser) -> KvError {
+    let token = parser_current_token(p)
+    if token.token_type is .Error {
+        .TokenError {
+            line: token.line,
+            column: token.column,
+            message: token.value.clone(),
+        }
+    } else {
+        .ParseError {
+            line: token.line,
+            column: token.column,
+            message: "unexpected token \"${token.raw}\"",
+        }
+    }
+}
+
+priv fn parser_current_token(p: Parser) -> view Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        p.tokens[p.tokens.len() - 1]
+    }
+}
+
+priv fn parser_advance(mut p: Parser) {
+    if p.tokens.len() > 0 && p.pos < p.tokens.len() - 1 {
+        p.pos += 1
+    }
+}
+
+priv fn parser_is_eof(p: Parser) -> bool {
+    parser_current_token(p).token_type is .Eof
+}
+
+priv fn make_position(token: Token) -> Position {
+    Position {
+        offset: token.offset,
+        line: token.line,
+        column: token.column,
+    }
+}
+
+priv fn token_is_quoted(token: Token) -> bool {
+    if token.metadata is .Some(m) {
+        m.quoted ?? false
+    } else {
+        false
+    }
+}
+
+priv fn token_quote_char(token: Token) -> Option<str> {
+    if token.metadata is .Some(m) {
+        m.quote_char.clone()
+    } else {
+        .None
+    }
+}
+
+priv fn token_comment_style(token: Token) -> CommentStyle {
+    if token.metadata is .Some(m) {
+        m.comment_style ?? .Line
+    } else {
+        .Line
+    }
+}
+
+priv fn try_parse_kv_f64(s: str) -> Option<f64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return .None }
+    (try std.num.parse_f64(trimmed)).ok()
+}
+
+priv fn parser_parse_keyvalue(mut p: Parser) -> KeyValueNode fails { KvError } {
+    let start_token = parser_current_token(p).to_owned()
+    let key = parser_parse_string(mut p)?
+
+    // Comments between a key and its value are trivia too; keep raw text
+    // with the separator so AST serialization still round-trips verbatim.
+    let sep_start = make_position(parser_current_token(p))
+    let sep_raw = ""
+    let sep_end = sep_start
+    while parser_current_token(p).token_type is .Whitespace | .Comment {
+        let tok = parser_current_token(p)
+        sep_raw.push(tok.raw)
+        sep_end = make_position(tok)
+        parser_advance(mut p)
+    }
+    let separator: Option<WhitespaceNode> = if sep_raw.is_empty() {
+        .None
+    } else {
+        .Some(WhitespaceNode {
+            node_type: .Whitespace,
+            start: sep_start,
+            end: sep_end,
+            raw: sep_raw.clone(),
+            value: sep_raw,
+        })
+    }
+
+    let cur_tt = parser_current_token(p).token_type
+    let value: ValueNode = if cur_tt is .OpenBrace {
+        .Object(Box.new(parser_parse_object(mut p)?))
+    } else if cur_tt is .String {
+        let tok = parser_current_token(p)
+        if !token_is_quoted(tok) && try_parse_kv_f64(tok.value) is .Some(_) {
+            .Number(parser_parse_number(mut p)?)
+        } else {
+            .String(parser_parse_string(mut p)?)
+        }
+    } else {
+        let tok = parser_current_token(p)
+        fail .ExpectedToken {
+            expected: "value",
+            line: tok.line,
+            column: tok.column,
+        }
+    }
+
+    // Look ahead for a conditional on the same line.
+    let temp_pos = p.pos
+    let conditional_separator: Option<WhitespaceNode> = .None
+    let conditional: Option<ConditionalNode> = .None
+    while temp_pos < p.tokens.len() {
+        let tok = p.tokens[temp_pos]
+        match tok.token_type {
+            .Whitespace => {
+                if tok.value.contains("\n") {
+                    break
+                }
+                temp_pos += 1
+            }
+            .Conditional => {
+                if parser_current_token(p).token_type is .Whitespace {
+                    conditional_separator = .Some(parser_parse_whitespace(mut p)?)
+                }
+                conditional = .Some(parser_parse_conditional(mut p)?)
+                break
+            }
+            _ => break
+        }
+    }
+
+    let end_pos: u64 = if p.pos > 0 { p.pos - 1 } else { 0 }
+    let end_token: Token = if end_pos < p.tokens.len() {
+        p.tokens[end_pos].clone()
+    } else {
+        parser_current_token(p).to_owned()
+    }
+
+    KeyValueNode {
+        node_type: .KeyValue,
+        start: make_position(start_token),
+        end: make_position(end_token),
+        raw: "",
+        key,
+        value,
+        separator,
+        conditional_separator,
+        conditional,
+    }
+}
+
+priv fn parser_parse_object(mut p: Parser) -> ObjectNode fails { KvError } {
+    let start_token = parser_current_token(p).to_owned()
+    if !(start_token.token_type is .OpenBrace) {
+        fail .ExpectedToken {
+            expected: "{",
+            line: start_token.line,
+            column: start_token.column,
+        }
+    }
+
+    let open_brace = TokenNode {
+        node_type: .Token,
+        start: make_position(start_token),
+        end: make_position(start_token),
+        raw: start_token.raw.clone(),
+        token_type: "OPEN_BRACE",
+        value: "{",
+    }
+
+    parser_advance(mut p)
+    let children: Vec<AstNode> = []
+
+    while !parser_is_eof(p) && !(parser_current_token(p).token_type is .CloseBrace) {
+        let tt = parser_current_token(p).token_type
+        match tt {
+            .Whitespace => children.push(.Whitespace(parser_parse_whitespace(mut p)?))
+            .Comment => children.push(.Comment(parser_parse_comment(mut p)?))
+            .String => children.push(.KeyValue(Box.new(parser_parse_keyvalue(mut p)?)))
+            .Conditional if !p.strict => children.push(.Conditional(parser_parse_conditional(mut p)?))
+            _ if p.strict => fail parser_unexpected_token(p)
+            _ => parser_advance(mut p)
+        }
+    }
+
+    if !(parser_current_token(p).token_type is .CloseBrace) {
+        let tok = parser_current_token(p)
+        fail .ExpectedToken {
+            expected: "}",
+            line: tok.line,
+            column: tok.column,
+        }
+    }
+
+    let close_token = parser_current_token(p).to_owned()
+    let close_brace = TokenNode {
+        node_type: .Token,
+        start: make_position(close_token),
+        end: make_position(close_token),
+        raw: close_token.raw.clone(),
+        token_type: "CLOSE_BRACE",
+        value: "}",
+    }
+
+    parser_advance(mut p)
+    ObjectNode {
+        node_type: .Object,
+        start: make_position(start_token),
+        end: make_position(close_token),
+        raw: "",
+        open_brace,
+        children,
+        close_brace,
+    }
+}
+
+priv fn parser_parse_string(mut p: Parser) -> StringNode fails { KvError } {
+    let tok: Token = parser_current_token(p).to_owned()
+    if !(tok.token_type is .String) {
+        fail .ExpectedToken {
+            expected: "string",
+            line: tok.line,
+            column: tok.column,
+        }
+    }
+    parser_advance(mut p)
+    StringNode {
+        node_type: .String,
+        start: make_position(tok),
+        end: make_position(tok),
+        raw: tok.raw.clone(),
+        value: tok.value.clone(),
+        quoted: token_is_quoted(tok),
+        quote_char: token_quote_char(tok),
+    }
+}
+
+priv fn parser_parse_number(mut p: Parser) -> NumberNode fails { KvError } {
+    let tok: Token = parser_current_token(p).to_owned()
+    if !(tok.token_type is .String) {
+        fail .ExpectedToken {
+            expected: "number",
+            line: tok.line,
+            column: tok.column,
+        }
+    }
+    let .Some(value) = try_parse_kv_f64(tok.value) else {
+        fail .ParseError {
+            line: tok.line,
+            column: tok.column,
+            message: "Invalid number: ${tok.value}",
+        }
+    }
+    let is_float = tok.value.contains(".")
+    parser_advance(mut p)
+    NumberNode {
+        node_type: .Number,
+        start: make_position(tok),
+        end: make_position(tok),
+        raw: tok.raw.clone(),
+        value,
+        is_float,
+    }
+}
+
+priv fn parser_parse_comment(mut p: Parser) -> CommentNode fails { KvError } {
+    let tok: Token = parser_current_token(p).to_owned()
+    if !(tok.token_type is .Comment) {
+        fail .ExpectedToken {
+            expected: "comment",
+            line: tok.line,
+            column: tok.column,
+        }
+    }
+    let style = token_comment_style(tok)
+    parser_advance(mut p)
+    CommentNode {
+        node_type: .Comment,
+        start: make_position(tok),
+        end: make_position(tok),
+        raw: tok.raw.clone(),
+        value: tok.value.clone(),
+        style,
+    }
+}
+
+priv fn parser_parse_whitespace(mut p: Parser) -> WhitespaceNode fails { KvError } {
+    let tok: Token = parser_current_token(p).to_owned()
+    if !(tok.token_type is .Whitespace) {
+        fail .ExpectedToken {
+            expected: "whitespace",
+            line: tok.line,
+            column: tok.column,
+        }
+    }
+    parser_advance(mut p)
+    WhitespaceNode {
+        node_type: .Whitespace,
+        start: make_position(tok),
+        end: make_position(tok),
+        raw: tok.raw.clone(),
+        value: tok.value.clone(),
+    }
+}
+
+priv fn parser_parse_conditional(mut p: Parser) -> ConditionalNode fails { KvError } {
+    let tok: Token = parser_current_token(p).to_owned()
+    if p.strict {
+        let _ = evaluate_condition(tok.raw) { _ => .Some(false) }?
+    }
+    if !(tok.token_type is .Conditional) {
+        fail .ExpectedToken {
+            expected: "conditional",
+            line: tok.line,
+            column: tok.column,
+        }
+    }
+
+    let cond = tok.value.clone()
+    let negated = false
+    if cond.len() >= 2 && cond.starts_with("[") && cond.ends_with("]") {
+        cond = cond[1..(cond.len() - 1)].trim()
+    }
+    if cond.starts_with("!") {
+        negated = true
+        cond = cond[1..].trim()
+    }
+    if cond.starts_with("$") {
+        cond = cond[1..].clone()
+    }
+
+    parser_advance(mut p)
+    ConditionalNode {
+        node_type: .Conditional,
+        start: make_position(tok),
+        end: make_position(tok),
+        raw: tok.raw.clone(),
+        condition: cond,
+        negated,
+    }
+}
+
+priv fn Parser.ast_to_data(p: Parser, doc: DocumentNode) -> KeyValuesObject {
+    let _ = p
+    extract_data_from_children(doc.children)
+}
+
+priv fn extract_data_from_children(children: [AstNode]) -> KeyValuesObject {
+    let result: KeyValuesObject = KeyValuesObject.new()
+    for child in children {
+        if child is .KeyValue(kv_box) {
+            let kv = kv_box.view()
+            let key = kv.key.value.clone()
+            let value = extract_value(kv.value)
+            if result.contains(key) {
+                let .Some(existing) = result.shift_remove(key) else {
+                    result.insert(move key, move value)
+                    continue
+                }
+                match existing {
+                    .Array(arr) => {
+                        arr.push(move value)
+                        result.insert(move key, .Array(move arr))
+                    }
+                    other => {
+                        let arr: Vec<KeyValuesValue> = [other, value]
+                        result.insert(move key, .Array(move arr))
+                    }
+                }
+            } else {
+                result.insert(move key, move value)
+            }
+        }
+    }
+    result
+}
+
+priv fn extract_value(value: ValueNode) -> KeyValuesValue {
+    match value {
+        .String(s) => .String(s.value.clone())
+        .Number(n) => .Number(n.value)
+        .Object(o_box) => .Object(extract_data_from_children(o_box.view().children))
+    }
+}

@@ -1,0 +1,300 @@
+namespace source2
+
+pub const BLOCK_TYPE_DATA: [u8; 4] = [68u8, 65u8, 84u8, 65u8]
+pub const BLOCK_TYPE_RERL: [u8; 4] = [82u8, 69u8, 82u8, 76u8]
+pub const BLOCK_TYPE_MDAT: [u8; 4] = [77u8, 68u8, 65u8, 84u8]
+pub const BLOCK_TYPE_CTRL: [u8; 4] = [67u8, 84u8, 82u8, 76u8]
+
+priv const KNOWN_HEADER_VERSION: u16 = 12u16
+priv const RESOURCE_HEADER_LEN: u64 = 16u64
+
+/// Metadata entry for one block in a compiled Source 2 resource container.
+@derive(Eq, Show, Copy)
+pub struct ResourceBlock {
+    pub kind: [u8; 4]
+    pub offset: u32
+    pub size: u32
+}
+
+/// Parsed Source 2 compiled resource container holding a copy of the raw bytes and block table.
+pub struct Resource {
+    pub raw_bytes: Vec<u8>
+    pub blocks: Vec<ResourceBlock>
+}
+
+/// Parse a Source 2 compiled resource header and block table.
+pub fn resource_parse(bytes: [u8]) -> Resource fails { DecodeError } {
+    if bytes.len() < RESOURCE_HEADER_LEN {
+        fail .Truncated(0u64, RESOURCE_HEADER_LEN, bytes.len())
+    }
+    let header_version: u16 = read_u16_le(bytes, 4u64)
+    if header_version != KNOWN_HEADER_VERSION {
+        fail .BadResource("unexpected header version")
+    }
+    let block_offset: u64 = read_u32_le(bytes, 8u64).to_u64()
+    let block_count: u64 = read_u32_le(bytes, 12u64).to_u64()
+    let block_table_start: u64 = 8u64 + block_offset
+    if block_offset > 0xFFFFFFFFu64 || block_count > 0x0FFFFFFFu64 {
+        fail .BadResource("block table length overflow")
+    }
+    let table_len: u64 = block_count * 12u64
+    if block_table_start < RESOURCE_HEADER_LEN || block_table_start > bytes.len() || table_len > bytes.len() - block_table_start {
+        fail .BadResource("block table out of range")
+    }
+    let table_end: u64 = block_table_start + table_len
+    let blocks: Vec<ResourceBlock> = Vec.with_capacity<ResourceBlock>(block_count)
+    for i in 0..block_count {
+        let entry: u64 = block_table_start + i * 12u64
+        let kind: [u8; 4] = [bytes[entry], bytes[entry + 1u64], bytes[entry + 2u64], bytes[entry + 3u64]]
+        let off_field_pos: u64 = entry + 4u64
+        let rel_offset: u64 = read_u32_le(bytes, off_field_pos).to_u64()
+        let size: u32 = read_u32_le(bytes, entry + 8u64)
+        let abs_offset_u64: u64 = off_field_pos + rel_offset
+        if abs_offset_u64 > 0xFFFFFFFFu64 {
+            fail .BadResource("block offset overflow")
+        }
+        let size_u64: u64 = size.to_u64()
+        if abs_offset_u64 > bytes.len() || size_u64 > bytes.len() - abs_offset_u64 || (size != 0u32 && abs_offset_u64 < table_end) {
+            fail .BadResource("block payload out of range")
+        }
+        blocks.push(ResourceBlock {
+            kind: kind,
+            offset: abs_offset_u64.to_u32(),
+            size: size,
+        })
+    }
+    let owned: Vec<u8> = copy_slice(bytes, 0u64, bytes.len())
+    Resource { raw_bytes: move owned, blocks: move blocks }
+}
+
+/// View the raw bytes of the resource container.
+pub fn Resource.raw(r: view Resource) -> [u8] from { r } {
+    r.raw_bytes.view_of()
+}
+
+/// Find metadata for the first block matching FOURCC `kind`.
+pub fn Resource.find_block_meta(r: Resource, kind: [u8; 4]) -> Option<ResourceBlock> {
+    for i in 0..r.blocks.len() {
+        if tag_eq(r.blocks[i].kind, kind) {
+            return .Some(r.blocks[i])
+        }
+    }
+    .None
+}
+
+/// Find a view of the first block matching FOURCC `kind`.
+pub fn Resource.find_block(r: view Resource, kind: [u8; 4]) -> Option<[u8]> from { r } {
+    for i in 0..r.blocks.len() {
+        if tag_eq(r.blocks[i].kind, kind) {
+            let b: ResourceBlock = r.blocks[i]
+            let start: u64 = b.offset.to_u64()
+            let size: u64 = b.size.to_u64()
+            if start <= r.raw_bytes.len() && size <= r.raw_bytes.len() - start {
+                return .Some(r.raw_bytes.view_of()[start..start + size])
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Return a view of the block at declaration index `n`.
+pub fn Resource.get_block_by_index(r: view Resource, n: u64) -> Option<[u8]> from { r } {
+    if n >= r.blocks.len() { return .None }
+    let b: ResourceBlock = r.blocks[n]
+    let start: u64 = b.offset.to_u64()
+    let size: u64 = b.size.to_u64()
+    if start <= r.raw_bytes.len() && size <= r.raw_bytes.len() - start {
+        return .Some(r.raw_bytes.view_of()[start..start + size])
+    }
+    .None
+}
+
+/// Return a view of the `DATA` block payload.
+pub fn Resource.data_block(r: view Resource) -> [u8] from { r } fails { DecodeError } {
+    let .Some(d) = r.find_block(BLOCK_TYPE_DATA) else {
+        fail .MissingDataBlock
+    }
+    d
+}
+
+/// Return metadata for the `DATA` block.
+pub fn Resource.data_block_meta(r: Resource) -> ResourceBlock fails { DecodeError } {
+    let .Some(b) = r.find_block_meta(BLOCK_TYPE_DATA) else {
+        fail .MissingDataBlock
+    }
+    b
+}
+
+/// Rebuild the resource container replacing block `block_index` with `new_payload`.
+pub fn Resource.rebuild_with_block(r: Resource, block_index: u64, new_payload: [u8]) -> Vec<u8> fails { DecodeError } {
+    let block_count: u64 = r.blocks.len()
+    if block_index >= block_count {
+        fail .BadResource("block index out of range")
+    }
+    kv3_validate_rebuilt_payload(new_payload)?
+    let raw: [u8] = r.raw_bytes.view_of()
+    let resource_version: u16 = read_u16_le(raw, 6u64)
+
+    let table_len: u64 = block_count * 12u64
+    let cursor: u64 = align_up(RESOURCE_HEADER_LEN + table_len, 16u64)
+    let abs_offsets: Vec<u64> = Vec.with_capacity<u64>(block_count)
+    let sizes: Vec<u64> = Vec.with_capacity<u64>(block_count)
+    for i in 0..block_count {
+        let plen: u64 = if i == block_index {
+            new_payload.len()
+        } else {
+            r.blocks[i].size.to_u64()
+        }
+        abs_offsets.push(cursor)
+        sizes.push(plen)
+        cursor = align_up(cursor + plen, 16u64)
+    }
+    let total_len: u64 = cursor
+    if total_len > 0xFFFFFFFFu64 {
+        fail .BadResource("resource too large")
+    }
+
+    let out: Vec<u8> = Vec.filled<u8>(total_len, 0u8)
+    write_u32_le(mut out, 0u64, total_len.to_u32())
+    write_u16_le(mut out, 4u64, 12u16)
+    write_u16_le(mut out, 6u64, resource_version)
+    write_u32_le(mut out, 8u64, 8u32)
+    write_u32_le(mut out, 12u64, block_count.to_u32())
+
+    for i in 0..block_count {
+        let b: ResourceBlock = r.blocks[i]
+        let entry: u64 = RESOURCE_HEADER_LEN + i * 12u64
+        out[entry] = b.kind[0]
+        out[entry + 1u64] = b.kind[1]
+        out[entry + 2u64] = b.kind[2]
+        out[entry + 3u64] = b.kind[3]
+        let off_field: u64 = entry + 4u64
+        let rel: u64 = abs_offsets[i] - off_field
+        if rel > 0xFFFFFFFFu64 || sizes[i] > 0xFFFFFFFFu64 {
+            fail .BadResource("block rel offset overflow")
+        }
+        write_u32_le(mut out, off_field, rel.to_u32())
+        write_u32_le(mut out, off_field + 4u64, sizes[i].to_u32())
+        if i == block_index {
+            copy_into(mut out, abs_offsets[i], new_payload)
+        } else {
+            let src_start: u64 = b.offset.to_u64()
+            let src_size: u64 = b.size.to_u64()
+            if src_start > raw.len() || src_size > raw.len() - src_start {
+                fail .BadResource("block out of range")
+            }
+            copy_into(mut out, abs_offsets[i], raw[src_start..src_start + src_size])
+        }
+    }
+    out
+}
+
+/// Rebuild the resource container with the `DATA` block replaced by `new_data`.
+pub fn Resource.rebuild_with_data(r: Resource, new_data: [u8]) -> Vec<u8> fails { DecodeError } {
+    for i in 0..r.blocks.len() {
+        if tag_eq(r.blocks[i].kind, BLOCK_TYPE_DATA) {
+            return r.rebuild_with_block(i, new_data)?
+        }
+    }
+    fail .MissingDataBlock
+}
+
+/// Rebuild block `block_index`, refusing unrepresented trailing stream bytes and verifying all other blocks survive unchanged.
+pub fn Resource.rebuild_with_block_preserving(r: Resource, block_index: u64, new_payload: [u8]) -> Vec<u8> fails { DecodeError } {
+    if r.blocks.is_empty() {
+        fail .BadResource("resource has no blocks")
+    }
+    let max_end: u64 = 0u64
+    for i in 0..r.blocks.len() {
+        let e: u64 = r.blocks[i].offset.to_u64() + r.blocks[i].size.to_u64()
+        if e > max_end { max_end = e }
+    }
+    let raw: [u8] = r.raw_bytes.view_of()
+    if max_end > raw.len() {
+        fail .BadResource("block out of range")
+    }
+    let tail_len: u64 = raw.len() - max_end
+    if tail_len > 15u64 {
+        fail .BadResource("unsupported payload outside resource blocks")
+    }
+    for i in 0..tail_len {
+        if raw[max_end + i] != 0u8 {
+            fail .BadResource("unsupported payload outside resource blocks")
+        }
+    }
+    let output: Vec<u8> = r.rebuild_with_block(block_index, new_payload)?
+    let rebuilt: Resource = resource_parse(output.view_of())?
+    if rebuilt.blocks.len() != r.blocks.len() {
+        fail .BadResource("rebuild changed another block")
+    }
+    for i in 0..r.blocks.len() {
+        if !tag_eq(r.blocks[i].kind, rebuilt.blocks[i].kind) {
+            fail .BadResource("rebuild changed another block")
+        }
+        if i != block_index {
+            let .Some(old_b) = r.get_block_by_index(i) else { fail .BadResource("rebuild changed another block") }
+            let .Some(new_b) = rebuilt.get_block_by_index(i) else { fail .BadResource("rebuild changed another block") }
+            if !bytes_eq(old_b, new_b) {
+                fail .BadResource("rebuild changed another block")
+            }
+        }
+    }
+    output
+}
+
+/// Rebuild a self-contained resource with exactly one `DATA` block, preserving all other blocks.
+pub fn Resource.rebuild_with_data_preserving(r: Resource, new_data: [u8]) -> Vec<u8> fails { DecodeError } {
+    let data_count: u64 = 0u64
+    let data_idx: u64 = 0u64
+    for i in 0..r.blocks.len() {
+        if tag_eq(r.blocks[i].kind, BLOCK_TYPE_DATA) {
+            data_count += 1u64
+            data_idx = i
+        }
+    }
+    if data_count != 1u64 {
+        fail .BadResource("expected exactly one DATA block")
+    }
+    r.rebuild_with_block_preserving(data_idx, new_data)?
+}
+
+/// Entry passed to `build_resource` to construct a Source 2 resource container.
+pub struct ResourceBlockInput {
+    pub kind: [u8; 4]
+    pub data: Vec<u8>
+}
+
+/// Build a new 16-byte-aligned Source 2 resource container from `(kind, payload)` blocks.
+pub fn build_resource(blocks: [ResourceBlockInput], resource_version: u16 = 0u16) -> Vec<u8> fails { DecodeError } {
+    let count: u64 = blocks.len()
+    let cursor: u64 = align_up(RESOURCE_HEADER_LEN + count * 12u64, 16u64)
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        offsets.push(cursor)
+        cursor = align_up(cursor + blocks[i].data.len(), 16u64)
+    }
+    let total: u64 = cursor
+    if total > 0xFFFFFFFFu64 {
+        fail .BadResource("resource too large")
+    }
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    write_u32_le(mut out, 0u64, total.to_u32())
+    write_u16_le(mut out, 4u64, 12u16)
+    write_u16_le(mut out, 6u64, resource_version)
+    write_u32_le(mut out, 8u64, 8u32)
+    write_u32_le(mut out, 12u64, count.to_u32())
+    for i in 0..count {
+        let entry: u64 = RESOURCE_HEADER_LEN + i * 12u64
+        out[entry] = blocks[i].kind[0]
+        out[entry + 1u64] = blocks[i].kind[1]
+        out[entry + 2u64] = blocks[i].kind[2]
+        out[entry + 3u64] = blocks[i].kind[3]
+        let off_field: u64 = entry + 4u64
+        let rel: u64 = offsets[i] - off_field
+        write_u32_le(mut out, off_field, rel.to_u32())
+        write_u32_le(mut out, off_field + 4u64, blocks[i].data.len().to_u32())
+        copy_into(mut out, offsets[i], blocks[i].data.view_of())
+    }
+    out
+}

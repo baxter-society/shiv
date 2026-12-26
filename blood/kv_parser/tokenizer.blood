@@ -1,0 +1,481 @@
+namespace kv_parser
+
+const MAX_TOKEN_LENGTH: u64 = 1024
+
+/// KeyValues tokenizer with position tracking and configurable decoded byte limit.
+pub struct Tokenizer {
+    priv input: str
+    priv pos: u64
+    priv char_offset: u64
+    priv line: u64
+    priv column: u64
+    priv allow_escape_sequences: bool
+    priv allow_conditionals: bool
+    priv allow_includes: bool
+    priv max_token_length: Option<u64>
+}
+
+pub fn Tokenizer.new(input: str) -> Tokenizer {
+    Tokenizer {
+        input: input.clone(),
+        pos: 0,
+        char_offset: 0,
+        line: 1,
+        column: 1,
+        allow_escape_sequences: true,
+        allow_conditionals: true,
+        allow_includes: true,
+        max_token_length: .Some(MAX_TOKEN_LENGTH),
+    }
+}
+
+pub fn Tokenizer.with_options(
+    input: str,
+    allow_escape_sequences: bool,
+    allow_conditionals: bool,
+    allow_includes: bool,
+) -> Tokenizer {
+    Tokenizer {
+        input: input.clone(),
+        pos: 0,
+        char_offset: 0,
+        line: 1,
+        column: 1,
+        allow_escape_sequences,
+        allow_conditionals,
+        allow_includes,
+        max_token_length: .Some(MAX_TOKEN_LENGTH),
+    }
+}
+
+/// Set the decoded UTF-8 byte limit, or disable it with `.None`.
+pub fn Tokenizer.with_max_token_length(move t: Tokenizer, max_token_length: Option<u64>) -> Tokenizer {
+    t.max_token_length = max_token_length
+    t
+}
+
+priv fn tok_check_length(t: Tokenizer, value_len: u64, line: u64, column: u64) fails { KvError } {
+    if t.max_token_length is .Some(max_length) && value_len > max_length {
+        fail .TokenTooLong { line, column, max_length }
+    }
+}
+
+priv fn tok_at_end(t: Tokenizer) -> bool {
+    t.pos >= t.input.len()
+}
+
+priv fn tok_peek_byte(t: Tokenizer, offset: u64) -> Option<u8> {
+    let idx = t.pos + offset
+    if idx < t.input.len() {
+        .Some(t.input.byte(idx))
+    } else {
+        .None
+    }
+}
+
+priv fn tok_advance_char(mut t: Tokenizer) {
+    if t.pos >= t.input.len() { return }
+    let b = t.input.byte(t.pos)
+    if b < 128 {
+        if b == '\n' {
+            t.line += 1
+            t.column = 1
+        } else {
+            t.column += 1
+        }
+        t.pos += 1
+        t.char_offset += 1
+    } else {
+        let dec = std.text.decode_char(t.input, t.pos)
+        t.pos += dec.len
+        t.char_offset += 1
+        t.column += 1
+    }
+}
+
+priv fn tok_read_whitespace(mut t: Tokenizer) -> Token {
+    let start_line = t.line
+    let start_column = t.column
+    let start_offset = t.char_offset
+    let start_byte = t.pos
+
+    while !tok_at_end(t) && is_kv_whitespace_byte(t.input.byte(t.pos)) {
+        tok_advance_char(mut t)
+    }
+
+    let raw = t.input[start_byte..t.pos].clone()
+    Token {
+        token_type: .Whitespace,
+        value: raw.clone(),
+        line: start_line,
+        column: start_column,
+        offset: start_offset,
+        raw,
+        metadata: .None,
+    }
+}
+
+priv fn tok_read_single_line_comment(mut t: Tokenizer) -> Token {
+    let start_line = t.line
+    let start_column = t.column
+    let start_offset = t.char_offset
+    let start_byte = t.pos
+
+    tok_advance_char(mut t)
+    tok_advance_char(mut t)
+    let val_start = t.pos
+
+    while !tok_at_end(t) && t.input.byte(t.pos) != '\n' {
+        tok_advance_char(mut t)
+    }
+
+    let value = t.input[val_start..t.pos].clone()
+    let raw = t.input[start_byte..t.pos].clone()
+    Token {
+        token_type: .Comment,
+        value,
+        line: start_line,
+        column: start_column,
+        offset: start_offset,
+        raw,
+        metadata: .Some(TokenMetadata {
+            quoted: .None,
+            quote_char: .None,
+            comment_style: .Some(.Line),
+        }),
+    }
+}
+
+priv fn tok_read_multi_line_comment(mut t: Tokenizer) -> Token {
+    let start_line = t.line
+    let start_column = t.column
+    let start_offset = t.char_offset
+    let start_byte = t.pos
+
+    tok_advance_char(mut t)
+    tok_advance_char(mut t)
+    let val_start = t.pos
+    let val_end = t.pos
+    let closed = false
+
+    while !tok_at_end(t) {
+        if t.input.byte(t.pos) == '*' && tok_peek_byte(t, 1) is .Some('/') {
+            val_end = t.pos
+            tok_advance_char(mut t)
+            tok_advance_char(mut t)
+            closed = true
+            break
+        }
+        tok_advance_char(mut t)
+    }
+
+    let raw = t.input[start_byte..t.pos].clone()
+    if !closed {
+        return Token {
+            token_type: .Error,
+            value: "Unterminated block comment",
+            line: start_line,
+            column: start_column,
+            offset: start_offset,
+            raw,
+            metadata: .Some(TokenMetadata {
+                quoted: .None,
+                quote_char: .None,
+                comment_style: .Some(.Block),
+            }),
+        }
+    }
+
+    let value = t.input[val_start..val_end].clone()
+    Token {
+        token_type: .Comment,
+        value,
+        line: start_line,
+        column: start_column,
+        offset: start_offset,
+        raw,
+        metadata: .Some(TokenMetadata {
+            quoted: .None,
+            quote_char: .None,
+            comment_style: .Some(.Block),
+        }),
+    }
+}
+
+priv fn tok_read_escape_sequence(mut t: Tokenizer, mut out: std.bytes.Bytes) fails { KvError } {
+    tok_advance_char(mut t)
+    if tok_at_end(t) {
+        fail .UnexpectedEof { line: t.line, column: t.column }
+    }
+    let ch_start = t.pos
+    let b = t.input.byte(t.pos)
+    if b == 'n' {
+        out.push_byte('\n')
+        tok_advance_char(mut t)
+    } else if b == 't' {
+        out.push_byte('\t')
+        tok_advance_char(mut t)
+    } else if b == '\\' {
+        out.push_byte('\\')
+        tok_advance_char(mut t)
+    } else if b == '"' {
+        out.push_byte('"')
+        tok_advance_char(mut t)
+    } else {
+        out.push_byte('\\')
+        tok_advance_char(mut t)
+        out.push_str(t.input[ch_start..t.pos])
+    }
+}
+
+priv fn tok_read_quoted_string(mut t: Tokenizer) -> Token fails { KvError } {
+    let start_line = t.line
+    let start_column = t.column
+    let start_offset = t.char_offset
+    let start_byte = t.pos
+
+    tok_advance_char(mut t)
+    let out = std.bytes.Bytes.new()
+    let closed = false
+
+    while !tok_at_end(t) {
+        let ch_start = t.pos
+        let b = t.input.byte(t.pos)
+        if b == '"' {
+            tok_advance_char(mut t)
+            closed = true
+            break
+        }
+        if b == '\\' && t.allow_escape_sequences {
+            tok_read_escape_sequence(mut t, mut out)?
+        } else {
+            tok_advance_char(mut t)
+            out.push_str(t.input[ch_start..t.pos])
+        }
+        tok_check_length(t, out.len(), start_line, start_column)?
+    }
+
+    if !closed {
+        fail .UnterminatedString { line: start_line, column: start_column }
+    }
+
+    let raw = t.input[start_byte..t.pos].clone()
+    let value = out.to_str() ?? ""
+    Token {
+        token_type: .String,
+        value,
+        line: start_line,
+        column: start_column,
+        offset: start_offset,
+        raw,
+        metadata: .Some(TokenMetadata {
+            quoted: .Some(true),
+            quote_char: .Some("\""),
+            comment_style: .None,
+        }),
+    }
+}
+
+priv fn tok_read_unquoted_string(mut t: Tokenizer) -> Token fails { KvError } {
+    let start_line = t.line
+    let start_column = t.column
+    let start_offset = t.char_offset
+    let start_byte = t.pos
+
+    while !tok_at_end(t) {
+        let b = t.input.byte(t.pos)
+        if b == '/' {
+            let next = tok_peek_byte(t, 1)
+            if next is .Some('/') | .Some('*') {
+                break
+            }
+        }
+        if is_kv_whitespace_byte(b) || b == '"' || b == '{' || b == '}' {
+            break
+        }
+        tok_advance_char(mut t)
+        tok_check_length(t, t.pos - start_byte, start_line, start_column)?
+    }
+
+    let raw = t.input[start_byte..t.pos].clone()
+    Token {
+        token_type: .String,
+        value: raw.clone(),
+        line: start_line,
+        column: start_column,
+        offset: start_offset,
+        raw,
+        metadata: .Some(TokenMetadata {
+            quoted: .Some(false),
+            quote_char: .None,
+            comment_style: .None,
+        }),
+    }
+}
+
+priv fn tok_read_conditional(mut t: Tokenizer) -> Token {
+    let start_line = t.line
+    let start_column = t.column
+    let start_offset = t.char_offset
+    let start_byte = t.pos
+
+    tok_advance_char(mut t)
+    while !tok_at_end(t) {
+        let b = t.input.byte(t.pos)
+        tok_advance_char(mut t)
+        if b == ']' {
+            break
+        }
+    }
+
+    let raw = t.input[start_byte..t.pos].clone()
+    Token {
+        token_type: .Conditional,
+        value: raw.clone(),
+        line: start_line,
+        column: start_column,
+        offset: start_offset,
+        raw,
+        metadata: .None,
+    }
+}
+
+priv fn tok_read_directive(mut t: Tokenizer) -> Token fails { KvError } {
+    let start_line = t.line
+    let start_column = t.column
+    let start_offset = t.char_offset
+    let raw_start = t.pos
+
+    tok_advance_char(mut t)
+    let dir_start = t.pos
+    while !tok_at_end(t) {
+        let b = t.input.byte(t.pos)
+        if is_kv_whitespace_byte(b) || b == '"' {
+            break
+        }
+        tok_advance_char(mut t)
+    }
+
+    let directive = t.input[dir_start..t.pos].clone()
+    let dir_lower = to_ascii_lower(directive)
+    let token_type: TokenType = if dir_lower == "include" {
+        .Include
+    } else if dir_lower == "base" {
+        .Base
+    } else {
+        fail .UnknownDirective { directive, line: start_line, column: start_column }
+    }
+
+    while !tok_at_end(t) && is_kv_whitespace_byte(t.input.byte(t.pos)) {
+        tok_advance_char(mut t)
+    }
+
+    let file_path = if !tok_at_end(t) && t.input.byte(t.pos) == '"' {
+        tok_read_quoted_string(mut t)?.value
+    } else {
+        tok_read_unquoted_string(mut t)?.value
+    }
+
+    let raw = t.input[raw_start..t.pos].clone()
+    Token {
+        token_type,
+        value: file_path,
+        line: start_line,
+        column: start_column,
+        offset: start_offset,
+        raw,
+        metadata: .None,
+    }
+}
+
+pub fn Tokenizer.next_token(mut t: Tokenizer) -> Token fails { KvError } {
+    if !tok_at_end(t) && is_kv_whitespace_byte(t.input.byte(t.pos)) {
+        return tok_read_whitespace(mut t)
+    }
+
+    if tok_at_end(t) {
+        return Token {
+            token_type: .Eof,
+            value: "",
+            line: t.line,
+            column: t.column,
+            offset: t.char_offset,
+            raw: "",
+            metadata: .None,
+        }
+    }
+
+    let line = t.line
+    let column = t.column
+    let offset = t.char_offset
+    let b = t.input.byte(t.pos)
+
+    if b == '/' {
+        let next = tok_peek_byte(t, 1)
+        if next is .Some('/') {
+            return tok_read_single_line_comment(mut t)
+        }
+        if next is .Some('*') {
+            return tok_read_multi_line_comment(mut t)
+        }
+    }
+
+    if b == '[' && t.allow_conditionals {
+        return tok_read_conditional(mut t)
+    }
+
+    if b == '#' && t.allow_includes {
+        return tok_read_directive(mut t)?
+    }
+
+    if b == '{' {
+        tok_advance_char(mut t)
+        return Token {
+            token_type: .OpenBrace,
+            value: "{",
+            line,
+            column,
+            offset,
+            raw: "{",
+            metadata: .None,
+        }
+    }
+
+    if b == '}' {
+        tok_advance_char(mut t)
+        return Token {
+            token_type: .CloseBrace,
+            value: "}",
+            line,
+            column,
+            offset,
+            raw: "}",
+            metadata: .None,
+        }
+    }
+
+    if b == '"' {
+        return tok_read_quoted_string(mut t)?
+    }
+
+    let token = tok_read_unquoted_string(mut t)?
+    if token.value.is_empty() {
+        let dec = std.text.decode_char(t.input, t.pos)
+        let ch_str = t.input[t.pos..(t.pos + dec.len)].clone()
+        fail .UnexpectedCharacter { character: ch_str, line, column }
+    }
+    token
+}
+
+pub fn Tokenizer.tokenize(mut t: Tokenizer) -> Vec<Token> fails { KvError } {
+    let tokens: Vec<Token> = []
+    loop {
+        let token = t.next_token()?
+        let is_eof = token.token_type is .Eof
+        tokens.push(move token)
+        if is_eof {
+            break
+        }
+    }
+    tokens
+}

@@ -1,0 +1,530 @@
+namespace source2
+
+priv fn make_test_v5_kv3(compression: u32, aux_raw: [u8], main_raw: [u8], aux_counts: [i32; 4], main_counts: [i32; 4], main_obj: i32, count_types: i32, blobs: [Vec<u8>]) -> Vec<u8> fails { DecodeError } {
+    let aux_comp: Vec<u8> = if compression == 0u32 {
+        copy_slice(aux_raw, 0u64, aux_raw.len())
+    } else if compression == 1u32 {
+        kv3_lz4_compress(aux_raw)?
+    } else {
+        std.compress.zstd.compress(aux_raw)
+    }
+
+    let main_work: Vec<u8> = copy_slice(main_raw, 0u64, main_raw.len())
+    let count_blocks: i32 = blobs.len().to_i32()
+    let blob_raw_total: Vec<u8> = []
+    let lz4_frames: Vec<u8> = []
+    let lz4_table: Vec<u8> = []
+    if count_blocks > 0 {
+        for i in 0u64..blobs.len() {
+            push_i32_le(mut main_work, blobs[i].len().to_i32())
+            append_bytes(mut blob_raw_total, blobs[i].view_of())
+        }
+        push_u32_le(mut main_work, 0xFFEEDD00u32)
+        if compression == 1u32 {
+            let dict: Vec<u8> = []
+            for i in 0u64..blobs.len() {
+                let c: Vec<u8> = lz4.compress_block_with_dict(blobs[i].view_of(), dict.view_of()) catch {
+                    _ => fail .Kv3Lz4("test dict compress failed")
+                }
+                push_u16_le(mut lz4_table, c.len().to_u16())
+                append_bytes(mut lz4_frames, c.view_of())
+                append_bytes(mut dict, blobs[i].view_of())
+            }
+            append_bytes(mut main_work, lz4_table.view_of())
+        }
+    }
+
+    let main_comp: Vec<u8> = if compression == 0u32 {
+        copy_slice(main_work.view_of(), 0u64, main_work.len())
+    } else if compression == 1u32 {
+        kv3_lz4_compress(main_work.view_of())?
+    } else {
+        std.compress.zstd.compress(main_work.view_of())
+    }
+
+    let blob_payload: Vec<u8> = if count_blocks == 0 {
+        []
+    } else if compression == 0u32 {
+        copy_slice(blob_raw_total.view_of(), 0u64, blob_raw_total.len())
+    } else if compression == 1u32 {
+        copy_slice(lz4_frames.view_of(), 0u64, lz4_frames.len())
+    } else {
+        std.compress.zstd.compress(blob_raw_total.view_of())
+    }
+
+    let out: Vec<u8> = Vec.filled<u8>(120u64, 0u8)
+    write_u32_le(mut out, 0u64, 0x4B563305u32)
+    write_u32_le(mut out, 20u64, compression)
+    write_u16_le(mut out, 24u64, 0u16)
+    write_u16_le(mut out, 26u64, if compression == 1u32 { 16384u16 } else { 0u16 })
+    write_i32_le(mut out, 28u64, aux_counts[0])
+    write_i32_le(mut out, 32u64, aux_counts[2])
+    write_i32_le(mut out, 36u64, aux_counts[3])
+    write_i32_le(mut out, 40u64, count_types)
+    write_i32_le(mut out, 48u64, (aux_raw.len() + main_work.len()).to_i32())
+    write_i32_le(mut out, 52u64, (aux_comp.len() + main_comp.len()).to_i32())
+    write_i32_le(mut out, 56u64, count_blocks)
+    write_i32_le(mut out, 60u64, blob_raw_total.len().to_i32())
+    write_i32_le(mut out, 64u64, aux_counts[1])
+    write_i32_le(mut out, 68u64, lz4_table.len().to_i32())
+    write_i32_le(mut out, 72u64, aux_raw.len().to_i32())
+    write_i32_le(mut out, 76u64, aux_comp.len().to_i32())
+    write_i32_le(mut out, 80u64, main_work.len().to_i32())
+    write_i32_le(mut out, 84u64, main_comp.len().to_i32())
+    write_i32_le(mut out, 88u64, main_counts[0])
+    write_i32_le(mut out, 92u64, main_counts[1])
+    write_i32_le(mut out, 96u64, main_counts[2])
+    write_i32_le(mut out, 100u64, main_counts[3])
+    write_i32_le(mut out, 108u64, main_obj)
+
+    append_bytes(mut out, aux_comp.view_of())
+    append_bytes(mut out, main_comp.view_of())
+    if count_blocks > 0 {
+        append_bytes(mut out, blob_payload.view_of())
+        push_u32_le(mut out, 0xFFEEDD00u32)
+    }
+    out
+}
+
+priv fn make_test_v5_object_sample(compression: u32, with_blobs: bool) -> Vec<u8> fails { DecodeError } {
+    let strs: Vec<str> = ["count", "weight", "radius", "enabled", "name", "hello", "alt"]
+    if with_blobs {
+        strs.push("blob1")
+        strs.push("blob2")
+    }
+    let aux_b1: Vec<u8> = []
+    for i in 0u64..strs.len() {
+        let s: str = strs[i]
+        for j in 0u64..s.len() { aux_b1.push(s.byte(j)) }
+        aux_b1.push(0u8)
+    }
+    let aux_b1_len: u64 = aux_b1.len()
+    let aux_pad: u64 = align_up(aux_b1_len, 4u64) - aux_b1_len
+    let aux: Vec<u8> = copy_slice(aux_b1.view_of(), 0u64, aux_b1_len)
+    push_zeros(mut aux, aux_pad)
+    push_i32_le(mut aux, strs.len().to_i32())
+
+    let main_raw: Vec<u8> = []
+    let field_count: i32 = if with_blobs { 7 } else { 5 }
+    push_u32_le(mut main_raw, field_count.to_u32())
+    push_u32_le(mut main_raw, 0u32)
+    push_i32_le(mut main_raw, 42)
+    push_u32_le(mut main_raw, 1u32)
+    push_u32_le(mut main_raw, 2u32)
+    push_u32_le(mut main_raw, std.f32.to_bits(1.5f32))
+    push_u32_le(mut main_raw, 3u32)
+    push_u32_le(mut main_raw, 4u32)
+    push_u32_le(mut main_raw, 5u32)
+    if with_blobs {
+        push_u32_le(mut main_raw, 7u32)
+        push_u32_le(mut main_raw, 8u32)
+    }
+    let b4_count: i32 = if with_blobs { 10 } else { 8 }
+    let b8_pad: u64 = align_up(main_raw.len(), 8u64) - main_raw.len()
+    push_zeros(mut main_raw, b8_pad)
+    push_u64_le(mut main_raw, std.f64.to_bits(3.25))
+    let types: Vec<u8> = [
+        NODE_OBJECT,
+        NODE_INT32,
+        NODE_DOUBLE,
+        NODE_FLOAT,
+        NODE_BOOLEAN_TRUE,
+        NODE_STRING,
+    ]
+    if with_blobs {
+        types.push(NODE_BINARY_BLOB)
+        types.push(NODE_BINARY_BLOB)
+    }
+    let types_len: i32 = types.len().to_i32()
+    append_bytes(mut main_raw, types.view_of())
+    if !with_blobs {
+        push_u32_le(mut main_raw, 0xFFEEDD00u32)
+    }
+
+    let blobs: Vec<Vec<u8>> = []
+    if with_blobs {
+        let b1: Vec<u8> = std.bytes.of_str("alpha-beta-gamma-alpha-beta-gamma")
+        let b2: Vec<u8> = std.bytes.of_str("alpha-beta-gamma-SECOND-BLOB-payload")
+        blobs.push(move b1)
+        blobs.push(move b2)
+    }
+    make_test_v5_kv3(
+        compression,
+        aux.view_of(),
+        main_raw.view_of(),
+        [aux_b1_len.to_i32(), 0, 1, 0],
+        [0, 0, b4_count, 1],
+        1,
+        types_len,
+        blobs.view_of(),
+    )?
+}
+
+priv fn make_test_rerl_block(refs: [RerlRef]) -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled<u8>(8u64 + refs.len() * 16u64, 0u8)
+    write_u32_le(mut data, 0u64, 8u32)
+    write_u32_le(mut data, 4u64, refs.len().to_u32())
+    for i in 0u64..refs.len() {
+        let off: u64 = 8u64 + i * 16u64
+        let rel: i64 = (data.len() - (off + 8u64)).to_i64()
+        write_u64_le(mut data, off, refs[i].id)
+        write_u64_le(mut data, off + 8u64, rel.to_u64())
+        let p: str = refs[i].path
+        for j in 0u64..p.len() { data.push(p.byte(j)) }
+        data.push(0u8)
+    }
+    data
+}
+
+priv fn make_test_mesh_kv3(materials: [str]) -> Vec<u8> fails { DecodeError } {
+    let draws: Vec<Kv3Value> = []
+    for i in 0u64..materials.len() {
+        let dp: Vec<Kv3Pair> = [
+            kv3_pair("m_material", .String(materials[i].clone())),
+            kv3_pair("m_nStartIndex", .Int(0)),
+            kv3_pair("m_nIndexCount", .Int(300)),
+        ]
+        draws.push(.Object(move dp))
+    }
+    let sop: Vec<Kv3Pair> = [kv3_pair("m_drawCalls", .Array(move draws))]
+    let rootp: Vec<Kv3Pair> = [kv3_pair("m_sceneObjects", .Array([.Object(move sop)]))]
+    kv3_encode(.Object(move rootp), Kv3Format.zero())?
+}
+
+test "resource_id matches Appleby reference vectors for every tail length" {
+    assert(resource_id("a.vmat")? == 0xe2c938c2debbd292u64)
+    assert(resource_id("ab.vmat")? == 0xa8560f3a6ee5e6efu64)
+    assert(resource_id("abc.vmat")? == 0x55ee217bb53c57edu64)
+    assert(resource_id("abcd.vmat")? == 0x00880fc0681372d9u64)
+    assert(resource_id("abcde.vmat")? == 0xc2cd36fcc77d25fdu64)
+    assert(resource_id("abcdef.vmat")? == 0x5fa8c3ef679b0f77u64)
+    assert(resource_id("abcdefg.vmat")? == 0x13c8af424ec4cd25u64)
+    assert(resource_id("abcdefgh.vmat")? == 0x67fdbac5c679fe66u64)
+}
+
+test "resource_id matches Deadlock RERL vectors and rejects non-canonical paths" {
+    assert(resource_id("models/npc/trooper/materials/candle_trooper_body.vmat")? == 0x34f4fa62067f3ed9u64)
+    assert(resource_id("materials/default/default_black_mask_tga_e7be3cc.vtex")? == 0x1fb058b82ca87a2du64)
+    assert(resource_id("materials/default/default_color_tga_96b3aa03.vtex")? == 0xb4aab7e7abcf3e44u64)
+    assert(resource_id("materials/default/default_mask_tga_344101f8.vtex")? == 0xb75c378598977cd0u64)
+    assert(resource_id("panorama/images/hud/abilities/ratking/ratking_nibble_psd.vtex")? == 0xe8a2fcce188abbe0u64)
+
+    let bad: [str; 15] = [
+        "", "a", "a.", ".vmat", "/a.vmat", "a//b.vmat", "./a.vmat", "../a.vmat",
+        "a/../b.vmat", "a/./b.vmat", "A.vmat", "a\\b.vmat", "c:/a.vmat", "a.vmat_c", "a\nb.vmat",
+    ]
+    for i in 0u64..bad.len() {
+        let r: Result<u64, VpkManagerError> = try { resource_id(bad[i])? }
+        assert(r.is_err())
+    }
+}
+
+test "resource parse rebuild preserves neighbors and rejects tails and bad v4 types" {
+    let b0: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let b1: Vec<u8> = [9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8]
+    let b2: Vec<u8> = [7u8, 7u8, 7u8]
+    let bytes: Vec<u8> = build_resource([
+        ResourceBlockInput { kind: make_fourcc(65u8, 65u8, 65u8, 65u8), data: move b0 },
+        ResourceBlockInput { kind: make_fourcc(77u8, 86u8, 84u8, 88u8), data: move b1 },
+        ResourceBlockInput { kind: make_fourcc(67u8, 67u8, 67u8, 67u8), data: move b2 },
+    ])?
+    let res: Resource = resource_parse(bytes.view_of())?
+    let new_mid: Vec<u8> = Vec.filled<u8>(40u64, 0xABu8)
+    let rebuilt: Vec<u8> = res.rebuild_with_block(1u64, new_mid.view_of())?
+    let res2: Resource = resource_parse(rebuilt.view_of())?
+    assert(res2.blocks.len() == 3u64)
+    assert(bytes_eq(res2.get_block_by_index(0u64) ?? b"", [1u8, 2u8, 3u8, 4u8]))
+    assert(bytes_eq(res2.get_block_by_index(1u64) ?? b"", new_mid.view_of()))
+    assert(bytes_eq(res2.get_block_by_index(2u64) ?? b"", [7u8, 7u8, 7u8]))
+
+    // Stream tail rejection on preserving rebuild
+    let with_data: Vec<u8> = build_resource([
+        ResourceBlockInput { kind: BLOCK_TYPE_DATA, data: std.bytes.of_str("payload") },
+        ResourceBlockInput { kind: BLOCK_TYPE_RERL, data: std.bytes.of_str("refs") },
+    ])?
+    let tail_bytes: Vec<u8> = copy_slice(with_data.view_of(), 0u64, with_data.len())
+    append_bytes(mut tail_bytes, std.bytes.of_str("unrepresented stream").view_of())
+    let tr: Resource = resource_parse(tail_bytes.view_of())?
+    let fail_res: Result<Vec<u8>, DecodeError> = try { tr.rebuild_with_data_preserving(std.bytes.of_str("edited").view_of())? }
+    assert(fail_res.is_err())
+
+    // Reject unsupported v4 tag (UINT32_ONE) inside rebuilt block
+    let valid_kv3: Vec<u8> = kv3_encode(.Bool(true), Kv3Format.zero())?
+    let invalid_kv3: Vec<u8> = copy_slice(valid_kv3.view_of(), 0u64, valid_kv3.len())
+    let dt_off: u64 = invalid_kv3.len() - 5u64
+    assert(invalid_kv3[dt_off] == NODE_BOOLEAN_TRUE)
+    invalid_kv3[dt_off] = NODE_UINT32_ONE
+    let src_data: Vec<u8> = build_resource([ResourceBlockInput { kind: BLOCK_TYPE_DATA, data: copy_slice(valid_kv3.view_of(), 0u64, valid_kv3.len()) }])?
+    let sr: Resource = resource_parse(src_data.view_of())?
+    let bad_rebuild: Result<Vec<u8>, DecodeError> = try { sr.rebuild_with_block(0u64, invalid_kv3.view_of())? }
+    assert(bad_rebuild.is_err())
+    let ok_rebuild: Result<Vec<u8>, DecodeError> = try { sr.rebuild_with_block(0u64, valid_kv3.view_of())? }
+    assert(ok_rebuild.is_ok())
+}
+
+test "kv3 v4 encode decode roundtrip and preserving metadata" {
+    let pairs: Vec<Kv3Pair> = [
+        kv3_pair("null", .Null),
+        kv3_pair("yes", .Bool(true)),
+        kv3_pair("no", .Bool(false)),
+        kv3_pair("zero", .Int(0)),
+        kv3_pair("one", .Int(1)),
+        kv3_pair("neg", .Int(-123456)),
+        kv3_pair("u", .UInt(9876543210u64)),
+        kv3_pair("d0", .Double(0.0)),
+        kv3_pair("d1", .Double(1.0)),
+        kv3_pair("pi", .Double(3.14159)),
+        kv3_pair("s", .String("deadlock")),
+        kv3_pair("arr", .Array([.Int(1), .String("two"), .Bool(true)])),
+        kv3_pair("blob", .Binary([10u8, 20u8, 30u8, 40u8])),
+    ]
+    let tree: Kv3Value = .Object(move pairs)
+    let fmt: Kv3Format = Kv3Format { bytes: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8] }
+    let encoded: Vec<u8> = kv3_encode(tree, fmt)?
+    assert(Kv3Format.from_payload(encoded.view_of())? == fmt)
+    let decoded: Kv3Value = kv3_decode(encoded.view_of())?
+    assert(kv3_value_eq(tree, decoded))
+
+    let pval: Kv3Value = .Object([
+        kv3_pair("resource", .String("hero")),
+        kv3_pair("zero", .UInt(0u64)),
+        kv3_pair("one", .UInt(1u64)),
+        kv3_pair("values", .Array([.Int(2), .Int(3), .Int(4)])),
+    ])
+    let penc: Kv3Encoding = Kv3Encoding {
+        datatype: NODE_OBJECT,
+        flag: 0u8,
+        children: .Object([
+            Kv3EncPair { key: "resource", encoding: Kv3Encoding.leaf(NODE_STRING, 1u8) },
+            Kv3EncPair { key: "zero", encoding: Kv3Encoding.leaf(NODE_UINT32_ZERO, 1u8) },
+            Kv3EncPair { key: "one", encoding: Kv3Encoding.leaf(NODE_UINT32_ONE, 0u8) },
+            Kv3EncPair {
+                key: "values",
+                encoding: Kv3Encoding {
+                    datatype: NODE_ARRAY_TYPE_AUXILIARY_BUFFER,
+                    flag: 0u8,
+                    children: .Array([
+                        Kv3Encoding.leaf(NODE_INT16, 0u8),
+                        Kv3Encoding.leaf(NODE_INT16, 0u8),
+                        Kv3Encoding.leaf(NODE_INT16, 0u8),
+                    ]),
+                },
+            },
+        ]),
+    }
+    let penc_bytes: Vec<u8> = kv3_encode_preserving(pval, penc, Kv3Format.zero())?
+    let (pdec, pact) = kv3_decode_preserving(penc_bytes.view_of())?
+    let pstats: Kv3EncodingStats = kv3_encoding_stats(penc_bytes.view_of())?
+    assert(kv3_value_eq(pdec, pval))
+    assert(pstats.version == 4u32)
+    assert(pstats.flagged_nodes == 2u64)
+    assert(pstats.typed_arrays == 1u64)
+    assert(pstats.narrow_numbers == 3u64)
+    assert(pstats.unsupported_v4_types == 0u64)
+    assert(kv3_encoding_preserved(pval, penc, pact))
+
+    let arr_val: Kv3Value = .Array([.Double(0.0), .Double(2.5)])
+    let arr_enc: Kv3Encoding = Kv3Encoding {
+        datatype: NODE_ARRAY_TYPED,
+        flag: 0u8,
+        children: .Array([Kv3Encoding.leaf(NODE_DOUBLE_ZERO, 4u8), Kv3Encoding.leaf(NODE_DOUBLE_ZERO, 4u8)]),
+    }
+    let fail_arr: Result<Vec<u8>, DecodeError> = try { kv3_encode_preserving(arr_val, arr_enc, Kv3Format.zero())? }
+    assert(fail_arr.is_err())
+    kv3_normalize_numeric_array_encoding(arr_val, mut arr_enc)?
+    let ok_arr: Vec<u8> = kv3_encode_preserving(arr_val, arr_enc, Kv3Format.zero())?
+    let (adec, aact) = kv3_decode_preserving(ok_arr.view_of())?
+    assert(kv3_value_eq(adec, arr_val))
+    assert(kv3_encoding_preserved(arr_val, arr_enc, aact))
+}
+
+test "kv3 v5 lz4 and zstd decode rewrap and patch roundtrip" {
+    // 1. LZ4 v5 (no blobs): decode, rewrap, and patch every field kind
+    let v5_lz4: Vec<u8> = make_test_v5_object_sample(1u32, false)?
+    let dec_lz4: Kv3Value = kv3_decode(v5_lz4.view_of())?
+    assert(((dec_lz4.get_cloned("count") ?? .Null).as_int() ?? 0) == 42)
+    assert(((dec_lz4.get_cloned("name") ?? .Null).as_str() ?? "") == "hello")
+    let raw_rewrap: Vec<u8> = kv3_rewrap_uncompressed(v5_lz4.view_of())?
+    assert(read_u32_le(raw_rewrap.view_of(), 20u64) == 0u32)
+    assert(kv3_value_eq(kv3_decode(raw_rewrap.view_of())?, dec_lz4))
+
+    let p1: Vec<u8> = kv3_set_scalars(v5_lz4.view_of(), [Kv3ScalarEdit { path: [.Key("count")], value: 99 }])?
+    let p2: Vec<u8> = kv3_set_doubles(p1.view_of(), [Kv3DoubleEdit { path: [.Key("weight")], value: 9.5 }])?
+    let p3: Vec<u8> = kv3_set_floats(p2.view_of(), [Kv3FloatEdit { path: [.Key("radius")], value: 2.25f32 }])?
+    let p4: Vec<u8> = kv3_set_bools(p3.view_of(), [Kv3BoolEdit { path: [.Key("enabled")], value: false }])?
+    let p5: Vec<u8> = kv3_set_strings(p4.view_of(), [Kv3StringEdit { path: [.Key("name")], value: "alt" }])?
+    let p6: Vec<u8> = kv3_set_strings_adding(p5.view_of(), [Kv3StringEdit { path: [.Key("name")], value: "brand_new_string" }])?
+    let final_dec: Kv3Value = kv3_decode(p6.view_of())?
+    assert(((final_dec.get_cloned("count") ?? .Null).as_int() ?? 0) == 99)
+    assert(((final_dec.get_cloned("weight") ?? .Null).as_f64() ?? 0.0) == 9.5)
+    assert(((final_dec.get_cloned("radius") ?? .Null).as_f64() ?? 0.0) == 2.25)
+    assert(((final_dec.get_cloned("enabled") ?? .Null).as_bool() ?? true) == false)
+    assert(((final_dec.get_cloned("name") ?? .Null).as_str() ?? "") == "brand_new_string")
+
+    // 2. Blobbed LZ4 v5 (chained dict frames): rewrap refused, decode & set_blob work
+    let v5_blob_lz4: Vec<u8> = make_test_v5_object_sample(1u32, true)?
+    assert(is_blobbed_lz4_v5(v5_blob_lz4.view_of()))
+    let refused: Result<Vec<u8>, DecodeError> = try { kv3_rewrap_uncompressed(v5_blob_lz4.view_of())? }
+    assert(refused.is_err())
+    let bdec: Kv3Value = kv3_decode(v5_blob_lz4.view_of())?
+    let orig_b2: Vec<u8> = std.bytes.of_str("alpha-beta-gamma-SECOND-BLOB-payload")
+    match bdec.get_cloned("blob2") ?? .Null {
+        .Binary(b) => assert(bytes_eq(b.view_of(), orig_b2.view_of())),
+        _ => assert(false),
+    }
+    let new_b2: Vec<u8> = std.bytes.of_str("replaced-longer-blob-payload-with-extra-bytes-123456")
+    let blob_patched: Vec<u8> = kv3_set_blob(v5_blob_lz4.view_of(), orig_b2.view_of(), new_b2.view_of())?
+    assert(is_blobbed_lz4_v5(blob_patched.view_of()))
+    let bdec2: Kv3Value = kv3_decode(blob_patched.view_of())?
+    match bdec2.get_cloned("blob2") ?? .Null {
+        .Binary(b) => assert(bytes_eq(b.view_of(), new_b2.view_of())),
+        _ => assert(false),
+    }
+
+    // 3. ZSTD v5 (pure Blood std.compress.zstd): both no-blob and blobbed decode cleanly
+    let v5_zstd: Vec<u8> = make_test_v5_object_sample(2u32, false)?
+    let zdec: Kv3Value = kv3_decode(v5_zstd.view_of())?
+    assert(((zdec.get_cloned("count") ?? .Null).as_int() ?? 0) == 42)
+    let zrewrap: Vec<u8> = kv3_rewrap_uncompressed(v5_zstd.view_of())?
+    assert(read_u32_le(zrewrap.view_of(), 20u64) == 0u32)
+    assert(kv3_value_eq(kv3_decode(zrewrap.view_of())?, zdec))
+
+    let v5_blob_zstd: Vec<u8> = make_test_v5_object_sample(2u32, true)?
+    let zbdec: Kv3Value = kv3_decode(v5_blob_zstd.view_of())?
+    match zbdec.get_cloned("blob1") ?? .Null {
+        .Binary(b) => assert(bytes_eq(b.view_of(), std.bytes.of_str("alpha-beta-gamma-alpha-beta-gamma").view_of())),
+        _ => assert(false),
+    }
+}
+
+test "pack_directory and VpkArchive roundtrip with overlay fallback and path safety" {
+    assert(normalize_resource_path("models/hero/body.vmdl_c").is_some())
+    assert(normalize_resource_path("models\\hero\\body.vmdl_c") == .Some("models/hero/body.vmdl_c"))
+    assert(normalize_resource_path("../escape.txt").is_none())
+    assert(normalize_resource_path("/abs.txt").is_none())
+    assert(normalize_resource_path("dir/CON.txt").is_none())
+    assert(normalize_resource_path("dir/lpt1.vtex_c").is_none())
+    assert(normalize_resource_path("dir/trailing.").is_none())
+    assert(normalize_resource_path("dir/a:b").is_none())
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("source2-vpk-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let src: str = std.path.join(root, "src")
+        let nested: str = std.path.join(src, "materials/hero")
+        let ov: str = std.path.join(root, "overlay")
+        let ov_nested: str = std.path.join(ov, "materials/hero")
+        let out_dir: str = std.path.join(root, "extracted")
+        let vpk_path: str = std.path.join(root, "pak01_dir.vpk")
+        let fb_src: str = std.path.join(root, "fb_src")
+        let fb_vpk: str = std.path.join(root, "fb_dir.vpk")
+
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.make_dir_all(ov_nested)?
+        std.sys.Fs.make_dir_all(fb_src)?
+
+        std.sys.Fs.write(std.path.join(src, "root.txt"), std.bytes.of_str("root-data"))?
+        std.sys.Fs.write(std.path.join(nested, "body.vmat_c"), std.bytes.of_str("packed-body"))?
+        std.sys.Fs.write(std.path.join(nested, "empty.bin"), [])?
+        std.sys.Fs.write(std.path.join(ov_nested, "body.vmat_c"), std.bytes.of_str("overlay-body"))?
+        std.sys.Fs.write(std.path.join(fb_src, "shared.txt"), std.bytes.of_str("from-fallback"))?
+
+        let packed_n: u64 = pack_directory(src, vpk_path)?
+        assert(packed_n == 3u64)
+        let fb_n: u64 = pack_directory(fb_src, fb_vpk)?
+        assert(fb_n == 1u64)
+
+        let arch: VpkArchive = VpkArchive.open(vpk_path)?
+        assert(arch.list_entries().len() == 3u64)
+        assert(bytes_eq(arch.extract_entry("materials/hero/body.vmat_c")?.view_of(), std.bytes.of_str("packed-body").view_of()))
+        assert(bytes_eq(arch.extract_entry("root.txt")?.view_of(), std.bytes.of_str("root-data").view_of()))
+        assert(arch.extract_entry("materials/hero/empty.bin")?.len() == 0u64)
+        let too_big: Result<Vec<u8>, Source2Error> = try { arch.extract_entry_limited("root.txt", 4u64)? }
+        assert(too_big.is_err())
+        assert(arch.extract_all_to(out_dir)? == 3u64)
+        assert(std.sys.Fs.read_text(std.path.join(out_dir, "materials/hero/body.vmat_c"))? == "packed-body")
+
+        let fb: VpkArchive = VpkArchive.open(fb_vpk)?
+        let arch2: VpkArchive = VpkArchive.open_with_overlay(vpk_path, .Some(ov))?
+        arch2 = arch2.with_fallbacks([move fb]).with_preview_report()
+        assert(bytes_eq(arch2.extract_entry("materials/hero/body.vmat_c")?.view_of(), std.bytes.of_str("overlay-body").view_of()))
+        assert(bytes_eq(arch2.extract_entry("shared.txt")?.view_of(), std.bytes.of_str("from-fallback").view_of()))
+        let missing: Result<Vec<u8>, Source2Error> = try { arch2.extract_entry("nope.txt")? }
+        assert(missing.is_err())
+        let rep: PreviewReport = arch2.preview_report()
+        assert(rep.dependencies.len() == 2u64)
+        assert(rep.issues.len() == 1u64)
+        assert(rep.issues[0u64].kind == .MissingDependency)
+    }
+}
+
+test "material_repair references drawn_materials and hide_draw_calls" {
+    let rerl_init: Vec<u8> = make_test_rerl_block([RerlRef { id: 100u64, path: "materials/a.vmat" }])
+    let model: Vec<u8> = build_resource([
+        ResourceBlockInput { kind: BLOCK_TYPE_MDAT, data: make_test_mesh_kv3(["materials/body.vmat", "materials/hat.vmat"])? },
+        ResourceBlockInput { kind: make_fourcc(77u8, 86u8, 84u8, 88u8), data: [1u8, 2u8, 3u8] },
+        ResourceBlockInput { kind: BLOCK_TYPE_MDAT, data: make_test_mesh_kv3(["materials/hat.vmat", "materials/body.vmat"])? },
+        ResourceBlockInput { kind: BLOCK_TYPE_RERL, data: move rerl_init },
+    ])?
+
+    let refs: Vec<RerlRef> = mr_references(model.view_of())?
+    assert(refs.len() == 1u64)
+    assert(refs[0u64].id == 100u64)
+    assert(refs[0u64].path == "materials/a.vmat")
+
+    let model2: Vec<u8> = mr_add_references(model.view_of(), [RerlRef { id: 200u64, path: "materials/b.vmat" }])?
+    assert(mr_references(model2.view_of())?.len() == 2u64)
+    let conflict: Result<Vec<u8>, RepairError> = try { mr_add_references(model2.view_of(), [RerlRef { id: 999u64, path: "materials/a.vmat" }])? }
+    assert(conflict.is_err())
+    let collision: Result<Vec<u8>, RepairError> = try { mr_add_references(model2.view_of(), [RerlRef { id: 100u64, path: "materials/c.vmat" }])? }
+    assert(collision.is_err())
+
+    let drawn: Vec<str> = mr_drawn_materials(model.view_of())?
+    assert(drawn.len() == 2u64)
+    assert(drawn[0u64] == "materials/body.vmat")
+    assert(drawn[1u64] == "materials/hat.vmat")
+
+    let hidden_opt: Option<Vec<u8>> = hide_draw_calls(model.view_of(), ["Materials\\Hat.vmat_c"])?
+    let .Some(hidden) = hidden_opt else { assert(false); return }
+    let hr: Resource = resource_parse(hidden.view_of())?
+    let m0: Kv3Value = kv3_decode(hr.get_block_by_index(0u64) ?? b"")?
+    let d0: Kv3Value = ((m0.get_cloned("m_sceneObjects") ?? .Null).as_array_view() ?? [])[0u64].get_cloned("m_drawCalls") ?? .Null
+    let d0a: [Kv3Value] = d0.as_array_view() ?? []
+    assert(((d0a[0u64].get_cloned("m_nIndexCount") ?? .Null).as_int() ?? -1) == 300)
+    assert(((d0a[1u64].get_cloned("m_nIndexCount") ?? .Null).as_int() ?? -1) == 0)
+    assert(bytes_eq(hr.get_block_by_index(1u64) ?? b"", [1u8, 2u8, 3u8]))
+
+    let untouched: Option<Vec<u8>> = hide_draw_calls(model.view_of(), ["materials/absent.vmat"])?
+    assert(untouched.is_none())
+}
+
+test "audio mp3_params parses CBR frames skips ID3v2 and rejects non-audio" {
+    let stream: Vec<u8> = []
+    for _ in 0u64..43u64 {
+        let f: Vec<u8> = Vec.filled<u8>(417u64, 0u8)
+        f[0u64] = 0xFFu8
+        f[1u64] = 0xFBu8
+        f[2u64] = 0x90u8
+        f[3u64] = 0x00u8
+        append_bytes(mut stream, f.view_of())
+    }
+    assert(is_mp3(stream.view_of()))
+    let params: VsndParams = mp3_params(stream.view_of(), false)?
+    assert(params.rate == 44100u32)
+    assert(params.channels == 2u32)
+    assert(params.sample_count == 43u32 * 1152u32)
+    assert(!params.looped)
+
+    let with_id3: Vec<u8> = [73u8, 68u8, 51u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8]
+    push_zeros(mut with_id3, 10u64)
+    append_bytes(mut with_id3, stream.view_of())
+    assert(is_mp3(with_id3.view_of()))
+    let p2: VsndParams = mp3_params(with_id3.view_of(), true)?
+    assert(p2.sample_count == 43u32 * 1152u32)
+    assert(p2.looped)
+
+    assert(!is_mp3(std.bytes.of_str("this is not audio at all").view_of()))
+    let bad: Result<VsndParams, VpkManagerError> = try { mp3_params(std.bytes.of_str("not mp3").view_of(), false)? }
+    assert(bad.is_err())
+}

@@ -1,0 +1,688 @@
+namespace source2
+
+priv const KV3_MAGIC_LEGACY: u32 = 0x03564B56u32
+priv const KV3_MAGIC_BASE: u32 = 0x4B563300u32
+priv const KV3_LZ4_FRAME_SIZE: u16 = 16384u16
+
+@derive(Copy)
+priv struct Kv3Cursor {
+    pub data: [u8]
+    pub pos: u64
+}
+
+priv fn kv3_cursor_take(mut c: Kv3Cursor, n: u64) -> [u8] fails { DecodeError } {
+    if c.pos > c.data.len() || n > c.data.len() - c.pos {
+        fail .Truncated(c.pos, n, c.data.len() - c.pos)
+    }
+    let start: u64 = c.pos
+    c.pos = start + n
+    c.data[start..c.pos]
+}
+
+priv fn kv3_cursor_u8(mut c: Kv3Cursor) -> u8 fails { DecodeError } {
+    let b: [u8] = kv3_cursor_take(mut c, 1u64)?
+    b[0u64]
+}
+
+priv fn kv3_cursor_u16(mut c: Kv3Cursor) -> u16 fails { DecodeError } {
+    let b: [u8] = kv3_cursor_take(mut c, 2u64)?
+    read_u16_le(b, 0u64)
+}
+
+priv fn kv3_cursor_u32(mut c: Kv3Cursor) -> u32 fails { DecodeError } {
+    let b: [u8] = kv3_cursor_take(mut c, 4u64)?
+    read_u32_le(b, 0u64)
+}
+
+priv fn kv3_cursor_i32(mut c: Kv3Cursor) -> i64 fails { DecodeError } {
+    kv3_cursor_u32(mut c)?.to_i32().to_i64()
+}
+
+priv fn kv3_cursor_u64(mut c: Kv3Cursor) -> u64 fails { DecodeError } {
+    let b: [u8] = kv3_cursor_take(mut c, 8u64)?
+    read_u64_le(b, 0u64)
+}
+
+@derive(Copy)
+priv struct Kv3SubCounts {
+    pub b1: i64 = 0
+    pub b2: i64 = 0
+    pub b4: i64 = 0
+    pub b8: i64 = 0
+}
+
+priv struct Kv3OwnedBuf {
+    pub data: Vec<u8>
+    pub pos: u64 = 0u64
+}
+
+priv fn kv3_obuf_new(move data: Vec<u8>) -> Kv3OwnedBuf {
+    Kv3OwnedBuf { data: move data, pos: 0u64 }
+}
+
+priv fn kv3_obuf_slice(src: [u8], start: u64, len: u64) -> Kv3OwnedBuf fails { DecodeError } {
+    let _end: u64 = checked_end(src.len(), start, len)?
+    kv3_obuf_new(copy_slice(src, start, len))
+}
+
+priv fn kv3_obuf_take(mut c: Kv3OwnedBuf, n: u64) -> u64 fails { DecodeError } {
+    if c.pos > c.data.len() || n > c.data.len() - c.pos {
+        fail .Truncated(c.pos, n, c.data.len() - c.pos)
+    }
+    let start: u64 = c.pos
+    c.pos = start + n
+    start
+}
+
+priv fn kv3_obuf_u8(mut c: Kv3OwnedBuf) -> u8 fails { DecodeError } {
+    let s: u64 = kv3_obuf_take(mut c, 1u64)?
+    c.data[s]
+}
+
+priv fn kv3_obuf_u16(mut c: Kv3OwnedBuf) -> u16 fails { DecodeError } {
+    let s: u64 = kv3_obuf_take(mut c, 2u64)?
+    read_u16_le(c.data.view_of(), s)
+}
+
+priv fn kv3_obuf_u32(mut c: Kv3OwnedBuf) -> u32 fails { DecodeError } {
+    let s: u64 = kv3_obuf_take(mut c, 4u64)?
+    read_u32_le(c.data.view_of(), s)
+}
+
+priv fn kv3_obuf_u64(mut c: Kv3OwnedBuf) -> u64 fails { DecodeError } {
+    let s: u64 = kv3_obuf_take(mut c, 8u64)?
+    read_u64_le(c.data.view_of(), s)
+}
+
+priv struct Kv3BufSet {
+    pub b1: Kv3OwnedBuf
+    pub b2: Kv3OwnedBuf
+    pub b4: Kv3OwnedBuf
+    pub b8: Kv3OwnedBuf
+}
+
+priv fn kv3_empty_bufset() -> Kv3BufSet {
+    Kv3BufSet {
+        b1: kv3_obuf_new([]),
+        b2: kv3_obuf_new([]),
+        b4: kv3_obuf_new([]),
+        b8: kv3_obuf_new([]),
+    }
+}
+
+priv struct Kv3ReadCtx {
+    pub version: u32
+    pub stats: Kv3EncodingStats
+    pub strings: Vec<str>
+    pub types: Kv3OwnedBuf
+    pub object_lengths: Kv3OwnedBuf
+    pub main: Kv3BufSet
+    pub aux: Kv3BufSet
+    pub blobs: Vec<Vec<u8>>
+    pub next_blob: u64 = 0u64
+}
+
+priv fn kv3_zstd_decompress(input: [u8], size_unc: u64) -> Vec<u8> fails { DecodeError } {
+    let out: Vec<u8> = std.compress.zstd.decompress(input, size_unc) catch {
+        _ => fail .Kv3("ZSTD decompress failed")
+    }
+    if out.len() != size_unc {
+        fail .Kv3("ZSTD decompress size mismatch")
+    }
+    out
+}
+
+priv fn kv3_zstd_decompress_frame_prefix(input: [u8], size_unc: u64) -> Vec<u8> fails { DecodeError } {
+    let (_info, frame_len) = std.compress.zstd.scan_frame(input) catch {
+        _ => fail .Kv3("ZSTD frame scan failed")
+    }
+    kv3_zstd_decompress(input[0..frame_len], size_unc)?
+}
+
+priv fn kv3_lz4_decompress_exact(input: [u8], size_unc: u64) -> Vec<u8> fails { DecodeError } {
+    let out: Vec<u8> = Vec.filled<u8>(size_unc, 0u8)
+    let n: u64 = lz4.decompress_block_slice_at(input, mut out.items.slice_mut(0u64, size_unc), 0u64) catch {
+        _ => fail .Kv3Lz4("LZ4 block decompress failed")
+    }
+    if n != size_unc {
+        fail .Kv3Lz4("expected $size_unc bytes, got $n")
+    }
+    out
+}
+
+priv fn kv3_read_buffer(input: [u8], compression: u32, size_unc: i64, size_comp: i64) -> (Vec<u8>, u64) fails { DecodeError } {
+    if size_unc < 0 { fail .Kv3("negative buffer size") }
+    let unc: u64 = size_unc.to_u64()
+    if compression == 0u32 {
+        if unc > input.len() { fail .Truncated(0u64, unc, input.len()) }
+        return (copy_slice(input, 0u64, unc), unc)
+    }
+    if compression == 1u32 {
+        if size_comp < 0 { fail .Kv3("negative comp size") }
+        let comp: u64 = size_comp.to_u64()
+        if comp > input.len() { fail .Truncated(0u64, comp, input.len()) }
+        let out: Vec<u8> = kv3_lz4_decompress_exact(input[0..comp], unc)?
+        return (move out, comp)
+    }
+    if compression == 2u32 {
+        if size_comp < 0 { fail .Kv3("negative comp size") }
+        let comp: u64 = size_comp.to_u64()
+        if comp > input.len() { fail .Truncated(0u64, comp, input.len()) }
+        let out: Vec<u8> = kv3_zstd_decompress(input[0..comp], unc)?
+        return (move out, comp)
+    }
+    fail .Kv3Compression(compression)
+}
+
+priv fn kv3_check_trailer(buf: [u8], at: u64) fails { DecodeError } {
+    let _e: u64 = checked_end(buf.len(), at, 4u64)?
+    if read_u32_le(buf, at) != KV3_TRAILER {
+        fail .Kv3("missing 0xFFEEDD00 trailer")
+    }
+}
+
+priv fn kv3_advance_lane(off: u64, count: i64, elem: u64) -> (u64, u64, u64) {
+    if count <= 0 {
+        return (off, 0u64, off)
+    }
+    let aligned: u64 = align_up(off, elem)
+    let len: u64 = count.to_u64() * elem
+    (aligned, len, aligned + len)
+}
+
+priv fn kv3_decompress_chained_lz4(frames: [u8], table: [u8], frame_size: u64, size_blobs: u64) -> Vec<u8> fails { DecodeError } {
+    if frame_size == 0u64 { fail .Kv3("zero blob frame size") }
+    let out: Vec<u8> = Vec.filled<u8>(size_blobs, 0u8)
+    let done: u64 = 0u64
+    let fp: u64 = 0u64
+    let t_idx: u64 = 0u64
+    while t_idx + 2u64 <= table.len() {
+        if done >= size_blobs { break }
+        let comp: u64 = read_u16_le(table, t_idx).to_u64()
+        t_idx += 2u64
+        let f_end: u64 = checked_end(frames.len(), fp, comp)?
+        let rem: u64 = size_blobs - done
+        let cap: u64 = if frame_size < rem { frame_size } else { rem }
+        let dst_end: u64 = done + cap
+        let n: u64 = lz4.decompress_block_slice_at(frames[fp..f_end], mut out.items.slice_mut(0u64, dst_end), done) catch {
+            _ => fail .Kv3Lz4("chained LZ4 blob frame failed")
+        }
+        if n == 0u64 { fail .Kv3("empty blob frame (no progress)") }
+        fp = f_end
+        done += n
+    }
+    if done != size_blobs { fail .Kv3("blob size mismatch") }
+    out
+}
+
+priv fn kv3_read_blobs(
+    rest: [u8],
+    buf2: [u8],
+    after_types: u64,
+    compression: u32,
+    frame_size: u64,
+    count_blocks: i64,
+    size_blobs: i64,
+    size_block_compressed: i64,
+) -> Vec<Vec<u8>> fails { DecodeError } {
+    if count_blocks < 0 || size_blobs < 0 { fail .Kv3("negative count") }
+    let count: u64 = count_blocks.to_u64()
+    let total_blobs: u64 = size_blobs.to_u64()
+    let lengths_len: u64 = count * 4u64
+    let _le: u64 = checked_end(buf2.len(), after_types, lengths_len)?
+    let lengths: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let lv: i32 = read_i32_le(buf2, after_types + i * 4u64)
+        lengths.push(i32_to_u64_checked(lv)?)
+    }
+    let off: u64 = after_types + lengths_len
+    kv3_check_trailer(buf2, off)?
+    off += 4u64
+
+    let blob_buf: Vec<u8> = if compression == 0u32 {
+        if total_blobs > rest.len() { fail .Truncated(0u64, total_blobs, rest.len()) }
+        copy_slice(rest, 0u64, total_blobs)
+    } else if compression == 1u32 {
+        if size_block_compressed < 0 { fail .Kv3("negative count") }
+        let tbl_len: u64 = size_block_compressed.to_u64()
+        let tbl_end: u64 = checked_end(buf2.len(), off, tbl_len)?
+        kv3_decompress_chained_lz4(rest, buf2[off..tbl_end], frame_size, total_blobs)?
+    } else if compression == 2u32 {
+        kv3_zstd_decompress_frame_prefix(rest, total_blobs)?
+    } else {
+        fail .Kv3Compression(compression)
+    }
+
+    let blobs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+    let p: u64 = 0u64
+    for i in 0..count {
+        let blen: u64 = lengths[i]
+        let end: u64 = checked_end(blob_buf.len(), p, blen)?
+        blobs.push(copy_slice(blob_buf.view_of(), p, blen))
+        p = end
+    }
+    blobs
+}
+
+priv fn kv3_layout_aux_v5(buf: [u8], counts: Kv3SubCounts) -> (Kv3BufSet, Vec<str>) fails { DecodeError } {
+    if counts.b1 < 0 { fail .Kv3("negative count") }
+    let b1_len: u64 = counts.b1.to_u64()
+    let off: u64 = b1_len
+    let (b2_start, b2_len, off2) = kv3_advance_lane(off, counts.b2, 2u64)
+    let (b4_start, b4_len, off3) = kv3_advance_lane(off2, counts.b4, 4u64)
+    let (b8_start, b8_len, _off4) = kv3_advance_lane(off3, counts.b8, 8u64)
+
+    let _str_c_end: u64 = checked_end(buf.len(), b4_start, 4u64)?
+    let str_count: u64 = i32_to_u64_checked(read_i32_le(buf, b4_start))?
+    let sp: u64 = 0u64
+    let strings: Vec<str> = Vec.with_capacity<str>(str_count)
+    for _ in 0..str_count {
+        let (s, next_sp) = read_cstr_at(buf, sp)?
+        strings.push(s)
+        sp = next_sp
+    }
+    let rem_b1: u64 = if sp <= b1_len { b1_len - sp } else { fail .Kv3("aux string table overflow") }
+    let b4_body_len: u64 = if b4_len >= 4u64 { b4_len - 4u64 } else { 0u64 }
+    let aux: Kv3BufSet = Kv3BufSet {
+        b1: kv3_obuf_slice(buf, sp, rem_b1)?,
+        b2: kv3_obuf_slice(buf, b2_start, b2_len)?,
+        b4: kv3_obuf_slice(buf, b4_start + 4u64, b4_body_len)?,
+        b8: kv3_obuf_slice(buf, b8_start, b8_len)?,
+    }
+    (move aux, move strings)
+}
+
+priv fn kv3_read_type(mut ctx: Kv3ReadCtx) -> (u8, u8) fails { DecodeError } {
+    let databyte: u8 = kv3_obuf_u8(mut ctx.types)?
+    let flag: u8 = 0u8
+    if (databyte & 0x80u8) != 0u8 {
+        let mask: u8 = if ctx.version >= 3u32 { 0x3Fu8 } else { 0x7Fu8 }
+        databyte = databyte & mask
+        flag = kv3_obuf_u8(mut ctx.types)?
+    }
+    ctx.stats.nodes += 1u64
+    if databyte > NODE_ARRAY_TYPE_BYTE_LENGTH {
+        ctx.stats.unsupported_v4_types += 1u64
+    }
+    if flag != 0u8 {
+        ctx.stats.flagged_nodes += 1u64
+    }
+    if databyte == NODE_ARRAY_TYPED || databyte == NODE_ARRAY_TYPE_BYTE_LENGTH || databyte == NODE_ARRAY_TYPE_AUXILIARY_BUFFER {
+        ctx.stats.typed_arrays += 1u64
+    }
+    if databyte == NODE_ARRAY_TYPE_AUXILIARY_BUFFER {
+        ctx.stats.auxiliary_arrays += 1u64
+    }
+    if databyte == NODE_INT32 || databyte == NODE_UINT32 || databyte == NODE_FLOAT || databyte == NODE_INT16 || databyte == NODE_UINT16 || databyte == NODE_INT32_AS_BYTE {
+        ctx.stats.narrow_numbers += 1u64
+    }
+    (databyte, flag)
+}
+
+priv fn kv3_lookup_string(ctx: Kv3ReadCtx, id: i32) -> str fails { DecodeError } {
+    if id == -1 { return "" }
+    if id < 0 { fail .Kv3("string id out of range") }
+    let idx: u64 = id.to_u64()
+    if idx >= ctx.strings.len() { fail .Kv3("string id out of range") }
+    ctx.strings[idx].clone()
+}
+
+priv fn kv3_read_value(mut ctx: Kv3ReadCtx, datatype: u8, flag: u8) -> (Kv3Value, Kv3Encoding) fails { DecodeError } {
+    if datatype == NODE_NULL { return (.Null, Kv3Encoding.leaf(datatype, flag)) }
+    if datatype == NODE_BOOLEAN_TRUE { return (.Bool(true), Kv3Encoding.leaf(datatype, flag)) }
+    if datatype == NODE_BOOLEAN_FALSE { return (.Bool(false), Kv3Encoding.leaf(datatype, flag)) }
+    if datatype == NODE_INT64_ZERO { return (.Int(0), Kv3Encoding.leaf(datatype, flag)) }
+    if datatype == NODE_INT64_ONE { return (.Int(1), Kv3Encoding.leaf(datatype, flag)) }
+    if datatype == NODE_DOUBLE_ZERO { return (.Double(0.0), Kv3Encoding.leaf(datatype, flag)) }
+    if datatype == NODE_DOUBLE_ONE { return (.Double(1.0), Kv3Encoding.leaf(datatype, flag)) }
+    if datatype == NODE_UINT32_ZERO { return (.UInt(0u64), Kv3Encoding.leaf(datatype, flag)) }
+    if datatype == NODE_UINT32_ONE { return (.UInt(1u64), Kv3Encoding.leaf(datatype, flag)) }
+    if datatype == NODE_INT8 {
+        let v: u8 = kv3_obuf_u8(mut ctx.main.b1)?
+        return (.Int(v.to_i8().to_i64()), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_BOOLEAN {
+        let v: u8 = kv3_obuf_u8(mut ctx.main.b1)?
+        return (.Bool(v == 1u8), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_INT32_AS_BYTE {
+        let v: u8 = kv3_obuf_u8(mut ctx.main.b1)?
+        return (.Int(v.to_i64()), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_INT16 {
+        let v: u16 = kv3_obuf_u16(mut ctx.main.b2)?
+        return (.Int(v.to_i16().to_i64()), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_UINT16 {
+        let v: u16 = kv3_obuf_u16(mut ctx.main.b2)?
+        return (.UInt(v.to_u64()), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_INT32 {
+        let v: u32 = kv3_obuf_u32(mut ctx.main.b4)?
+        return (.Int(v.to_i32().to_i64()), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_UINT32 {
+        let v: u32 = kv3_obuf_u32(mut ctx.main.b4)?
+        return (.UInt(v.to_u64()), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_FLOAT {
+        let bits: u32 = kv3_obuf_u32(mut ctx.main.b4)?
+        let d: f64 = std.f32.from_bits(bits).to_f64()
+        return (.Double(d), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_INT64 {
+        let v: u64 = kv3_obuf_u64(mut ctx.main.b8)?
+        return (.Int(v.to_i64()), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_UINT64 {
+        let v: u64 = kv3_obuf_u64(mut ctx.main.b8)?
+        return (.UInt(v), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_DOUBLE {
+        let bits: u64 = kv3_obuf_u64(mut ctx.main.b8)?
+        return (.Double(std.f64.from_bits(bits)), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_STRING {
+        let id: i32 = kv3_obuf_u32(mut ctx.main.b4)?.to_i32()
+        let s: str = kv3_lookup_string(ctx, id)?
+        return (.String(s), Kv3Encoding.leaf(datatype, flag))
+    }
+    if datatype == NODE_ARRAY {
+        let n: u64 = kv3_obuf_u32(mut ctx.main.b4)?.to_u64()
+        let items: Vec<Kv3Value> = Vec.with_capacity<Kv3Value>(n)
+        let encs: Vec<Kv3Encoding> = Vec.with_capacity<Kv3Encoding>(n)
+        for _ in 0..n {
+            let (it, ifl) = kv3_read_type(mut ctx)?
+            let (iv, ie) = kv3_read_value(mut ctx, it, ifl)?
+            items.push(move iv)
+            encs.push(move ie)
+        }
+        return (.Array(move items), Kv3Encoding { datatype: datatype, flag: flag, children: .Array(move encs) })
+    }
+    if datatype == NODE_ARRAY_TYPED || datatype == NODE_ARRAY_TYPE_BYTE_LENGTH {
+        let n: u64 = if datatype == NODE_ARRAY_TYPE_BYTE_LENGTH {
+            kv3_obuf_u8(mut ctx.main.b1)?.to_u64()
+        } else {
+            kv3_obuf_u32(mut ctx.main.b4)?.to_u64()
+        }
+        let (sub_t, sub_f) = kv3_read_type(mut ctx)?
+        let items: Vec<Kv3Value> = Vec.with_capacity<Kv3Value>(n)
+        let encs: Vec<Kv3Encoding> = Vec.with_capacity<Kv3Encoding>(n)
+        for _ in 0..n {
+            let (iv, ie) = kv3_read_value(mut ctx, sub_t, sub_f)?
+            items.push(move iv)
+            encs.push(move ie)
+        }
+        return (.Array(move items), Kv3Encoding { datatype: datatype, flag: flag, children: .Array(move encs) })
+    }
+    if datatype == NODE_ARRAY_TYPE_AUXILIARY_BUFFER {
+        let n: u64 = kv3_obuf_u8(mut ctx.main.b1)?.to_u64()
+        let (sub_t, sub_f) = kv3_read_type(mut ctx)?
+        std.mem.swap<Kv3BufSet>(mut ctx.main, mut ctx.aux)
+        let items: Vec<Kv3Value> = Vec.with_capacity<Kv3Value>(n)
+        let encs: Vec<Kv3Encoding> = Vec.with_capacity<Kv3Encoding>(n)
+        for _ in 0..n {
+            let res: Result<(Kv3Value, Kv3Encoding), DecodeError> = try { kv3_read_value(mut ctx, sub_t, sub_f)? }
+            match res {
+                .Ok(pair) => {
+                    let (iv, ie) = pair
+                    items.push(move iv)
+                    encs.push(move ie)
+                },
+                .Err(e) => {
+                    std.mem.swap<Kv3BufSet>(mut ctx.main, mut ctx.aux)
+                    fail e
+                },
+            }
+        }
+        std.mem.swap<Kv3BufSet>(mut ctx.main, mut ctx.aux)
+        return (.Array(move items), Kv3Encoding { datatype: datatype, flag: flag, children: .Array(move encs) })
+    }
+    if datatype == NODE_OBJECT {
+        let n: u64 = if ctx.version >= 5u32 {
+            kv3_obuf_u32(mut ctx.object_lengths)?.to_u64()
+        } else {
+            kv3_obuf_u32(mut ctx.main.b4)?.to_u64()
+        }
+        let pairs: Vec<Kv3Pair> = Vec.with_capacity<Kv3Pair>(n)
+        let encs: Vec<Kv3EncPair> = Vec.with_capacity<Kv3EncPair>(n)
+        for _ in 0..n {
+            let (vt, vf) = kv3_read_type(mut ctx)?
+            let id: i32 = kv3_obuf_u32(mut ctx.main.b4)?.to_i32()
+            let name: str = kv3_lookup_string(ctx, id)?
+            let (vv, ve) = kv3_read_value(mut ctx, vt, vf)?
+            encs.push(Kv3EncPair { key: name.clone(), encoding: move ve })
+            pairs.push(Kv3Pair { key: name, value: move vv })
+        }
+        return (.Object(move pairs), Kv3Encoding { datatype: datatype, flag: flag, children: .Object(move encs) })
+    }
+    if datatype == NODE_BINARY_BLOB {
+        let idx: u64 = ctx.next_blob
+        if idx >= ctx.blobs.len() { fail .Kv3("blob index out of range") }
+        let blob: Vec<u8> = std.mem.replace<Vec<u8>>(mut ctx.blobs[idx], [])
+        ctx.next_blob += 1u64
+        return (.Binary(move blob), Kv3Encoding.leaf(datatype, flag))
+    }
+    fail .Kv3NodeType(datatype)
+}
+
+priv fn kv3_decode_with_stats(data: [u8]) -> (Kv3Value, Kv3Encoding, Kv3EncodingStats) fails { DecodeError } {
+    let h: Kv3Cursor = Kv3Cursor { data: data, pos: 0u64 }
+    let magic: u32 = kv3_cursor_u32(mut h)?
+    if magic == KV3_MAGIC_LEGACY { fail .UnsupportedKv3(magic) }
+    let version: u32 = magic & 0xFFu32
+    if (magic & 0xFFFFFF00u32) != KV3_MAGIC_BASE || version < 1u32 || version > 5u32 {
+        fail .UnsupportedKv3(magic)
+    }
+    let _guid: [u8] = kv3_cursor_take(mut h, 16u64)?
+    let compression: u32 = kv3_cursor_u32(mut h)?
+
+    let count_b1: i64 = 0
+    let count_b4: i64 = 0
+    let count_b8: i64 = 0
+    let count_types: i64 = 0
+    let count_blocks: i64 = 0
+    let frame: u16 = 0u16
+    let size_blobs: i64 = 0
+    let size_block_compressed: i64 = 0
+    let size_unc_total: i64 = 0
+    let size_comp_total: i64 = 0
+
+    if version == 1u32 {
+        count_b1 = kv3_cursor_i32(mut h)?
+        count_b4 = kv3_cursor_i32(mut h)?
+        count_b8 = kv3_cursor_i32(mut h)?
+        size_unc_total = kv3_cursor_i32(mut h)?
+        size_comp_total = (data.len() - h.pos).to_i64()
+    } else {
+        let _dict: u16 = kv3_cursor_u16(mut h)?
+        frame = kv3_cursor_u16(mut h)?
+        if compression == 1u32 && frame != KV3_LZ4_FRAME_SIZE {
+            fail .Kv3("unexpected LZ4 frame size")
+        }
+        count_b1 = kv3_cursor_i32(mut h)?
+        count_b4 = kv3_cursor_i32(mut h)?
+        count_b8 = kv3_cursor_i32(mut h)?
+        count_types = kv3_cursor_i32(mut h)?
+        let _co: u16 = kv3_cursor_u16(mut h)?
+        let _ca: u16 = kv3_cursor_u16(mut h)?
+        size_unc_total = kv3_cursor_i32(mut h)?
+        size_comp_total = kv3_cursor_i32(mut h)?
+        count_blocks = kv3_cursor_i32(mut h)?
+        size_blobs = kv3_cursor_i32(mut h)?
+    }
+
+    let count_b2: i64 = 0
+    if version >= 4u32 {
+        count_b2 = kv3_cursor_i32(mut h)?
+        size_block_compressed = kv3_cursor_i32(mut h)?
+    }
+
+    let size_unc_buf1: i64 = size_unc_total
+    let size_comp_buf1: i64 = size_comp_total
+    let size_unc_buf2: i64 = 0
+    let size_comp_buf2: i64 = 0
+    let aux_counts: Kv3SubCounts = Kv3SubCounts {}
+    let main_obj_count: i64 = 0
+
+    if version >= 5u32 {
+        size_unc_buf1 = kv3_cursor_i32(mut h)?
+        size_comp_buf1 = kv3_cursor_i32(mut h)?
+        size_unc_buf2 = kv3_cursor_i32(mut h)?
+        size_comp_buf2 = kv3_cursor_i32(mut h)?
+        aux_counts = Kv3SubCounts { b1: count_b1, b2: count_b2, b4: count_b4, b8: count_b8 }
+        count_b1 = kv3_cursor_i32(mut h)?
+        count_b2 = kv3_cursor_i32(mut h)?
+        count_b4 = kv3_cursor_i32(mut h)?
+        count_b8 = kv3_cursor_i32(mut h)?
+        let _unk13: i64 = kv3_cursor_i32(mut h)?
+        main_obj_count = kv3_cursor_i32(mut h)?
+        let _ca2: i64 = kv3_cursor_i32(mut h)?
+        let _unk16: i64 = kv3_cursor_i32(mut h)?
+    }
+
+    if count_blocks > 0 && version < 4u32 {
+        fail .Kv3("binary blobs require KV3 v4+")
+    }
+
+    let (buf1, used1) = kv3_read_buffer(data[h.pos..data.len()], compression, size_unc_buf1, size_comp_buf1)?
+    h.pos += used1
+    let buf2: Vec<u8> = if version >= 5u32 {
+        let (b2, used2) = kv3_read_buffer(data[h.pos..data.len()], compression, size_unc_buf2, size_comp_buf2)?
+        h.pos += used2
+        move b2
+    } else {
+        []
+    }
+
+    let ctx: Kv3ReadCtx = if version >= 5u32 {
+        let (aux, strings) = kv3_layout_aux_v5(buf1.view_of(), aux_counts)?
+        let b2v: [u8] = buf2.view_of()
+        if main_obj_count < 0 || count_b1 < 0 || count_types < 0 { fail .Kv3("negative count") }
+        let ol_len: u64 = main_obj_count.to_u64() * 4u64
+        let mb1_start: u64 = ol_len
+        let mb1_len: u64 = count_b1.to_u64()
+        let (mb2_start, mb2_len, moff2) = kv3_advance_lane(mb1_start + mb1_len, count_b2, 2u64)
+        let (mb4_start, mb4_len, moff3) = kv3_advance_lane(moff2, count_b4, 4u64)
+        let (mb8_start, mb8_len, moff4) = kv3_advance_lane(moff3, count_b8, 8u64)
+        let types_start: u64 = moff4
+        let types_len: u64 = count_types.to_u64()
+        let after_types: u64 = checked_end(b2v.len(), types_start, types_len)?
+        if count_blocks == 0 {
+            kv3_check_trailer(b2v, after_types)?
+        }
+        let main_bs: Kv3BufSet = Kv3BufSet {
+            b1: kv3_obuf_slice(b2v, mb1_start, mb1_len)?,
+            b2: kv3_obuf_slice(b2v, mb2_start, mb2_len)?,
+            b4: kv3_obuf_slice(b2v, mb4_start, mb4_len)?,
+            b8: kv3_obuf_slice(b2v, mb8_start, mb8_len)?,
+        }
+        let blobs: Vec<Vec<u8>> = if count_blocks > 0 {
+            kv3_read_blobs(data[h.pos..data.len()], b2v, after_types, compression, frame.to_u64(), count_blocks, size_blobs, size_block_compressed)?
+        } else {
+            []
+        }
+        Kv3ReadCtx {
+            version: version,
+            stats: Kv3EncodingStats { version: version },
+            strings: move strings,
+            types: kv3_obuf_slice(b2v, types_start, types_len)?,
+            object_lengths: kv3_obuf_slice(b2v, 0u64, ol_len)?,
+            main: move main_bs,
+            aux: move aux,
+            blobs: move blobs,
+            next_blob: 0u64,
+        }
+    } else {
+        let b1v: [u8] = buf1.view_of()
+        if count_b1 < 0 { fail .Kv3("negative count") }
+        let sb1_len: u64 = count_b1.to_u64()
+        let (sb2_start, sb2_len, soff2) = kv3_advance_lane(sb1_len, count_b2, 2u64)
+        let (sb4_start, sb4_len, soff3) = kv3_advance_lane(soff2, count_b4, 4u64)
+        let (sb8_start, sb8_len, soff4) = if count_b8 > 0 {
+            kv3_advance_lane(soff3, count_b8, 8u64)
+        } else {
+            let a8: u64 = align_up(soff3, 8u64)
+            (a8, 0u64, a8)
+        }
+        let _sc_end: u64 = checked_end(b1v.len(), sb4_start, 4u64)?
+        let str_count: u64 = i32_to_u64_checked(read_i32_le(b1v, sb4_start))?
+        let strings_start: u64 = soff4
+        let sp: u64 = strings_start
+        let strings: Vec<str> = Vec.with_capacity<str>(str_count)
+        for _ in 0..str_count {
+            let (s, next_sp) = read_cstr_at(b1v, sp)?
+            strings.push(s)
+            sp = next_sp
+        }
+        let str_bytes: u64 = sp - strings_start
+        let types_len: u64 = if version == 1u32 {
+            if size_unc_total < 0 { fail .Kv3("negative count") }
+            let ut: u64 = size_unc_total.to_u64()
+            if ut > sp + 4u64 { ut - sp - 4u64 } else { 0u64 }
+        } else {
+            if count_types < 0 { fail .Kv3("negative count") }
+            let ct: u64 = count_types.to_u64()
+            if ct > str_bytes { ct - str_bytes } else { 0u64 }
+        }
+        let after_types: u64 = checked_end(b1v.len(), sp, types_len)?
+        if count_blocks == 0 {
+            kv3_check_trailer(b1v, after_types)?
+        }
+        let sb4_body_len: u64 = if sb4_len >= 4u64 { sb4_len - 4u64 } else { 0u64 }
+        let main_bs: Kv3BufSet = Kv3BufSet {
+            b1: kv3_obuf_slice(b1v, 0u64, sb1_len)?,
+            b2: kv3_obuf_slice(b1v, sb2_start, sb2_len)?,
+            b4: kv3_obuf_slice(b1v, sb4_start + 4u64, sb4_body_len)?,
+            b8: kv3_obuf_slice(b1v, sb8_start, sb8_len)?,
+        }
+        let blobs: Vec<Vec<u8>> = if count_blocks > 0 {
+            kv3_read_blobs(data[h.pos..data.len()], b1v, after_types, compression, frame.to_u64(), count_blocks, size_blobs, size_block_compressed)?
+        } else {
+            []
+        }
+        Kv3ReadCtx {
+            version: version,
+            stats: Kv3EncodingStats { version: version },
+            strings: move strings,
+            types: kv3_obuf_slice(b1v, sp, types_len)?,
+            object_lengths: kv3_obuf_new([]),
+            main: move main_bs,
+            aux: kv3_empty_bufset(),
+            blobs: move blobs,
+            next_blob: 0u64,
+        }
+    }
+
+    let (root_type, root_flag) = kv3_read_type(mut ctx)?
+    let (value, encoding) = kv3_read_value(mut ctx, root_type, root_flag)?
+    (move value, move encoding, ctx.stats)
+}
+
+/// Decode a binary KV3 v1..=5 DATA payload into a `Kv3Value` tree.
+pub fn kv3_decode(data: [u8]) -> Kv3Value fails { DecodeError } {
+    let (value, _enc, _stats) = kv3_decode_with_stats(data)?
+    value
+}
+
+/// Decode a binary KV3 payload together with its wire-level `Kv3Encoding` metadata.
+pub fn kv3_decode_preserving(data: [u8]) -> (Kv3Value, Kv3Encoding) fails { DecodeError } {
+    let (value, enc, _stats) = kv3_decode_with_stats(data)?
+    (move value, move enc)
+}
+
+/// Inspect wire-level KV3 encoding statistics while decoding the payload.
+pub fn kv3_encoding_stats(data: [u8]) -> Kv3EncodingStats fails { DecodeError } {
+    let (_value, _enc, stats) = kv3_decode_with_stats(data)?
+    stats
+}
+
+/// Reject rebuilt v4 payloads carrying node types unsupported by Source 2's v4 loader.
+pub fn kv3_validate_rebuilt_payload(data: [u8]) fails { DecodeError } {
+    if data.len() >= 4u64 && read_u32_le(data, 0u64) == 0x4B563304u32 {
+        let stats: Kv3EncodingStats = kv3_encoding_stats(data)?
+        if stats.unsupported_v4_types != 0u64 {
+            fail .Kv3("rebuilt v4 payload contains unsupported node types")
+        }
+    }
+}
