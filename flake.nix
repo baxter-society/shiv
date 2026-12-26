@@ -18,6 +18,7 @@
       nixpkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
         blood-nix.packages.${pkgs.stdenv.hostPlatform.system}.blood-ui
         zstd
+        zlib
         libarchive
         dbus.lib
         vulkan-loader
