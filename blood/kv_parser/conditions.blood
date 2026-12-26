@@ -1,0 +1,110 @@
+namespace kv_parser
+
+/// Convenience namespace companion for condition evaluation.
+@derive(Copy)
+pub struct Conditions {}
+
+/// Evaluate a KeyValues condition expression (e.g. `[$WIN32]`, `[!$OSX]`,
+/// `[($ON || $OFF) && $ON]`) without assigning meanings to its symbols.
+/// The resolver returns `.None` for unsupported symbols. Every operand is
+/// parsed so malformed syntax and unsupported symbols are reported even in an
+/// otherwise decisive boolean expression.
+pub fn evaluate_condition(raw: str, resolve: str -> Option<bool>) -> bool fails { KvError } {
+    let .Some(inner) = strip_brackets(raw) else {
+        fail .InvalidCondition { condition: raw.clone(), reason: "expected surrounding brackets" }
+    }
+    let expr = ConditionExpr { text: inner, pos: 0 }
+    let value = parse_or(mut expr, raw, resolve)?
+    skip_ws(mut expr)
+    if expr.pos < expr.text.len() {
+        fail .InvalidCondition { condition: raw.clone(), reason: "unexpected trailing input" }
+    }
+    value
+}
+
+pub fn Conditions.evaluate(raw: str, resolve: str -> Option<bool>) -> bool fails { KvError } {
+    evaluate_condition(raw, resolve)?
+}
+
+@derive(Copy)
+priv struct ConditionExpr {
+    text: view str
+    pos: u64
+}
+
+priv fn strip_brackets(raw: str) -> Option<view str> {
+    if raw.len() < 2 { return .None }
+    if raw.byte(0) != '[' || raw.byte(raw.len() - 1) != ']' { return .None }
+    .Some(raw[1..(raw.len() - 1)])
+}
+
+priv fn skip_ws(mut expr: ConditionExpr) {
+    while expr.pos < expr.text.len() {
+        let b = expr.text.byte(expr.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            expr.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn take_token(mut expr: ConditionExpr, tok: str) -> bool {
+    skip_ws(mut expr)
+    let rem = expr.text.len() - expr.pos
+    if rem < tok.len() { return false }
+    for i in 0..tok.len() {
+        if expr.text.byte(expr.pos + i) != tok.byte(i) {
+            return false
+        }
+    }
+    expr.pos += tok.len()
+    true
+}
+
+priv fn parse_or(mut expr: ConditionExpr, raw: str, resolve: str -> Option<bool>) -> bool fails { KvError } {
+    let value = parse_and(mut expr, raw, resolve)?
+    while take_token(mut expr, "||") {
+        let rhs = parse_and(mut expr, raw, resolve)?
+        value = value || rhs
+    }
+    value
+}
+
+priv fn parse_and(mut expr: ConditionExpr, raw: str, resolve: str -> Option<bool>) -> bool fails { KvError } {
+    let value = parse_atom(mut expr, raw, resolve)?
+    while take_token(mut expr, "&&") {
+        let rhs = parse_atom(mut expr, raw, resolve)?
+        value = value && rhs
+    }
+    value
+}
+
+priv fn parse_atom(mut expr: ConditionExpr, raw: str, resolve: str -> Option<bool>) -> bool fails { KvError } {
+    if take_token(mut expr, "!") {
+        return !parse_atom(mut expr, raw, resolve)?
+    }
+    if take_token(mut expr, "(") {
+        let value = parse_or(mut expr, raw, resolve)?
+        if !take_token(mut expr, ")") {
+            fail .InvalidCondition { condition: raw.clone(), reason: "missing ')'" }
+        }
+        return value
+    }
+    let _ = take_token(mut expr, "$")
+    let start = expr.pos
+    while expr.pos < expr.text.len() && is_ascii_ident_byte(expr.text.byte(expr.pos)) {
+        expr.pos += 1
+    }
+    if expr.pos == start {
+        fail .InvalidCondition { condition: raw.clone(), reason: "expected a symbol" }
+    }
+    let name: str = expr.text[start..expr.pos].clone()
+    match resolve(name) {
+        .Some(v) => v
+        .None => fail .InvalidCondition {
+            condition: raw.clone(),
+            reason: "unsupported symbol \"$name\"",
+        }
+    }
+}

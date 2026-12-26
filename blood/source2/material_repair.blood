@@ -1,0 +1,803 @@
+namespace source2
+
+/// A single entry in a Source 2 `RERL` external resource reference block.
+@derive(Eq, Show)
+pub struct RerlRef {
+    pub id: u64
+    pub path: str
+}
+
+/// A named role/path binding for `mr_bind_variants`.
+@derive(Eq, Show)
+pub struct VariantRole {
+    pub role: str
+    pub path: str
+}
+
+priv fn mr_dec_err(e: DecodeError) -> RepairError {
+    RepairError { msg: e.message() }
+}
+
+/// Fetch a named field from a `Kv3Value.Object` or fail with `RepairError`.
+pub fn mr_field(value: Kv3Value, name: str) -> Kv3Value fails { RepairError } {
+    let .Some(v) = value.get_cloned(name) else {
+        fail RepairError { msg: "missing $name" }
+    }
+    v
+}
+
+priv fn mr_param_value_key(table: str) -> str fails { RepairError } {
+    if table == "m_intParams" { return "m_nValue" }
+    if table == "m_floatParams" { return "m_flValue" }
+    if table == "m_vectorParams" { return "m_value" }
+    fail RepairError { msg: "unsupported parameter table" }
+}
+
+priv fn mr_named_param(value: Kv3Value, table: str, name: str) -> Kv3Value fails { RepairError } {
+    let tbl_val: Kv3Value = mr_field(value, table)?
+    let .Array(entries) = tbl_val else {
+        fail RepairError { msg: "expected parameter array" }
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..entries.len() {
+        let m_name: Option<str> = match entries[i].get_cloned("m_name") {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        }
+        if m_name is .Some(n) {
+            if n == name {
+                if found_idx.is_some() {
+                    fail RepairError { msg: "duplicate parameter $name" }
+                }
+                found_idx = .Some(i)
+            }
+        }
+    }
+    let .Some(idx) = found_idx else {
+        fail RepairError { msg: "missing parameter $name" }
+    }
+    let vkey: str = mr_param_value_key(table)?
+    mr_field(entries[idx], vkey)?
+}
+
+/// Decode a compiled resource's `DATA` block with preserved wire encodings and format GUID.
+pub fn mr_decode(bytes: [u8]) -> (Kv3Value, Kv3Encoding, Kv3Format) fails { RepairError } {
+    let res: Resource = resource_parse(bytes) catch { e => fail mr_dec_err(e) }
+    let data: [u8] = res.data_block() catch { e => fail mr_dec_err(e) }
+    let (val, enc) = kv3_decode_preserving(data) catch { e => fail mr_dec_err(e) }
+    let fmt: Kv3Format = Kv3Format.from_payload(data) catch { e => fail mr_dec_err(e) }
+    (move val, move enc, fmt)
+}
+
+priv fn mr_verify_blocks(before_bytes: [u8], after_bytes: [u8], allowed: [[u8; 4]]) fails { RepairError } {
+    let before: Resource = resource_parse(before_bytes) catch { e => fail mr_dec_err(e) }
+    let after: Resource = resource_parse(after_bytes) catch { e => fail mr_dec_err(e) }
+    if before.blocks.len() != after.blocks.len() {
+        fail RepairError { msg: "block registry changed" }
+    }
+    for i in 0..before.blocks.len() {
+        let ka: [u8; 4] = before.blocks[i].kind
+        let kb: [u8; 4] = after.blocks[i].kind
+        if !tag_eq(ka, kb) {
+            fail RepairError { msg: "unexpected change to block $i" }
+        }
+        let is_allowed: bool = false
+        for j in 0..allowed.len() {
+            if tag_eq(ka, allowed[j]) { is_allowed = true; break }
+        }
+        if !is_allowed {
+            let .Some(ba) = before.get_block_by_index(i) else { fail RepairError { msg: "unexpected change to block $i" } }
+            let .Some(bb) = after.get_block_by_index(i) else { fail RepairError { msg: "unexpected change to block $i" } }
+            if !bytes_eq(ba, bb) {
+                fail RepairError { msg: "unexpected change to block $i" }
+            }
+        }
+    }
+}
+
+priv fn mr_rebuild(bytes: [u8], value: Kv3Value, encoding: Kv3Encoding, format: Kv3Format) -> Vec<u8> fails { RepairError } {
+    let data: Vec<u8> = kv3_encode_preserving(value, encoding, format) catch { e => fail mr_dec_err(e) }
+    let res: Resource = resource_parse(bytes) catch { e => fail mr_dec_err(e) }
+    let output: Vec<u8> = res.rebuild_with_data_preserving(data.view_of()) catch { e => fail mr_dec_err(e) }
+    let (actual, actual_enc, actual_fmt) = mr_decode(output.view_of())?
+    if actual_fmt != format || !kv3_value_approx_eq(value, actual) || !kv3_encoding_preserved(value, encoding, actual_enc) {
+        fail RepairError { msg: "rebuilt DATA failed value/encoding verification" }
+    }
+    let allowed: [[u8; 4]; 1] = [BLOCK_TYPE_DATA]
+    mr_verify_blocks(bytes, output.view_of(), allowed)?
+    output
+}
+
+/// Parse all `(id, path)` entries from a resource's `RERL` block.
+pub fn mr_references(bytes: [u8]) -> Vec<RerlRef> fails { RepairError } {
+    let res: Resource = resource_parse(bytes) catch { e => fail mr_dec_err(e) }
+    let .Some(data) = res.find_block(BLOCK_TYPE_RERL) else {
+        fail RepairError { msg: "missing RERL" }
+    }
+    if data.len() < 8u64 { fail RepairError { msg: "truncated RERL" } }
+    let start: u64 = read_u32_le(data, 0u64).to_u64()
+    let count: u64 = read_u32_le(data, 4u64).to_u64()
+    if start < 8u64 || start > data.len() || count > (data.len() - start) / 16u64 {
+        fail RepairError { msg: "RERL table out of bounds" }
+    }
+    let out: Vec<RerlRef> = Vec.with_capacity<RerlRef>(count)
+    for i in 0..count {
+        let off: u64 = start + i * 16u64
+        let id: u64 = read_u64_le(data, off)
+        let rel: i64 = read_i64_le(data, off + 8u64)
+        let abs_i64: i64 = (off + 8u64).to_i64() + rel
+        if abs_i64 < 0 { fail RepairError { msg: "RERL name offset overflow" } }
+        let abs: u64 = abs_i64.to_u64()
+        if abs >= data.len() { fail RepairError { msg: "RERL name out of bounds" } }
+        let (path, _next) = read_cstr_at(data, abs) catch { _ => fail RepairError { msg: "unterminated RERL name" } }
+        out.push(RerlRef { id: id, path: path })
+    }
+    out
+}
+
+/// Append new `RERL` references, rejecting conflicting path/ID assignments or ID collisions.
+pub fn mr_add_references(bytes: [u8], additions: [RerlRef]) -> Vec<u8> fails { RepairError } {
+    let entries: Vec<RerlRef> = mr_references(bytes)?
+    for i in 0..additions.len() {
+        let add: RerlRef = additions[i]
+        let found_path: Option<u64> = .None
+        for j in 0..entries.len() {
+            if entries[j].path == add.path {
+                found_path = .Some(j)
+                break
+            }
+        }
+        match found_path {
+            .Some(j) => {
+                if entries[j].id != add.id {
+                    fail RepairError { msg: "conflicting resource ID" }
+                }
+            },
+            .None => {
+                for j in 0..entries.len() {
+                    if entries[j].id == add.id {
+                        fail RepairError { msg: "resource ID collision" }
+                    }
+                }
+                entries.push(RerlRef { id: add.id, path: add.path.clone() })
+            },
+        }
+    }
+    if entries.len() > 0xFFFFFFFFu64 {
+        fail RepairError { msg: "too many RERL entries" }
+    }
+    let data: Vec<u8> = Vec.filled<u8>(8u64 + entries.len() * 16u64, 0u8)
+    write_u32_le(mut data, 0u64, 8u32)
+    write_u32_le(mut data, 4u64, entries.len().to_u32())
+    for i in 0..entries.len() {
+        let off: u64 = 8u64 + i * 16u64
+        let rel: i64 = (data.len() - (off + 8u64)).to_i64()
+        write_u64_le(mut data, off, entries[i].id)
+        write_u64_le(mut data, off + 8u64, rel.to_u64())
+        let p: str = entries[i].path
+        for j in 0..p.len() { data.push(p.byte(j)) }
+        data.push(0u8)
+    }
+    let res: Resource = resource_parse(bytes) catch { e => fail mr_dec_err(e) }
+    let rerl_idx: Option<u64> = .None
+    for i in 0..res.blocks.len() {
+        if tag_eq(res.blocks[i].kind, BLOCK_TYPE_RERL) {
+            rerl_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = rerl_idx else { fail RepairError { msg: "missing RERL block" } }
+    let output: Vec<u8> = res.rebuild_with_block(idx, data.view_of()) catch { e => fail mr_dec_err(e) }
+    let check: Vec<RerlRef> = mr_references(output.view_of())?
+    if check.len() != entries.len() { fail RepairError { msg: "RERL round trip failed" } }
+    for i in 0..entries.len() {
+        if check[i].id != entries[i].id || check[i].path != entries[i].path {
+            fail RepairError { msg: "RERL round trip failed" }
+        }
+    }
+    let allowed: [[u8; 4]; 1] = [BLOCK_TYPE_RERL]
+    mr_verify_blocks(bytes, output.view_of(), allowed)?
+    output
+}
+
+/// Collect unique material paths drawn by all `MDAT` blocks in an embedded model resource.
+pub fn mr_drawn_materials(bytes: [u8]) -> Vec<str> fails { RepairError } {
+    let res: Resource = resource_parse(bytes) catch { e => fail mr_dec_err(e) }
+    let names: Vec<str> = []
+    for i in 0..res.blocks.len() {
+        if !tag_eq(res.blocks[i].kind, BLOCK_TYPE_MDAT) { continue }
+        let .Some(blk) = res.get_block_by_index(i) else { fail RepairError { msg: "missing mesh block" } }
+        let value: Kv3Value = kv3_decode(blk) catch { e => fail mr_dec_err(e) }
+        let .Array(scenes) = mr_field(value, "m_sceneObjects")? else {
+            fail RepairError { msg: "invalid scene objects" }
+        }
+        for s in 0..scenes.len() {
+            let .Array(draws) = mr_field(scenes[s], "m_drawCalls")? else {
+                fail RepairError { msg: "invalid draw calls" }
+            }
+            for d in 0..draws.len() {
+                let mat_opt: Option<str> = match draws[d].get_cloned("m_material") {
+                    .Some(v) => v.as_str(),
+                    .None => match draws[d].get_cloned("m_pMaterial") {
+                        .Some(v2) => v2.as_str(),
+                        .None => .None,
+                    },
+                }
+                let .Some(name) = mat_opt else {
+                    fail RepairError { msg: "missing draw material" }
+                }
+                let seen: bool = false
+                for k in 0..names.len() { if names[k] == name { seen = true; break } }
+                if !seen { names.push(name) }
+            }
+        }
+    }
+    if names.is_empty() {
+        fail RepairError { msg: "no embedded draw materials" }
+    }
+    names
+}
+
+priv fn mr_set_param_value(mut target: Kv3Value, table: str, name: str, move replacement: Kv3Value) fails { RepairError } {
+    let vkey: str = mr_param_value_key(table)?
+    let taken_t: Kv3Value = std.mem.replace<Kv3Value>(mut target, .Null)
+    let pairs: Vec<Kv3Pair> = match move taken_t {
+        .Object(xs) => xs,
+        other => {
+            target = move other
+            fail RepairError { msg: "invalid parameter table" }
+        },
+    }
+    defer { target = .Object(move pairs) }
+    for i in 0..pairs.len() {
+        if pairs[i].key == table {
+            let taken_p: Kv3Value = std.mem.replace<Kv3Value>(mut pairs[i].value, .Null)
+            let entries: Vec<Kv3Value> = match move taken_p {
+                .Array(xs) => xs,
+                other => {
+                    pairs[i].value = move other
+                    fail RepairError { msg: "invalid parameter table" }
+                },
+            }
+            defer { pairs[i].value = .Array(move entries) }
+            for j in 0..entries.len() {
+                let m_name: Option<str> = match entries[j].get_cloned("m_name") {
+                    .Some(v) => v.as_str(),
+                    .None => .None,
+                }
+                if m_name is .Some(n) {
+                    if n == name {
+                        if kv3_object_set(mut entries[j], vkey, move replacement) {
+                            return
+                        }
+                        fail RepairError { msg: "missing target value" }
+                    }
+                }
+            }
+            fail RepairError { msg: "missing target parameter" }
+        }
+    }
+    fail RepairError { msg: "missing parameter table" }
+}
+
+priv fn mr_strip_dynamic_tint_exprs(mut target: Kv3Value, mut encoding: Kv3Encoding) fails { RepairError } {
+    let .Some(ti) = target.find_key_index("m_dynamicParams") else {
+        fail RepairError { msg: "missing expressions" }
+    }
+    let .Some(ei) = encoding.find_key_index("m_dynamicParams") else {
+        fail RepairError { msg: "missing expression encoding" }
+    }
+    let taken_t: Kv3Value = std.mem.replace<Kv3Value>(mut target, .Null)
+    let tpairs: Vec<Kv3Pair> = match move taken_t {
+        .Object(xs) => xs,
+        other => {
+            target = move other
+            fail RepairError { msg: "invalid expressions" }
+        },
+    }
+    defer { target = .Object(move tpairs) }
+    let taken_arr: Kv3Value = std.mem.replace<Kv3Value>(mut tpairs[ti].value, .Null)
+    let exprs: Vec<Kv3Value> = match move taken_arr {
+        .Array(xs) => xs,
+        other => {
+            tpairs[ti].value = move other
+            fail RepairError { msg: "invalid expressions" }
+        },
+    }
+    let taken_e: Kv3EncodingChildren = std.mem.replace<Kv3EncodingChildren>(mut encoding.children, .None)
+    let epairs: Vec<Kv3EncPair> = match move taken_e {
+        .Object(xs) => xs,
+        other => {
+            tpairs[ti].value = .Array(move exprs)
+            encoding.children = move other
+            fail RepairError { msg: "invalid expression encoding" }
+        },
+    }
+    defer { encoding.children = .Object(move epairs) }
+    let taken_ea: Kv3EncodingChildren = std.mem.replace<Kv3EncodingChildren>(mut epairs[ei].encoding.children, .None)
+    let eencs: Vec<Kv3Encoding> = match move taken_ea {
+        .Array(xs) => xs,
+        other => {
+            tpairs[ti].value = .Array(move exprs)
+            epairs[ei].encoding.children = move other
+            fail RepairError { msg: "invalid expression encoding" }
+        },
+    }
+    if exprs.len() != eencs.len() {
+        tpairs[ti].value = .Array(move exprs)
+        epairs[ei].encoding.children = .Array(move eencs)
+        fail RepairError { msg: "expression encoding count mismatch" }
+    }
+    let kept_v: Vec<Kv3Value> = []
+    let kept_e: Vec<Kv3Encoding> = []
+    for i in 0..exprs.len() {
+        let m_name: Option<str> = match exprs[i].get_cloned("m_name") {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        }
+        let drop_it: bool = match m_name {
+            .Some(n) => n == "g_vColorTint1" || n == "g_flSelfIllumScale1",
+            .None => false,
+        }
+        if !drop_it {
+            kept_v.push(kv3_value_clone(exprs[i]))
+            kept_e.push(kv3_encoding_clone(eencs[i]))
+        }
+    }
+    tpairs[ti].value = .Array(move kept_v)
+    epairs[ei].encoding.children = .Array(move kept_e)
+}
+
+/// Port static self-illum glow parameters from `authored` onto `current`, removing dynamic tint expressions.
+pub fn mr_material_variant(current: [u8], authored: [u8], path: str) -> Vec<u8> fails { RepairError } {
+    let (target, encoding, format) = mr_decode(current)?
+    let (source, _se, _sf) = mr_decode(authored)?
+    let t_shader: Option<str> = mr_field(target, "m_shaderName")?.as_str()
+    let s_shader: Option<str> = mr_field(source, "m_shaderName")?.as_str()
+    let t_illum: Option<i64> = mr_named_param(target, "m_intParams", "F_SELF_ILLUM")?.as_int()
+    let s_illum: Option<i64> = mr_named_param(source, "m_intParams", "F_SELF_ILLUM")?.as_int()
+    let shader_ok: bool = match t_shader {
+        .Some(ts) => match s_shader {
+            .Some(ss) => ts == "pbr.vfx" && ss == ts,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !shader_ok || !(t_illum is .Some(1)) || !(s_illum is .Some(1)) {
+        fail RepairError { msg: "incompatible emissive shader interface" }
+    }
+    let tables: [str; 3] = ["m_floatParams", "m_floatParams", "m_vectorParams"]
+    let names: [str; 3] = ["g_flSelfIllumScale1", "g_flSelfIllumAlbedoFactor1", "g_vSelfIllumTint1"]
+    for i in 0..3 {
+        let replacement: Kv3Value = mr_named_param(source, tables[i], names[i])?
+        let original: Kv3Value = mr_named_param(target, tables[i], names[i])?
+        let valid: bool = match replacement {
+            .Double(a) => (original is .Double(_)) && std.f64.is_finite(a),
+            .Array(a) => match original {
+                .Array(b) => {
+                    if a.len() != 4u64 || b.len() != 4u64 {
+                        false
+                    } else {
+                        let ok: bool = true
+                        for k in 0..4 {
+                            let fv: Option<f64> = a[k].as_f64()
+                            match fv {
+                                .Some(f) => if !std.f64.is_finite(f) { ok = false },
+                                .None => ok = false,
+                            }
+                        }
+                        ok
+                    }
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+        if !valid {
+            fail RepairError { msg: "incompatible parameter ${names[i]}" }
+        }
+        mr_set_param_value(mut target, tables[i], names[i], move replacement)?
+    }
+    mr_strip_dynamic_tint_exprs(mut target, mut encoding)?
+    if !kv3_object_set(mut target, "m_materialName", .String(path.clone())) {
+        fail RepairError { msg: "missing material name" }
+    }
+    mr_rebuild(current, target, encoding, format)?
+}
+
+/// Rename a compiled material resource's `m_materialName` while preserving encoding metadata.
+pub fn mr_rename_material(current: [u8], path: str) -> Vec<u8> fails { RepairError } {
+    let (material, encoding, format) = mr_decode(current)?
+    if !kv3_object_set(mut material, "m_materialName", .String(path.clone())) {
+        fail RepairError { msg: "missing material name" }
+    }
+    mr_rebuild(current, material, encoding, format)?
+}
+
+/// Replace a single named texture parameter in a material and register its `RERL` reference.
+pub fn mr_replace_texture_parameter(current: [u8], name: str, move replacement: RerlRef) -> Vec<u8> fails { RepairError } {
+    let (material, encoding, format) = mr_decode(current)?
+    let .Some(ti) = material.find_key_index("m_textureParams") else {
+        fail RepairError { msg: "missing texture parameters" }
+    }
+    let taken_m: Kv3Value = std.mem.replace<Kv3Value>(mut material, .Null)
+    let pairs: Vec<Kv3Pair> = match move taken_m {
+        .Object(xs) => xs,
+        other => {
+            material = move other
+            fail RepairError { msg: "invalid texture parameters" }
+        },
+    }
+    let taken_p: Kv3Value = std.mem.replace<Kv3Value>(mut pairs[ti].value, .Null)
+    let params: Vec<Kv3Value> = match move taken_p {
+        .Array(xs) => xs,
+        other => {
+            pairs[ti].value = move other
+            material = .Object(move pairs)
+            fail RepairError { msg: "invalid texture parameters" }
+        },
+    }
+    let found: Option<u64> = .None
+    for i in 0..params.len() {
+        let m_name: Option<str> = match params[i].get_cloned("m_name") {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        }
+        if m_name is .Some(n) {
+            if n == name {
+                if found.is_some() {
+                    pairs[ti].value = .Array(move params)
+                    material = .Object(move pairs)
+                    fail RepairError { msg: "missing or ambiguous texture parameter" }
+                }
+                found = .Some(i)
+            }
+        }
+    }
+    let .Some(idx) = found else {
+        pairs[ti].value = .Array(move params)
+        material = .Object(move pairs)
+        fail RepairError { msg: "missing or ambiguous texture parameter" }
+    }
+    let .Some(cur_val) = params[idx].get_cloned("m_pValue") else {
+        pairs[ti].value = .Array(move params)
+        material = .Object(move pairs)
+        fail RepairError { msg: "missing texture path" }
+    }
+    if cur_val.as_str().is_none() {
+        pairs[ti].value = .Array(move params)
+        material = .Object(move pairs)
+        fail RepairError { msg: "invalid texture path" }
+    }
+    if !kv3_object_set(mut params[idx], "m_pValue", .String(replacement.path.clone())) {
+        pairs[ti].value = .Array(move params)
+        material = .Object(move pairs)
+        fail RepairError { msg: "missing texture path" }
+    }
+    pairs[ti].value = .Array(move params)
+    material = .Object(move pairs)
+    let output: Vec<u8> = mr_rebuild(current, material, encoding, format)?
+    let adds: Vec<RerlRef> = []
+    adds.push(move replacement)
+    mr_add_references(output.view_of(), adds.view_of())?
+}
+
+/// Bind material variant roles (`default` + `roles`) on a model using `template`'s group schema.
+pub fn mr_bind_variants(
+    current: [u8],
+    template: [u8],
+    target: str,
+    roles: [VariantRole],
+    ids: Map<str, u64>,
+) -> Vec<u8> fails { RepairError } {
+    let names: Vec<str> = mr_drawn_materials(current)?
+    let pos_opt: Option<u64> = .None
+    for i in 0..names.len() {
+        if names[i] == target { pos_opt = .Some(i); break }
+    }
+    let .Some(position) = pos_opt else {
+        fail RepairError { msg: "target is not an active draw material" }
+    }
+    let (model, encoding, format) = mr_decode(current)?
+    let .Array(existing) = mr_field(model, "m_materialGroups")? else {
+        fail RepairError { msg: "invalid existing material groups" }
+    }
+    if !existing.is_empty() {
+        let def_group: Kv3Value = kv3_value_clone(existing[0u64])
+        let def_name: Option<str> = mr_field(def_group, "m_name")?.as_str()
+        if !(def_name is .Some("default")) {
+            fail RepairError { msg: "first material group is not default" }
+        }
+        let def_mats: Kv3Value = mr_field(def_group, "m_materials")?
+        for i in 0..existing.len() {
+            let gname_opt: Option<str> = mr_field(existing[i], "m_name")?.as_str()
+            let .Some(gname) = gname_opt else { fail RepairError { msg: "invalid group name" } }
+            let role_ok: bool = gname == "default"
+            if !role_ok {
+                for r in 0..roles.len() {
+                    if roles[r].role == gname { role_ok = true; break }
+                }
+            }
+            if !role_ok || !kv3_value_eq(mr_field(existing[i], "m_materials")?, def_mats) {
+                fail RepairError { msg: "existing material variants require a reviewed merge" }
+            }
+        }
+    }
+    let (old_model, old_enc, _of) = mr_decode(template)?
+    let .Array(old_groups) = mr_field(old_model, "m_materialGroups")? else {
+        fail RepairError { msg: "invalid group template" }
+    }
+    if old_groups.is_empty() { fail RepairError { msg: "empty group template" } }
+    let tpl_val: Kv3Value = kv3_value_clone(old_groups[0u64])
+    let .Some(old_mg_enc) = old_enc.get_cloned("m_materialGroups") else {
+        fail RepairError { msg: "missing groups encoding" }
+    }
+    let .Array(old_mg_items) = old_mg_enc.children else {
+        fail RepairError { msg: "missing group template encoding" }
+    }
+    if old_mg_items.is_empty() { fail RepairError { msg: "missing group template encoding" } }
+    let tpl_enc: Kv3Encoding = kv3_encoding_clone(old_mg_items[0u64])
+    let .Some(mat_list_enc) = tpl_enc.get_cloned("m_materials") else {
+        fail RepairError { msg: "missing material encoding" }
+    }
+    let .Array(mat_items) = mat_list_enc.children else {
+        fail RepairError { msg: "missing material encoding" }
+    }
+    if mat_items.is_empty() { fail RepairError { msg: "missing material encoding" } }
+    let single_mat_enc: Kv3Encoding = kv3_encoding_clone(mat_items[0u64])
+
+    let out_values: Vec<Kv3Value> = []
+    let out_encs: Vec<Kv3Encoding> = []
+    let additions: Vec<RerlRef> = []
+
+    let total_groups: u64 = 1u64 + roles.len()
+    for gi in 0..total_groups {
+        let gname: str = if gi == 0u64 { "default" } else { roles[gi - 1u64].role.clone() }
+        let mats: Vec<Kv3Value> = Vec.with_capacity<Kv3Value>(names.len())
+        for ni in 0..names.len() { mats.push(.String(names[ni].clone())) }
+        if gi > 0u64 {
+            let rpath: str = roles[gi - 1u64].path.clone()
+            let .Some(rid) = ids.lookup(rpath) else {
+                fail RepairError { msg: "no resource ID for $rpath" }
+            }
+            additions.push(RerlRef { id: rid, path: rpath.clone() })
+            mats[position] = .String(rpath)
+        }
+        let v: Kv3Value = kv3_value_clone(tpl_val)
+        if !kv3_object_set(mut v, "m_name", .String(gname)) { fail RepairError { msg: "missing group name" } }
+        if !kv3_object_set(mut v, "m_materials", .Array(move mats)) { fail RepairError { msg: "missing group materials" } }
+        let me: Vec<Kv3Encoding> = Vec.with_capacity<Kv3Encoding>(names.len())
+        for _ in 0..names.len() { me.push(kv3_encoding_clone(single_mat_enc)) }
+        let mlist: Kv3Encoding = kv3_encoding_clone(mat_list_enc)
+        mlist.children = .Array(move me)
+        let meta: Kv3Encoding = kv3_encoding_clone(tpl_enc)
+        if !kv3_enc_object_set(mut meta, "m_materials", move mlist) {
+            fail RepairError { msg: "missing material list encoding" }
+        }
+        out_values.push(move v)
+        out_encs.push(move meta)
+    }
+    if !kv3_object_set(mut model, "m_materialGroups", .Array(move out_values)) {
+        fail RepairError { msg: "missing model material groups" }
+    }
+    let group_meta: Kv3Encoding = kv3_encoding_clone(old_mg_enc)
+    group_meta.children = .Array(move out_encs)
+    if !kv3_enc_object_set(mut encoding, "m_materialGroups", move group_meta) {
+        fail RepairError { msg: "missing model groups encoding" }
+    }
+    let output: Vec<u8> = mr_rebuild(current, model, encoding, format)?
+    let final_out: Vec<u8> = mr_add_references(output.view_of(), additions.view_of())?
+    let allowed: [[u8; 4]; 2] = [BLOCK_TYPE_DATA, BLOCK_TYPE_RERL]
+    mr_verify_blocks(current, final_out.view_of(), allowed)?
+    final_out
+}
+
+/// Isolate a mesh material binding to `replacement` for the named mesh groups only.
+pub fn mr_isolate_mesh_material(
+    current: [u8],
+    groups: [str],
+    target: str,
+    move replacement: RerlRef,
+) -> (Vec<u8>, u64) fails { RepairError } {
+    let (model, _enc, _fmt) = mr_decode(current)?
+    let .Array(names) = mr_field(model, "m_meshGroups")? else {
+        fail RepairError { msg: "invalid mesh groups" }
+    }
+    let .Array(masks) = mr_field(model, "m_refMeshGroupMasks")? else {
+        fail RepairError { msg: "invalid mesh group masks" }
+    }
+    if groups.is_empty() {
+        fail RepairError { msg: "empty mesh selection" }
+    }
+    let selected: u64 = 0u64
+    for gi in 0..groups.len() {
+        let g: str = groups[gi]
+        let found: Option<u64> = .None
+        for ni in 0..names.len() {
+            let n_opt: Option<str> = names[ni].as_str()
+            if n_opt is .Some(ns) {
+                if ns == g {
+                    if found.is_some() { fail RepairError { msg: "missing or ambiguous group $g" } }
+                    found = .Some(ni)
+                }
+            }
+        }
+        let .Some(idx) = found else { fail RepairError { msg: "missing or ambiguous group $g" } }
+        if idx >= 64u64 { fail RepairError { msg: "too many mesh groups" } }
+        selected = selected | (1u64 << idx)
+    }
+
+    let original: Resource = resource_parse(current) catch { e => fail mr_dec_err(e) }
+    let .Some(ctrl_bytes) = original.find_block(BLOCK_TYPE_CTRL) else {
+        fail RepairError { msg: "missing mesh registry" }
+    }
+    let control: Kv3Value = kv3_decode(ctrl_bytes) catch { e => fail mr_dec_err(e) }
+    let .Array(registry) = mr_field(control, "embedded_meshes")? else {
+        fail RepairError { msg: "invalid mesh registry" }
+    }
+
+    let output: Vec<u8> = copy_slice(current, 0u64, current.len())
+    let changed: u64 = 0u64
+    let covered: u64 = 0u64
+    let seen_meshes: Set<u64> = Set.new()
+    let seen_blocks: Set<u64> = Set.new()
+
+    for ei in 0..registry.len() {
+        let entry: Kv3Value = kv3_value_clone(registry[ei])
+        let .Some(mesh_i64) = mr_field(entry, "m_nMeshIndex")?.as_int() else {
+            fail RepairError { msg: "invalid mesh index" }
+        }
+        if mesh_i64 < 0 { fail RepairError { msg: "invalid mesh index" } }
+        let mesh_idx: u64 = mesh_i64.to_u64()
+        if mesh_idx >= masks.len() { fail RepairError { msg: "invalid mesh mask" } }
+        let .Some(mask) = masks[mesh_idx].as_uint() else {
+            fail RepairError { msg: "invalid mesh mask" }
+        }
+        if (mask & selected) == 0u64 { continue }
+        if (mask & (std.u64.MAX ^ selected)) != 0u64 {
+            fail RepairError { msg: "selected mesh also belongs to an unselected group" }
+        }
+        if !seen_meshes.insert(mesh_idx) {
+            fail RepairError { msg: "duplicate selected mesh index" }
+        }
+        covered = covered | (mask & selected)
+
+        let .Some(blk_i64) = mr_field(entry, "m_nDataBlock")?.as_int() else {
+            fail RepairError { msg: "invalid data block" }
+        }
+        if blk_i64 < 0 { fail RepairError { msg: "invalid data block" } }
+        let blk_idx: u64 = blk_i64.to_u64()
+        if !seen_blocks.insert(blk_idx) {
+            fail RepairError { msg: "duplicate selected mesh block" }
+        }
+        if blk_idx >= original.blocks.len() || !tag_eq(original.blocks[blk_idx].kind, BLOCK_TYPE_MDAT) {
+            fail RepairError { msg: "selected block is not MDAT" }
+        }
+        let .Some(blk_bytes) = original.get_block_by_index(blk_idx) else {
+            fail RepairError { msg: "missing selected mesh" }
+        }
+        let (expected, before_enc) = kv3_decode_preserving(blk_bytes) catch { e => fail mr_dec_err(e) }
+        let edits: Vec<Kv3StringEdit> = []
+        let .Some(soi) = expected.find_key_index("m_sceneObjects") else {
+            fail RepairError { msg: "missing scene objects" }
+        }
+        let taken_exp: Kv3Value = std.mem.replace<Kv3Value>(mut expected, .Null)
+        let epairs: Vec<Kv3Pair> = match move taken_exp {
+            .Object(xs) => xs,
+            other => {
+                expected = move other
+                fail RepairError { msg: "invalid scene objects" }
+            },
+        }
+        let taken_objs: Kv3Value = std.mem.replace<Kv3Value>(mut epairs[soi].value, .Null)
+        let objects: Vec<Kv3Value> = match move taken_objs {
+            .Array(xs) => xs,
+            other => {
+                epairs[soi].value = move other
+                expected = .Object(move epairs)
+                fail RepairError { msg: "invalid scene objects" }
+            },
+        }
+        for si in 0..objects.len() {
+            let .Some(dci) = objects[si].find_key_index("m_drawCalls") else {
+                epairs[soi].value = .Array(move objects)
+                expected = .Object(move epairs)
+                fail RepairError { msg: "missing draw calls" }
+            }
+            let taken_so: Kv3Value = std.mem.replace<Kv3Value>(mut objects[si], .Null)
+            let spairs: Vec<Kv3Pair> = match move taken_so {
+                .Object(xs) => xs,
+                other => {
+                    objects[si] = move other
+                    epairs[soi].value = .Array(move objects)
+                    expected = .Object(move epairs)
+                    fail RepairError { msg: "invalid draw calls" }
+                },
+            }
+            let taken_dc: Kv3Value = std.mem.replace<Kv3Value>(mut spairs[dci].value, .Null)
+            let draws: Vec<Kv3Value> = match move taken_dc {
+                .Array(xs) => xs,
+                other => {
+                    spairs[dci].value = move other
+                    objects[si] = .Object(move spairs)
+                    epairs[soi].value = .Array(move objects)
+                    expected = .Object(move epairs)
+                    fail RepairError { msg: "invalid draw calls" }
+                },
+            }
+            for di in 0..draws.len() {
+                let key: str = if draws[di].find_key_index("m_material").is_some() {
+                    "m_material"
+                } else {
+                    "m_pMaterial"
+                }
+                let .Some(dv) = draws[di].get_cloned(key) else {
+                    spairs[dci].value = .Array(move draws)
+                    objects[si] = .Object(move spairs)
+                    epairs[soi].value = .Array(move objects)
+                    expected = .Object(move epairs)
+                    fail RepairError { msg: "missing material" }
+                }
+                let .Some(cur_mat) = dv.as_str() else {
+                    spairs[dci].value = .Array(move draws)
+                    objects[si] = .Object(move spairs)
+                    epairs[soi].value = .Array(move objects)
+                    expected = .Object(move epairs)
+                    fail RepairError { msg: "missing material" }
+                }
+                if cur_mat != target { continue }
+                let _ = kv3_object_set(mut draws[di], key, .String(replacement.path.clone()))
+                let p: Vec<Kv3Seg> = [.Key("m_sceneObjects"), .Index(si), .Key("m_drawCalls"), .Index(di), .Key(key)]
+                edits.push(Kv3StringEdit { path: move p, value: replacement.path.clone() })
+            }
+            spairs[dci].value = .Array(move draws)
+            objects[si] = .Object(move spairs)
+        }
+        epairs[soi].value = .Array(move objects)
+        expected = .Object(move epairs)
+        if edits.is_empty() {
+            fail RepairError { msg: "selected mesh does not draw the expected material" }
+        }
+        let edited: Vec<u8> = kv3_set_strings_adding(blk_bytes, edits.view_of()) catch { e => fail mr_dec_err(e) }
+        let (actual, actual_enc) = kv3_decode_preserving(edited.view_of()) catch { e => fail mr_dec_err(e) }
+        let fmt_b: Kv3Format = Kv3Format.from_payload(blk_bytes) catch { e => fail mr_dec_err(e) }
+        let fmt_e: Kv3Format = Kv3Format.from_payload(edited.view_of()) catch { e => fail mr_dec_err(e) }
+        if !kv3_value_approx_eq(expected, actual) || !kv3_encoding_eq(before_enc, actual_enc) || fmt_b != fmt_e {
+            fail RepairError { msg: "mesh binding edit changed unrelated values or encodings" }
+        }
+        let cur_res: Resource = resource_parse(output.view_of()) catch { e => fail mr_dec_err(e) }
+        let next_out: Vec<u8> = cur_res.rebuild_with_block(blk_idx, edited.view_of()) catch { e => fail mr_dec_err(e) }
+        output = move next_out
+        changed += 1u64
+    }
+    if changed == 0u64 {
+        fail RepairError { msg: "no matching selected meshes" }
+    }
+    if covered != selected {
+        fail RepairError { msg: "selected mesh groups are not fully represented by embedded meshes" }
+    }
+    for mi in 0..masks.len() {
+        let m_opt: Option<u64> = masks[mi].as_uint()
+        if m_opt is .Some(m) {
+            if (m & selected) != 0u64 && !seen_meshes.contains(mi) {
+                fail RepairError { msg: "selected mesh groups are not fully represented by embedded meshes" }
+            }
+        }
+    }
+    let adds: Vec<RerlRef> = []
+    adds.push(move replacement)
+    let final_out: Vec<u8> = mr_add_references(output.view_of(), adds.view_of())?
+    let allowed: [[u8; 4]; 2] = [BLOCK_TYPE_MDAT, BLOCK_TYPE_RERL]
+    mr_verify_blocks(current, final_out.view_of(), allowed)?
+    let final_res: Resource = resource_parse(final_out.view_of()) catch { e => fail mr_dec_err(e) }
+    for bi in 0..original.blocks.len() {
+        if !seen_blocks.contains(bi) && tag_eq(original.blocks[bi].kind, BLOCK_TYPE_MDAT) {
+            let .Some(ob) = original.get_block_by_index(bi) else { fail RepairError { msg: "unselected mesh changed" } }
+            let .Some(nb) = final_res.get_block_by_index(bi) else { fail RepairError { msg: "unselected mesh changed" } }
+            if !bytes_eq(ob, nb) {
+                fail RepairError { msg: "unselected mesh changed" }
+            }
+        }
+    }
+    (move final_out, changed)
+}

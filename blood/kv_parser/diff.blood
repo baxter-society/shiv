@@ -1,0 +1,987 @@
+namespace kv_parser
+
+/// Generator for structural diffs between two `KeyValuesObject` trees.
+@derive(Copy)
+pub struct DiffGenerator {}
+
+/// Applicator for applying `DocumentDiff` changes to data objects or ASTs.
+@derive(Copy)
+pub struct DiffApplicator {}
+
+/// Generate diff between two data objects.
+pub fn DiffGenerator.generate_diff(source: KeyValuesObject, target: KeyValuesObject) -> DocumentDiff {
+    let changes: Vec<DiffEntry> = []
+    compare_objects(.Object(source.clone()), .Object(target.clone()), "", mut changes)
+    DocumentDiff { changes }
+}
+
+priv fn join_path(prefix: str, key: str) -> str {
+    if prefix.is_empty() { key.clone() } else { "$prefix.$key" }
+}
+
+priv fn compare_objects(
+    source: KeyValuesValue,
+    target: KeyValuesValue,
+    path: str,
+    mut changes: Vec<DiffEntry>,
+) {
+    match (source, target) {
+        (.Object(src_obj), .Object(tgt_obj)) => {
+            let src_keys = src_obj.keys_view()
+            for i in 0..src_keys.len() {
+                let key = src_keys[i]
+                if !tgt_obj.contains(key) {
+                    let .Some(old_val) = src_obj.get_view(key) else { continue }
+                    changes.push(DiffEntry {
+                        op: .Remove,
+                        path: join_path(path, key),
+                        old_value: .Some(old_val.to_owned()),
+                        new_value: .None,
+                    })
+                }
+            }
+
+            let tgt_keys = tgt_obj.keys_view()
+            for i in 0..tgt_keys.len() {
+                let key = tgt_keys[i]
+                let .Some(tgt_val) = tgt_obj.get_view(key) else { continue }
+                let full_path = join_path(path, key)
+                if src_obj.get_view(key) is .Some(src_val) {
+                    if !kv_values_equal(src_val, tgt_val) {
+                        if src_val is .Object(_) && tgt_val is .Object(_) {
+                            compare_objects(src_val.to_owned(), tgt_val.to_owned(), full_path, mut changes)
+                        } else {
+                            changes.push(DiffEntry {
+                                op: .Replace,
+                                path: full_path,
+                                old_value: .Some(src_val.to_owned()),
+                                new_value: .Some(tgt_val.to_owned()),
+                            })
+                        }
+                    }
+                } else {
+                    changes.push(DiffEntry {
+                        op: .Add,
+                        path: full_path,
+                        old_value: .None,
+                        new_value: .Some(tgt_val.to_owned()),
+                    })
+                }
+            }
+        }
+        _ => {
+            if !kv_values_equal(source, target) {
+                changes.push(DiffEntry {
+                    op: .Replace,
+                    path: path.clone(),
+                    old_value: .Some(source.clone()),
+                    new_value: .Some(target.clone()),
+                })
+            }
+        }
+    }
+}
+
+/// Compute statistics for a diff.
+pub fn DiffGenerator.get_stats(diff: DocumentDiff) -> DiffStats {
+    let added: u64 = 0
+    let removed: u64 = 0
+    let modified: u64 = 0
+    for change in diff.changes {
+        match change.op {
+            .Add => added += 1
+            .Remove => removed += 1
+            .Replace => modified += 1
+        }
+    }
+    DiffStats {
+        total: diff.changes.len(),
+        added,
+        removed,
+        modified,
+    }
+}
+
+/// Format a diff as a human-readable summary string.
+pub fn DiffGenerator.format_diff(diff: DocumentDiff) -> str {
+    if diff.changes.is_empty() {
+        return "No changes"
+    }
+    let out = "${diff.changes.len()} change(s):\n\n"
+    for change in diff.changes {
+        match change.op {
+            .Add => {
+                if change.new_value is .Some(v) {
+                    out.push("+ Add ${change.path} = ${format_value_json(v)}\n")
+                } else {
+                    out.push("+ Add ${change.path} = <missing value>\n")
+                }
+            }
+            .Remove => {
+                if change.old_value is .Some(v) {
+                    out.push("- Remove ${change.path} (was: ${format_value_json(v)})\n")
+                } else {
+                    out.push("- Remove ${change.path} (was: <missing value>)\n")
+                }
+            }
+            .Replace => {
+                out.push("~ Replace ${change.path}\n")
+                if change.old_value is .Some(v) {
+                    out.push("  - Old: ${format_value_json(v)}\n")
+                } else {
+                    out.push("  - Old: <missing value>\n")
+                }
+                if change.new_value is .Some(v) {
+                    out.push("  + New: ${format_value_json(v)}\n")
+                } else {
+                    out.push("  + New: <missing value>\n")
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn format_value_json(value: KeyValuesValue) -> str {
+    match value {
+        .String(s) => std.text.fmt_quoted(s)
+        .Number(n) => "$n"
+        .Array(arr) => {
+            let out = "["
+            for i in 0..arr.len() {
+                if i > 0 { out.push(",") }
+                out.push(format_value_json(arr[i]))
+            }
+            out.push("]")
+            out
+        }
+        .Object(obj) => {
+            let out = "{"
+            let keys = obj.keys_view()
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                let k = keys[i]
+                let .Some(v) = obj.get_view(k) else { continue }
+                out.push(std.text.fmt_quoted(k))
+                out.push(":")
+                out.push(format_value_json(v))
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+priv fn zero_pos() -> Position {
+    Position { offset: 0, line: 0, column: 0 }
+}
+
+priv fn make_ws_node(raw: str) -> AstNode {
+    .Whitespace(WhitespaceNode {
+        node_type: .Whitespace,
+        start: zero_pos(),
+        end: zero_pos(),
+        raw: raw.clone(),
+        value: raw.clone(),
+    })
+}
+
+priv fn make_quoted_key_node(key: str) -> StringNode {
+    StringNode {
+        node_type: .String,
+        start: zero_pos(),
+        end: zero_pos(),
+        raw: "\"$key\"",
+        value: key.clone(),
+        quoted: true,
+        quote_char: .Some("\""),
+    }
+}
+
+priv fn make_sep_node(raw: str) -> WhitespaceNode {
+    WhitespaceNode {
+        node_type: .Whitespace,
+        start: zero_pos(),
+        end: zero_pos(),
+        raw: raw.clone(),
+        value: raw.clone(),
+    }
+}
+
+priv fn vec_insert_ast(mut children: Vec<AstNode>, idx: u64, move node: AstNode) fails { KvError } {
+    try {
+        children.insert(idx, move node)?
+    } catch {
+        std.NotFound { .. } => fail .Other("AST insert index $idx out of bounds")
+    }
+}
+
+/// Apply diff to a data object, returning a new updated object.
+pub fn DiffApplicator.apply_to_data(source: KeyValuesObject, diff: DocumentDiff) -> KeyValuesObject fails { KvError } {
+    let result = source.clone()
+    for change in diff.changes {
+        apply_change_to_data(mut result, change)?
+    }
+    result
+}
+
+priv fn apply_change_to_data(mut data: KeyValuesObject, change: DiffEntry) fails { KvError } {
+    let parts = change.path.split(".")
+    if parts.is_empty() {
+        fail .InvalidPath { path: change.path.clone() }
+    }
+    apply_change_to_data_at(mut data, parts, 0, change)?
+}
+
+priv fn apply_change_to_data_at(
+    mut obj: KeyValuesObject,
+    parts: [str],
+    idx: u64,
+    change: DiffEntry,
+) fails { KvError } {
+    let part = parts[idx]
+    if idx + 1 == parts.len() {
+        match change.op {
+            .Add | .Replace => {
+                if change.new_value is .Some(v) {
+                    obj.insert(part.clone(), v.clone())
+                }
+            }
+            .Remove => {
+                let _ = obj.shift_remove(part)
+            }
+        }
+        return
+    }
+    if !obj.contains(part) {
+        let nested: KeyValuesObject = KeyValuesObject.new()
+        obj.insert(part.clone(), .Object(move nested))
+    }
+    let .Some(existing) = obj.shift_remove(part) else {
+        fail .PathNotObject { path: change.path.clone(), part: part.clone() }
+    }
+    match move existing {
+        .Object(inner) => {
+            let res = try apply_change_to_data_at(mut inner, parts, idx + 1, change)
+            obj.insert(part.clone(), .Object(move inner))
+            let _ = res?
+        }
+        other => {
+            obj.insert(part.clone(), move other)
+            fail .PathNotObject { path: change.path.clone(), part: part.clone() }
+        }
+    }
+}
+
+/// Apply diff to an AST, returning a modified AST.
+pub fn DiffApplicator.apply_to_ast(source: DocumentNode, diff: DocumentDiff) -> DocumentNode fails { KvError } {
+    let result = source.clone()
+    for change in diff.changes {
+        apply_change_to_ast(mut result, change)?
+    }
+    result
+}
+
+priv fn apply_change_to_ast(mut ast: DocumentNode, change: DiffEntry) fails { KvError } {
+    let parts = change.path.split(".")
+    if (change.old_comment is .Some(_) || change.new_comment is .Some(_)) && change.op is .Replace {
+        let position = change.comment_position ?? .Before
+        if change.old_comment is .Some(old_c) {
+            ast_edit_remove_comment(mut ast.children, parts, 0, old_c)?
+        }
+        if change.new_comment is .Some(new_c) {
+            ast_edit_add_comment(mut ast.children, parts, 0, new_c, position)?
+        }
+        return
+    }
+
+    if change.comment is .Some(comment_text) {
+        let position = change.comment_position ?? .Before
+        match change.op {
+            .Add => ast_edit_add_comment(mut ast.children, parts, 0, comment_text, position)?
+            .Remove => ast_edit_remove_comment(mut ast.children, parts, 0, comment_text)?
+            .Replace => fail .DiffError {
+                message: "Comment Replace operations must use old_comment/new_comment fields, not comment field",
+            }
+        }
+        return
+    }
+
+    match change.op {
+        .Replace => ast_edit_update(mut ast.children, parts, 0, change.new_value)?
+        .Add => ast_edit_add(mut ast.children, parts, 0, change.new_value)?
+        .Remove => ast_edit_remove(mut ast.children, parts, 0)?
+    }
+}
+
+priv enum AstEditOp {
+    Update(Option<KeyValuesValue>)
+    Add(Option<KeyValuesValue>)
+    Remove
+    AddComment { text: str, position: CommentPosition }
+    RemoveComment(str)
+}
+
+/// Navigate into `children` at `parts[idx]`, applying `op` at the leaf level.
+priv fn ast_apply_at_path(
+    mut children: Vec<AstNode>,
+    parts: [str],
+    idx: u64,
+    op: AstEditOp,
+) fails { KvError } {
+    if parts.is_empty() {
+        fail .InvalidPath { path: "" }
+    }
+    if idx + 1 == parts.len() {
+        let leaf = parts[idx]
+        match op {
+            .Update(new_value) => {
+                if new_value is .Some(v) && v is .Array(arr) {
+                    replace_array_keyvalues(mut children, leaf, arr)?
+                } else {
+                    update_keyvalue_in_children(mut children, leaf, new_value)?
+                }
+            }
+            .Add(new_value) => add_keyvalue_to_children(mut children, leaf, new_value)?
+            .Remove => remove_keyvalue_from_children(mut children, leaf)?
+            .AddComment { text, position } => add_comment_to_children(mut children, leaf, text, position)?
+            .RemoveComment(text) => remove_comment_from_children(mut children, text)?
+        }
+        return
+    }
+    let key = parts[idx]
+    for i in 0..children.len() {
+        let is_target = match children[i] {
+            .KeyValue(kv_box) => kv_box.view().key.value == key && kv_box.view().value is .Object(_)
+            _ => false
+        }
+        if !is_target { continue }
+        let .KeyValue(kv_box) = std.mem.replace(mut children[i], make_ws_node("")) else {
+            return
+        }
+        let kv = kv_box.take()
+        let .Object(obj_box) = kv.value else {
+            children[i] = .KeyValue(Box.new(move kv))
+            return
+        }
+        let obj = obj_box.take()
+        let res = try ast_apply_at_path(mut obj.children, parts, idx + 1, op)
+        kv.value = .Object(Box.new(move obj))
+        children[i] = .KeyValue(Box.new(move kv))
+        let _ = res?
+        return
+    }
+    fail .PathNotFound { path: join_parts_from(parts, idx) }
+}
+
+priv fn join_parts_from(parts: [str], from: u64) -> str {
+    let out = ""
+    for i in from..parts.len() {
+        if i > from { out.push(".") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn ast_edit_update(
+    mut children: Vec<AstNode>,
+    parts: [str],
+    idx: u64,
+    new_value: Option<KeyValuesValue>,
+) fails { KvError } {
+    ast_apply_at_path(mut children, parts, idx, .Update(new_value.clone()))?
+}
+
+priv fn update_keyvalue_in_children(
+    mut children: Vec<AstNode>,
+    key: str,
+    new_value: Option<KeyValuesValue>,
+) fails { KvError } {
+    for i in 0..children.len() {
+        let matches_key = match children[i] {
+            .KeyValue(kv_box) => kv_box.view().key.value == key
+            _ => false
+        }
+        if !matches_key { continue }
+        if new_value is .Some(val) {
+            let built = create_value_node(val)?
+            let .KeyValue(kv_box) = std.mem.replace(mut children[i], make_ws_node("")) else {
+                return
+            }
+            let kv = kv_box.take()
+            kv.value = move built
+            children[i] = .KeyValue(Box.new(move kv))
+        }
+        return
+    }
+    fail .PathNotFound { path: key.clone() }
+}
+
+priv fn remove_indices_desc(mut children: Vec<AstNode>, mut positions: Vec<u64>) fails { KvError } {
+    positions.sort()
+    let i = positions.len()
+    while i > 0 {
+        i -= 1
+        let idx = positions[i]
+        try {
+            let _ = children.remove(idx)?
+        } catch {
+            std.NotFound { .. } => fail .Other("AST remove index $idx out of bounds")
+        }
+    }
+}
+
+priv fn extract_trailing_indent(raw: str) -> str {
+    let end = raw.len()
+    let start = end
+    while start > 0 {
+        let b = raw.byte(start - 1)
+        if b == '\t' || b == ' ' {
+            start -= 1
+        } else {
+            break
+        }
+    }
+    if start == end { "\t\t\t" } else { raw[start..end].clone() }
+}
+
+priv fn extract_line_tabs(raw: str) -> Option<str> {
+    let i: u64 = 0
+    while i < raw.len() && raw.byte(i) != '\n' && raw.byte(i) != '\r' {
+        i += 1
+    }
+    while i < raw.len() && (raw.byte(i) == '\n' || raw.byte(i) == '\r') {
+        i += 1
+    }
+    let start = i
+    while i < raw.len() && raw.byte(i) == '\t' {
+        i += 1
+    }
+    if i > start { .Some(raw[start..i].clone()) } else { .None }
+}
+
+priv fn extract_leading_ws(raw: str) -> str {
+    let i: u64 = 0
+    while i < raw.len() && (raw.byte(i) == '\t' || raw.byte(i) == ' ') {
+        i += 1
+    }
+    if i == 0 { "\t\t\t" } else { raw[..i].clone() }
+}
+
+priv fn replace_array_keyvalues(
+    mut children: Vec<AstNode>,
+    key: str,
+    array_values: [KeyValuesValue],
+) fails { KvError } {
+    let first_opt: Option<u64> = .None
+    for i in 0..children.len() {
+        if children[i] is .KeyValue(kv_box) && kv_box.view().key.value == key {
+            first_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(first_pos) = first_opt else {
+        fail .PathNotFound { path: key.clone() }
+    }
+
+    let indentation = if first_pos > 0 && children[first_pos - 1] is .Whitespace(ws) {
+        extract_trailing_indent(ws.raw)
+    } else {
+        "\t\t\t"
+    }
+    let separator_raw = if children[first_pos] is .KeyValue(kv_box) {
+        if kv_box.view().separator is .Some(sep) {
+            sep.raw.clone()
+        } else {
+            "\t\t\t\t"
+        }
+    } else {
+        "\t\t\t\t"
+    }
+
+    let positions: Vec<u64> = []
+    let is_first = true
+    for i in 0..children.len() {
+        if children[i] is .KeyValue(kv_box) && kv_box.view().key.value == key {
+            if !is_first && i > 0 && children[i - 1] is .Whitespace(_) {
+                if !positions.contains(i - 1) {
+                    positions.push(i - 1)
+                }
+            }
+            positions.push(i)
+            is_first = false
+        }
+    }
+    remove_indices_desc(mut children, mut positions)?
+
+    let last_kv_opt: Option<u64> = .None
+    let rev = children.len()
+    while rev > 0 {
+        rev -= 1
+        if children[rev] is .KeyValue(_) {
+            last_kv_opt = .Some(rev)
+            break
+        }
+    }
+    let insert_base: u64 = match last_kv_opt {
+        .Some(last_kv_pos) => {
+            if last_kv_pos + 1 < children.len() {
+                if children[last_kv_pos + 1] is .Whitespace(_) {
+                    if last_kv_pos + 1 == children.len() - 1 {
+                        last_kv_pos + 1
+                    } else {
+                        last_kv_pos + 2
+                    }
+                } else {
+                    last_kv_pos + 1
+                }
+            } else {
+                last_kv_pos + 1
+            }
+        }
+        .None => 0
+    }
+
+    if insert_base == 0 || !(children[insert_base - 1] is .Whitespace(_)) {
+        vec_insert_ast(mut children, insert_base, make_ws_node("\r\n$indentation"))?
+        insert_base += 1
+    }
+
+    let cur_pos = insert_base
+    for i in 0..array_values.len() {
+        if i > 0 {
+            vec_insert_ast(mut children, cur_pos, make_ws_node("\r\n$indentation"))?
+            cur_pos += 1
+        }
+        let kv_node = KeyValueNode {
+            node_type: .KeyValue,
+            start: zero_pos(),
+            end: zero_pos(),
+            raw: "",
+            key: make_quoted_key_node(key),
+            value: create_value_node(array_values[i])?,
+            separator: .Some(make_sep_node(separator_raw)),
+            conditional_separator: .None,
+            conditional: .None,
+        }
+        vec_insert_ast(mut children, cur_pos, .KeyValue(Box.new(move kv_node)))?
+        cur_pos += 1
+    }
+
+    while children.len() > 0 && children[children.len() - 1] is .Whitespace(_) {
+        children.truncate(children.len() - 1)
+    }
+    children.push(make_ws_node("\r\n\t\t"))
+}
+
+priv fn ast_edit_add(
+    mut children: Vec<AstNode>,
+    parts: [str],
+    idx: u64,
+    new_value: Option<KeyValuesValue>,
+) fails { KvError } {
+    ast_apply_at_path(mut children, parts, idx, .Add(new_value.clone()))?
+}
+
+priv fn add_multiple_keyvalues(
+    mut children: Vec<AstNode>,
+    key: str,
+    array_values: [KeyValuesValue],
+) fails { KvError } {
+    let trailing_ws: Option<AstNode> = if children.len() > 0 && children[children.len() - 1] is .Whitespace(_) {
+        let last_idx = children.len() - 1
+        (try children.remove(last_idx)).ok()
+    } else {
+        .None
+    }
+
+    for i in 0..array_values.len() {
+        let last_is_ws = children.len() > 0 && children[children.len() - 1] is .Whitespace(_)
+        if i == 0 || !last_is_ws {
+            children.push(make_ws_node("\r\n\t\t\t"))
+        }
+        let kv_node = KeyValueNode {
+            node_type: .KeyValue,
+            start: zero_pos(),
+            end: zero_pos(),
+            raw: "",
+            key: make_quoted_key_node(key),
+            value: create_value_node(array_values[i])?,
+            separator: .Some(make_sep_node("    ")),
+            conditional_separator: .None,
+            conditional: .None,
+        }
+        children.push(.KeyValue(Box.new(move kv_node)))
+    }
+
+    if trailing_ws is .Some(ws) {
+        children.push(move ws)
+    }
+}
+
+priv fn detect_add_indent(children: [AstNode]) -> str {
+    if children.is_empty() {
+        return "\n\t\t\t"
+    }
+    let last_idx = children.len() - 1
+    if children[last_idx] is .Whitespace(ws) {
+        if extract_line_tabs(ws.raw) is .Some(tabs) {
+            return "\n$tabs"
+        }
+        return "\n\t\t\t"
+    }
+    let i = children.len()
+    while i > 0 {
+        i -= 1
+        match children[i] {
+            .Whitespace(ws) => {
+                if extract_line_tabs(ws.raw) is .Some(tabs) {
+                    return "\n$tabs"
+                }
+            }
+            .KeyValue(_) => break
+            _ => {}
+        }
+    }
+    "\n\t\t\t"
+}
+
+priv fn add_keyvalue_to_children(
+    mut children: Vec<AstNode>,
+    key: str,
+    new_value: Option<KeyValuesValue>,
+) fails { KvError } {
+    let .Some(value) = new_value else { return }
+    if value is .Array(arr) {
+        return add_multiple_keyvalues(mut children, key, arr)?
+    }
+    let indent = detect_add_indent(children)
+    let last_is_ws = children.len() > 0 && children[children.len() - 1] is .Whitespace(_)
+    if !last_is_ws {
+        children.push(make_ws_node(indent))
+    }
+    let kv_node = KeyValueNode {
+        node_type: .KeyValue,
+        start: zero_pos(),
+        end: zero_pos(),
+        raw: "",
+        key: make_quoted_key_node(key),
+        value: create_value_node(value)?,
+        separator: .Some(make_sep_node("    ")),
+        conditional_separator: .None,
+        conditional: .None,
+    }
+    children.push(.KeyValue(Box.new(move kv_node)))
+}
+
+priv fn ast_edit_remove(
+    mut children: Vec<AstNode>,
+    parts: [str],
+    idx: u64,
+) fails { KvError } {
+    ast_apply_at_path(mut children, parts, idx, .Remove)?
+}
+
+priv fn remove_keyvalue_from_children(mut children: Vec<AstNode>, key: str) fails { KvError } {
+    let positions: Vec<u64> = []
+    for i in 0..children.len() {
+        if children[i] is .KeyValue(kv_box) && kv_box.view().key.value == key {
+            if i > 0 && children[i - 1] is .Whitespace(_) && !positions.contains(i - 1) {
+                positions.push(i - 1)
+            }
+            positions.push(i)
+        }
+    }
+    if positions.is_empty() {
+        fail .PathNotFound { path: key.clone() }
+    }
+    remove_indices_desc(mut children, mut positions)?
+}
+
+/// Create a `ValueNode` from a `KeyValuesValue`. Arrays are rejected because
+/// KeyValues represents arrays as duplicate keys in the AST.
+pub fn DiffApplicator.create_value_node(value: KeyValuesValue) -> ValueNode fails { KvError } {
+    create_value_node(value)?
+}
+
+priv fn create_value_node(value: KeyValuesValue) -> ValueNode fails { KvError } {
+    match value {
+        .String(s) => .String(StringNode {
+            node_type: .String,
+            start: zero_pos(),
+            end: zero_pos(),
+            raw: "\"$s\"",
+            value: s.clone(),
+            quoted: true,
+            quote_char: .Some("\""),
+        })
+        .Number(n) => .Number(NumberNode {
+            node_type: .Number,
+            start: zero_pos(),
+            end: zero_pos(),
+            raw: "$n",
+            value: n,
+            is_float: std.f64.fract(n) != 0.0,
+        })
+        .Object(obj) => {
+            let children: Vec<AstNode> = []
+            let raw_parts: Vec<str> = []
+            let keys = obj.keys_view()
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let .Some(val) = obj.get_view(key) else { continue }
+                let key_node = make_quoted_key_node(key)
+                let val_node = create_value_node(val)?
+                let val_raw: str = match val_node {
+                    .String(s) => s.raw.clone()
+                    .Number(n) => n.raw.clone()
+                    .Object(o_box) => o_box.view().raw.clone()
+                }
+                raw_parts.push("${key_node.raw}    $val_raw")
+                let kv_node = KeyValueNode {
+                    node_type: .KeyValue,
+                    start: zero_pos(),
+                    end: zero_pos(),
+                    raw: "",
+                    key: move key_node,
+                    value: move val_node,
+                    separator: .Some(make_sep_node("    ")),
+                    conditional_separator: .None,
+                    conditional: .None,
+                }
+                children.push(.KeyValue(Box.new(move kv_node)))
+            }
+            let raw = if children.is_empty() {
+                "{}"
+            } else {
+                "{\n${std.text.join(raw_parts, "\n")}\n}"
+            }
+            .Object(Box.new(ObjectNode {
+                node_type: .Object,
+                start: zero_pos(),
+                end: zero_pos(),
+                raw,
+                open_brace: TokenNode {
+                    node_type: .Token,
+                    start: zero_pos(),
+                    end: zero_pos(),
+                    raw: "{",
+                    token_type: "OPEN_BRACE",
+                    value: "{",
+                },
+                children,
+                close_brace: TokenNode {
+                    node_type: .Token,
+                    start: zero_pos(),
+                    end: zero_pos(),
+                    raw: "}",
+                    token_type: "CLOSE_BRACE",
+                    value: "}",
+                },
+            }))
+        }
+        .Array(_) => fail .Other("Arrays are not supported in AST representation. KeyValues format does not natively support arrays.")
+    }
+}
+
+priv fn ast_edit_add_comment(
+    mut children: Vec<AstNode>,
+    parts: [str],
+    idx: u64,
+    comment_text: str,
+    position: CommentPosition,
+) fails { KvError } {
+    ast_apply_at_path(mut children, parts, idx, .AddComment { text: comment_text.clone(), position })?
+}
+
+priv fn add_comment_to_children(
+    mut children: Vec<AstNode>,
+    target_key: str,
+    comment_text: str,
+    position: CommentPosition,
+) fails { KvError } {
+    let target_opt: Option<u64> = .None
+    for i in 0..children.len() {
+        if children[i] is .KeyValue(kv_box) && kv_box.view().key.value == target_key {
+            target_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = target_opt else {
+        fail .PathNotFound { path: target_key.clone() }
+    }
+    let tabs = if children[pos] is .KeyValue(kv_box) {
+        extract_leading_ws(kv_box.view().key.raw)
+    } else {
+        "\t\t\t"
+    }
+    let comment_node: AstNode = .Comment(CommentNode {
+        node_type: .Comment,
+        start: zero_pos(),
+        end: zero_pos(),
+        raw: "// $comment_text",
+        value: comment_text.clone(),
+        style: .Line,
+    })
+    match position {
+        .Before => {
+            let ws = "\r\n$tabs"
+            vec_insert_ast(mut children, pos, make_ws_node(ws))?
+            vec_insert_ast(mut children, pos + 1, move comment_node)?
+            vec_insert_ast(mut children, pos + 2, make_ws_node(ws))?
+        }
+        .After => {
+            let last_kv_pos = pos
+            let rev = children.len()
+            while rev > 0 {
+                rev -= 1
+                if children[rev] is .KeyValue(_) {
+                    last_kv_pos = rev
+                    break
+                }
+            }
+            let insert_pos = last_kv_pos + 1
+            vec_insert_ast(mut children, insert_pos, make_ws_node("\r\n$tabs"))?
+            vec_insert_ast(mut children, insert_pos + 1, move comment_node)?
+        }
+    }
+}
+
+priv fn ast_edit_remove_comment(
+    mut children: Vec<AstNode>,
+    parts: [str],
+    idx: u64,
+    comment_text: str,
+) fails { KvError } {
+    ast_apply_at_path(mut children, parts, idx, .RemoveComment(comment_text.clone()))?
+}
+
+priv fn remove_comment_from_children(mut children: Vec<AstNode>, comment_text: str) fails { KvError } {
+    let positions: Vec<u64> = []
+    for i in 0..children.len() {
+        if children[i] is .Comment(c) && c.value.contains(comment_text) {
+            if i > 0 && children[i - 1] is .Whitespace(_) && !positions.contains(i - 1) {
+                positions.push(i - 1)
+            }
+            if i + 1 < children.len() && children[i + 1] is .Whitespace(_) && !positions.contains(i + 1) {
+                positions.push(i + 1)
+            }
+            positions.push(i)
+        }
+    }
+    if !positions.is_empty() {
+        remove_indices_desc(mut children, mut positions)?
+    }
+}
+
+/// Check if a patch has already been applied to `content`.
+pub fn is_patch_already_applied(content: str, diff: DocumentDiff) -> bool fails { KvError } {
+    let parsed = Parser.parse(content, ParseOptions.default())?
+    for change in diff.changes {
+        let applied = match change.op {
+            .Add => check_add_applied(parsed.data, parsed.ast, change)
+            .Replace => check_replace_applied(parsed.data, parsed.ast, change)
+            .Remove => check_remove_applied(parsed.data, parsed.ast, change)
+        }
+        if !applied { return false }
+    }
+    true
+}
+
+priv fn comment_exists_in_children(children: [AstNode], comment_text: str) -> bool {
+    for child in children {
+        if child is .Comment(c) && c.value.contains(comment_text) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn comment_exists_at_path(children: [AstNode], parts: [str], idx: u64, comment_text: str) -> bool {
+    if parts.is_empty() {
+        return comment_exists_in_children(children, comment_text)
+    }
+    let part = parts[idx]
+    let is_last = idx + 1 == parts.len()
+    for child in children {
+        if child is .KeyValue(kv_box) && kv_box.view().key.value == part {
+            if is_last {
+                return comment_exists_in_children(children, comment_text)
+            }
+            if kv_box.view().value is .Object(obj_box) {
+                return comment_exists_at_path(obj_box.view().children, parts, idx + 1, comment_text)
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn lookup_parent_object(data: KeyValuesObject, parts: [str]) -> Option<view KeyValuesObject> {
+    if parts.is_empty() { return .None }
+    let cur: view KeyValuesObject = data
+    for i in 0..(parts.len() - 1) {
+        let .Some(next) = cur.get_view(parts[i]) else { return .None }
+        let .Object(obj) = next else { return .None }
+        cur = obj
+    }
+    .Some(cur)
+}
+
+priv fn check_value_at_leaf(parent: KeyValuesObject, leaf: str, new_value: KeyValuesValue) -> bool {
+    let .Some(existing) = parent.get_view(leaf) else { return false }
+    match (new_value, existing) {
+        (.Array(expected_arr), .Array(actual_arr)) => arrays_match(expected_arr, actual_arr)
+        (.Array(expected_arr), single) => expected_arr.len() == 1 && kv_values_equal(expected_arr[0], single)
+        _ => kv_values_equal(existing, new_value)
+    }
+}
+
+priv fn arrays_match(expected: [KeyValuesValue], actual: [KeyValuesValue]) -> bool {
+    if expected.len() != actual.len() { return false }
+    for i in 0..expected.len() {
+        if !kv_values_equal(expected[i], actual[i]) { return false }
+    }
+    true
+}
+
+priv fn check_add_applied(data: KeyValuesObject, ast: DocumentNode, change: DiffEntry) -> bool {
+    let parts = change.path.split(".")
+    if change.comment is .Some(comment_text) {
+        return comment_exists_at_path(ast.children, parts, 0, comment_text)
+    }
+    let .Some(new_value) = change.new_value else { return false }
+    let .Some(parent) = lookup_parent_object(data, parts) else { return false }
+    check_value_at_leaf(parent, parts[parts.len() - 1], new_value)
+}
+
+priv fn check_replace_applied(data: KeyValuesObject, ast: DocumentNode, change: DiffEntry) -> bool {
+    let parts = change.path.split(".")
+    if change.new_comment is .Some(_) || change.old_comment is .Some(_) {
+        let new_ok = match change.new_comment {
+            .Some(c) => comment_exists_at_path(ast.children, parts, 0, c)
+            .None => true
+        }
+        let old_gone = match change.old_comment {
+            .Some(c) => !comment_exists_at_path(ast.children, parts, 0, c)
+            .None => true
+        }
+        return new_ok && old_gone
+    }
+    if change.comment is .Some(comment_text) {
+        return comment_exists_at_path(ast.children, parts, 0, comment_text)
+    }
+    let .Some(new_value) = change.new_value else { return false }
+    let .Some(parent) = lookup_parent_object(data, parts) else { return false }
+    check_value_at_leaf(parent, parts[parts.len() - 1], new_value)
+}
+
+priv fn check_remove_applied(data: KeyValuesObject, ast: DocumentNode, change: DiffEntry) -> bool {
+    let parts = change.path.split(".")
+    if change.comment is .Some(comment_text) {
+        return !comment_exists_at_path(ast.children, parts, 0, comment_text)
+    }
+    if parts.is_empty() { return true }
+    let .Some(parent) = lookup_parent_object(data, parts) else { return true }
+    !parent.contains(parts[parts.len() - 1])
+}

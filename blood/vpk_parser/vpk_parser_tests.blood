@@ -1,0 +1,246 @@
+namespace vpk_parser
+
+priv const FIXTURE_PATH: str = "blood/vpk_parser/data/pak95_dir.vpk"
+
+priv fn all_options() -> VpkParseOptions {
+    VpkParseOptions {
+        include_full_file_hash: true,
+        file_path: "",
+        last_modified: .None,
+        include_merkle: true,
+        include_entries: true,
+    }
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+}
+
+priv fn push_cstr(mut out: Vec<u8>, s: str) {
+    out.push_bytes(std.bytes.of_str(s).view_of())
+    out.push(0)
+}
+
+priv fn build_synthetic_vpk(version: u32, payload: [u8], preload: [u8]) -> Vec<u8> {
+    let full: Vec<u8> = Vec.with_capacity<u8>(preload.len + payload.len)
+    full.push_bytes(preload)
+    full.push_bytes(payload)
+    let crc: u32 = std.hash.crc32(full.view_of())
+
+    let tree: Vec<u8> = Vec.new<u8>()
+    push_cstr(mut tree, "txt")
+    push_cstr(mut tree, "scripts/vpk")
+    push_cstr(mut tree, "hello")
+    push_u32_le(mut tree, crc)
+    push_u16_le(mut tree, preload.len.to_u16())
+    push_u16_le(mut tree, IN_DIR_FILE)
+    push_u32_le(mut tree, 0)
+    push_u32_le(mut tree, payload.len.to_u32())
+    push_u16_le(mut tree, 0xffff)
+    tree.push_bytes(preload)
+    tree.push(0)
+    tree.push(0)
+    tree.push(0)
+
+    let out: Vec<u8> = Vec.new<u8>()
+    push_u32_le(mut out, VPK_SIGNATURE)
+    push_u32_le(mut out, version)
+    push_u32_le(mut out, tree.len().to_u32())
+    if version >= 2 {
+        push_u32_le(mut out, payload.len.to_u32())
+        push_u32_le(mut out, 0)
+        push_u32_le(mut out, 0)
+        push_u32_le(mut out, 0)
+    }
+    out.push_bytes(tree.view_of())
+    out.push_bytes(payload)
+    out
+}
+
+test "synthetic vpk v1 and v2 parse, lookup, extract, and verify crc32" {
+    let preload: [u8] = b"pre:"
+    let payload: [u8] = b"hello world"
+    let expected: [u8] = b"pre:hello world"
+
+    for version in 1..=2 {
+        let raw: Vec<u8> = build_synthetic_vpk(version.to_u32(), payload, preload)
+        let parsed: VpkParsed = VpkParser.parse_bytes(raw.view_of(), all_options())?
+        assert parsed.version == version.to_u32()
+        assert parsed.entries.len() == 1
+        assert parsed.fingerprint.has_inline_data
+        assert !parsed.fingerprint.has_multiparts
+
+        let .Some(found) = find_entry(parsed.entries.view_of(), r"SCRIPTS\VPK\HELLO.TXT") else {
+            assert false
+            return
+        }
+        assert found.path == "scripts/vpk"
+        assert found.filename == "hello"
+        assert found.ext == "txt"
+        assert found.terminator == 0xffff
+        assert verify_crc32(expected, found.crc32_hex)
+        assert !verify_crc32(b"wrong", found.crc32_hex)
+
+        let header: VpkHeader = VpkParser.parse_header_slice(raw.view_of())?
+        let preload_off: u64 = VpkParser.header_size(header.version) + 22 + 18
+        let got_opt: Option<Vec<u8>> = extract_entry_bytes(raw.view_of(), header, found, preload_off)?
+        let .Some(got) = got_opt else {
+            assert false
+            return
+        }
+        assert got.view_of() == expected
+    }
+}
+
+test "rfc3339 last_modified lands in the fingerprint verbatim" {
+    provide { std.sys.SystemFs } {
+        let raw: Vec<u8> = std.sys.Fs.read(FIXTURE_PATH)?
+        let opts: VpkParseOptions = VpkParseOptions {
+            include_full_file_hash: true,
+            file_path: "",
+            last_modified: .Some("2026-11-21T12:00:00Z"),
+            include_merkle: true,
+            include_entries: true,
+        }
+        let parsed: VpkParsed = VpkParser.parse(move raw, opts)?
+        assert parsed.fingerprint.last_modified == .Some("2026-11-21T12:00:00Z")
+    }
+}
+
+test "parse_file matches buffer parse on pak95_dir.vpk" {
+    provide { std.sys.SystemFs } {
+        let raw: Vec<u8> = std.sys.Fs.read(FIXTURE_PATH)?
+        let from_buf: VpkParsed = VpkParser.parse(move raw, all_options())?
+        let from_file: VpkParsed = VpkParser.parse_file(FIXTURE_PATH, all_options())?
+        assert from_file == from_buf
+        assert from_file.dir_sha256 == .Some(from_file.fingerprint.sha256)
+    }
+}
+
+test "parse_file_without_content_hashes leaves only those hashes out" {
+    provide { std.sys.SystemFs } {
+        let hashed: VpkParsed = VpkParser.parse_file(FIXTURE_PATH, all_options())?
+        let unhashed: VpkParsed = VpkParser.parse_file_without_content_hashes(FIXTURE_PATH, all_options())?
+        assert unhashed.dir_sha256 == .None
+        assert unhashed.fingerprint.sha256 == ""
+        assert unhashed.fingerprint.fast_hash == ""
+        assert unhashed.manifest_sha256 == hashed.manifest_sha256
+        assert unhashed.fingerprint.content_signature == hashed.fingerprint.content_signature
+        assert unhashed.fingerprint.merkle_root == hashed.fingerprint.merkle_root
+        assert unhashed.entries.len() == hashed.entries.len()
+    }
+}
+
+test "extract_entry_from_file round-trips synthetic vpk in tempdir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vpk-parser-extract")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path: str = td.join("pak01_dir.vpk")?
+        let raw: Vec<u8> = build_synthetic_vpk(2, b"body-data", b"hdr-")
+        std.sys.Fs.write(path, raw)?
+
+        let .Some(extracted) = extract_entry_from_file(path, "scripts/vpk/hello.txt", .None)? else {
+            assert false
+            return
+        }
+        assert extracted.view_of() == b"hdr-body-data"
+        let capped: Option<Vec<u8>> = extract_entry_from_file(path, "scripts/vpk/hello.txt", .Some(4))?
+        assert capped == .None
+        let missing: Option<Vec<u8>> = extract_entry_from_file(path, "scripts/vpk/nope.txt", .None)?
+        assert missing == .None
+    }
+}
+
+test "malformed files fail from disk identically to in memory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vpk-parser-malformed")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path: str = td.join("bad.vpk")?
+
+        let short_v2: Vec<u8> = Vec.new<u8>()
+        push_u32_le(mut short_v2, VPK_SIGNATURE)
+        push_u32_le(mut short_v2, 2)
+        push_u32_le(mut short_v2, 0)
+
+        let dir_past_end: Vec<u8> = Vec.new<u8>()
+        push_u32_le(mut dir_past_end, VPK_SIGNATURE)
+        push_u32_le(mut dir_past_end, 2)
+        push_u32_le(mut dir_past_end, 64)
+        for _ in 0..20 {
+            dir_past_end.push(0)
+        }
+
+        let bad_bytes: Vec<u8> = Vec.new<u8>()
+        bad_bytes.push_bytes(b"not a vpk\n")
+
+        let cases: Vec<Vec<u8>> = [bad_bytes, short_v2, dir_past_end]
+        for i in 0..cases.len() {
+            let sample: Vec<u8> = Vec.with_capacity<u8>(cases[i].len())
+            sample.push_bytes(cases[i].view_of())
+            std.sys.Fs.write(path, sample)?
+            let disk_err: VpkError = try { let _ = VpkParser.parse_file(path, all_options())?; fail VpkError.InvalidString } catch { e => e }
+            let mem_err: VpkError = try { let _ = VpkParser.parse_bytes(cases[i].view_of(), all_options())?; fail VpkError.InvalidString } catch { e => e }
+            assert disk_err.message() == mem_err.message()
+        }
+    }
+}
+
+test "max tree_length on a small file is rejected without huge allocation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vpk-parser-huge-tree")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path: str = td.join("pak01_dir.vpk")?
+        let raw: Vec<u8> = Vec.new<u8>()
+        push_u32_le(mut raw, VPK_SIGNATURE)
+        push_u32_le(mut raw, 2)
+        push_u32_le(mut raw, std.u32.MAX)
+        for _ in 0..16 {
+            raw.push(0)
+        }
+        raw.push_bytes(b"txt\0\0\0")
+        std.sys.Fs.write(path, raw)?
+
+        let header: VpkHeader = VpkParser.header_from_file(path)?
+        assert header.tree_length == std.u32.MAX
+        let dir_err: bool = try { let _ = VpkParser.parse_directory_from_file(path)?; false } catch {
+            VpkError.Validation { .. } => true,
+            e => fail e,
+        }
+        assert dir_err
+        let pre_err: bool = try { let _ = VpkParser.parse_directory_with_preload_from_file(path)?; false } catch {
+            VpkError.Validation { .. } => true,
+            e => fail e,
+        }
+        assert pre_err
+    }
+}
+
+test "chunked file hashes match single-pass bytes hashes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vpk-parser-chunked")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path: str = td.join("big.bin")?
+        let len: u64 = 1_048_576 * 2 + 17
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        for i in 0..len {
+            buf.push((i % 251).to_u8())
+        }
+        std.sys.Fs.write(path, buf)?
+        let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let streamed: ContentHashes = content_hashes_of_fd(fd)?
+        let read_back: Vec<u8> = std.sys.Fs.read(path)?
+        let whole: ContentHashes = content_hashes_of_bytes(read_back.view_of())
+        assert streamed.size == whole.size
+        assert streamed.fast_hash == whole.fast_hash
+        assert streamed.sha256 == whole.sha256
+    }
+}

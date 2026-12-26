@@ -1,0 +1,728 @@
+namespace kv_parser
+
+// Pure Blood port of unit and integration tests from crates/kv-parser.
+
+priv fn test_symbols(name: str) -> Option<bool> {
+    if name == "ON" { .Some(true) }
+    else if name == "OFF" { .Some(false) }
+    else { .None }
+}
+
+priv fn load_test_gameinfo() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("blood/kv_parser/tests/data/gameinfo.gi")?
+}
+
+priv fn get_search_paths_game_from_data(data: KeyValuesObject) -> Option<KeyValuesValue> {
+    let .Some(gi) = data.get_view("GameInfo") else { return .None }
+    let .Object(gi_obj) = gi else { return .None }
+    let .Some(fs) = gi_obj.get_view("FileSystem") else { return .None }
+    let .Object(fs_obj) = fs else { return .None }
+    let .Some(sp) = fs_obj.get_view("SearchPaths") else { return .None }
+    let .Object(sp_obj) = sp else { return .None }
+    match sp_obj.get_view("Game") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn set_search_paths_game_in_data(
+    mut data: KeyValuesObject,
+    move new_game_value: KeyValuesValue,
+) -> bool {
+    let .Some(gi) = data.shift_remove("GameInfo") else { return false }
+    match move gi {
+        .Object(gi_obj) => {
+            let .Some(fs) = gi_obj.shift_remove("FileSystem") else {
+                data.insert("GameInfo", .Object(move gi_obj))
+                return false
+            }
+            match move fs {
+                .Object(fs_obj) => {
+                    let .Some(sp) = fs_obj.shift_remove("SearchPaths") else {
+                        gi_obj.insert("FileSystem", .Object(move fs_obj))
+                        data.insert("GameInfo", .Object(move gi_obj))
+                        return false
+                    }
+                    match move sp {
+                        .Object(sp_obj) => {
+                            sp_obj.insert("Game", move new_game_value)
+                            fs_obj.insert("SearchPaths", .Object(move sp_obj))
+                            gi_obj.insert("FileSystem", .Object(move fs_obj))
+                            data.insert("GameInfo", .Object(move gi_obj))
+                            true
+                        }
+                        other_sp => {
+                            fs_obj.insert("SearchPaths", move other_sp)
+                            gi_obj.insert("FileSystem", .Object(move fs_obj))
+                            data.insert("GameInfo", .Object(move gi_obj))
+                            false
+                        }
+                    }
+                }
+                other_fs => {
+                    gi_obj.insert("FileSystem", move other_fs)
+                    data.insert("GameInfo", .Object(move gi_obj))
+                    false
+                }
+            }
+        }
+        other_gi => {
+            data.insert("GameInfo", move other_gi)
+            false
+        }
+    }
+}
+
+priv fn has_string_in_array(arr: [KeyValuesValue], target: str) -> bool {
+    for item in arr {
+        if item is .String(s) && s == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_substr_in_array(arr: [KeyValuesValue], needle: str) -> bool {
+    for item in arr {
+        if item is .String(s) && s.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_kv_string_array(items: [str]) -> KeyValuesValue {
+    let arr: Vec<KeyValuesValue> = []
+    for item in items {
+        arr.push(.String(item.clone()))
+    }
+    .Array(move arr)
+}
+
+// --- conditions tests ---
+
+test "conditions boolean precedence parentheses and negation" {
+    assert evaluate_condition("[$$ON]", test_symbols)? == true
+    assert evaluate_condition("[!$$ON]", test_symbols)? == false
+    assert evaluate_condition("[!$$OFF]", test_symbols)? == true
+    assert evaluate_condition("[$$ON || $$OFF && $$OFF]", test_symbols)? == true
+    assert evaluate_condition("[($$ON || $$OFF) && $$OFF]", test_symbols)? == false
+    assert evaluate_condition("[!($$ON && $$OFF) && $$ON]", test_symbols)? == true
+    assert evaluate_condition("[ ON && !OFF ]", test_symbols)? == true
+    assert Conditions.evaluate("[$$ON && !$$OFF]", test_symbols)? == true
+}
+
+test "conditions caller owns symbol meanings" {
+    assert evaluate_condition("[$$CUSTOM]", { _ => .Some(true) })? == true
+    assert evaluate_condition("[$$CUSTOM]", { _ => .Some(false) })? == false
+    let res = try evaluate_condition("[$$CUSTOM]", { _ => .None })
+    assert res.is_err()
+}
+
+test "conditions reject malformed and unsupported operands in all branches" {
+    let bad: Vec<str> = [
+        "[$$CUSTOM]",
+        "[$$ON || $$CUSTOM]",
+        "[$$OFF && $$CUSTOM]",
+        "[$$ON ||]",
+        "[$$OFF &&]",
+        "[($$ON]",
+        "[$$ON trailing]",
+        "[]",
+        "[$$]",
+        "[!]",
+        "[$$ON",
+        "$$ON]",
+        "[$$ON & $$OFF]",
+        "[$$ON) ]",
+    ]
+    for raw in bad {
+        let res = try evaluate_condition(raw, test_symbols)
+        assert res.is_err()
+    }
+}
+
+// --- tokenizer tests ---
+
+test "tokenizer simple quoted pair" {
+    let t = Tokenizer.new("\"Key\" \"Value\"")
+    let tokens = t.tokenize()?
+    assert tokens.len() == 4
+    assert tokens[0].token_type is .String
+    assert tokens[0].value == "Key"
+    assert tokens[1].token_type is .Whitespace
+    assert tokens[2].token_type is .String
+    assert tokens[2].value == "Value"
+    assert tokens[3].token_type is .Eof
+}
+
+test "tokenizer unquoted and braces" {
+    let t1 = Tokenizer.new("Key Value")
+    let tok1 = t1.tokenize()?
+    assert tok1[0].value == "Key"
+    assert tok1[0].metadata is .Some(m) && m.quoted is .Some(false)
+
+    let t2 = Tokenizer.new("{ }")
+    let tok2 = t2.tokenize()?
+    assert tok2[0].token_type is .OpenBrace
+    assert tok2[2].token_type is .CloseBrace
+}
+
+test "tokenizer line and block comments" {
+    let t1 = Tokenizer.new("// This is a comment\nKey")
+    let tok1 = t1.tokenize()?
+    assert tok1[0].token_type is .Comment
+    assert tok1[0].value == " This is a comment"
+    assert tok1[0].metadata is .Some(m1) && m1.comment_style is .Some(.Line)
+
+    let t2 = Tokenizer.new("/* Multi\nline\ncomment */Key")
+    let tok2 = t2.tokenize()?
+    assert tok2[0].token_type is .Comment
+    assert tok2[0].value == " Multi\nline\ncomment "
+    assert tok2[0].metadata is .Some(m2) && m2.comment_style is .Some(.Block)
+}
+
+test "tokenizer escape sequences and unknown escapes" {
+    let t = Tokenizer.new("\"Value with\\nnewline\\ttab\\\"quote\\\\\"")
+    let tokens = t.tokenize()?
+    assert tokens[0].value == "Value with\nnewline\ttab\"quote\\"
+
+    let unknowns: Vec<str> = [r"a\qb", r"it\'s", r"a\rb"]
+    for val in unknowns {
+        let input = "\"$val\""
+        let tu = Tokenizer.new(input)
+        let ts = tu.tokenize()?
+        assert ts[0].value == val
+        assert ts[0].raw == input
+    }
+}
+
+test "tokenizer exact byte limit accepts quoted and unquoted tokens" {
+    let long_ascii = std.text.repeat("a", 1024)
+    let long_utf8 = std.text.repeat("é", 512)
+    let vals: Vec<str> = [long_ascii, long_utf8]
+    for v in vals {
+        let inputs: Vec<str> = [v.clone(), "\"$v\"", "$v "]
+        for inp in inputs {
+            let ti = Tokenizer.new(inp)
+            let ts = ti.tokenize()?
+            assert ts[0].value == v
+        }
+    }
+}
+
+test "tokenizer conditional directive and positions" {
+    let t1 = Tokenizer.new("[$$WIN32]")
+    let tok1 = t1.tokenize()?
+    assert tok1[0].token_type is .Conditional
+    assert tok1[0].value == "[$$WIN32]"
+
+    let t2 = Tokenizer.new("#include \"file.txt\"")
+    let tok2 = t2.tokenize()?
+    assert tok2[0].token_type is .Include
+    assert tok2[0].value == "file.txt"
+
+    let t3 = Tokenizer.new("A\nB\nC")
+    let tok3 = t3.tokenize()?
+    assert tok3[0].line == 1
+    assert tok3[2].line == 2
+    assert tok3[4].line == 3
+}
+
+test "tokenizer unterminated string and token too long" {
+    let t1 = Tokenizer.new("\"Unterminated")
+    let r1 = try t1.tokenize()
+    assert r1 is .Err(.UnterminatedString { .. })
+
+    let too_long = std.text.repeat("a", 1025)
+    let t2 = Tokenizer.new(too_long)
+    let r2 = try t2.tokenize()
+    assert r2 is .Err(.TokenTooLong { .. })
+}
+
+// --- parser & serializer tests ---
+
+test "parser strict rejects errors and unconsumed syntax" {
+    let valid = "Root { Item value }"
+    let tails: Vec<str> = [
+        " /*",
+        " { }",
+        " }",
+        " [",
+        " [$$ON ||]",
+        " #include \"other.kv\"",
+    ]
+    for tail in tails {
+        let res = try Parser.parse_strict("$valid$tail", ParseOptions.default())
+        assert res.is_err()
+    }
+    assert (try Parser.parse_strict("Root { /*", ParseOptions.default())).is_err()
+    assert (try Parser.parse_strict("Root { { Item value } }", ParseOptions.default())).is_err()
+}
+
+test "parser strict preserves unknown conditions and formatting" {
+    let text = "Root /* separator */ { Item value [$$CUSTOM && !$$OTHER] } // end\n"
+    let parsed = Parser.parse_strict(text, ParseOptions.default())?
+    assert Serializer.serialize_ast(parsed.ast) == text
+}
+
+test "parser permissive keeps existing behavior" {
+    let inputs: Vec<str> = ["Root { Item value } /*", "{ Item value }", "Root {} }"]
+    for text in inputs {
+        assert (try Parser.parse(text, ParseOptions.default())).is_ok()
+    }
+}
+
+test "parser comments between keys and values round trip" {
+    let src = "GameInfo /* root */ { FileSystem // game files\n{ \"SearchPaths\" // shared mounts\n { Game /* first */ citadel Game // second\n core } } }"
+    let parsed = Parser.parse(src, ParseOptions.default())?
+    let out = Serializer.serialize_ast(parsed.ast)
+    assert out == src
+    let reparsed = Parser.parse(out, ParseOptions.default())?
+    assert kv_objects_equal(reparsed.data, parsed.data)
+
+    assert (try Parser.parse("GameInfo // no value", ParseOptions.default())).is_err()
+    assert (try Parser.parse("GameInfo { Game /* no value */ }", ParseOptions.default())).is_err()
+}
+
+test "parser simple nested numbers duplicates comments unquoted and spacing" {
+    let r1 = Parser.parse("\"Key\" \"Value\"", ParseOptions.default())?
+    assert r1.data.len() == 1
+    assert r1.data.get_view("Key") is .Some(.String("Value"))
+
+    let r2 = Parser.parse("\n\"Root\"\n{\n    \"Int\" 123\n    \"Float\" 45.67\n}\n", ParseOptions.default())?
+    assert r2.data.get_view("Root") is .Some(.Object(root2))
+        && root2.get_view("Int") is .Some(.Number(n1)) && n1 == 123.0
+        && root2.get_view("Float") is .Some(.Number(n2)) && n2 == 45.67
+
+    let r3 = Parser.parse("\n\"Root\"\n{\n    \"Item\" \"First\"\n    \"Item\" \"Second\"\n    \"Item\" \"Third\"\n}\n", ParseOptions.default())?
+    assert r3.data.get_view("Root") is .Some(.Object(root3))
+        && root3.get_view("Item") is .Some(.Array(arr3))
+        && arr3.len() == 3
+
+    let cond_input = "\"VulkanOnly\"\t\"1\"\t[ $$LINUX || $$OSX ] // note"
+    assert (try Parser.parse(cond_input, ParseOptions.default())).is_ok()
+
+    let c_input = "\n// Line comment\n\"Root\"\n{\n    /* Block comment */\n    \"Key\" \"Value\"\n}\n"
+    let r4 = Parser.parse(c_input, ParseOptions.default())?
+    assert r4.data.contains("Root")
+    let comment_count: u64 = 0
+    for child in r4.ast.children {
+        if child is .Comment(_) { comment_count += 1 }
+    }
+    assert comment_count > 0
+
+    let r5 = Parser.parse("Root { Key Value }", ParseOptions.default())?
+    assert r5.data.get_view("Root") is .Some(.Object(root5))
+        && root5.get_view("Key") is .Some(.String("Value"))
+
+    let r6 = Parser.parse("\"Key\"    \"Value\"", ParseOptions.default())?
+    assert r6.ast.children[0] is .KeyValue(kv_box)
+        && kv_box.view().separator is .Some(ws)
+        && ws.value == "    "
+}
+
+test "serializer ast and data options and array error" {
+    let spacing = "\"Key\"    \"Value\""
+    let p1 = Parser.parse(spacing, ParseOptions.default())?
+    assert Serializer.serialize_ast(p1.ast) == spacing
+
+    let with_comment = "// Comment\n\"Key\" \"Value\"\n"
+    let p2 = Parser.parse(with_comment, ParseOptions.default())?
+    let s2 = Serializer.serialize_ast(p2.ast)
+    assert s2.contains("// Comment")
+    assert s2.contains("\"Key\"")
+
+    let root = KeyValuesObject.new()
+    root.insert("Key", .String("Value"))
+    root.insert("Int", .Number(123.0))
+    root.insert("Float", .Number(45.67))
+    let data = KeyValuesObject.new()
+    data.insert("Root", .Object(move root))
+
+    let ser = Serializer.new(SerializeOptions.default())
+    let out = ser.serialize_data(data)?
+    assert out.contains("Root")
+    assert out.contains("123")
+    assert out.contains("45.67")
+
+    let tab_ser = Serializer.new(SerializeOptions { use_tabs: true })
+    assert tab_ser.serialize_data(data)?.contains("\t")
+
+    let q_data = KeyValuesObject.new()
+    q_data.insert("Key", .String("Value"))
+    let q_ser = Serializer.new(SerializeOptions { quote_all_strings: true })
+    let q_out = q_ser.serialize_data(q_data)?
+    assert q_out.contains("\"Key\"")
+    assert q_out.contains("\"Value\"")
+
+    let esc_data = KeyValuesObject.new()
+    esc_data.insert("Key", .String("Value with\nnewline\ttab\"quote"))
+    let esc_out = ser.serialize_data(esc_data)?
+    assert esc_out.contains("\\n")
+    assert esc_out.contains("\\t")
+    assert esc_out.contains("\\\"")
+
+    let arr_val: KeyValuesValue = make_kv_string_array(["Value"])
+    assert (try ser.serialize_value(arr_val, 0)) is .Err(.ArraySerializationError)
+}
+
+// --- source tests ---
+
+test "source spans preserve unicode bom trivia and duplicate entries" {
+    let newlines: Vec<str> = ["\n", "\r\n"]
+    let boms: Vec<str> = ["", "\u{FEFF}"]
+    for nl in newlines {
+        for bom in boms {
+            let text = "${bom}Root // café 🦀${nl}{ Group // trivia${nl}{ Item /* value */ \"déjà 🦀\"${nl}Item 7 } [$$DESKTOP] }"
+            let doc = SourceDocument.parse(text, ParseOptions.default())?
+            let items: Vec<SourceSite> = []
+            for site in doc.sites {
+                if site.path.len() == 3
+                    && site.path[0] == "Root"
+                    && site.path[1] == "Group"
+                    && site.path[2] == "Item"
+                {
+                    items.push(site.clone())
+                }
+            }
+            assert items.len() == 2
+            let expected_raws: Vec<str> = ["\"déjà 🦀\"", "7"]
+            for i in 0..2 {
+                let .Scalar { value_range, .. } = items[i].kind else {
+                    assert false
+                    continue
+                }
+                assert text[value_range.start..value_range.end] == expected_raws[i]
+                assert text[items[i].key_start..].starts_with("Item")
+                assert items[i].conditions.len() == 1 && items[i].conditions[0] == "[$$DESKTOP]"
+            }
+            let .Object { open, close } = doc.sites[0].kind else {
+                assert false
+                continue
+            }
+            assert text[open..(open + 1)] == "{"
+            assert text[close..(close + 1)] == "}"
+            assert text[doc.comments[0].start..].starts_with("// café 🦀")
+            assert items[0].applies({ n => if n == "DESKTOP" { .Some(true) } else { .None } })? == true
+            assert items[0].applies({ _ => .Some(false) })? == false
+        }
+    }
+}
+
+test "source malformed rejected and options respected" {
+    let valid = "Root { Group { Item value } }"
+    let tails: Vec<str> = [" /*", " { }", " [", " }", " [$$ON ||]", " #include \"x\""]
+    for tail in tails {
+        assert (try SourceDocument.parse("$valid$tail", ParseOptions.default())).is_err()
+    }
+    assert (try SourceDocument.parse("Root { /*", ParseOptions.default())).is_err()
+
+    let doc = SourceDocument.parse("Root { Item value [$$CUSTOM] }", ParseOptions.default())?
+    assert doc.sites[1].conditions.len() == 1 && doc.sites[1].conditions[0] == "[$$CUSTOM]"
+    assert (try doc.sites[1].applies({ _ => .None })).is_err()
+    assert doc.sites[1].applies({ _ => .Some(true) })? == true
+
+    let lit_opts = ParseOptions { allow_escape_sequences: false }
+    let lit_doc = SourceDocument.parse("Root { Item \"c:\\new\\test\" }", lit_opts)?
+    assert lit_doc.sites[1].kind is .Scalar { value, .. } && value == "c:\\new\\test"
+
+    let text = "// 🦀 café\nRoot { Item value }"
+    let pos = text.find("Root")?
+    let parsed = Parser.parse(text, ParseOptions.default())?
+    let src_doc = SourceDocument.parse(text, ParseOptions.default())?
+    assert src_doc.sites[0].key_start == pos
+    let found_offset: u64 = 0
+    for child in parsed.ast.children {
+        if child is .KeyValue(kv_box) {
+            found_offset = kv_box.view().key.start.offset
+        }
+    }
+    assert found_offset == std.text.char_count(text[..pos])
+
+    assert line_start("abc\ndef\nghi", 5) == 4
+    assert line_end("abc\ndef\nghi", 5) == 8
+    assert line_start("abc", 2) == 0
+    assert line_end("abc", 1) == 3
+}
+
+// --- token_limits tests ---
+
+test "token limit options apply to every parse entrypoint" {
+    let lengths: Vec<u64> = [1024, 1925]
+    let limits: Vec<Option<u64>> = [.Some(1024), .None]
+    for length in lengths {
+        let text = "Root { Key \"${std.text.repeat("a", length)}\" }"
+        for limit in limits {
+            let opts = ParseOptions { max_token_length: limit }
+            let expected = length == 1024 || limit is .None
+            assert (try Parser.parse(text, opts)).is_ok() == expected
+            assert (try Parser.parse_strict(text, opts)).is_ok() == expected
+            assert (try SourceDocument.parse(text, opts)).is_ok() == expected
+        }
+    }
+    assert (try Parser.parse_strict("\"\" \"\"", ParseOptions { max_token_length: .Some(0) })).is_ok()
+    assert (try Parser.parse_strict("\"é\" \"x\"", ParseOptions { max_token_length: .Some(1) })).is_err()
+    assert (try Parser.parse_strict("\"a\" \"\\n\\t\"", ParseOptions { max_token_length: .Some(2) })).is_ok()
+    assert (try Parser.parse_strict("\"a\" \"\\q\"", ParseOptions { max_token_length: .Some(1) })).is_err()
+}
+
+// --- document tests ---
+
+test "document crud merge diff serialize and helpers" {
+    let doc = KvDocument.new()
+    doc.load_from_string("\"Root\" { \"Key\" \"Value\" }")?
+    assert doc.has("Root")
+    assert doc.has("Root.Key")
+    assert doc.get_view("Root.Key") is .Some(.String("Value"))
+
+    doc.set("Root.Key2", .String("Value2"))?
+    assert doc.has("Root.Key2")
+    let deleted = doc.delete("Root.Key2")?
+    assert deleted
+    assert !doc.has("Root.Key2")
+
+    let extra = KeyValuesObject.new()
+    extra.insert("Key3", .String("Value3"))
+    doc.merge(.Some("Root"), move extra)?
+    assert doc.has("Root.Key3")
+    let keys = doc.keys(.Some("Root"))
+    assert keys.len() == 2
+
+    let doc1 = KvDocument.new()
+    doc1.set("Key", .String("Value1"))?
+    let doc2 = KvDocument.new()
+    doc2.set("Key", .String("Value2"))?
+    let d = doc1.diff(doc2)
+    assert d.changes.len() == 1
+    doc1.apply_diff(d)?
+    assert doc1.equals(doc2)
+    assert doc1.diff_stats(doc2).total == 0
+    assert doc1.diff_summary(doc2) == "No changes"
+
+    let cloned = doc1.clone_doc()
+    assert cloned.has("Key")
+    assert doc1.serialize()?.contains("Value2")
+
+    doc1.set_search_paths_game(["citadel/addons/test", "citadel", "core"])?
+    assert doc1.search_paths_game().len() == 3
+    doc1.set_convar("fps_max", "400")?
+    assert doc1.convar("fps_max") is .Some("400")
+    assert doc1.remove_convar("fps_max")?
+    assert doc1.convar("fps_max") is .None
+}
+
+// --- diff tests ---
+
+test "diff generate stats apply and patch checks" {
+    let d1 = KeyValuesObject.new()
+    d1.insert("Key", .String("Value"))
+    assert DiffGenerator.generate_diff(d1, d1).changes.is_empty()
+
+    let d2 = KeyValuesObject.new()
+    d2.insert("Key", .String("NewValue"))
+    d2.insert("Added", .String("A"))
+    let diff = DiffGenerator.generate_diff(d1, d2)
+    let stats = DiffGenerator.get_stats(diff)
+    assert stats.total == 2
+    assert stats.added == 1
+    assert stats.modified == 1
+    assert stats.removed == 0
+
+    let applied = DiffApplicator.apply_to_data(d1, diff)?
+    assert applied.get_view("Key") is .Some(.String("NewValue"))
+    assert applied.get_view("Added") is .Some(.String("A"))
+
+    let ser = Serializer.new(SerializeOptions.default())
+    let orig_txt = ser.serialize_data(d1)?
+    let tgt_txt = ser.serialize_data(d2)?
+    assert !is_patch_already_applied(orig_txt, diff)?
+    assert is_patch_already_applied(tgt_txt, diff)?
+}
+
+test "diff comments and array replace in ast" {
+    let input = "\"GameInfo\"\n{\n\t\"FileSystem\"\n\t{\n\t\t\"SearchPaths\"\n\t\t{\n\t\t\t\"Game\"\t\t\t\"citadel\"\n\t\t\t\"Game\"\t\t\t\"core\"\n\t\t}\n\t}\n}"
+    let parsed = Parser.parse(input, ParseOptions.default())?
+    let diff = DocumentDiff {
+        changes: [
+            DiffEntry {
+                op: .Add,
+                path: "GameInfo.FileSystem.SearchPaths.Game",
+                comment: .Some("Deadlock Mod Manager - Start"),
+                comment_position: .Some(.Before),
+            },
+            DiffEntry {
+                op: .Replace,
+                path: "GameInfo.FileSystem.SearchPaths.Game",
+                old_value: .Some(make_kv_string_array(["citadel", "core"])),
+                new_value: .Some(make_kv_string_array(["citadel/addons/profile", "citadel", "core"])),
+            },
+            DiffEntry {
+                op: .Add,
+                path: "GameInfo.FileSystem.SearchPaths.Mod",
+                new_value: .Some(.String("citadel")),
+            },
+            DiffEntry {
+                op: .Add,
+                path: "GameInfo.FileSystem.SearchPaths.Game",
+                comment: .Some("Deadlock Mod Manager - End"),
+                comment_position: .Some(.After),
+            },
+        ],
+    }
+    let patched = DiffApplicator.apply_to_ast(parsed.ast, diff)?
+    let out = Serializer.serialize_ast(patched)
+    assert out.contains("// Deadlock Mod Manager - Start")
+    assert out.contains("// Deadlock Mod Manager - End")
+    assert out.contains("citadel/addons/profile")
+    assert out.contains("\"Mod\"")
+    assert !out.contains("\n\n\t\t\t\"Game\"")
+    assert !out.contains("\r\n\r\n\t\t\t\"Game\"")
+}
+
+test "diff replace comment old and new and error on legacy comment replace" {
+    let input = "\"GameInfo\"\n{\n    \"FileSystem\"\n    {\n        \"SearchPaths\"\n        {\n            // Old Comment\n            \"Game\"    \"citadel\"\n        }\n    }\n}"
+    let parsed = Parser.parse(input, ParseOptions.default())?
+    let diff_ok = DocumentDiff {
+        changes: [
+            DiffEntry {
+                op: .Replace,
+                path: "GameInfo.FileSystem.SearchPaths.Game",
+                old_comment: .Some("Old Comment"),
+                new_comment: .Some("New Comment"),
+                comment_position: .Some(.Before),
+            },
+        ],
+    }
+    let out = Serializer.serialize_ast(DiffApplicator.apply_to_ast(parsed.ast, diff_ok)?)
+    assert !out.contains("// Old Comment")
+    assert out.contains("// New Comment")
+
+    let diff_err = DocumentDiff {
+        changes: [
+            DiffEntry {
+                op: .Replace,
+                path: "GameInfo.FileSystem.SearchPaths.Game",
+                comment: .Some("Bad"),
+            },
+        ],
+    }
+    assert (try DiffApplicator.apply_to_ast(parsed.ast, diff_err)).is_err()
+}
+
+test "diff create_value_node array returns error" {
+    let arr = make_kv_string_array(["a", "b"])
+    assert (try DiffApplicator.create_value_node(arr)).is_err()
+}
+
+// --- array_replace_test.rs ---
+
+test "array replace in gameinfo and back to vanilla" {
+    let vanilla = "\n\"GameInfo\"\n{\n    \"FileSystem\"\n    {\n        \"SearchPaths\"\n        {\n            Game                citadel\n            Game                core\n        }\n    }\n}\n"
+    let p1 = Parser.parse(vanilla, ParseOptions.default())?
+    let d1 = DocumentDiff {
+        changes: [
+            DiffEntry {
+                op: .Replace,
+                path: "GameInfo.FileSystem.SearchPaths.Game",
+                old_value: .Some(make_kv_string_array(["citadel", "core"])),
+                new_value: .Some(make_kv_string_array(["citadel/addons", "citadel", "core"])),
+            },
+        ],
+    }
+    let modded_txt = Serializer.serialize_ast(DiffApplicator.apply_to_ast(p1.ast, d1)?)
+    assert modded_txt.contains("citadel/addons")
+    let r1 = Parser.parse(modded_txt, ParseOptions.default())?
+    assert get_search_paths_game_from_data(r1.data) is .Some(.Array(a1)) && a1.len() == 3
+
+    let d2 = DocumentDiff {
+        changes: [
+            DiffEntry {
+                op: .Replace,
+                path: "GameInfo.FileSystem.SearchPaths.Game",
+                old_value: .Some(make_kv_string_array(["citadel/addons", "citadel", "core"])),
+                new_value: .Some(make_kv_string_array(["citadel", "core"])),
+            },
+        ],
+    }
+    let reverted_txt = Serializer.serialize_ast(DiffApplicator.apply_to_ast(r1.ast, d2)?)
+    assert !reverted_txt.contains("citadel/addons")
+    let r2 = Parser.parse(reverted_txt, ParseOptions.default())?
+    assert get_search_paths_game_from_data(r2.data) is .Some(.Array(a2)) && a2.len() == 2
+}
+
+// --- gameinfo.rs & addons_path.rs ---
+
+test "gameinfo fixture structure search paths convars and round trip" {
+    let content = provide { std.sys.Host } { load_test_gameinfo()? }
+    let result = Parser.parse(content, ParseOptions.default())?
+    assert result.data.contains("GameInfo")
+    let .Some(.Object(gi)) = result.data.get_view("GameInfo") else {
+        assert false
+        return
+    }
+    assert gi.get_view("game") is .Some(.String("citadel"))
+    assert gi.get_view("title") is .Some(.String("Citadel"))
+    assert gi.get_view("FileSystem") is .Some(.Object(_))
+    assert gi.get_view("ConVars") is .Some(.Object(_))
+    assert get_search_paths_game_from_data(result.data) is .Some(.Array(arr))
+        && arr.len() >= 2
+        && has_string_in_array(arr, "citadel/addons")
+        && has_string_in_array(arr, "citadel")
+
+    let doc = KvDocument.new()
+    doc.load_from_string(content)?
+    let ser = doc.serialize()?
+    let doc2 = KvDocument.new()
+    doc2.load_from_string(ser)?
+    assert doc2.has("GameInfo")
+    assert doc2.search_paths_game().len() >= 2
+}
+
+test "addons path modify round trip diff no extra quotes and profile switch" {
+    let content = provide { std.sys.Host } { load_test_gameinfo()? }
+    let parsed = Parser.parse(content, ParseOptions.default())?
+    let source = parsed.data.clone()
+    let data = parsed.data
+
+    assert set_search_paths_game_in_data(mut data, make_kv_string_array(["citadel/addons/my_profile", "citadel", "core"]))
+    assert get_search_paths_game_from_data(data) is .Some(.Array(arr1))
+        && has_string_in_array(arr1, "citadel/addons/my_profile")
+
+    let ser = Serializer.new(SerializeOptions.default())
+    let out = ser.serialize_data(data)?
+    assert out.contains("citadel/addons/my_profile")
+    assert !out.contains("\"citadel/addons/my_profile\"")
+
+    let reparsed = Parser.parse(out, ParseOptions.default())?
+    assert get_search_paths_game_from_data(reparsed.data) is .Some(.Array(arr2))
+        && has_string_in_array(arr2, "citadel/addons/my_profile")
+
+    let diff = DiffGenerator.generate_diff(source, data)
+    assert !diff.changes.is_empty()
+    let applied = DiffApplicator.apply_to_data(source, diff)?
+    assert get_search_paths_game_from_data(applied) is .Some(.Array(arr3))
+        && has_string_in_array(arr3, "citadel/addons/my_profile")
+
+    let profiles: Vec<str> = ["default", "competitive", "casual"]
+    for p in profiles {
+        let p_path = "citadel/addons/$p"
+        assert set_search_paths_game_in_data(mut data, make_kv_string_array([p_path.clone(), "citadel", "core"]))
+        assert get_search_paths_game_from_data(data) is .Some(.Array(pa))
+            && has_string_in_array(pa, p_path)
+    }
+
+    assert set_search_paths_game_in_data(mut data, make_kv_string_array(["citadel/addons", "citadel", "core"]))
+    assert get_search_paths_game_from_data(data) is .Some(.Array(va))
+        && has_string_in_array(va, "citadel/addons")
+        && !has_substr_in_array(va, "casual")
+
+    let doc = KvDocument.new()
+    doc.load_from_string(content)?
+    doc.set_search_paths_game(["citadel/addons/round_trip_test", "citadel", "core"])?
+    let doc_ser = doc.serialize()?
+    let doc2 = KvDocument.new()
+    doc2.load_from_string(doc_ser)?
+    let rt = doc2.search_paths_game()
+    assert rt.len() == 3 && rt[0] == "citadel/addons/round_trip_test"
+}

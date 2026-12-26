@@ -1,0 +1,68 @@
+namespace source2
+
+priv fn mesh_material_key(path: str) -> str {
+    let lower: str = ascii_lower(replace_backslashes(path))
+    if lower.ends_with("_c") { lower[0..lower.len() - 2u64].clone() } else { lower }
+}
+
+/// Zero `m_nIndexCount` on every draw call in `MDAT`/`DATA` blocks whose material matches `materials`.
+/// Returns `.None` if no draw call matched.
+pub fn hide_draw_calls(resource_bytes: [u8], materials: [str]) -> Option<Vec<u8>> fails { VpkManagerError } {
+    let hidden: Set<str> = Set.new()
+    for i in 0..materials.len() {
+        let _ = hidden.insert(mesh_material_key(materials[i]))
+    }
+    let res: Resource = resource_parse(resource_bytes) catch { e => fail .Decode(e) }
+    let patched_indices: Vec<u64> = []
+    let patched_blocks: Vec<Vec<u8>> = []
+
+    for index in 0..res.blocks.len() {
+        let k: [u8; 4] = res.blocks[index].kind
+        if !tag_eq(k, BLOCK_TYPE_MDAT) && !tag_eq(k, BLOCK_TYPE_DATA) { continue }
+        let .Some(data) = res.get_block_by_index(index) else {
+            fail .Invalid("mesh block $index is truncated")
+        }
+        let decoded: Kv3Value = kv3_decode(data) catch { e => fail .Decode(e) }
+        let edits: Vec<Kv3ScalarEdit> = []
+        if decoded.get_cloned("m_sceneObjects") is .Some(so_val) {
+            if so_val is .Array(sos) {
+                for si in 0..sos.len() {
+                    if sos[si].get_cloned("m_drawCalls") is .Some(dc_val) {
+                        if dc_val is .Array(dcs) {
+                            for di in 0..dcs.len() {
+                                let mat_opt: Option<str> = match dcs[di].get_cloned("m_material") {
+                                    .Some(v) => v.as_str(),
+                                    .None => match dcs[di].get_cloned("m_pMaterial") {
+                                        .Some(v2) => v2.as_str(),
+                                        .None => .None,
+                                    },
+                                }
+                                if mat_opt is .Some(m) {
+                                    if hidden.contains(mesh_material_key(m)) {
+                                        let p: Vec<Kv3Seg> = [.Key("m_sceneObjects"), .Index(si), .Key("m_drawCalls"), .Index(di), .Key("m_nIndexCount")]
+                                        edits.push(Kv3ScalarEdit { path: move p, value: 0 })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if edits.is_empty() { continue }
+        let patched: Vec<u8> = kv3_set_scalars(data, edits.view_of()) catch {
+            e => fail .Invalid("draw call patch failed: ${e.message()}")
+        }
+        patched_indices.push(index)
+        patched_blocks.push(move patched)
+    }
+
+    if patched_indices.is_empty() { return .None }
+    let output: Vec<u8> = copy_slice(resource_bytes, 0u64, resource_bytes.len())
+    for i in 0..patched_indices.len() {
+        let cur: Resource = resource_parse(output.view_of()) catch { e => fail .Decode(e) }
+        let next: Vec<u8> = cur.rebuild_with_block(patched_indices[i], patched_blocks[i].view_of()) catch { e => fail .Decode(e) }
+        output = move next
+    }
+    .Some(move output)
+}

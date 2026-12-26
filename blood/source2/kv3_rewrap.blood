@@ -1,0 +1,279 @@
+namespace source2
+
+priv const KV3_REWRAP_TRAILER: u32 = 0xFFEEDD00u32
+
+priv fn kv3_decompress_sized(input: [u8], compression: u32, size_unc: u64, size_comp: u64) -> Vec<u8> fails { DecodeError } {
+    if compression == 0u32 {
+        let take_len: u64 = if size_unc < input.len() { size_unc } else { input.len() }
+        return copy_slice(input, 0u64, take_len)
+    }
+    if compression == 1u32 {
+        if size_comp > input.len() { fail .Kv3("LZ4 input underrun") }
+        return kv3_lz4_decompress_exact(input[0..size_comp], size_unc)?
+    }
+    if compression == 2u32 {
+        if size_comp > input.len() { fail .Kv3("ZSTD input underrun") }
+        return kv3_zstd_decompress(input[0..size_comp], size_unc)?
+    }
+    fail .Kv3Compression(compression)
+}
+
+priv fn kv3_usize_at(b: [u8], o: u64) -> u64 fails { DecodeError } {
+    let _e: u64 = checked_end(b.len(), o, 4u64)?
+    i32_to_u64_checked(read_i32_le(b, o))?
+}
+
+/// Re-emit a compiled binary KV3 v1..=5 block with its buffers decompressed in place
+/// (`compressionMethod = 0`), preserving every structural byte verbatim.
+/// Refuses v4/v5 blocks with binary-blob sections (`countBlocks != 0`).
+pub fn kv3_rewrap_uncompressed(block: [u8]) -> Vec<u8> fails { DecodeError } {
+    if block.len() < 24u64 {
+        fail .Truncated(0u64, 24u64, block.len())
+    }
+    let magic: u32 = read_u32_le(block, 0u64)
+    let version: u32 = magic & 0xFFu32
+    if (magic & 0xFFFFFF00u32) != 0x4B563300u32 || version < 1u32 || version > 5u32 {
+        fail .UnsupportedKv3(magic)
+    }
+    let compression: u32 = read_u32_le(block, 20u64)
+    if compression == 0u32 {
+        return copy_slice(block, 0u64, block.len())
+    }
+    if version < 4u32 {
+        fail .Kv3("re-wrap supports only KV3 v4/v5")
+    }
+    if block.len() < 72u64 {
+        fail .Truncated(0u64, 72u64, block.len())
+    }
+    if read_i32_le(block, 56u64) != 0 {
+        fail .Kv3("re-wrap does not support a binary-blob section (not engine-loadable uncompressed)")
+    }
+    if version == 5u32 {
+        if block.len() < 120u64 { fail .Truncated(0u64, 120u64, block.len()) }
+        let unc1: u64 = kv3_usize_at(block, 72u64)?
+        let comp1: u64 = kv3_usize_at(block, 76u64)?
+        let unc2: u64 = kv3_usize_at(block, 80u64)?
+        let comp2: u64 = kv3_usize_at(block, 84u64)?
+        let b2_start: u64 = checked_end(block.len(), 120u64, comp1)?
+        let b2_end: u64 = checked_end(block.len(), b2_start, comp2)?
+        let buf1: Vec<u8> = kv3_decompress_sized(block[120u64..b2_start], compression, unc1, comp1)?
+        let buf2: Vec<u8> = kv3_decompress_sized(block[b2_start..b2_end], compression, unc2, comp2)?
+        let out: Vec<u8> = copy_slice(block, 0u64, 120u64)
+        write_u32_le(mut out, 20u64, 0u32)
+        write_u16_le(mut out, 26u64, 0u16)
+        write_i32_le(mut out, 52u64, read_i32_le(block, 48u64))
+        write_u32_le(mut out, 68u64, 0u32)
+        write_i32_le(mut out, 76u64, read_i32_le(block, 72u64))
+        write_i32_le(mut out, 84u64, read_i32_le(block, 80u64))
+        append_bytes(mut out, buf1.view_of())
+        append_bytes(mut out, buf2.view_of())
+        return out
+    }
+    let size_unc: u64 = kv3_usize_at(block, 48u64)?
+    let size_comp: u64 = kv3_usize_at(block, 52u64)?
+    let buf: Vec<u8> = kv3_decompress_sized(block[72u64..block.len()], compression, size_unc, size_comp)?
+    let out: Vec<u8> = copy_slice(block, 0u64, 72u64)
+    write_u32_le(mut out, 20u64, 0u32)
+    write_u16_le(mut out, 26u64, 0u16)
+    write_i32_le(mut out, 52u64, read_i32_le(block, 48u64))
+    write_u32_le(mut out, 68u64, 0u32)
+    append_bytes(mut out, buf.view_of())
+    out
+}
+
+/// True for a KV3 v5 block compressed with LZ4 (`compressionMethod == 1`) carrying binary blobs.
+pub fn is_blobbed_lz4_v5(block: [u8]) -> bool {
+    block.len() >= 120u64
+        && (read_u32_le(block, 0u64) & 0xFFu32) == 5u32
+        && read_u32_le(block, 20u64) == 1u32
+        && read_i32_le(block, 56u64) != 0
+}
+
+/// Decompress a v5 block's two typed buffers into `[header(120)][raw buf1][raw buf2]` for in-place patching.
+priv fn kv3_decompress_v5_working(block: [u8]) -> Vec<u8> fails { DecodeError } {
+    if block.len() < 120u64 { fail .Truncated(0u64, 120u64, block.len()) }
+    let compression: u32 = read_u32_le(block, 20u64)
+    let unc1: u64 = kv3_usize_at(block, 72u64)?
+    let comp1: u64 = kv3_usize_at(block, 76u64)?
+    let unc2: u64 = kv3_usize_at(block, 80u64)?
+    let comp2: u64 = kv3_usize_at(block, 84u64)?
+    let b2c: u64 = checked_end(block.len(), 120u64, comp1)?
+    let b2e: u64 = checked_end(block.len(), b2c, comp2)?
+    let raw1: Vec<u8> = kv3_decompress_sized(block[120u64..b2c], compression, unc1, comp1)?
+    let raw2: Vec<u8> = kv3_decompress_sized(block[b2c..b2e], compression, unc2, comp2)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(120u64 + raw1.len() + raw2.len())
+    append_bytes(mut out, block[0u64..120u64])
+    append_bytes(mut out, raw1.view_of())
+    append_bytes(mut out, raw2.view_of())
+    out
+}
+
+priv fn kv3_lz4_compress(raw: [u8]) -> Vec<u8> fails { DecodeError } {
+    lz4.compress_block(raw) catch {
+        _ => fail .Kv3Lz4("LZ4 block compress failed")
+    }
+}
+
+priv fn kv3_recompress_if_changed(new_raw: [u8], orig_raw: [u8], orig_comp: [u8]) -> Vec<u8> fails { DecodeError } {
+    if bytes_eq(new_raw, orig_raw) {
+        copy_slice(orig_comp, 0u64, orig_comp.len())
+    } else {
+        kv3_lz4_compress(new_raw)?
+    }
+}
+
+/// Re-emit a compressed v5 blobbed block from a patched `[header][raw buf1][raw buf2]` working copy.
+priv fn kv3_reassemble_blobbed_v5(orig: [u8], working: [u8]) -> Vec<u8> fails { DecodeError } {
+    let unc1: u64 = kv3_usize_at(orig, 72u64)?
+    let comp1: u64 = kv3_usize_at(orig, 76u64)?
+    let unc2: u64 = kv3_usize_at(orig, 80u64)?
+    let comp2: u64 = kv3_usize_at(orig, 84u64)?
+    let b2c: u64 = checked_end(orig.len(), 120u64, comp1)?
+    let frames_start: u64 = checked_end(orig.len(), b2c, comp2)?
+    let raw2_start: u64 = checked_end(working.len(), 120u64, unc1)?
+    let raw2_end: u64 = checked_end(working.len(), raw2_start, unc2)?
+
+    let orig_comp1: [u8] = orig[120u64..b2c]
+    let orig_comp2: [u8] = orig[b2c..frames_start]
+    let orig_raw1: Vec<u8> = kv3_decompress_sized(orig_comp1, 1u32, unc1, comp1)?
+    let orig_raw2: Vec<u8> = kv3_decompress_sized(orig_comp2, 1u32, unc2, comp2)?
+
+    let bytes1: Vec<u8> = kv3_recompress_if_changed(working[120u64..raw2_start], orig_raw1.view_of(), orig_comp1)?
+    let bytes2: Vec<u8> = kv3_recompress_if_changed(working[raw2_start..raw2_end], orig_raw2.view_of(), orig_comp2)?
+    let total_comp: u64 = bytes1.len() + bytes2.len()
+
+    let out: Vec<u8> = copy_slice(orig, 0u64, 120u64)
+    write_i32_le(mut out, 52u64, u64_to_i32_checked(total_comp)?)
+    write_i32_le(mut out, 76u64, u64_to_i32_checked(bytes1.len())?)
+    write_i32_le(mut out, 84u64, u64_to_i32_checked(bytes2.len())?)
+    append_bytes(mut out, bytes1.view_of())
+    append_bytes(mut out, bytes2.view_of())
+    append_bytes(mut out, orig[frames_start..orig.len()])
+    out
+}
+
+/// Verify KV3 v5 header size invariants (`sizeUncTotal == unc1 + unc2`, `sizeCompTotal == comp1 + comp2`).
+priv fn kv3_verify_v5_size_invariants(block: [u8]) fails { DecodeError } {
+    let unc_tot: i64 = read_i32_le(block, 48u64).to_i64()
+    let unc1: i64 = read_i32_le(block, 72u64).to_i64()
+    let unc2: i64 = read_i32_le(block, 80u64).to_i64()
+    if unc_tot != unc1 + unc2 { fail .Kv3("blob replace: sizeUncTotal != unc1+unc2") }
+    let comp_tot: i64 = read_i32_le(block, 52u64).to_i64()
+    let comp1: i64 = read_i32_le(block, 76u64).to_i64()
+    let comp2: i64 = read_i32_le(block, 84u64).to_i64()
+    if comp_tot != comp1 + comp2 { fail .Kv3("blob replace: sizeCompTotal != comp1+comp2") }
+}
+
+/// Replace one binary blob in a blobbed LZ4 v5 KV3 block, preserving per-blob LZ4 framing.
+priv fn kv3_replace_blob_v5(orig: [u8], new_blob: [u8], verify_old: Option<[u8]>) -> Vec<u8> fails { DecodeError } {
+    if !is_blobbed_lz4_v5(orig) {
+        fail .Kv3("blob replace: not a blobbed LZ4 v5 block")
+    }
+    let count: u64 = i32_to_u64_checked(read_i32_le(orig, 56u64))?
+    if count == 0u64 { fail .Kv3("blob replace: no blobs") }
+    if count > 1u64 && verify_old.is_none() {
+        fail .Kv3("blob replace: multi-blob block needs old bytes to target the right blob")
+    }
+    let size_blobs: u64 = kv3_usize_at(orig, 60u64)?
+    let size_block_comp: u64 = kv3_usize_at(orig, 68u64)?
+    let unc1: u64 = kv3_usize_at(orig, 72u64)?
+    let comp1: u64 = kv3_usize_at(orig, 76u64)?
+    let unc2: u64 = kv3_usize_at(orig, 80u64)?
+    let comp2: u64 = kv3_usize_at(orig, 84u64)?
+    let frame_size: u64 = read_u16_le(orig, 26u64).to_u64()
+    if frame_size == 0u64 { fail .Kv3("blob replace: zero frame size") }
+
+    let b2c: u64 = checked_end(orig.len(), 120u64, comp1)?
+    let frames_start: u64 = checked_end(orig.len(), b2c, comp2)?
+    let frames: [u8] = orig[frames_start..orig.len()]
+    let raw2: Vec<u8> = kv3_decompress_sized(orig[b2c..frames_start], 1u32, unc2, comp2)?
+
+    let len_table_bytes: u64 = count * 4u64
+    let old_tail_len: u64 = len_table_bytes + 4u64 + size_block_comp
+    if raw2.len() < old_tail_len { fail .Kv3("blob replace: buf2 shorter than its tail") }
+    let types_end: u64 = raw2.len() - old_tail_len
+
+    let lengths: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        lengths.push(i32_to_u64_checked(read_i32_le(raw2.view_of(), types_end + i * 4u64))?)
+    }
+    let tbl_start: u64 = raw2.len() - size_block_comp
+    let blob_region: Vec<u8> = kv3_decompress_chained_lz4(frames, raw2.view_of()[tbl_start..raw2.len()], frame_size, size_blobs)?
+
+    let blobs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+    let p: u64 = 0u64
+    for i in 0..count {
+        let blen: u64 = lengths[i]
+        let end: u64 = checked_end(blob_region.len(), p, blen)?
+        blobs.push(copy_slice(blob_region.view_of(), p, blen))
+        p = end
+    }
+
+    let target: u64 = if count == 1u64 {
+        if verify_old is .Some(old) {
+            if !bytes_eq(blobs[0u64].view_of(), old) {
+                fail .Kv3("blob replace: existing blob did not match old")
+            }
+        }
+        0u64
+    } else {
+        let .Some(old) = verify_old else { fail .Kv3("blob replace: missing old") }
+        let found: Option<u64> = .None
+        for i in 0..count {
+            if bytes_eq(blobs[i].view_of(), old) {
+                if found.is_some() {
+                    fail .Kv3("blob replace: old matches more than one blob; ambiguous")
+                }
+                found = .Some(i)
+            }
+        }
+        let .Some(idx) = found else { fail .Kv3("blob replace: old matched no blob") }
+        idx
+    }
+    blobs[target] = copy_slice(new_blob, 0u64, new_blob.len())
+
+    let new_blobs_total: u64 = 0u64
+    let new_frames: Vec<u8> = []
+    let new_frame_table: Vec<u8> = []
+    for i in 0..count {
+        let bv: [u8] = blobs[i].view_of()
+        new_blobs_total += bv.len()
+        let off: u64 = 0u64
+        while off < bv.len() {
+            let rem: u64 = bv.len() - off
+            let chunk_len: u64 = if frame_size < rem { frame_size } else { rem }
+            let comp_chunk: Vec<u8> = kv3_lz4_compress(bv[off..off + chunk_len])?
+            if comp_chunk.len() > 65535u64 {
+                fail .Kv3("blob replace: frame exceeds 64 KB")
+            }
+            push_u16_le(mut new_frame_table, comp_chunk.len().to_u16())
+            append_bytes(mut new_frames, comp_chunk.view_of())
+            off += chunk_len
+        }
+    }
+
+    let new_raw2: Vec<u8> = copy_slice(raw2.view_of(), 0u64, types_end)
+    for i in 0..count {
+        push_i32_le(mut new_raw2, u64_to_i32_checked(blobs[i].len())?)
+    }
+    push_u32_le(mut new_raw2, KV3_REWRAP_TRAILER)
+    append_bytes(mut new_raw2, new_frame_table.view_of())
+
+    let new_unc2: u64 = new_raw2.len()
+    let comp2_new: Vec<u8> = kv3_lz4_compress(new_raw2.view_of())?
+    let total_comp: u64 = comp1 + comp2_new.len()
+
+    let out: Vec<u8> = copy_slice(orig, 0u64, 120u64)
+    write_i32_le(mut out, 48u64, u64_to_i32_checked(unc1 + new_unc2)?)
+    write_i32_le(mut out, 52u64, u64_to_i32_checked(total_comp)?)
+    write_i32_le(mut out, 60u64, u64_to_i32_checked(new_blobs_total)?)
+    write_i32_le(mut out, 68u64, u64_to_i32_checked(new_frame_table.len())?)
+    write_i32_le(mut out, 80u64, u64_to_i32_checked(new_unc2)?)
+    write_i32_le(mut out, 84u64, u64_to_i32_checked(comp2_new.len())?)
+    append_bytes(mut out, orig[120u64..b2c])
+    append_bytes(mut out, comp2_new.view_of())
+    append_bytes(mut out, new_frames.view_of())
+    push_u32_le(mut out, KV3_REWRAP_TRAILER)
+    kv3_verify_v5_size_invariants(out.view_of())?
+    out
+}

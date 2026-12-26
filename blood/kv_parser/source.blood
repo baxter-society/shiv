@@ -1,0 +1,208 @@
+namespace kv_parser
+
+/// Half-open UTF-8 byte range `[start, end)` inside the original input string.
+@derive(Copy, Eq)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    if r.end >= r.start { r.end - r.start } else { 0 }
+}
+
+/// A line comment with its UTF-8 byte position in the original input.
+@derive(Eq)
+pub struct LineComment {
+    pub start: u64
+    pub text: str
+}
+
+/// One entry in source order, retaining duplicate keys and ancestor conditions.
+@derive(Eq)
+pub struct SourceSite {
+    pub path: Vec<str>
+    /// UTF-8 byte position of the key's first character, including its quote.
+    pub key_start: u64
+    pub conditions: Vec<str>
+    pub kind: SourceKind
+}
+
+/// Resolve this entry and its ancestors using caller-provided symbols.
+pub fn SourceSite.applies(site: SourceSite, resolve: str -> Option<bool>) -> bool fails { KvError } {
+    for condition in site.conditions {
+        if !evaluate_condition(condition, resolve)? {
+            return false
+        }
+    }
+    true
+}
+
+pub fn SourceSite.is_unconditional(site: SourceSite) -> bool {
+    site.conditions.is_empty()
+}
+
+/// Source ranges are UTF-8 bytes, including an optional leading BOM.
+@derive(Eq)
+pub enum SourceKind {
+    Scalar {
+        value: str
+        /// The complete value token, including quotes when present.
+        value_range: ByteRange
+    }
+    Object {
+        /// UTF-8 byte positions of the opening and closing braces themselves.
+        open: u64
+        close: u64
+    }
+}
+
+/// A strictly parsed, lossless view for source edits. Paths include root keys.
+/// The original text stays with the caller; ranges address that exact input.
+@derive(Eq)
+pub struct SourceDocument {
+    pub sites: Vec<SourceSite>
+    pub comments: Vec<LineComment>
+}
+
+/// Parse the complete document strictly, retaining source order and conditions.
+/// Ranges and comment offsets are UTF-8 bytes into `text`, including a BOM.
+/// Conditions are validated and preserved without evaluating their symbols.
+pub fn SourceDocument.parse(text: str, options: ParseOptions) -> SourceDocument fails { KvError } {
+    let shift: u64 = if text.len() >= 3 && text.byte(0) == 0xEF && text.byte(1) == 0xBB && text.byte(2) == 0xBF {
+        3
+    } else {
+        0
+    }
+    let source: str = text[shift..].clone()
+    let offsets = build_char_offsets(source, shift)
+    let tokenizer = Tokenizer.with_options(
+        source,
+        options.allow_escape_sequences,
+        options.allow_conditionals,
+        options.allow_includes,
+    ).with_max_token_length(options.max_token_length)
+    let tokens = tokenizer.tokenize()?
+    let comments: Vec<LineComment> = []
+    for tok in tokens {
+        if tok.token_type is .Comment && tok.raw.starts_with("//") {
+            comments.push(LineComment {
+                start: char_offset_to_byte(offsets, shift, tok.offset),
+                text: tok.raw.trim_end(),
+            })
+        }
+    }
+    let parser = Parser.new(move tokens)
+    let ast = parser.parse_document_strict()?
+    let sites: Vec<SourceSite> = []
+    let path: Vec<str> = []
+    let conditions: Vec<str> = []
+    collect_sites(ast.children, mut path, mut conditions, offsets, shift, mut sites)
+    SourceDocument { sites, comments }
+}
+
+priv fn build_char_offsets(parsed: str, _shift: u64) -> Option<Vec<u64>> {
+    if std.text.is_ascii(parsed) {
+        return .None
+    }
+    let bytes: Vec<u64> = []
+    let at: u64 = 0
+    while at < parsed.len() {
+        bytes.push(at)
+        let dec = std.text.decode_char(parsed, at)
+        at += dec.len
+    }
+    bytes.push(parsed.len())
+    .Some(move bytes)
+}
+
+priv fn char_offset_to_byte(offsets: Option<Vec<u64>>, shift: u64, offset: u64) -> u64 {
+    match offsets {
+        .Some(bytes) => bytes[offset] + shift
+        .None => offset + shift
+    }
+}
+
+priv fn count_chars(s: str) -> u64 {
+    if std.text.is_ascii(s) {
+        s.len()
+    } else {
+        std.text.char_count(s)
+    }
+}
+
+priv fn collect_sites(
+    children: [AstNode],
+    mut path: Vec<str>,
+    mut conditions: Vec<str>,
+    offsets: Option<Vec<u64>>,
+    shift: u64,
+    mut sites: Vec<SourceSite>,
+) {
+    for child in children {
+        let .KeyValue(pair_box) = child else { continue }
+        let pair = pair_box.view()
+        let inherited = conditions.len()
+        if pair.conditional is .Some(cond) {
+            conditions.push(cond.raw.clone())
+        }
+        path.push(pair.key.value.clone())
+        let kind: SourceKind = match pair.value {
+            .Object(obj_box) => {
+                let obj = obj_box.view()
+                .Object {
+                    open: char_offset_to_byte(offsets, shift, obj.open_brace.start.offset),
+                    close: char_offset_to_byte(offsets, shift, obj.close_brace.start.offset),
+                }
+            }
+            .String(node) => {
+                let start_b = char_offset_to_byte(offsets, shift, node.start.offset)
+                let end_b = char_offset_to_byte(offsets, shift, node.start.offset + count_chars(node.raw))
+                .Scalar {
+                    value: node.value.clone(),
+                    value_range: ByteRange { start: start_b, end: end_b },
+                }
+            }
+            .Number(node) => {
+                let start_b = char_offset_to_byte(offsets, shift, node.start.offset)
+                let end_b = char_offset_to_byte(offsets, shift, node.start.offset + count_chars(node.raw))
+                .Scalar {
+                    value: node.raw.clone(),
+                    value_range: ByteRange { start: start_b, end: end_b },
+                }
+            }
+        }
+        sites.push(SourceSite {
+            path: path.clone(),
+            key_start: char_offset_to_byte(offsets, shift, pair.key.start.offset),
+            conditions: conditions.clone(),
+            kind,
+        })
+        if pair.value is .Object(obj_box) {
+            collect_sites(obj_box.view().children, mut path, mut conditions, offsets, shift, mut sites)
+        }
+        path.truncate(path.len() - 1)
+        conditions.truncate(inherited)
+    }
+}
+
+/// Start of the line containing `at` (which must be a UTF-8 character boundary).
+pub fn line_start(text: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let prefix: view str = text[..at]
+    let pos = try prefix.rfind("\n")
+    match pos {
+        .Ok(idx) => idx + 1
+        .Err(_) => 0
+    }
+}
+
+/// End of the line containing `at`, including its trailing newline when present.
+pub fn line_end(text: str, at: u64) -> u64 {
+    let tail: view str = text[at..]
+    let pos = try tail.find("\n")
+    match pos {
+        .Ok(idx) => at + idx + 1
+        .Err(_) => text.len()
+    }
+}

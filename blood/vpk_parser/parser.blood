@@ -1,0 +1,701 @@
+namespace vpk_parser
+
+/// Magic signature stored little-endian at offset 0 of every VPK file.
+pub const VPK_SIGNATURE: u32 = 0x55aa_1234
+
+/// Archive index indicating entry body bytes reside inline in the `_dir.vpk` file.
+pub const IN_DIR_FILE: u16 = 0x7fff
+
+priv const HASH_CHUNK_SIZE: u64 = 1_048_576
+
+/// Stateful cursor parser over a VPK header and directory tree buffer.
+pub struct VpkParser {
+    priv buffer: Vec<u8>
+    priv cursor: u64
+}
+
+priv struct EntryWithOffset {
+    entry: VpkEntry
+    preload_offset: u64
+}
+
+priv struct ContentHashes {
+    size: u64
+    fast_hash: str
+    sha256: str
+}
+
+/// Constructs a parser positioned at byte 0 of `buffer`.
+pub fn VpkParser.new(move buffer: Vec<u8>) -> VpkParser {
+    VpkParser { buffer: move buffer, cursor: 0 }
+}
+
+/// Size in bytes of the fixed header for a given VPK version (12 for v1, 28 for v2+).
+pub fn VpkParser.header_size(version: u32) -> u64 {
+    if version >= 2 { 28 } else { 12 }
+}
+
+/// Parses a VPK buffer in memory according to `options`.
+pub fn VpkParser.parse(move buffer: Vec<u8>, options: VpkParseOptions) -> VpkParsed fails { VpkError } {
+    let parser: VpkParser = VpkParser.new(move buffer)
+    parse_internal(mut parser, options)?
+}
+
+/// Parses a VPK byte slice in memory according to `options`.
+pub fn VpkParser.parse_bytes(buffer: [u8], options: VpkParseOptions) -> VpkParsed fails { VpkError } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(buffer.len)
+    buf.push_bytes(buffer)
+    VpkParser.parse(move buf, options)?
+}
+
+/// Parses only the directory entries from an in-memory VPK buffer.
+pub fn VpkParser.parse_directory(buffer: [u8]) -> Vec<VpkEntry> fails { VpkError } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(buffer.len)
+    buf.push_bytes(buffer)
+    let parser: VpkParser = VpkParser.new(move buf)
+    let header: VpkHeader = parse_header_cursor(mut parser)?
+    let tree_start: u64 = parser.cursor
+    parse_directory_tree_entries(mut parser, tree_start, header.tree_length.to_u64())?
+}
+
+/// Parses only the fixed header from an in-memory byte slice.
+pub fn VpkParser.parse_header_slice(buffer: [u8]) -> VpkHeader fails { VpkError } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(buffer.len)
+    buf.push_bytes(buffer)
+    let parser: VpkParser = VpkParser.new(move buf)
+    parse_header_cursor(mut parser)?
+}
+
+/// Reads only the VPK header + directory tree from a file on disk, returning entries.
+pub fn VpkParser.parse_directory_from_file(path: str) -> Vec<VpkEntry> needs { std.sys.Fs } fails { VpkError } {
+    let (_, entries) = VpkParser.parse_header_and_directory_from_file(path)?
+    entries
+}
+
+/// Reads the VPK header and directory entries in a single file open.
+pub fn VpkParser.parse_header_and_directory_from_file(path: str) -> (VpkHeader, Vec<VpkEntry>) needs { std.sys.Fs } fails { VpkError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let (_, header, entries) = parse_directory_of(fd)?
+    (header, entries)
+}
+
+/// Reads the VPK header and directory entries together with each entry's byte offset
+/// of inline preload bytes inside `fd`, without allocating per-entry preload buffers.
+pub fn VpkParser.parse_header_and_preload_offsets_from_open_file(fd: std.os.Fd) -> (VpkHeader, Vec<(VpkEntry, u64)>) needs { std.sys.Fs } fails { VpkError } {
+    let dir_bytes: Vec<u8> = read_directory_bytes(fd)?
+    let parser: VpkParser = VpkParser.new(move dir_bytes)
+    let header: VpkHeader = parse_header_cursor(mut parser)?
+    let tree_start: u64 = parser.cursor
+    let entries: Vec<(VpkEntry, u64)> = parse_directory_tree_with_offsets(mut parser, tree_start, header.tree_length.to_u64())?
+    (header, entries)
+}
+
+/// Reads one entry's preload bytes and (when inline `0x7fff`) body payload from an
+/// already-open dir VPK `fd`. Returns `.None` when the body is stored in an external
+/// chunk or exceeds `max_entry_len`.
+pub fn VpkParser.read_entry_from_open_file(
+    fd: std.os.Fd,
+    header: VpkHeader,
+    entry: VpkEntry,
+    preload_file_offset: u64,
+    max_entry_len: Option<u32>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { VpkError } {
+    if entry.entry_length > 0 {
+        if entry.archive_index != IN_DIR_FILE { return .None }
+        if max_entry_len is .Some(cap) {
+            if entry.entry_length > cap { return .None }
+        }
+    }
+    let preload_len: u64 = entry.preload_bytes.to_u64()
+    let body_len: u64 = entry.entry_length.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(preload_len + body_len)
+    if preload_len > 0 {
+        let preload: Vec<u8> = std.sys.Fs.read_exact_at(fd, preload_file_offset, preload_len) catch { e => fail io_err(e) }
+        out.push_bytes(preload.view_of())
+    }
+    if body_len > 0 {
+        let start: u64 = VpkParser.header_size(header.version) + header.tree_length.to_u64() + entry.entry_offset.to_u64()
+        let body: Vec<u8> = std.sys.Fs.read_exact_at(fd, start, body_len) catch { e => fail io_err(e) }
+        out.push_bytes(body.view_of())
+    }
+    .Some(out)
+}
+
+/// Reads directory metadata and the inline preload bytes of each entry without loading archive payloads.
+pub fn VpkParser.parse_directory_with_preload_from_file(path: str) -> Vec<(VpkEntry, Vec<u8>)> needs { std.sys.Fs } fails { VpkError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let dir_bytes: Vec<u8> = read_directory_bytes(fd)?
+    let parser: VpkParser = VpkParser.new(move dir_bytes)
+    let header: VpkHeader = parse_header_cursor(mut parser)?
+    let tree_start: u64 = parser.cursor
+    let with_offsets: Vec<(VpkEntry, u64)> = parse_directory_tree_with_offsets(mut parser, tree_start, header.tree_length.to_u64())?
+    let out: Vec<(VpkEntry, Vec<u8>)> = Vec.with_capacity<(VpkEntry, Vec<u8>)>(with_offsets.len())
+    let buf: [u8] = parser.buffer.view_of()
+    for i in 0..with_offsets.len() {
+        let (entry, offset) = with_offsets[i]
+        let end: u64 = offset + entry.preload_bytes.to_u64()
+        let preload: Vec<u8> = Vec.with_capacity<u8>(entry.preload_bytes.to_u64())
+        if entry.preload_bytes > 0 {
+            preload.push_bytes(buf[offset..end])
+        }
+        out.push((entry.clone(), preload))
+    }
+    out
+}
+
+/// Reads only the fixed header (12 bytes for v1, 28 bytes for v2).
+/// A file with fewer than 4 bytes, or a valid signature but a short header,
+/// fails with `VpkError.BufferTooSmall`.
+pub fn VpkParser.header_from_file(path: str) -> VpkHeader needs { std.sys.Fs } fails { VpkError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let file_len: u64 = std.sys.Fs.size(fd) catch { e => fail io_err(e) }
+    let to_read: u64 = if file_len < 28 { file_len } else { 28 }
+    let buf: Vec<u8> = if to_read > 0 {
+        std.sys.Fs.read_exact_at(fd, 0, to_read) catch { e => fail io_err(e) }
+    } else {
+        Vec.new<u8>()
+    }
+    if buf.len() >= 4 {
+        let sig: u32 = read_u32_le_slice(buf.view_of(), 0)
+        if sig != VPK_SIGNATURE {
+            fail .InvalidSignature { expected: VPK_SIGNATURE, actual: sig }
+        }
+    }
+    let parser: VpkParser = VpkParser.new(move buf)
+    parse_header_cursor(mut parser)?
+}
+
+/// Parses a VPK on disk, hashing its contents in 1 MiB chunks so memory stays
+/// proportional to the directory tree instead of the whole file.
+pub fn VpkParser.parse_file(path: str, options: VpkParseOptions) -> VpkParsed needs { std.sys.Fs } fails { VpkError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let (_, header, entries) = parse_directory_of(fd)?
+    let hashes: ContentHashes = content_hashes_of_fd(fd)?
+    build_parsed(header, entries, move hashes, options)
+}
+
+/// Parses a VPK on disk from its header and directory tree alone, leaving
+/// `fingerprint.sha256` and `fingerprint.fast_hash` empty and `dir_sha256` as `.None`.
+pub fn VpkParser.parse_file_without_content_hashes(path: str, options: VpkParseOptions) -> VpkParsed needs { std.sys.Fs } fails { VpkError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let (_, header, entries) = parse_directory_of(fd)?
+    let file_size: u64 = std.sys.Fs.size(fd) catch { e => fail io_err(e) }
+    let hashes: ContentHashes = ContentHashes { size: file_size, fast_hash: "", sha256: "" }
+    let opts: VpkParseOptions = VpkParseOptions {
+        include_full_file_hash: false,
+        file_path: options.file_path.clone(),
+        last_modified: options.last_modified.clone(),
+        include_merkle: options.include_merkle,
+        include_entries: options.include_entries,
+    }
+    build_parsed(header, entries, move hashes, opts)
+}
+
+priv fn parse_directory_of(fd: std.os.Fd) -> (VpkParser, VpkHeader, Vec<VpkEntry>) needs { std.sys.Fs } fails { VpkError } {
+    let dir_bytes: Vec<u8> = read_directory_bytes(fd)?
+    let parser: VpkParser = VpkParser.new(move dir_bytes)
+    let header: VpkHeader = parse_header_cursor(mut parser)?
+    let tree_start: u64 = parser.cursor
+    let entries: Vec<VpkEntry> = parse_directory_tree_entries(mut parser, tree_start, header.tree_length.to_u64())?
+    (parser, header, entries)
+}
+
+/// Reads only the header and directory tree from `fd`. Rejects headers declaring a
+/// directory past EOF without allocating a buffer of the declared size.
+priv fn read_directory_bytes(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Fs } fails { VpkError } {
+    let file_len: u64 = std.sys.Fs.size(fd) catch { e => fail io_err(e) }
+    let head_len: u64 = if file_len < 28 { file_len } else { 28 }
+    let bytes: Vec<u8> = if head_len > 0 {
+        std.sys.Fs.read_exact_at(fd, 0, head_len) catch { e => fail io_err(e) }
+    } else {
+        Vec.new<u8>()
+    }
+    let probe_buf: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    probe_buf.push_bytes(bytes.view_of())
+    let probe: VpkParser = VpkParser.new(move probe_buf)
+    let header_res: Option<VpkHeader> = try { .Some(parse_header_cursor(mut probe)?) } catch {
+        VpkError.BufferTooSmall { .. } => .None,
+        VpkError.InvalidSignature { .. } => .None,
+        VpkError.CursorOverrun { .. } => .None,
+        VpkError.Validation { .. } => .None,
+        e => fail e,
+    }
+    if header_res is .Some(header) {
+        let dir_end: Option<u64> = checked_add_u64(probe.cursor, header.tree_length.to_u64())
+        if dir_end is .Some(end) {
+            if end <= file_len && end > bytes.len() {
+                let missing: u64 = end - bytes.len()
+                let tail: Vec<u8> = std.sys.Fs.read_exact_at(fd, bytes.len(), missing) catch { e => fail io_err(e) }
+                bytes.push_bytes(tail.view_of())
+            }
+        }
+    }
+    bytes
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { .None } else { .Some(a + b) }
+}
+
+priv fn parse_internal(mut parser: VpkParser, options: VpkParseOptions) -> VpkParsed fails { VpkError } {
+    let header: VpkHeader = parse_header_cursor(mut parser)?
+    let tree_start: u64 = parser.cursor
+    let entries: Vec<VpkEntry> = parse_directory_tree_entries(mut parser, tree_start, header.tree_length.to_u64())?
+    let hashes: ContentHashes = content_hashes_of_bytes(parser.buffer.view_of())
+    build_parsed(header, entries, move hashes, options)
+}
+
+priv fn build_parsed(
+    header: VpkHeader,
+    entries: Vec<VpkEntry>,
+    move hashes: ContentHashes,
+    options: VpkParseOptions,
+) -> VpkParsed {
+    let manifest_sha256: str = generate_manifest_hash(entries.view_of())
+    let dir_sha256: Option<str> = if options.include_full_file_hash {
+        .Some(hashes.sha256.clone())
+    } else {
+        .None
+    }
+    let fingerprint: VpkFingerprint = generate_fingerprint(
+        entries.view_of(),
+        header,
+        move hashes,
+        options.file_path,
+        options.last_modified,
+        options.include_merkle,
+    )
+    let final_entries: Vec<VpkEntry> = if options.include_entries {
+        entries
+    } else {
+        Vec.new<VpkEntry>()
+    }
+    VpkParsed {
+        version: header.version,
+        tree_length: header.tree_length,
+        file_data_section_size: header.file_data_section_size,
+        archive_md5_section_size: header.archive_md5_section_size,
+        other_md5_section_size: header.other_md5_section_size,
+        signature_section_size: header.signature_section_size,
+        entries: final_entries,
+        manifest_sha256: manifest_sha256,
+        dir_sha256: dir_sha256,
+        fingerprint: fingerprint,
+    }
+}
+
+priv fn parse_header_cursor(mut parser: VpkParser) -> VpkHeader fails { VpkError } {
+    let buf_len: u64 = parser.buffer.len()
+    if buf_len < 12 {
+        fail .BufferTooSmall { expected: 12, actual: buf_len }
+    }
+    let signature: u32 = read_u32_cursor(mut parser)?
+    if signature != VPK_SIGNATURE {
+        fail .InvalidSignature { expected: VPK_SIGNATURE, actual: signature }
+    }
+    let version: u32 = read_u32_cursor(mut parser)?
+    if version != 1 && version != 2 {
+        fail .Validation { message: "Unsupported VPK version $version" }
+    }
+    let tree_length: u32 = read_u32_cursor(mut parser)?
+    let file_data_section_size: Option<u32> = .None
+    let archive_md5_section_size: Option<u32> = .None
+    let other_md5_section_size: Option<u32> = .None
+    let signature_section_size: Option<u32> = .None
+    if version >= 2 {
+        if buf_len < 28 {
+            fail .BufferTooSmall { expected: 28, actual: buf_len }
+        }
+        file_data_section_size = .Some(read_u32_cursor(mut parser)?)
+        archive_md5_section_size = .Some(read_u32_cursor(mut parser)?)
+        other_md5_section_size = .Some(read_u32_cursor(mut parser)?)
+        signature_section_size = .Some(read_u32_cursor(mut parser)?)
+    }
+    VpkHeader {
+        signature: signature,
+        version: version,
+        tree_length: tree_length,
+        file_data_section_size: file_data_section_size,
+        archive_md5_section_size: archive_md5_section_size,
+        other_md5_section_size: other_md5_section_size,
+        signature_section_size: signature_section_size,
+    }
+}
+
+priv fn parse_directory_tree_entries(mut parser: VpkParser, tree_start: u64, tree_length: u64) -> Vec<VpkEntry> fails { VpkError } {
+    let raw: Vec<EntryWithOffset> = walk_directory_tree(mut parser, tree_start, tree_length)?
+    let out: Vec<VpkEntry> = Vec.with_capacity<VpkEntry>(raw.len())
+    for i in 0..raw.len() {
+        out.push(raw[i].entry.clone())
+    }
+    out
+}
+
+priv fn parse_directory_tree_with_offsets(mut parser: VpkParser, tree_start: u64, tree_length: u64) -> Vec<(VpkEntry, u64)> fails { VpkError } {
+    let raw: Vec<EntryWithOffset> = walk_directory_tree(mut parser, tree_start, tree_length)?
+    let out: Vec<(VpkEntry, u64)> = Vec.with_capacity<(VpkEntry, u64)>(raw.len())
+    for i in 0..raw.len() {
+        out.push((raw[i].entry.clone(), raw[i].preload_offset))
+    }
+    out
+}
+
+priv fn walk_directory_tree(mut parser: VpkParser, tree_start: u64, tree_length: u64) -> Vec<EntryWithOffset> fails { VpkError } {
+    let buf_len: u64 = parser.buffer.len()
+    let end_opt: Option<u64> = checked_add_u64(tree_start, tree_length)
+    let .Some(tree_end) = end_opt else {
+        fail .Validation { message: "VPK directory exceeds its buffer" }
+    }
+    if tree_end > buf_len {
+        fail .Validation { message: "VPK directory exceeds its buffer" }
+    }
+    let out: Vec<EntryWithOffset> = Vec.new<EntryWithOffset>()
+    let closed: bool = false
+
+    while parser.cursor < tree_end {
+        let ext: str = read_tree_string(mut parser, tree_end)?
+        if ext.is_empty() {
+            closed = true
+            break
+        }
+        while parser.cursor < tree_end {
+            let path: str = read_tree_string(mut parser, tree_end)?
+            if path.is_empty() {
+                break
+            }
+            while parser.cursor < tree_end {
+                let filename: str = read_tree_string(mut parser, tree_end)?
+                if filename.is_empty() {
+                    break
+                }
+                if tree_end - parser.cursor < 18 {
+                    fail .CursorOverrun { cursor: parser.cursor, requested: 18, buffer_size: tree_end }
+                }
+                let entry: VpkEntry = parse_entry(mut parser, ext, path, filename)?
+                let preload_offset: u64 = parser.cursor
+                let preload_len: u64 = entry.preload_bytes.to_u64()
+                if preload_len > tree_end - preload_offset {
+                    fail .CursorOverrun { cursor: preload_offset, requested: preload_len, buffer_size: tree_end }
+                }
+                parser.cursor = preload_offset + preload_len
+                out.push(EntryWithOffset { entry: entry, preload_offset: preload_offset })
+            }
+        }
+    }
+
+    if !closed {
+        fail .Validation { message: "VPK directory is missing its final terminator" }
+    }
+    out
+}
+
+priv fn read_tree_string(mut parser: VpkParser, tree_end: u64) -> str fails { VpkError } {
+    let start: u64 = parser.cursor
+    let buf: [u8] = parser.buffer.view_of()
+    let found: Option<u64> = .None
+    let idx: u64 = start
+    while idx < tree_end {
+        if buf[idx] == 0 {
+            found = .Some(idx)
+            break
+        }
+        idx += 1
+    }
+    let .Some(nul_at) = found else {
+        fail .InvalidString
+    }
+    parser.cursor = nul_at + 1
+    let raw: [u8] = buf[start..nul_at]
+    let utf8_ok: Option<str> = try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+    if utf8_ok is .Some(s) {
+        return s
+    }
+    // Preserve non-UTF-8 bytes via Latin-1 widening, matching crates/vpk-parser.
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    for i in 0..raw.len {
+        let b: u8 = raw[i]
+        if b < 0x80 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0xc0 | (b >> 6))
+            out.push_byte(0x80 | (b & 0x3f))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_entry(mut parser: VpkParser, ext: str, path: str, filename: str) -> VpkEntry fails { VpkError } {
+    let buf_len: u64 = parser.buffer.len()
+    if parser.cursor + 18 > buf_len {
+        fail .CursorOverrun { cursor: parser.cursor, requested: 18, buffer_size: buf_len }
+    }
+    let crc32: u32 = read_u32_cursor(mut parser)?
+    let preload_bytes: u16 = read_u16_cursor(mut parser)?
+    let archive_index: u16 = read_u16_cursor(mut parser)?
+    let entry_offset: u32 = read_u32_cursor(mut parser)?
+    let entry_length: u32 = read_u32_cursor(mut parser)?
+    let terminator: u16 = read_u16_cursor(mut parser)?
+
+    let normalized_path: str = if path == " " { "" } else { path.clone() }
+    let full_path: str = if normalized_path.is_empty() {
+        "$filename.$ext"
+    } else {
+        "$normalized_path/$filename.$ext"
+    }
+    VpkEntry {
+        full_path: full_path,
+        path: normalized_path,
+        filename: filename.clone(),
+        ext: ext.clone(),
+        crc32_hex: fmt_hex_u32(crc32),
+        preload_bytes: preload_bytes,
+        archive_index: archive_index,
+        entry_offset: entry_offset,
+        entry_length: entry_length,
+        terminator: terminator,
+    }
+}
+
+priv fn read_u32_cursor(mut parser: VpkParser) -> u32 fails { VpkError } {
+    let buf_len: u64 = parser.buffer.len()
+    if parser.cursor + 4 > buf_len {
+        fail .CursorOverrun { cursor: parser.cursor, requested: 4, buffer_size: buf_len }
+    }
+    let v: u32 = read_u32_le_slice(parser.buffer.view_of(), parser.cursor)
+    parser.cursor += 4
+    v
+}
+
+priv fn read_u16_cursor(mut parser: VpkParser) -> u16 fails { VpkError } {
+    let buf_len: u64 = parser.buffer.len()
+    if parser.cursor + 2 > buf_len {
+        fail .CursorOverrun { cursor: parser.cursor, requested: 2, buffer_size: buf_len }
+    }
+    let buf: [u8] = parser.buffer.view_of()
+    let b0: u16 = buf[parser.cursor].to_u16()
+    let b1: u16 = buf[parser.cursor + 1].to_u16()
+    parser.cursor += 2
+    b0 | (b1 << 8)
+}
+
+priv fn read_u32_le_slice(buf: [u8], off: u64) -> u32 {
+    let b0: u32 = buf[off].to_u32()
+    let b1: u32 = buf[off + 1].to_u32()
+    let b2: u32 = buf[off + 2].to_u32()
+    let b3: u32 = buf[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b: [u8] = std.bytes.of_str(s).view_of()
+    let upper_a: u8 = 'A'
+    let upper_z: u8 = 'Z'
+    let has_upper: bool = for i in 0..b.len {
+        if b[i] >= upper_a && b[i] <= upper_z {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0..b.len {
+        let ch: u8 = b[i]
+        if ch >= upper_a && ch <= upper_z {
+            out.push_byte(ch + 32)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn normalize_slash_lower(s: str) -> str {
+    let b: [u8] = std.bytes.of_str(s).view_of()
+    let upper_a: u8 = 'A'
+    let upper_z: u8 = 'Z'
+    let back: u8 = '\\'
+    let slash: u8 = '/'
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0..b.len {
+        let ch: u8 = b[i]
+        if ch >= upper_a && ch <= upper_z {
+            out.push_byte(ch + 32)
+        } else if ch == back {
+            out.push_byte(slash)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn generate_manifest_hash(entries: [VpkEntry]) -> str {
+    let nl: u8 = '\n'
+    let lines: Vec<str> = Vec.with_capacity<str>(entries.len)
+    for i in 0..entries.len {
+        let e: VpkEntry = entries[i]
+        let lower: str = ascii_lower_str(e.full_path)
+        let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lower.len() + 2 + e.crc32_hex.len())
+        line.push_str(lower)
+        line.push_byte(0)
+        line.push_str(e.crc32_hex)
+        line.push_byte(nl)
+        lines.push(line.to_str() ?? "")
+    }
+    lines.sort()
+    let joined: str = std.text.join(lines, "")
+    hex_lower_32(std.crypto.sha256(std.bytes.of_str(joined).view_of()))
+}
+
+priv fn is_junk_name(name: str) -> bool {
+    name == "thumbs.db" || name == ".ds_store" || name == "desktop.ini" || name == ".tmp" || name == ".temp"
+}
+
+priv fn contains_junk(full_path: str) -> bool {
+    full_path.contains("thumbs.db")
+        || full_path.contains(".ds_store")
+        || full_path.contains("desktop.ini")
+        || full_path.contains(".tmp")
+        || full_path.contains(".temp")
+}
+
+priv fn generate_content_signature(entries: [VpkEntry]) -> str {
+    let tuples: Vec<str> = Vec.with_capacity<str>(entries.len)
+    for i in 0..entries.len {
+        let e: VpkEntry = entries[i]
+        let fname_lower: str = ascii_lower_str(e.filename)
+        let full_lower: str = ascii_lower_str(e.full_path)
+        if is_junk_name(fname_lower) || contains_junk(full_lower) {
+            continue
+        }
+        let norm: str = normalize_slash_lower(e.full_path)
+        let item: std.bytes.Bytes = std.bytes.Bytes.new()
+        item.push_str(norm)
+        item.push_byte(0)
+        item.push_u64(e.entry_length.to_u64())
+        item.push_byte(0)
+        item.push_str(e.crc32_hex)
+        tuples.push(item.to_str() ?? "")
+    }
+    tuples.sort()
+    let content: str = std.text.join(tuples, "\n")
+    hex_lower_32(std.crypto.sha256(std.bytes.of_str(content).view_of()))
+}
+
+priv fn generate_merkle_hash(entries: [VpkEntry]) -> MerkleData {
+    let leaves: Vec<str> = Vec.with_capacity<str>(entries.len)
+    let sorted: Vec<str> = Vec.with_capacity<str>(entries.len)
+    for i in 0..entries.len {
+        let e: VpkEntry = entries[i]
+        let data: str = "${e.full_path}|${e.entry_length}|${e.crc32_hex}"
+        let leaf: str = hex_lower_32(std.crypto.sha256(std.bytes.of_str(data).view_of()))
+        leaves.push(leaf.clone())
+        sorted.push(leaf)
+    }
+    sorted.sort()
+    let combined: str = std.text.join(sorted, "")
+    let root: str = hex_lower_32(std.crypto.sha256(std.bytes.of_str(combined).view_of()))
+    MerkleData { root: root, leaves: leaves }
+}
+
+priv fn generate_fingerprint(
+    entries: [VpkEntry],
+    header: VpkHeader,
+    move hashes: ContentHashes,
+    file_path: str,
+    last_modified: Option<str>,
+    include_merkle: bool,
+) -> VpkFingerprint {
+    let has_multiparts: bool = false
+    let has_inline_data: bool = false
+    for i in 0..entries.len {
+        let e: VpkEntry = entries[i]
+        if e.archive_index != IN_DIR_FILE && e.archive_index > 0 {
+            has_multiparts = true
+        }
+        if e.preload_bytes > 0 {
+            has_inline_data = true
+        }
+    }
+    let content_signature: str = generate_content_signature(entries)
+    let (merkle_root, merkle_leaves): (Option<str>, Option<Vec<str>>) = if include_merkle {
+        let m: MerkleData = generate_merkle_hash(entries)
+        (.Some(m.root), .Some(m.leaves))
+    } else {
+        (.None, .None)
+    }
+    VpkFingerprint {
+        file_path: file_path.clone(),
+        file_size: hashes.size,
+        last_modified: last_modified.clone(),
+        fast_hash: hashes.fast_hash,
+        sha256: hashes.sha256,
+        content_signature: content_signature,
+        vpk_version: header.version,
+        file_count: entries.len,
+        has_multiparts: has_multiparts,
+        has_inline_data: has_inline_data,
+        merkle_root: merkle_root,
+        merkle_leaves: merkle_leaves,
+    }
+}
+
+priv fn content_hashes_of_bytes(bytes: [u8]) -> ContentHashes {
+    let xx: std.hash.Xxh64 = std.hash.Xxh64.new(0)
+    let sha: std.crypto.Sha256 = std.crypto.Sha256.new()
+    xx.update(bytes)
+    sha.update(bytes)
+    ContentHashes {
+        size: bytes.len,
+        fast_hash: fmt_hex_u64(xx.finish()),
+        sha256: hex_lower_32(sha.finish()),
+    }
+}
+
+priv fn content_hashes_of_fd(fd: std.os.Fd) -> ContentHashes needs { std.sys.Fs } fails { VpkError } {
+    let file_size: u64 = std.sys.Fs.size(fd) catch { e => fail io_err(e) }
+    let xx: std.hash.Xxh64 = std.hash.Xxh64.new(0)
+    let sha: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let offset: u64 = 0
+    while offset < file_size {
+        let rem: u64 = file_size - offset
+        let want: u64 = if rem < HASH_CHUNK_SIZE { rem } else { HASH_CHUNK_SIZE }
+        let chunk: Vec<u8> = std.sys.Fs.read_exact_at(fd, offset, want) catch { e => fail io_err(e) }
+        xx.update(chunk.view_of())
+        sha.update(chunk.view_of())
+        offset += want
+    }
+    ContentHashes {
+        size: file_size,
+        fast_hash: fmt_hex_u64(xx.finish()),
+        sha256: hex_lower_32(sha.finish()),
+    }
+}
+
+priv fn fmt_hex_u64(val: u64) -> str {
+    let hex: [u8] = b"0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    for i in 0..16 {
+        let shift: u64 = (15 - i) * 4
+        let nib: u64 = (val >> shift) & 0x0f
+        out.push_byte(hex[nib])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_lower_32(digest: [u8; 32]) -> str {
+    let hex: [u8] = b"0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b: u8 = digest[i]
+        out.push_byte(hex[(b >> 4).to_u64()])
+        out.push_byte(hex[(b & 0x0f).to_u64()])
+    }
+    out.to_str() ?? ""
+}
