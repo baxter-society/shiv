@@ -6,6 +6,11 @@ namespace shiv_ui
 /// Call with the `ShellState` snapshot from the same dispatch turn so IDs and dirty fields match.
 pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd>) {
     match msg {
+        .Navigate { screen } => {
+            if screen is .Profiles {
+                out.push(.LoadProfiles)
+            }
+        }
         .LaunchGame => {
             out.push(.LaunchDeadlock { vanilla: s.config.vanilla_active })
         }
@@ -16,8 +21,22 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
         }
         .Browse { msg: bmsg } => {
             match bmsg {
-                .RetryLoad => out.push(.RefreshCatalog { force: true })
-                .OpenDetail { mod_id } => out.push(.FetchModDetails { mod_id: mod_id.clone() })
+                .RetryLoad => {
+                    let q = s.browse.search.trim()
+                    if !q.is_empty() && s.browse.filtered.is_empty() {
+                        out.push(.SearchFallbackGameBanana { query: q })
+                    } else {
+                        out.push(.RefreshCatalog { force: true })
+                    }
+                }
+                .OpenDetail { mod_id } => {
+                    out.push(.FetchModDetails { mod_id: mod_id.clone() })
+                    if browse_find_mod(s.browse, mod_id) is .Some(dto) {
+                        if dto.thumbnail_url is .Some(url) && !url.trim().is_empty() {
+                            out.push(.FetchThumbnail { url: url.clone(), nsfw: dto.is_nsfw })
+                        }
+                    }
+                }
                 .InstallOrUpdateMod { mod_id } => {
                     if browse_find_mod(s.browse, mod_id) is .Some(dto) {
                         if dto.remote_url is .Some(url) && url.starts_with("https://") {
@@ -112,7 +131,7 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                     out.push(.StageCompLock { fov: s.complock.fov_value.clone(), options: opts })
                 }
                 .ApplyStaged => out.push(.ApplyCompLock)
-                .UpdatePack => out.push(.UpdateCompLockPack)
+                .UpdatePack => out.push(.FetchCompLockFeed)
                 .RestoreBackup => out.push(.RestoreCompLockBackup)
                 .OpenBuilderModal { kind } => out.push(.StartBuilderBridge { kind })
                 .CloseBuilderModal => out.push(.StopBuilderBridge)
@@ -226,8 +245,13 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
         }
         .Settings { msg: smsg } => {
             match smsg {
-                .SetColorMode { .. }
-                | .SetFont { .. }
+                .SetColorMode { mode } => {
+                    if mode is .System {
+                        out.push(.RefreshOmarchyTheme)
+                    }
+                    out.push(.SavePrefs { prefs: s.prefs.clone_prefs() })
+                }
+                .SetFont { .. }
                 | .SetLang { .. }
                 | .ToggleSidebarCollapsed
                 | .ToggleBrowseListView
@@ -255,6 +279,7 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
             match umsg {
                 .CheckNow => out.push(.CheckSelfUpdate)
                 .ApplyUpdate => out.push(.ApplySelfUpdate)
+                .RestartNow => out.push(.Shutdown)
                 _ => {}
             }
         }
@@ -536,12 +561,45 @@ pub fn run_live_window(
     let worker_ctx = ctx.clone()
     let worker_state = WorkerState.new()
     defer { worker_state.close() }
+    let ipc_sock = shiv_platform.single_instance_socket_path()
+    let ipc_listener: Option<shiv_platform.UnixListener> = (try shiv_platform.UnixListener.bind(ipc_sock)).ok()
     let cmd_queue = EffectQueue.new()
     cmd_queue.push(.BootLoad { api_url: worker_ctx.api_url.clone() })
     let ev_queue: Vec<WorkerEvent> = []
 
     let running = true
     while running {
+        if ipc_listener is .Some(l) {
+            let acc: Result<Option<shiv_platform.UnixStream>, shiv_platform.Error> = try l.accept(0u32)
+            match move acc {
+                .Ok(.Some(stream)) => {
+                    let raw = (try stream.recv(4096u64, 50u32)).ok() ?? []
+                    stream.close()
+                    if (try std.text.from_utf8(raw)) is .Ok(uri) {
+                        let clean_uri = uri.trim()
+                        if shiv_platform.validate_deep_link(clean_uri) {
+                            if shiv_app.classify(clean_uri) is .Ok(.Some(.Download { url })) {
+                                cmd_queue.push(.InstallCatalogMod {
+                                    mod_id: "deeplink"
+                                    url: url.clone()
+                                    file_name: shiv_core.path_basename(url)
+                                })
+                            } else if shiv_app.classify(clean_uri) is .Ok(.Some(.ManagerInstall { archive_url, mod_id, .. })) {
+                                let id = mod_id ?? "deeplink"
+                                cmd_queue.push(.InstallCatalogMod {
+                                    mod_id: id
+                                    url: archive_url.clone()
+                                    file_name: shiv_core.path_basename(archive_url)
+                                })
+                            }
+                            scene.invalidate()
+                        }
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(_) => {}
+            }
+        }
         let pending_drops = shiv_platform.drain_dropped_files()
         if !pending_drops.is_empty() {
             emit_effects_for_msg(app.shell, .FilesDropped { paths: pending_drops.clone() }, mut app.pending.items)
@@ -585,6 +643,10 @@ pub fn run_live_window(
         if scene.quit {
             running = false
         }
+    }
+    match move ipc_listener {
+        .Some(l) => l.close()
+        .None => {}
     }
     0u8
 }
