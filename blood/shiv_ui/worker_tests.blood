@@ -1,0 +1,410 @@
+/// Hermetic `TempDir` tests for `worker_types.blood`, `worker_io.blood`, and `worker_apply.blood`.
+namespace shiv_ui
+
+priv const SAMPLE_GAMEINFO: str = """
+"GameInfo"
+{
+	game 		"Citadel"
+	FileSystem
+	{
+		SearchPaths
+		{
+			Game				citadel/addons
+			Game				citadel
+		}
+	}
+	ConVars
+	{
+		"r_ssao"		"1"
+		"r_shadows"		"1"
+		"fps_max"		"144"
+		"fov_scale"		"1.78"
+	}
+}
+"""
+
+priv fn make_temp_game_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let citadel = std.path.join(root, "game/citadel")
+    let addons = std.path.join(citadel, "addons")
+    let cfg = std.path.join(citadel, "cfg")
+    std.sys.Fs.make_dir_all(addons)?
+    std.sys.Fs.make_dir_all(cfg)?
+    let gi_path = std.path.join(citadel, "gameinfo.gi")
+    std.sys.Fs.write(gi_path, std.bytes.of_str(SAMPLE_GAMEINFO))?
+}
+
+priv fn make_valid_vpk_bytes() -> Vec<u8> {
+    // Minimal VPK v2 header with empty directory tree (0 bytes) and terminator byte.
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x55AA1234u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(48u32)
+    b.push_u32_le(0u32)
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn run_cmd_collect(
+    move cmd: WorkerCmd,
+    mut ctx: WorkerContext,
+    mut state: WorkerState,
+) -> (bool, Vec<WorkerEvent>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, shiv_platform.PlatformSys } {
+    let events: Vec<WorkerEvent> = []
+    let keep = execute_worker_cmd(move cmd, mut ctx, mut state) { move ev =>
+        events.push(move ev)
+    }
+    (keep, events)
+}
+
+priv fn has_tag(cmds: [WorkerCmd], want: str) -> bool {
+    for i in 0u64..cmds.len() {
+        if worker_cmd_tag(cmds[i]) == want { return true }
+    }
+    false
+}
+
+test "emit_effects_for_msg covers all 9 screens and shell actions" {
+    let s = state_for_scene(.Some("settings-brass"), 1280.0, 800.0)
+    let out: Vec<WorkerCmd> = []
+
+    // Shell actions
+    emit_effects_for_msg(s, .LaunchGame, mut out)
+    emit_effects_for_msg(s, .FilesDropped { paths: ["/tmp/a.vpk"] }, mut out)
+
+    // Browse
+    emit_effects_for_msg(s, .Browse { msg: .RetryLoad }, mut out)
+    emit_effects_for_msg(s, .Browse { msg: .OpenDetail { mod_id: "haze-crimson-coat" } }, mut out)
+    s.browse.registry_url_input = "https://example.com/source.json"
+    emit_effects_for_msg(s, .Browse { msg: .AddRegistry }, mut out)
+    emit_effects_for_msg(s, .Browse { msg: .RemoveRegistry { idx: 0u64 } }, mut out)
+
+    // Installed
+    emit_effects_for_msg(s, .Installed { msg: .ToggleEnabled { mod_id: "haze-crimson-coat" } }, mut out)
+    emit_effects_for_msg(s, .Installed { msg: .RemoveMod { mod_id: "haze-crimson-coat" } }, mut out)
+    emit_effects_for_msg(s, .Installed { msg: .CheckUpdates }, mut out)
+    emit_effects_for_msg(s, .Installed { msg: .UpdateAll }, mut out)
+    emit_effects_for_msg(s, .Installed { msg: .MoveDown { idx: 0u64 } }, mut out)
+    emit_effects_for_msg(s, .Installed { msg: .OpenConflicts { mod_id: "haze-crimson-coat" } }, mut out)
+
+    // CompLock
+    emit_effects_for_msg(s, .CompLock { msg: .StageChanges }, mut out)
+    emit_effects_for_msg(s, .CompLock { msg: .ApplyStaged }, mut out)
+    emit_effects_for_msg(s, .CompLock { msg: .RestoreBackup }, mut out)
+    emit_effects_for_msg(s, .CompLock { msg: .OpenBuilderModal { kind: .HpBars } }, mut out)
+    emit_effects_for_msg(s, .CompLock { msg: .CloseBuilderModal }, mut out)
+
+    // Config
+    if !s.config.convars.is_empty() {
+        let k = s.config.convars[0].key.clone()
+        s.config.convars[0].pending_value = "999"
+        let _ = k
+    }
+    emit_effects_for_msg(s, .Config { msg: .ApplyGameInfo }, mut out)
+    emit_effects_for_msg(s, .Config { msg: .RevertGameInfo }, mut out)
+    emit_effects_for_msg(s, .Config { msg: .SaveAutoexec }, mut out)
+    emit_effects_for_msg(s, .Config { msg: .SaveLaunchOptions }, mut out)
+    emit_effects_for_msg(s, .Config { msg: .ToggleVanilla }, mut out)
+
+    // Crosshair
+    emit_effects_for_msg(s, .Crosshair { msg: .WriteToConfig }, mut out)
+    s.crosshair.preset_name_input = "Tournament"
+    emit_effects_for_msg(s, .Crosshair { msg: .SavePreset }, mut out)
+
+    // Repair
+    emit_effects_for_msg(s, .Repair { msg: .RunScan }, mut out)
+    emit_effects_for_msg(s, .Repair { msg: .ApplyFixes }, mut out)
+    emit_effects_for_msg(s, .Repair { msg: .RestoreLastBackup }, mut out)
+
+    // Profiles
+    emit_effects_for_msg(s, .Profiles { msg: .Switch { id: "comp" } }, mut out)
+    emit_effects_for_msg(s, .Profiles { msg: .Clone { id: "comp" } }, mut out)
+    s.profiles.modal = .CreateNew { name: "Nightly" }
+    emit_effects_for_msg(s, .Profiles { msg: .ConfirmCreate }, mut out)
+    s.profiles.modal = .Rename { id: "comp", name: "Scrims" }
+    emit_effects_for_msg(s, .Profiles { msg: .ConfirmRename }, mut out)
+    s.profiles.modal = .ConfirmDelete { id: "comp", name: "Scrims" }
+    emit_effects_for_msg(s, .Profiles { msg: .ConfirmDelete }, mut out)
+    emit_effects_for_msg(s, .Profiles { msg: .OpenExportCode { id: "comp", name: "Comp" } }, mut out)
+    emit_effects_for_msg(s, .Profiles { msg: .OpenInterchange { id: "comp" } }, mut out)
+
+    // Settings & Updater
+    emit_effects_for_msg(s, .Settings { msg: .SetColorMode { mode: .Light } }, mut out)
+    emit_effects_for_msg(s, .Settings { msg: .ToggleDiscordRpc }, mut out)
+    emit_effects_for_msg(s, .Settings { msg: .RequestCheckUpdates }, mut out)
+    emit_effects_for_msg(s, .Settings { msg: .ConfirmDeleteMods }, mut out)
+    emit_effects_for_msg(s, .Settings { msg: .ConfirmResetConfigs }, mut out)
+    emit_effects_for_msg(s, .Updater { msg: .ApplyUpdate }, mut out)
+
+    let v = out.view_of()
+    assert has_tag(v, "launch_deadlock")
+    assert has_tag(v, "install_local_path")
+    assert has_tag(v, "refresh_catalog")
+    assert has_tag(v, "add_registry")
+    assert has_tag(v, "remove_registry")
+    assert has_tag(v, "set_mod_enabled")
+    assert has_tag(v, "uninstall_mod")
+    assert has_tag(v, "check_mod_updates")
+    assert has_tag(v, "reorder_mods")
+    assert has_tag(v, "scan_conflicts")
+    assert has_tag(v, "stage_complock")
+    assert has_tag(v, "apply_complock")
+    assert has_tag(v, "start_builder_bridge")
+    assert has_tag(v, "stop_builder_bridge")
+    assert has_tag(v, "apply_gameinfo")
+    assert has_tag(v, "restore_gameinfo")
+    assert has_tag(v, "save_autoexec")
+    assert has_tag(v, "save_launch_options")
+    assert has_tag(v, "set_vanilla_mode")
+    assert has_tag(v, "apply_crosshair")
+    assert has_tag(v, "save_crosshair_preset")
+    assert has_tag(v, "scan_repair")
+    assert has_tag(v, "apply_repair")
+    assert has_tag(v, "restore_repair_backup")
+    assert has_tag(v, "switch_profile")
+    assert has_tag(v, "create_profile")
+    assert has_tag(v, "rename_profile")
+    assert has_tag(v, "delete_profile")
+    assert has_tag(v, "export_profile_code")
+    assert has_tag(v, "export_interchange")
+    assert has_tag(v, "save_prefs")
+    assert has_tag(v, "toggle_rpc")
+    assert has_tag(v, "check_self_update")
+    assert has_tag(v, "apply_self_update")
+    assert has_tag(v, "delete_all_mods")
+    assert has_tag(v, "restore_danger_backup")
+}
+
+test "apply_worker_event updates ShellState across all event variants" {
+    let s = ShellState {}
+    s.boot = .Booting
+    apply_worker_event(mut s, .BootCompleted { game_root: .Some("/game"), catalog_count: 2u64, installed_count: 1u64, profile_count: 2u64 })
+    assert s.boot is .Live
+    assert s.settings.game_detected
+    assert s.settings.game_path == "/game"
+
+    apply_worker_event(mut s, .CatalogLoaded {
+        mods: [shiv_api.ModDto { id: "m1", name: "Brass Coat" }]
+        etag: .Some("e1"), from_cache: true, notice: .Some("ok")
+    })
+    assert s.browse.mods.len() == 1u64
+    assert s.browse.status is .Ready
+
+    apply_worker_event(mut s, .GameDetected { root: "/deadlock", running: false, vanilla: true, uri_registered: true, steam_label: "Alice" })
+    assert s.settings.steam_account_label == "Alice"
+    assert s.config.vanilla_active
+
+    apply_worker_event(mut s, .InstalledLoaded {
+        entries: [InstalledEntry { mod_id: "m1", name: "Brass Coat", version: "1.0", pak_slot: 1u32, enabled: true }]
+        notice: .Some("loaded")
+    })
+    assert s.installed.entries.len() == 1u64
+    assert s.browse.installed_ids.contains("m1")
+
+    apply_worker_event(mut s, .ProfilesLoaded {
+        profiles: [ProfileCard { id: "default", name: "Default", active: true }]
+        active_id: "default", notice: .Some("synced")
+    })
+    assert s.profiles.profiles.len() == 1u64
+    assert s.profiles.status_banner == "synced"
+
+    apply_worker_event(mut s, .ProfileExported { id: "default", code: .Some("mp1:abc"), path: .None, notice: "exported" })
+    assert s.profiles.modal is .ExportCode { .. }
+
+    apply_worker_event(mut s, .CompLockLoaded { version: "2.1", latest: "2.2", can_restore: true, diff: ["+ a"], notice: .Some("staged") })
+    assert s.complock.stage_status is .Staged
+    assert s.complock.staged_diff.len() == 1u64
+
+    apply_worker_event(mut s, .RepairScanned {
+        game_build: .Some(5500u32), overlay_state: .Stale, mods: [], overlaps: [], can_undo: true, backup_count: 1u64
+    })
+    assert s.repair.phase is .Ready
+    assert s.repair.game_build == .Some(5500u32)
+
+    apply_worker_event(mut s, .RepairDone { fixed_count: 1u64, restored: false, notice: "fixed", can_undo: true })
+    assert s.repair.overlay_state is .Current
+
+    apply_worker_event(mut s, .ConflictsFound {
+        mod_id: "m1", target_name: "Brass Coat"
+        items: [ConflictItem { mod_id: "m2", mod_name: "Other", hero: "Haze", category: "Skins", winner_label: "pak01", shadowed_path: "a.vpk" }]
+    })
+    assert s.installed.conflict_modal is .Some(_)
+
+    apply_worker_event(mut s, .QueueProgress { id: 9u64, title: "Mod", subtitle: "dl", progress: 0.5, status: .Running, error_detail: "" })
+    assert s.activity.queue.len() == 1u64
+    apply_worker_event(mut s, .QueueProgress { id: 9u64, title: "Mod", subtitle: "done", progress: 1.0, status: .Done, error_detail: "" })
+    assert s.activity.queue.len() == 1u64
+    assert s.activity.queue[0].status is .Done
+
+    apply_worker_event(mut s, .UpdateCheckResult { updates: [("m1", "2.0")], notice: "1 update" })
+    assert s.installed.entries[0].has_update
+    assert s.browse.update_ids.contains("m1")
+
+    apply_worker_event(mut s, .SelfUpdateReady { version: .Some("0.2.0"), notes: "new", ready_to_restart: false, up_to_date: false, error: .None })
+    assert s.updater.phase is .Available { .. }
+
+    apply_worker_event(mut s, .OmarchyUpdated { system_dark: false, theme_name: .Some("paper") })
+    assert !s.system_dark
+
+    apply_worker_event(mut s, .PrefsSaved { ok: true, path: "/tmp/s.json", notice: "saved" })
+    assert s.settings.status_note == "saved"
+
+    apply_worker_event(mut s, .ErrorToast { context: "Sync", detail: "boom" })
+    assert s.settings.status_note == "Sync: boom"
+    assert !s.activity.log.is_empty()
+
+    apply_worker_event(mut s, .RpcStatusChanged { status: .Disabled, detail: "off" })
+    assert s.settings.status_note == "off"
+}
+
+test "execute_worker_cmd disk roundtrips in TempDir" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        shiv_platform.PlatformSys
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-worker-test-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        make_temp_game_fixture(root)?
+        let settings_path = std.path.join(root, "settings.json")
+        let cache_dir = std.path.join(root, "cache")
+        let user_dir = std.path.join(root, "user")
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(user_dir)?
+
+        let ctx = WorkerContext.for_temp(root, settings_path, cache_dir, user_dir)
+        let state = WorkerState.new()
+        defer { state.close() }
+
+        // 1. SavePrefs + SaveLaunchOptions + LoadGameState
+        let (_, e_prefs) = run_cmd_collect(.SavePrefs { prefs: UiPrefs { mode: .Light } }, mut ctx, mut state)
+        assert e_prefs.len() == 1u64
+        assert std.sys.Fs.exists(settings_path)?
+
+        let (_, e_launch) = run_cmd_collect(.SaveLaunchOptions { options: "-novid -condebug" }, mut ctx, mut state)
+        assert !e_launch.is_empty()
+        assert shiv_core.settings_load_from(settings_path).steam_launch_options == "-novid -condebug"
+
+        let (_, e_game) = run_cmd_collect(.LoadGameState, mut ctx, mut state)
+        assert e_game.len() >= 3u64
+
+        // 2. SaveAutoexec
+        let (_, e_ae) = run_cmd_collect(.SaveAutoexec { content: "fps_max 240\nr_low_latency 2\n" }, mut ctx, mut state)
+        assert !e_ae.is_empty()
+        let ae_path = std.path.join(root, "game/citadel/cfg/autoexec.cfg")
+        assert std.sys.Fs.exists(ae_path)?
+
+        // 3. ApplyGameInfo & RestoreGameInfo
+        let gi_path = std.path.join(root, "game/citadel/gameinfo.gi")
+        let (_, e_gi) = run_cmd_collect(.ApplyGameInfo { edits: [("r_ssao", "0")] }, mut ctx, mut state)
+        assert !e_gi.is_empty()
+        assert std.sys.Fs.read_text(gi_path)?.contains("\"r_ssao\"\t\t\"0\"") || std.sys.Fs.read_text(gi_path)?.contains("\"0\"")
+
+        let (_, e_gi_rst) = run_cmd_collect(.RestoreGameInfo, mut ctx, mut state)
+        assert !e_gi_rst.is_empty()
+
+        // 4. Vanilla toggle on/off
+        let (_, e_van_on) = run_cmd_collect(.SetVanillaMode { enabled: true }, mut ctx, mut state)
+        assert !e_van_on.is_empty()
+        let (_, e_van_off) = run_cmd_collect(.SetVanillaMode { enabled: false }, mut ctx, mut state)
+        assert !e_van_off.is_empty()
+
+        // 5. Crosshair apply & preset save
+        let xh = shiv_core.crosshair_default_config()
+        let (_, e_xh) = run_cmd_collect(.ApplyCrosshair { cfg: xh }, mut ctx, mut state)
+        assert !e_xh.is_empty()
+        let (_, e_xp) = run_cmd_collect(.SaveCrosshairPreset { name: "Brass", cfg: xh }, mut ctx, mut state)
+        assert !e_xp.is_empty()
+        assert std.sys.Fs.exists(std.path.join(user_dir, "crosshair-presets.json"))?
+
+        // 6. Profiles lifecycle: create, switch, export code
+        let (_, e_pc) = run_cmd_collect(.CreateProfile { name: "Ranked" }, mut ctx, mut state)
+        assert !e_pc.is_empty()
+        let paths = shiv_core.GamePaths.from_root(root)
+        let ps_res = try shiv_core.profiles_load(paths)
+        let .Ok(ps) = ps_res else {
+            assert false
+            return
+        }
+        assert ps.profiles.len() >= 2u64
+        let ranked_id = ""
+        for i in 0u64..ps.profiles.len() {
+            if ps.profiles[i].name == "Ranked" { ranked_id = ps.profiles[i].id.clone() }
+        }
+        assert !ranked_id.is_empty()
+        let (_, e_ps) = run_cmd_collect(.SwitchProfile { id: ranked_id.clone() }, mut ctx, mut state)
+        assert !e_ps.is_empty()
+        let (_, e_ex) = run_cmd_collect(.ExportProfileCode { id: ranked_id.clone(), include_gameinfo: true, include_crosshair: false }, mut ctx, mut state)
+        assert !e_ex.is_empty()
+
+        // 7. Install 2 local VPKs, toggle enabled, reorder under InstallPermit, scan conflicts, uninstall
+        let vpk_a = std.path.join(root, "mod_a.vpk")
+        let vpk_b = std.path.join(root, "mod_b.vpk")
+        std.sys.Fs.write(vpk_a, make_valid_vpk_bytes())?
+        std.sys.Fs.write(vpk_b, make_valid_vpk_bytes())?
+        let (_, e_ia) = run_cmd_collect(.InstallLocalPath { path: vpk_a }, mut ctx, mut state)
+        let (_, e_ib) = run_cmd_collect(.InstallLocalPath { path: vpk_b }, mut ctx, mut state)
+        assert !e_ia.is_empty()
+        assert !e_ib.is_empty()
+
+        let scs_res = try shiv_core.sidecar_list_all(paths.addons)
+        let .Ok(scs) = scs_res else {
+            assert false
+            return
+        }
+        assert scs.len() == 2u64
+        let id_a = scs[0].mod_id.clone()
+        let id_b = scs[1].mod_id.clone()
+        let (_, e_dis) = run_cmd_collect(.SetModEnabled { mod_id: id_a.clone(), enabled: false }, mut ctx, mut state)
+        assert !e_dis.is_empty()
+        let (_, e_en) = run_cmd_collect(.SetModEnabled { mod_id: id_a.clone(), enabled: true }, mut ctx, mut state)
+        assert !e_en.is_empty()
+        let (_, e_re) = run_cmd_collect(.ReorderMods { ordered_ids: [id_b, id_a.clone()] }, mut ctx, mut state)
+        assert !e_re.is_empty()
+        let (_, e_cf) = run_cmd_collect(.ScanConflicts { mod_id: id_a }, mut ctx, mut state)
+        assert !e_cf.is_empty()
+
+        // 8. Repair scan, apply, restore
+        let (_, e_rs) = run_cmd_collect(.ScanRepair, mut ctx, mut state)
+        assert !e_rs.is_empty()
+        let (_, e_ra) = run_cmd_collect(.ApplyRepair { opted_out: [] }, mut ctx, mut state)
+        assert !e_ra.is_empty()
+        let (_, _e_rr) = run_cmd_collect(.RestoreRepairBackup, mut ctx, mut state)
+
+        // 9. RPC disabled keeps 0 idle threads
+        let (_, e_rpc) = run_cmd_collect(.ToggleRpc { enabled: false }, mut ctx, mut state)
+        assert !e_rpc.is_empty()
+        assert !state.rpc.is_worker_active()
+
+        // 10. Shutdown returns false cleanly
+        let (keep, _) = run_cmd_collect(.Shutdown, mut ctx, mut state)
+        assert !keep
+    }
+}
+
+test "worker_types and pure worker_apply paths contain zero blocking I/O" {
+    provide { std.sys.SystemFs } {
+        let wt = std.sys.Fs.read_text("blood/shiv_ui/worker_types.blood")?
+        assert !wt.contains("std.sys.Fs")
+        assert !wt.contains("std.sys.Net")
+        assert !wt.contains("std.sys.Process")
+        assert !wt.contains("PlatformSys")
+
+        let wa = std.sys.Fs.read_text("blood/shiv_ui/worker_apply.blood")?
+        let live_ix = wa.find("pub fn run_live_window(") ?? wa.len()
+        let pure_prefix = wa[0u64..live_ix]
+        assert !pure_prefix.contains("std.sys.Fs")
+        assert !pure_prefix.contains("std.sys.Net")
+        assert !pure_prefix.contains("std.sys.Process")
+    }
+}
