@@ -1,0 +1,170 @@
+/// Comprehensive headless `ui.Scene` tests covering all 32 `--scene <name>` fixtures,
+/// `ui.lint_layout` checks, interactive flows across all 9 screens, and all 8 locales.
+namespace shiv_ui
+
+priv fn step_scene_and_lint(scene_name: str, vw: f32, vh: f32) -> Vec<ui.LayoutFinding> {
+    let sh = ui.FakeShell {}
+    let sc = ui.Scene.open<ShellMsg>(512u64, vw, vh)
+    let s = state_for_scene(.Some(scene_name.clone()), vw, vh)
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    ui.lint_layout(sc, ui.LayoutLintConfig {})
+}
+
+priv fn count_hard_layout_findings(findings: [ui.LayoutFinding]) -> u64 {
+    let bad: u64 = 0u64
+    for i in 0u64..findings.len() {
+        match findings[i].rule {
+            .CanvasOverflow | .TextBelow6pt | .ViewportRead => bad += 1u64
+            _ => ()
+        }
+    }
+    bad
+}
+
+test "all 32 showcase scenes step through draw_shell with zero hard layout violations" {
+    let names = all_scene_names()
+    assert names.len() == 32u64
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let findings = step_scene_and_lint(name, 1440.0, 810.0)
+        assert count_hard_layout_findings(findings.view_of()) == 0u64
+    }
+}
+
+test "shell switches through all 9 screens cleanly in headless scene" {
+    let sh = ui.FakeShell {}
+    let sc = ui.Scene.open<ShellMsg>(512u64, 1440.0, 810.0)
+    let s = state_for_scene(.Some("sample"), 1440.0, 810.0)
+    let screens: [Screen; 9] = [
+        .Browse, .Installed, .Crosshair, .CompLock,
+        .Performance, .Repair, .Profiles, .Activity, .Settings,
+    ]
+    for i in 0u64..screens.len() {
+        update_shell(mut s, .Navigate { screen: screens[i] })
+        assert s.screen == screens[i]
+        let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+        assert count_hard_layout_findings(ui.lint_layout(sc, ui.LayoutLintConfig {}).view_of()) == 0u64
+    }
+}
+
+test "interactive shell flows across Browse Installed CompLock Config Crosshair Repair Settings Profiles" {
+    let sh = ui.FakeShell {}
+    let sc = ui.Scene.open<ShellMsg>(512u64, 1440.0, 810.0)
+    let s = state_for_scene(.Some("browse-brass"), 1440.0, 810.0)
+
+    // Browse: search -> grid/list -> detail modal -> registries modal -> Escape closes
+    let total = s.browse.mods.len()
+    assert total >= 15u64
+    update_shell(mut s, .Browse { msg: .SetSearch { text: "Haze" } })
+    assert s.browse.filtered.len() > 0u64 && s.browse.filtered.len() < total
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .Browse { msg: .ClearSearch })
+    update_shell(mut s, .Browse { msg: .ToggleViewMode })
+    assert s.browse.view_mode is .List
+    update_shell(mut s, .Browse { msg: .OpenDetail { mod_id: "haze-crimson-coat" } })
+    assert s.browse.detail is .Some(_)
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .EscapePressed)
+    assert s.browse.detail is .None
+    update_shell(mut s, .Browse { msg: .OpenRegistries })
+    assert s.browse.registries_open
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .EscapePressed)
+    assert !s.browse.registries_open
+
+    // Installed: toggle enabled -> reorder -> conflict modal -> Escape closes
+    update_shell(mut s, .Navigate { screen: .Installed })
+    let second_id = s.installed.entries[1u64].mod_id.clone()
+    let third_id = s.installed.entries[2u64].mod_id.clone()
+    let prev_en = s.installed.entries[1u64].enabled
+    update_shell(mut s, .Installed { msg: .ToggleEnabled { mod_id: second_id } })
+    assert s.installed.entries[1u64].enabled == !prev_en
+    update_shell(mut s, .Installed { msg: .MoveDown { idx: 1u64 } })
+    assert s.installed.entries[1u64].mod_id == third_id
+    update_shell(mut s, .Installed { msg: .OpenConflicts { mod_id: third_id } })
+    assert s.installed.conflict_modal is .Some(_)
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .EscapePressed)
+    assert s.installed.conflict_modal is .None
+
+    // CompLock: preset -> compare mode -> split preview
+    update_shell(mut s, .Navigate { screen: .CompLock })
+    update_shell(mut s, .CompLock { msg: .SelectPreset { id: "max-frames" } })
+    update_shell(mut s, .CompLock { msg: .ToggleCompareMode })
+    assert s.complock.compare_mode
+    update_shell(mut s, .CompLock { msg: .SetCompareSplit { split: 0.42 } })
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+
+    // Config: FPS presets -> tab switch (Autoexec, Launch Options)
+    update_shell(mut s, .Navigate { screen: .Performance })
+    update_shell(mut s, .Config { msg: .SelectPresetTier { tier: .Potato } })
+    assert config_dirty_count(s.config) > 0u64
+    update_shell(mut s, .Config { msg: .SetTab { tab: .Autoexec } })
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .Config { msg: .SetTab { tab: .LaunchOptions } })
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+
+    // Crosshair: zoom -> preset -> share code round-trip
+    update_shell(mut s, .Navigate { screen: .Crosshair })
+    update_shell(mut s, .Crosshair { msg: .SetZoom { zoom: 4.0 } })
+    update_shell(mut s, .Crosshair { msg: .LoadPreset { id: "preset-cyan-dot" } })
+    let code = s.crosshair.share_code_output.clone()
+    assert !code.is_empty()
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .Crosshair { msg: .ResetDefaults })
+    update_shell(mut s, .Crosshair { msg: .SetShareCodeInput { text: code } })
+    update_shell(mut s, .Crosshair { msg: .ImportShareCode })
+    assert s.crosshair.share_error is .None
+
+    // Repair: preview diff -> apply -> restore backup
+    update_shell(mut s, .Navigate { screen: .Repair })
+    let initial_fixable = repair_fixable_count(s.repair)
+    update_shell(mut s, .Repair { msg: .OpenPreviewDiff })
+    assert s.repair.phase is .Previewing
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .Repair { msg: .ApplyFixes })
+    assert repair_fixable_count(s.repair) == 0u64
+    update_shell(mut s, .Repair { msg: .RestoreLastBackup })
+    assert repair_fixable_count(s.repair) == initial_fixable
+
+    // Settings: search -> Theme Picker open -> preview -> Escape revert -> Enter commit
+    update_shell(mut s, .Navigate { screen: .Settings })
+    update_shell(mut s, .Settings { msg: .SearchChanged { query: "discord" } })
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .Settings { msg: .ClearSearch })
+    update_shell(mut s, .Settings { msg: .ThemePickerOpen })
+    assert s.settings.theme_picker is .Open { .. }
+    update_shell(mut s, .Settings { msg: .ThemePickerMove { delta: 1i64 } })
+    assert s.prefs.theme != .BrassNoir
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .EscapePressed)
+    assert s.settings.theme_picker is .Closed
+    assert s.prefs.theme == .BrassNoir
+    update_shell(mut s, .Settings { msg: .ThemePickerOpen })
+    update_shell(mut s, .Settings { msg: .ThemePickerSearch { query: "nord" } })
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .Settings { msg: .ThemePickerCommitActive })
+    assert s.settings.theme_picker is .Closed
+    assert theme_id_str(s.prefs.theme) == "nord"
+
+    // Profiles: open mp1: share modal -> Escape closes
+    update_shell(mut s, .Navigate { screen: .Profiles })
+    update_shell(mut s, .Profiles { msg: .OpenExportCode { id: "default", name: "Default" } })
+    assert s.profiles.modal is .ExportCode { .. }
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .EscapePressed)
+    assert s.profiles.modal is .Closed
+}
+
+test "all 8 locales render through draw_shell with zero hard layout violations" {
+    let locs = all_locales()
+    assert locs.len() == 8u64
+    let sh = ui.FakeShell {}
+    let sc = ui.Scene.open<ShellMsg>(512u64, 1440.0, 810.0)
+    for i in 0u64..locs.len() {
+        let s = state_for_scene(.Some("complock-brass"), 1440.0, 810.0)
+        s.prefs.lang = .Fixed { code: locs[i].code() }
+        let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+        assert count_hard_layout_findings(ui.lint_layout(sc, ui.LayoutLintConfig {}).view_of()) == 0u64
+    }
+}

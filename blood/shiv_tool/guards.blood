@@ -1,0 +1,594 @@
+/// Pure-Blood repository guardrails for `shiv` (modeled on `bloodcheck/blood/vein_tool/guards.blood`).
+/// Checks package boundaries, empty `blood-lint.json` allowlist, `pak_slot` raw-listing privacy,
+/// UI event-loop purity, file/folder size caps, and private-string hygiene (zero external deps).
+namespace shiv_tool
+
+priv const FILE_SIZE_LIMIT: u64 = 1500u64
+priv const MAX_DIR_BLOOD_FILES: u64 = 40u64
+
+priv const ALLOWED_HOME_USERS: [str; 5] = ["player", "user", "runner", "builder", "example"]
+
+priv const BLOOD_PACKAGES: [str; 10] = [
+    "kv_parser", "vpk_parser", "source2",
+    "shiv_platform", "shiv_api", "shiv_core",
+    "shiv_repair", "shiv_app", "shiv_ui", "shiv_tool",
+]
+
+priv const LIBRARY_PACKAGES: [str; 8] = [
+    "kv_parser", "vpk_parser", "source2",
+    "shiv_platform", "shiv_api", "shiv_core",
+    "shiv_repair", "shiv_app",
+]
+
+priv const FORBIDDEN_LIB_DEPS: [str; 4] = [
+    "shiv_ui", "ui", "ui.app", "shiv_tool",
+]
+
+priv const VIEW_BLOCKING_NEEDLES: [str; 11] = [
+    "std.sys.Fs.",
+    "std.sys.Process.",
+    "std.sys.Net.",
+    "http.",
+    "std.sys.Clock.sleep",
+    "std.time.sleep",
+    "shiv_platform_fs_",
+    "shiv_platform_unix_",
+    "shiv_platform_archive_",
+    "archive_extract",
+    "fs_write_atomic",
+]
+
+priv const KNOWN_SIZE_DEBT_PATHS: [str; 1] = [
+    "blood/shiv_platform/platform_shim.c",
+]
+
+priv const KNOWN_DIR_DEBT_PATHS: [str; 2] = [
+    "blood/shiv_core",
+    "blood/shiv_ui",
+]
+
+priv const SKIP_SCAN_DIRS: [str; 4] = [
+    "target",
+    "dist",
+    "node_modules",
+    ".git",
+]
+
+/// Structured result separating hard invariant failures from known Phase 6 size/shape debt.
+@derive(Eq, Show)
+pub struct GuardReport {
+    pub errors: Vec<str> = []
+    pub debt: Vec<str> = []
+}
+
+priv fn join_path(base: str, rel: str) -> str {
+    if base == "" || base == "." { return rel.clone() }
+    if rel == "" { return base.clone() }
+    std.path.join(base, rel)
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn is_in_list(name: str, items: [str]) -> bool {
+    for i in 0u64..items.len() {
+        if name == items[i] { return true }
+    }
+    false
+}
+
+priv fn has_any_ext(name: str, exts: [str]) -> bool {
+    if exts.len() == 0u64 { return true }
+    for i in 0u64..exts.len() {
+        if name.ends_with(exts[i]) { return true }
+    }
+    false
+}
+
+priv fn collect_files_rec_exts(
+    dir: str,
+    exts: [str],
+    skip_dirs: [str],
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? return
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        match entry.kind {
+            .Dir => {
+                if !is_in_list(entry.name, skip_dirs) {
+                    collect_files_rec_exts(join_path(dir, entry.name), exts, skip_dirs, mut out)
+                }
+            }
+            .File => {
+                if has_any_ext(entry.name, exts) {
+                    out.push(join_path(dir, entry.name))
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn collect_dirs_rec(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if !is_dir(dir) { return }
+    out.push(dir.clone())
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? return
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        if entry.kind is .Dir {
+            collect_dirs_rec(join_path(dir, entry.name), mut out)
+        }
+    }
+}
+
+priv fn count_lines(text: str) -> u64 {
+    if text.len() == 0u64 { return 0u64 }
+    let lines: u64 = 1u64
+    let b: [u8] = text
+    for i in 0u64..b.len() {
+        if b[i] == '\n' { lines += 1u64 }
+    }
+    if b[b.len() - 1u64] == '\n' { lines -= 1u64 }
+    lines
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let ch = raw[i]
+        if ch >= 'A' && ch <= 'Z' { b.push_byte(ch + 32u8) } else { b.push_byte(ch) }
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn strip_comments_and_strings(line: str) -> str {
+    let raw: [u8] = line
+    let limit = raw.len()
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() {
+        if raw[i] == '/' && raw[i + 1u64] == '/' {
+            limit = i
+            break
+        }
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    let j: u64 = 0u64
+    while j < limit {
+        if raw[j] == '"' {
+            out.push_str("\"\"")
+            j += 1u64
+            while j < limit {
+                if raw[j] == '\\' && j + 1u64 < limit {
+                    j += 2u64
+                    continue
+                }
+                if raw[j] == '"' {
+                    j += 1u64
+                    break
+                }
+                j += 1u64
+            }
+        } else {
+            out.push_byte(raw[j])
+            j += 1u64
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn strip_line_comments(text: str) -> str {
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let raw: [u8] = line
+        let end = raw.len()
+        let j: u64 = 0u64
+        let in_str = false
+        while j < raw.len() {
+            let ch = raw[j]
+            if ch == '\\' && in_str && j + 1u64 < raw.len() {
+                j += 2u64
+                continue
+            }
+            if ch == '"' {
+                in_str = !in_str
+            } else if !in_str && ch == '/' && j + 1u64 < raw.len() && raw[j + 1u64] == '/' {
+                end = j
+                break
+            }
+            j += 1u64
+        }
+        let clean: view str = line[0u64..end]
+        out.push_str(clean)
+        out.push_byte('\n')
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn extract_dep_names(text: str) -> Vec<str> {
+    let clean = strip_line_comments(text)
+    let out: Vec<str> = []
+    let cursor: u64 = 0u64
+    loop {
+        let pos = match (try clean.find_from("Dep", cursor)) {
+            .Ok(p) => p
+            .Err(_) => break
+        }
+        let after_pos = pos + 3u64
+        let next_ch: u8 = if after_pos < clean.len() { clean.byte(after_pos) } else { 0u8 }
+        let ok_boundary = next_ch == ' ' || next_ch == '\t' || next_ch == '{'
+        if ok_boundary {
+            let tail: view str = clean[after_pos..clean.len()]
+            let brace_pos = match (try tail.find("{")) {
+                .Ok(b) => b
+                .Err(_) => break
+            }
+            let body: view str = tail[(brace_pos + 1u64)..tail.len()]
+            if (try body.find("name:")) is .Ok(np) {
+                let after_n: view str = body[(np + 5u64)..body.len()]
+                let nt = after_n.trim()
+                if nt.starts_with("\"") {
+                    let inner: view str = nt[1u64..nt.len()]
+                    if (try inner.find("\"")) is .Ok(qend) {
+                        out.push(inner[0u64..qend].clone())
+                    }
+                }
+            }
+        }
+        cursor = after_pos
+    }
+    out
+}
+
+/// Enforce strict package dependency direction:
+/// library packages never depend on `shiv_ui`, `ui`, `ui.app`, or `shiv_tool`.
+pub fn check_blood_boundaries(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    for i in 0u64..LIBRARY_PACKAGES.len() {
+        let pkg = LIBRARY_PACKAGES[i]
+        let rel = "blood/$pkg/package.blood"
+        let text = match read_text_opt(join_path(root, rel)) {
+            .Some(t) => t
+            .None => continue
+        }
+        let deps = extract_dep_names(text)
+        for j in 0u64..deps.len() {
+            let dep = deps[j]
+            if is_in_list(dep, FORBIDDEN_LIB_DEPS) {
+                errors.push("$rel: library package `$pkg` must not depend on `$dep`")
+            }
+        }
+    }
+    errors
+}
+
+/// Reject any non-empty `"allow"` suppression list or invalid JSON in `blood-lint.json`.
+pub fn check_blood_lint_config(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let lint_path = join_path(root, "blood-lint.json")
+    if !is_file(lint_path) { return [] }
+    let text = match read_text_opt(lint_path) {
+        .Some(t) => t
+        .None => return ["blood-lint.json: failed to read file"]
+    }
+    let doc = match (try std.json.decode_value_bytes(text, 32u64)) {
+        .Ok(d) => d
+        .Err(_) => return ["blood-lint.json: invalid JSON"]
+    }
+    let errors: Vec<str> = []
+    if doc.get_view("allow") is .Some(std.json.Value.List { items }) {
+        for i in 0u64..items.len() {
+            match items.get(i) {
+                std.json.Value.Str { value } => {
+                    errors.push("blood-lint.json: lint suppression `$value` forbidden (`allow` must stay empty)")
+                }
+                _ => errors.push("blood-lint.json: `allow` must stay empty")
+            }
+        }
+    }
+    errors
+}
+
+/// Ensure raw file-only pak listing (`file_pak_numbers`) stays `priv` in `pak_slot.blood`
+/// and is never called outside `pak_slot.blood`.
+pub fn check_pak_slot_privacy(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let core_dir = join_path(root, "blood/shiv_core")
+    if !is_dir(core_dir) { return errors }
+    let pak_path = join_path(core_dir, "pak_slot.blood")
+    if read_text_opt(pak_path) is .Some(text) {
+        let lines = text.lines()
+        for i in 0u64..lines.len() {
+            let trimmed = lines[i].trim()
+            if trimmed.starts_with("pub fn file_pak_numbers") {
+                let lineno = i + 1u64
+                errors.push("blood/shiv_core/pak_slot.blood:$lineno: `file_pak_numbers` must stay `priv`")
+            }
+        }
+    }
+    let blood_exts: [str; 1] = [".blood"]
+    let files: Vec<str> = []
+    collect_files_rec_exts(core_dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+    for path in files {
+        let rel = std.path.relative(root, path)
+        if rel.ends_with("pak_slot.blood") { continue }
+        let text = read_text_opt(path) ?? continue
+        let lines = text.lines()
+        for i in 0u64..lines.len() {
+            let code = strip_comments_and_strings(lines[i])
+            if code.contains("file_pak_numbers") {
+                let lineno = i + 1u64
+                errors.push("$rel:$lineno: must not bypass `pak_slot_occupied`/`pak_slot_free_slots` via `file_pak_numbers`")
+            }
+        }
+    }
+    errors
+}
+
+priv fn is_ui_event_loop_file(name: str) -> bool {
+    name.ends_with("_view.blood")
+        || name == "ui_kit.blood"
+        || name == "icons.blood"
+        || (name.starts_with("theme") && name.ends_with(".blood"))
+}
+
+/// Forbid blocking filesystem, process, network, HTTP, platform FFI, and sleep calls
+/// in UI view, widget kit, theme, and icon modules.
+pub fn check_view_event_loop_guards(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let ui_dir = join_path(root, "blood/shiv_ui")
+    if !is_dir(ui_dir) { return [] }
+    let errors: Vec<str> = []
+    let entries = (try std.sys.Fs.list(ui_dir)).ok() ?? return []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        if !is_ui_event_loop_file(entry.name) { continue }
+        let path = join_path(ui_dir, entry.name)
+        let rel = std.path.relative(root, path)
+        let text = read_text_opt(path) ?? continue
+        let lines = text.lines()
+        for idx in 0u64..lines.len() {
+            let code = strip_comments_and_strings(lines[idx])
+            for n in 0u64..VIEW_BLOCKING_NEEDLES.len() {
+                let needle = VIEW_BLOCKING_NEEDLES[n]
+                if code.contains(needle) {
+                    let lineno = idx + 1u64
+                    errors.push("$rel:$lineno: `$needle` forbidden in UI view/theme/kit module; move off event loop")
+                }
+            }
+        }
+    }
+    errors
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+}
+
+priv fn parse_octet(raw: [u8], pos: u64) -> Option<(u64, u64)> {
+    let end = pos
+    let val: u64 = 0u64
+    while end < raw.len() && is_digit(raw[end]) {
+        val = val * 10u64 + (raw[end] - '0').to_u64()
+        if val > 255u64 { return .None }
+        end += 1u64
+    }
+    if end == pos || end - pos > 3u64 { return .None }
+    .Some((val, end))
+}
+
+priv fn scan_line_cgnat(line: str, rel: str, lineno: u64, mut errors: Vec<str>) {
+    let raw: [u8] = line
+    let i: u64 = 0u64
+    while i + 8u64 <= raw.len() {
+        if raw[i] == '1' && raw[i + 1u64] == '0' && raw[i + 2u64] == '0' && raw[i + 3u64] == '.' {
+            let prev_ok = i == 0u64 || !is_digit(raw[i - 1u64])
+            if prev_ok {
+                if parse_octet(raw, i + 4u64) is .Some((o2, p2)) && o2 >= 64u64 && o2 <= 127u64 {
+                    if p2 < raw.len() && raw[p2] == '.' {
+                        if parse_octet(raw, p2 + 1u64) is .Some((_, p3)) && p3 < raw.len() && raw[p3] == '.' {
+                            if parse_octet(raw, p3 + 1u64) is .Some((_, p4)) {
+                                let next_ok = p4 >= raw.len() || !is_digit(raw[p4])
+                                if next_ok {
+                                    let ip: view str = line[i..p4]
+                                    errors.push("$rel:$lineno: private CGNAT/Tailscale IP `$ip`")
+                                    i = p4
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn scan_line_tailnet(line: str, rel: str, lineno: u64, mut errors: Vec<str>) {
+    let low = ascii_lower(line)
+    let raw: [u8] = low
+    let cursor: u64 = 0u64
+    loop {
+        let pos = match (try low.find_from(".ts.net", cursor)) {
+            .Ok(p) => p
+            .Err(_) => break
+        }
+        let end = pos + 7u64
+        let next_ok = end >= raw.len() || !is_host_char(raw[end])
+        let start = pos
+        while start > 0u64 && is_host_char(raw[start - 1u64]) {
+            start -= 1u64
+        }
+        if next_ok && start < pos {
+            let host: view str = low[start..end]
+            let is_example = host == "example.ts.net" || host.ends_with(".example.ts.net")
+            if !is_example {
+                errors.push("$rel:$lineno: private tailnet hostname `$host`")
+            }
+        }
+        cursor = end
+    }
+}
+
+priv fn scan_line_home(line: str, rel: str, lineno: u64, mut errors: Vec<str>) {
+    let raw: [u8] = line
+    let cursor: u64 = 0u64
+    loop {
+        let pos = match (try line.find_from("/home/", cursor)) {
+            .Ok(p) => p
+            .Err(_) => break
+        }
+        let ustart = pos + 6u64
+        let uend = ustart
+        while uend < raw.len() && is_ident_char(raw[uend]) {
+            uend += 1u64
+        }
+        if uend > ustart {
+            let user_raw = line[ustart..uend].clone()
+            let user_low = ascii_lower(user_raw)
+            if !is_in_list(user_low, ALLOWED_HOME_USERS) {
+                let matched = line[pos..uend].clone()
+                errors.push("$rel:$lineno: personal home path `$matched` (use `/home/player` or similar)")
+            }
+        }
+        cursor = uend
+    }
+}
+
+/// Scan text for personal `/home/<user>` paths, private `*.ts.net` hostnames, and CGNAT IPs.
+pub fn private_strings_in_text(rel: str, raw: str) -> Vec<str> {
+    let errors: Vec<str> = []
+    let lines = raw.lines()
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let lineno = idx + 1u64
+        scan_line_tailnet(line, rel, lineno, mut errors)
+        scan_line_cgnat(line, rel, lineno, mut errors)
+        scan_line_home(line, rel, lineno, mut errors)
+    }
+    errors
+}
+
+priv fn scan_dir_private_strings(
+    root: str,
+    rel_dir: str,
+    exts: [str],
+    mut errors: Vec<str>,
+) needs { std.sys.Fs } {
+    let dir = join_path(root, rel_dir)
+    if !is_dir(dir) { return }
+    let files: Vec<str> = []
+    collect_files_rec_exts(dir, exts, SKIP_SCAN_DIRS, mut files)
+    for path in files {
+        let rel = std.path.relative(root, path)
+        if rel.ends_with("_tests.blood") { continue }
+        let text = read_text_opt(path) ?? continue
+        let found = private_strings_in_text(rel, text)
+        Vec.append_move(mut errors, move found)
+    }
+}
+
+/// Scan all Blood packages, `blood/scripts`, and `.github/workflows` for private strings.
+pub fn check_private_strings(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let code_exts: [str; 4] = [".blood", ".c", ".h", ".sh"]
+    let ci_exts: [str; 2] = [".yml", ".yaml"]
+    for i in 0u64..BLOOD_PACKAGES.len() {
+        scan_dir_private_strings(root, "blood/${BLOOD_PACKAGES[i]}", code_exts, mut errors)
+    }
+    scan_dir_private_strings(root, "blood/scripts", code_exts, mut errors)
+    scan_dir_private_strings(root, ".github/workflows", ci_exts, mut errors)
+    errors
+}
+
+/// Check `<= 1500` line limit across `.blood` and `.c` files; known Phase 6 debt goes into `debt`.
+pub fn check_blood_file_sizes(root: str, mut report: GuardReport) needs { std.sys.Fs } {
+    let exts: [str; 2] = [".blood", ".c"]
+    for i in 0u64..BLOOD_PACKAGES.len() {
+        let pkg_dir = join_path(root, "blood/${BLOOD_PACKAGES[i]}")
+        if !is_dir(pkg_dir) { continue }
+        let files: Vec<str> = []
+        collect_files_rec_exts(pkg_dir, exts, SKIP_SCAN_DIRS, mut files)
+        for path in files {
+            let text = read_text_opt(path) ?? continue
+            let line_count = count_lines(text)
+            if line_count > FILE_SIZE_LIMIT {
+                let rel = std.path.relative(root, path)
+                let msg = "$rel: $line_count lines exceeds limit $FILE_SIZE_LIMIT"
+                if is_in_list(rel, KNOWN_SIZE_DEBT_PATHS) {
+                    report.debt.push(msg)
+                } else {
+                    report.errors.push(msg)
+                }
+            }
+        }
+    }
+}
+
+/// Check `<= 40` `.blood` files per directory; known Phase 6 debt goes into `debt`.
+pub fn check_blood_folder_shapes(root: str, mut report: GuardReport) needs { std.sys.Fs } {
+    for i in 0u64..BLOOD_PACKAGES.len() {
+        let pkg_dir = join_path(root, "blood/${BLOOD_PACKAGES[i]}")
+        if !is_dir(pkg_dir) { continue }
+        let dirs: Vec<str> = []
+        collect_dirs_rec(pkg_dir, mut dirs)
+        for dir in dirs {
+            let entries = (try std.sys.Fs.list(dir)).ok() ?? continue
+            let count: u64 = 0u64
+            for entry in entries {
+                if entry.kind is .File && entry.name.ends_with(".blood") {
+                    count += 1u64
+                }
+            }
+            if count > MAX_DIR_BLOOD_FILES {
+                let rel = std.path.relative(root, dir)
+                let msg = "$rel: $count `.blood` files exceeds limit $MAX_DIR_BLOOD_FILES"
+                if is_in_list(rel, KNOWN_DIR_DEBT_PATHS) {
+                    report.debt.push(msg)
+                } else {
+                    report.errors.push(msg)
+                }
+            }
+        }
+    }
+}
+
+/// Run every guardrail check against `root` and return separated `errors` and Phase 6 `debt`.
+pub fn run_all_checks(root: str) -> GuardReport needs { std.sys.Fs } {
+    let report = GuardReport {}
+    Vec.append_move(mut report.errors, move check_blood_boundaries(root))
+    Vec.append_move(mut report.errors, move check_blood_lint_config(root))
+    Vec.append_move(mut report.errors, move check_pak_slot_privacy(root))
+    Vec.append_move(mut report.errors, move check_view_event_loop_guards(root))
+    Vec.append_move(mut report.errors, move check_private_strings(root))
+    check_blood_file_sizes(root, mut report)
+    check_blood_folder_shapes(root, mut report)
+    report
+}
