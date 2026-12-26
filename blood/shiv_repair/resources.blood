@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Installed citadel/core archive index and ordered mod+game resource snapshot.
+namespace shiv_repair
+
+pub struct LocalizationModInput {
+    pub mod_id: str
+    pub vpks: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct ResourceProvider {
+    pub archive: str
+    pub entry: str
+    pub mod_id: Option<str>
+    pub priority: u64
+}
+
+/// Indexed citadel + core VPK archives from a Deadlock installation.
+pub struct GameIndex {
+    pub directories: Vec<str>
+    archives: Map<str, source2.VpkArchive>
+    resources: Map<str, ResourceProvider>
+}
+
+/// Open and index all `*_dir.vpk` files in `citadel` and sibling `core`.
+pub fn GameIndex.open(citadel: str) -> GameIndex needs { std.sys.Fs } fails { RepairError } {
+    GameIndex.open_excluding(citadel, Set.new())?
+}
+
+/// Open game archives skipping any archive path present in `excluded`.
+pub fn GameIndex.open_excluding(
+    citadel: str,
+    excluded: Set<str>,
+) -> GameIndex needs { std.sys.Fs } fails { RepairError } {
+    let core_dir = match path_parent_opt(citadel) {
+        .Some(p) if !p.is_empty() => std.path.join(p, "core")
+        _ => "core"
+    }
+    let directories: Vec<str> = [citadel.clone(), core_dir]
+    let archives: Map<str, source2.VpkArchive> = Map.new()
+    let resources: Map<str, ResourceProvider> = Map.new()
+    for dir in directories {
+        if !is_dir(dir) { continue }
+        let entries = std.sys.Fs.list(dir) catch {
+            e => fail .Io("Failed to list $dir: $e")
+        }
+        let vpk_paths: Vec<str> = []
+        for entry in entries {
+            if entry.kind is .File && entry.name.ends_with("_dir.vpk") {
+                vpk_paths.push(std.path.join(dir, entry.name))
+            }
+        }
+        sort_strings(mut vpk_paths)
+        for path in vpk_paths {
+            if excluded.contains(path) { continue }
+            let archive = source2.VpkArchive.open(path) catch {
+                e => fail .ModInvalid("Failed to index game resources in $path: ${source2.Source2Error.message(e)}")
+            }
+            let names = archive.list_entries()
+            for name in names {
+                let norm = normalize_rel_path(name)
+                if !resources.contains(norm) {
+                    resources.insert(norm, ResourceProvider {
+                        archive: path.clone(),
+                        entry: name.clone(),
+                        mod_id: .None,
+                        priority: std.u64.MAX,
+                    })
+                }
+            }
+            archives.insert(path.clone(), move archive)
+        }
+    }
+    GameIndex { directories, archives, resources }
+}
+
+/// Ordered view of enabled mod VPKs overlaid on top of `game` (`citadel`/`core`).
+pub struct ResourceSnapshot {
+    pub game: GameIndex
+    archives: Map<str, source2.VpkArchive>
+    mods: Map<str, ResourceProvider>
+}
+
+pub fn ResourceSnapshot.open(
+    citadel: str,
+    mods: [LocalizationModInput],
+) -> ResourceSnapshot needs { std.sys.Fs } fails { RepairError } {
+    let archives: Map<str, source2.VpkArchive> = Map.new()
+    let providers: Map<str, ResourceProvider> = Map.new()
+    let excluded: Set<str> = Set.new()
+    let priority: u64 = 0u64
+    for input in mods {
+        for vpk_path in input.vpks {
+            if !archives.contains(vpk_path) {
+                let archive = source2.VpkArchive.open(vpk_path) catch {
+                    e => fail .ModInvalid("Could not open VPK $vpk_path for mod ${input.mod_id}: ${source2.Source2Error.message(e)}")
+                }
+                let entries = archive.list_entries()
+                for entry in entries {
+                    if source2.normalize_resource_path(entry) is .Some(_) {
+                        let norm = normalize_rel_path(entry)
+                        if !providers.contains(norm) {
+                            providers.insert(norm, ResourceProvider {
+                                archive: vpk_path.clone(),
+                                entry: entry.clone(),
+                                mod_id: .Some(input.mod_id.clone()),
+                                priority,
+                            })
+                        }
+                    }
+                }
+                let _ = excluded.insert(vpk_path.clone())
+                archives.insert(vpk_path.clone(), move archive)
+            }
+            priority += 1u64
+        }
+    }
+    let game = GameIndex.open_excluding(citadel, excluded)?
+    ResourceSnapshot { game, archives, mods: providers }
+}
+
+pub fn ResourceSnapshot.list_mod_entries(
+    snap: ResourceSnapshot,
+    vpk_path: str,
+) -> Vec<str> {
+    match snap.archives.get_view(vpk_path) {
+        .Some(archive) => archive.list_entries()
+        .None => []
+    }
+}
+
+pub fn ResourceSnapshot.mod_paths(snap: ResourceSnapshot) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in snap.mods.keys_view() {
+        out.push(k.clone())
+    }
+    sort_strings(mut out)
+    out
+}
+
+pub fn ResourceSnapshot.provider(
+    snap: ResourceSnapshot,
+    name: str,
+) -> Option<ResourceProvider> needs { std.sys.Fs } {
+    let .Some(norm) = source2.normalize_resource_path(name) else { return .None }
+    let key = normalize_rel_path(norm)
+    match snap.mods.get_cloned(key) {
+        .Some(p) => .Some(p)
+        .None => snap.game_provider(key)
+    }
+}
+
+pub fn ResourceSnapshot.game_provider(
+    snap: ResourceSnapshot,
+    path: str,
+) -> Option<ResourceProvider> needs { std.sys.Fs } {
+    let key = normalize_rel_path(path)
+    for dir in snap.game.directories {
+        let loose = std.path.join(dir, key)
+        if is_regular_file(loose) {
+            return .Some(ResourceProvider {
+                archive: loose,
+                entry: "",
+                mod_id: .None,
+                priority: std.u64.MAX,
+            })
+        }
+        if snap.game.resources.get_cloned(key) is .Some(p) {
+            let p_parent = path_parent_opt(p.archive) ?? ""
+            if std.path.normalize(p_parent) == std.path.normalize(dir) {
+                return .Some(p)
+            }
+        }
+    }
+    .None
+}
+
+pub fn ResourceSnapshot.has_game_resource(
+    snap: ResourceSnapshot,
+    name: str,
+) -> bool needs { std.sys.Fs } {
+    let .Some(norm) = source2.normalize_resource_path(name) else { return false }
+    snap.game_provider(norm).is_some()
+}
+
+pub fn ResourceSnapshot.read_provider(
+    mut snap: ResourceSnapshot,
+    provider: ResourceProvider,
+) -> Vec<u8> needs { std.sys.Fs } fails { RepairError } {
+    if provider.entry.is_empty() {
+        return std.sys.Fs.read(provider.archive) catch {
+            e => fail .Io("Failed to read ${provider.archive}: $e")
+        }
+    }
+    if provider.mod_id.is_some() {
+        if snap.archives.get_view(provider.archive) is .Some(_) {
+            let mut_arch = snap.archives.remove(provider.archive)
+            if mut_arch is .Some(arch) {
+                let res = try arch.extract_entry(provider.entry)
+                snap.archives.insert(provider.archive.clone(), move arch)
+                match res {
+                    .Ok(bytes) => return bytes
+                    .Err(e) => fail .ModInvalid("Failed to extract ${provider.entry} from ${provider.archive}: ${source2.Source2Error.message(e)}")
+                }
+            }
+        }
+    }
+    if snap.game.archives.remove(provider.archive) is .Some(arch) {
+        let res = try arch.extract_entry(provider.entry)
+        snap.game.archives.insert(provider.archive.clone(), move arch)
+        match res {
+            .Ok(bytes) => return bytes
+            .Err(e) => fail .ModInvalid("Failed to extract ${provider.entry} from ${provider.archive}: ${source2.Source2Error.message(e)}")
+        }
+    }
+    fail .ModInvalid("Archive not indexed: ${provider.archive}")
+}
+
+pub fn ResourceSnapshot.game_bytes(
+    mut snap: ResourceSnapshot,
+    name: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { RepairError } {
+    let .Some(norm) = source2.normalize_resource_path(name) else { return .None }
+    let .Some(provider) = snap.game_provider(norm) else { return .None }
+    .Some(snap.read_provider(provider)?)
+}
+
+pub fn ResourceSnapshot.resolve(
+    mut snap: ResourceSnapshot,
+    name: str,
+) -> Option<(ResourceProvider, Vec<u8>)> needs { std.sys.Fs } fails { RepairError } {
+    let .Some(provider) = snap.provider(name) else { return .None }
+    let bytes = snap.read_provider(provider)?
+    .Some((provider, bytes))
+}
+
+pub fn ResourceSnapshot.console_log_path(snap: ResourceSnapshot) -> str {
+    std.path.join(snap.game.directories[0], "console.log")
+}
+
+/// Extract an entry directly from a mod VPK path using `vpk_parser`.
+pub fn read_vpk_entry(vpk_path: str, entry_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { RepairError } {
+    vpk_parser.extract_entry_from_file(vpk_path, entry_path, .None) catch {
+        e => fail .ModInvalid("Failed to extract $entry_path from $vpk_path: ${vpk_parser.VpkError.message(e)}")
+    }
+}

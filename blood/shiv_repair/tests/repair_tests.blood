@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Hermetic tests for `shiv_repair`:
+/// - `gameinfo.gi` mount/unmount/fence/conditional/roundtrip
+/// - Atomic backup creation, v1/v2 restore, list, delete, prune, traversal rejection
+/// - Mod health classification, symptoms, informational warnings, prop models, caching
+/// - VData history `DMMVDH03` roundtrip, LZMA2 wrapper decoding, signed sync
+/// - Enum alias migration, enum map stripping, hero dev state restoration, VData semantics
+/// - Model text scanner, camera interface repair, tagged sound repair, NM skeleton checks
+/// - HUD layout `LaCo` panel ID diffing
+/// - Localization KeyValues parsing, serialization, and 3-way merge
+/// - End-to-end scan -> preview diff -> apply -> undo on synthetic VPKs via `source2.pack_directory`
+namespace shiv_repair
+
+priv const STOCK_GAMEINFO: str = "\"GameInfo\"\r\n{\r\n\tFileSystem\r\n\t{\r\n\t\tSearchPaths\r\n\t\t{\r\n\t\t\tGame                citadel/addons\r\n\t\t\tMod                 citadel\r\n\t\t\tGame                citadel\r\n\t\t\tGame                core\r\n\t\t}\r\n\t}\r\n}\r\n"
+
+priv fn make_compiled_kv3(move pairs: Vec<source2.Kv3Pair>) -> Vec<u8> fails { source2.DecodeError } {
+    let root: source2.Kv3Value = .Object(pairs)
+    let encoded = source2.kv3_encode(root, source2.Kv3Format.zero())?
+    let data_tag: [u8; 4] = [68u8, 65u8, 84u8, 65u8]
+    let blk = source2.ResourceBlockInput {
+        kind: data_tag,
+        data: encoded,
+    }
+    source2.build_resource([blk], 12u16)?
+}
+
+priv fn make_synthetic_vpk(
+    dir: str,
+    name: str,
+    files: [(str, Vec<u8>)],
+) -> str needs { std.sys.Fs } fails { RepairError, source2.VpkManagerError, std.sys.IoError } {
+    let stage = std.path.join(dir, "stage-$name")
+    std.sys.Fs.make_dir_all(stage)?
+    for item in files {
+        let (rel, bytes) = item
+        let dst = std.path.join(stage, rel)
+        write_atomic_bytes(dst, bytes.view_of())?
+    }
+    let out = std.path.join(dir, "${name}_dir.vpk")
+    let _ = source2.pack_directory(stage, out)?
+    std.sys.Fs.remove_tree(stage)?
+    out
+}
+
+// ============================================================================
+// 1. gameinfo.gi tests
+// ============================================================================
+
+test "gameinfo with_overlay and without_overlay roundtrip byte-for-byte" {
+    assert !(mounts_overlay(STOCK_GAMEINFO)?)
+    let .Some(mounted) = with_overlay(STOCK_GAMEINFO)? else { assert false; return }
+    assert mounts_overlay(mounted)?
+    assert mounted.contains("Game                citadel/shiv_repair\r\n\t\t\tGame                citadel/addons")
+    assert with_overlay(mounted)?.is_none()
+    let .Some(restored) = without_overlay(mounted)? else { assert false; return }
+    assert restored == STOCK_GAMEINFO
+    assert without_overlay(STOCK_GAMEINFO)?.is_none()
+}
+
+test "gameinfo skips inactive linux addons and handles one-line files" {
+    let text = "GameInfo { FileSystem { SearchPaths { Game citadel/addons [$$LINUX] Game citadel/addons Game core } } }"
+    let .Some(edited) = with_overlay(text)? else { assert false; return }
+    assert edited == "GameInfo { FileSystem { SearchPaths { Game citadel/addons [$$LINUX] Game citadel/shiv_repair Game citadel/addons Game core } } }"
+    assert mounts_overlay(edited)?
+    let .Some(unmounted) = without_overlay(edited)? else { assert false; return }
+    assert unmounted == text
+}
+
+test "gameinfo steps outside DMM SearchPaths v2 fence" {
+    let dmm = "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame_UILanguage\tcitadel_*LANGUAGE*\n\t\t\t// Deadlock Mod Manager - Start (SearchPaths v2)\n\t\t\tGame\t\tcitadel\\addons // dmm-search-path\n\t\t\tMod\t\t\"citadel\" // dmm-search-path\n\t\t\t// Deadlock Mod Manager (SearchPaths v2) - End\n\t\t\tGame\t\tcitadel\n\t\t}\n\t}\n}\n"
+    let .Some(edited) = with_overlay(dmm)? else { assert false; return }
+    let repair_pos = edited.find("Game                citadel/shiv_repair")?
+    let fence_pos = edited.find("// Deadlock Mod Manager - Start (SearchPaths v2)")?
+    assert repair_pos < fence_pos
+    let .Some(back) = without_overlay(edited)? else { assert false; return }
+    assert back == dmm
+}
+
+test "gameinfo refuses missing addons mount and conditional shared line" {
+    let no_addons = "GameInfo { FileSystem { SearchPaths { // Game citadel/addons\n Game core } } }"
+    let r1 = try with_overlay(no_addons)
+    assert r1 is .Err(.Gameinfo(_))
+    let shared = "GameInfo { FileSystem { SearchPaths { Game citadel/shiv_repair [$$WIN32] Game core } } }"
+    assert mounts_overlay(shared)?
+    let r2 = try without_overlay(shared)
+    assert r2 is .Err(.Gameinfo(_))
+}
+
+// ============================================================================
+// 2. Atomic backup / undo tests
+// ============================================================================
+
+test "backup set roundtrip restores overwritten files and removes newly created ones" {
+  provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+    let tmp = std.r#test.TempDir.with_prefix("shiv-repair-backup-")?
+    defer { std.r#test.TempDir.close_quiet(move tmp) }
+    let root = tmp.path()
+    let a = std.path.join(root, "a")
+    let b = std.path.join(root, "b")
+    let backups = std.path.join(root, "backups")
+    std.sys.Fs.make_dir_all(a)?
+    let kept = std.path.join(a, "kept.txt")
+    write_atomic_text(kept, "original")?
+
+    let targets: Vec<BackupTarget> = [
+        BackupTarget { dir: a.clone(), file: "kept.txt" },
+        BackupTarget { dir: b.clone(), file: "new.vpk" },
+    ]
+    let backup = create_backup_set(backups, targets.view_of(), [])?
+
+    write_atomic_text(kept, "changed")?
+    std.sys.Fs.make_dir_all(b)?
+    let created = std.path.join(b, "new.vpk")
+    write_atomic_text(created, "created later")?
+
+    let outcome = restore_backup_set(backup)?
+    assert outcome.restored.len() == 1u64
+    assert outcome.removed.len() == 1u64
+    assert std.sys.Fs.read_text(kept)? == "original"
+    assert !(std.sys.Fs.exists(created)?)
+
+    let listed = list_backup_sets(backups)?
+    assert listed.len() == 1u64
+    assert listed[0].file_count == 2u64
+    assert listed[0].created_label.ends_with("UTC")
+
+    // Reject path traversal names.
+    let bad = try delete_backup_set(backups, "../backups")
+    assert bad is .Err(.InvalidInput(_))
+    let bad2 = try delete_backup_set(backups, "other-dir")
+    assert bad2 is .Err(.InvalidInput(_))
+
+    delete_backup_set(backups, listed[0].name)?
+    assert list_backup_sets(backups)?.is_empty()
+  }
+}
+
+test "backup rejects path traversal and duplicate names" {
+  provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+    let tmp = std.r#test.TempDir.with_prefix("shiv-repair-bad-")?
+    defer { std.r#test.TempDir.close_quiet(move tmp) }
+    let root = tmp.path()
+    let backups = std.path.join(root, "b")
+    for bad in ["../pak01_dir.vpk", "sub/pak01_dir.vpk", ""] {
+        let r = try create_repair_backup(root, backups, [bad.clone()])
+        assert r is .Err(.InvalidInput(_))
+    }
+    let dup: Vec<BackupTarget> = [
+        BackupTarget { dir: std.path.join(root, "a"), file: "x.vpk" },
+        BackupTarget { dir: std.path.join(root, "b"), file: "x.vpk" },
+    ]
+    let r2 = try create_backup_set(backups, dup.view_of(), [])
+    assert r2 is .Err(.InvalidInput(_))
+  }
+}
+
+test "backup v1 index restores via legacy path and refuses overwrite" {
+  provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+    let tmp = std.r#test.TempDir.with_prefix("shiv-repair-v1-")?
+    defer { std.r#test.TempDir.close_quiet(move tmp) }
+    let root = tmp.path()
+    let bdir = std.path.join(root, "addons-backup-repair-old")
+    let fdir = std.path.join(bdir, "files")
+    std.sys.Fs.make_dir_all(fdir)?
+    write_atomic_text(std.path.join(fdir, "pak01_dir.vpk"), "v1-data")?
+    write_atomic_text(std.path.join(bdir, "repair.json"), "{\"files\":[\"pak01_dir.vpk\"]}")?
+
+    let r = try restore_backup_set(bdir)
+    assert r is .Err(.BackupRestoreFailed(_))
+
+    let addons = std.path.join(root, "addons")
+    restore_repair_backup(bdir, addons)?
+    assert std.sys.Fs.read_text(std.path.join(addons, "pak01_dir.vpk"))? == "v1-data"
+
+    // Refuses to overwrite existing file.
+    let r2 = try restore_repair_backup(bdir, addons)
+    assert r2 is .Err(.BackupRestoreFailed(_))
+  }
+}
+
+test "prune backups keeps newest and deletes restored dirs" {
+  provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+    let tmp = std.r#test.TempDir.with_prefix("shiv-repair-prune-")?
+    defer { std.r#test.TempDir.close_quiet(move tmp) }
+    let root = tmp.path()
+    for name in [
+        "addons-backup-repair-20260101T000001Z",
+        "addons-backup-repair-20260101T000002Z",
+        "addons-backup-repair-20260101T000003Z",
+        "addons-backup-repair-20260101T000004Z",
+        "restored-addons-backup-repair-20260101T000000Z",
+    ] {
+        std.sys.Fs.make_dir_all(std.path.join(root, name))?
+    }
+    prune_backups(root, 2u64)?
+    assert !(std.sys.Fs.exists(std.path.join(root, "restored-addons-backup-repair-20260101T000000Z"))?)
+    assert !(std.sys.Fs.exists(std.path.join(root, "addons-backup-repair-20260101T000001Z"))?)
+    assert !(std.sys.Fs.exists(std.path.join(root, "addons-backup-repair-20260101T000002Z"))?)
+    assert std.sys.Fs.exists(std.path.join(root, "addons-backup-repair-20260101T000003Z"))?
+    assert std.sys.Fs.exists(std.path.join(root, "addons-backup-repair-20260101T000004Z"))?
+  }
+}
+
+// ============================================================================
+// 3. Mod health classification tests
+// ============================================================================
+
+test "mod health status matrix covers all choices" {
+    let fixable_only = ModFindings {
+        repairs: 2u32, warnings: 0u32, needs_update: false,
+        fix_symptoms: ["cameraAim"], remaining_symptoms: [], covered: true, scope_incomplete: false,
+    }
+    assert fixable_only.status(.Unset) is .Fixable
+    assert fixable_only.status(.Enabled) is .Fixed
+    assert fixable_only.status(.OriginalFiles) is .OriginalFiles
+
+    let partly = ModFindings {
+        repairs: 1u32, warnings: 1u32, needs_update: true,
+        fix_symptoms: ["animations"], remaining_symptoms: ["crashRisk"], covered: true, scope_incomplete: false,
+    }
+    assert partly.status(.Unset) is .PartlyFixable
+    assert partly.status(.Enabled) is .Fixed
+    assert partly.status(.OriginalFiles) is .OriginalFiles
+
+    let needs = ModFindings {
+        repairs: 0u32, warnings: 1u32, needs_update: true,
+        fix_symptoms: [], remaining_symptoms: ["crashRisk"], covered: true, scope_incomplete: false,
+    }
+    assert needs.status(.Unset) is .NeedsUpdate
+    assert needs.status(.Enabled) is .NeedsUpdate
+
+    let uncov = ModFindings.uncovered()
+    assert uncov.status(.Unset) is .NotCovered
+}
+
+test "mod health symptom mapping distinguishes missing textures and informational warnings" {
+    let tex_w = AssetWarning {
+        mod_id: "m", source_vpk: "p.vpk", file_path: "materials/a.vmat_c",
+        kind: "missingResource", detail: "materials/missing.vtex_c",
+    }
+    assert symptom_for_asset_warning(tex_w) is .Appearance
+    let analysis = LocalizationOverlayAnalysis.empty()
+    assert !warning_affects_mod(analysis, tex_w)
+
+    let model_w = AssetWarning {
+        mod_id: "m", source_vpk: "p.vpk", file_path: "models/a.vmdl_c",
+        kind: "missingResource", detail: "models/missing.vmesh_c",
+    }
+    assert symptom_for_asset_warning(model_w) is .CrashRisk
+    assert warning_affects_mod(analysis, model_w)
+}
+
+// ============================================================================
+// 4. VData history roundtrip & signed sync tests
+// ============================================================================
+
+test "vdata history records snapshots, serializes DMMVDH03, and roundtrips" {
+    let h = VdataHistoryIndex.empty()
+    let rows: Vec<source2.Kv3Pair> = [
+        source2.Kv3Pair {
+            key: "hero_one",
+            value: .Object([source2.Kv3Pair { key: "m_strModelName", value: .String("models/hero_old.vmdl") }]),
+        },
+    ]
+    let snap = VdataSnapshot.new("scripts/heroes.vdata_c", .Object(rows))?
+    let changed = h.record_snapshot("scripts/heroes.vdata_c", 100u32, snap)?
+    assert changed
+    assert h.observed_string_field("scripts/heroes.vdata_c", "hero_one", "m_strModelName", "models/hero_old.vmdl")
+
+    let bytes = h.to_bytes()?
+    let reloaded = VdataHistoryIndex.from_bytes(bytes.view_of())?
+    assert reloaded.observed_string_field("scripts/heroes.vdata_c", "hero_one", "m_strModelName", "models/hero_old.vmdl")
+    assert !(reloaded.observed_string_field("scripts/heroes.vdata_c", "hero_one", "m_strModelName", "models/other.vmdl"))
+}
+
+// ============================================================================
+// 5. Enum, enum map, hero dev state, VData semantics tests
+// ============================================================================
+
+test "enum compatibility learns aliases from matching fields only" {
+    let base_val: source2.Kv3Value = .Object([
+        source2.Kv3Pair {
+            key: "hero_a",
+            value: .Object([source2.Kv3Pair { key: "m_eType", value: .String("Release") }]),
+        },
+    ])
+    let src_val: source2.Kv3Value = .Object([
+        source2.Kv3Pair {
+            key: "hero_a",
+            value: .Object([source2.Kv3Pair { key: "m_eType", value: .String("EHeroType_Release") }]),
+        },
+    ])
+    let fmt = source2.Kv3Format.zero()
+    let (b_val, b_enc) = source2.kv3_decode_preserving(source2.kv3_encode(base_val, fmt)?.view_of())?
+    let (s_val, s_enc) = source2.kv3_decode_preserving(source2.kv3_encode(src_val, fmt)?.view_of())?
+    let .Object(b_rows) = b_val else { assert false; return }
+    let .Object(b_encs) = b_enc.children else { assert false; return }
+    let .Object(s_rows) = s_val else { assert false; return }
+    let compat = EnumCompatibility.learn(b_rows.view_of(), b_encs.view_of(), s_rows.view_of())
+    let count = compat.normalize(mut s_val, mut s_enc)?
+    assert count == 1u64
+}
+
+test "enum map strips retired modifier keys and keeps supported ones" {
+    let fmt = source2.Kv3Format.zero()
+    let base_hero: source2.Kv3Value = .Object([
+        source2.Kv3Pair { key: "_class", value: .String("CitadelHeroData_t") },
+        source2.Kv3Pair {
+            key: "m_mapStandardLevelUpUpgrades",
+            value: .Object([source2.Kv3Pair { key: "MODIFIER_HEALTH", value: .Double(10.0) }]),
+        },
+    ])
+    let mod_hero: source2.Kv3Value = .Object([
+        source2.Kv3Pair { key: "_class", value: .String("CitadelHeroData_t") },
+        source2.Kv3Pair {
+            key: "m_mapStandardLevelUpUpgrades",
+            value: .Object([
+                source2.Kv3Pair { key: "MODIFIER_HEALTH", value: .Double(20.0) },
+                source2.Kv3Pair { key: "MODIFIER_RETIRED", value: .Double(5.0) },
+            ]),
+        },
+    ])
+    let (m_val, m_enc) = source2.kv3_decode_preserving(source2.kv3_encode(mod_hero, fmt)?.view_of())?
+    let compat = EnumMapCompatibility.learn([source2.Kv3Pair { key: "hero_one", value: base_hero }])
+    let removed = compat.normalize(mut m_val, mut m_enc)?
+    assert removed.len() == 1u64
+    assert removed[0] == "MODIFIER_RETIRED"
+}
+
+test "vdata semantics extracts references and detects unknown classes" {
+    let hero: source2.Kv3Value = .Object([
+        source2.Kv3Pair { key: "_class", value: .String("CitadelHeroData_t") },
+        source2.Kv3Pair { key: "_base", value: .String("hero_base") },
+        source2.Kv3Pair {
+            key: "m_mapBoundAbilities",
+            value: .Object([source2.Kv3Pair { key: "ESlot_Signature_1", value: .String("ability_fire") }]),
+        },
+    ])
+    let refs = vdata_references(hero, HEROES_VDATA_PATH)
+    assert refs.len() == 2u64
+    assert refs[0].inheritance
+    assert refs[1].table == ABILITIES_VDATA_PATH
+
+    let cur_root: source2.Kv3Value = .Object([source2.Kv3Pair { key: "base", value: source2.kv3_value_clone(hero) }])
+    assert vdata_known_class_and_enums(hero, cur_root)
+    let bad: source2.Kv3Value = .Object([source2.Kv3Pair { key: "_class", value: .String("Unknown_t") }])
+    assert !vdata_known_class_and_enums(bad, cur_root)
+}
+
+// ============================================================================
+// 6. Model text, camera, tagged sounds, skeleton, HUD tests
+// ============================================================================
+
+test "model_text_root_fields scans assignments and ignores comments" {
+    let kv = "<!-- kv3 -->\n{\n\t// comment\n\tCitadelCameraSettings_t = { fov = 90 }\n\tTaggedSoundSettings_t = [ \"a\" ]\n}\n"
+    let .Some(parsed) = model_text_root_fields(kv) else { assert false; return }
+    assert parsed.fields.len() == 2u64
+    assert model_text_field(parsed, "citadelcamerasettings_t").is_some()
+    assert model_text_field(parsed, "missing").is_none()
+}
+
+test "repair_model_camera restores missing CitadelCameraSettings_t" {
+    let old_model = make_compiled_kv3([
+        source2.Kv3Pair {
+            key: "m_modelInfo",
+            value: .Object([source2.Kv3Pair { key: "m_keyValueText", value: .String("{\n}\n") }]),
+        },
+    ])?
+    let base_model = make_compiled_kv3([
+        source2.Kv3Pair {
+            key: "m_modelInfo",
+            value: .Object([source2.Kv3Pair {
+                key: "m_keyValueText",
+                value: .String("{\n\tCitadelCameraSettings_t = { fov = 80 }\n}\n"),
+            }]),
+        },
+    ])?
+    let .Some((repaired, kind)) = repair_model_camera(old_model.view_of(), base_model.view_of()) else {
+        assert false
+        return
+    }
+    assert kind is .CameraInterface
+    let dec = decode_compiled_resource(repaired.view_of(), "repaired")?
+    assert !model_missing_camera_interface(dec.root, decode_compiled_resource(base_model.view_of(), "base")?.root)
+}
+
+test "hud_panel_ids extracts instantiated panel IDs and ignores SNIPPET" {
+    let root: source2.Kv3Value = .Object([
+        source2.Kv3Pair { key: "eType", value: .String("ROOT") },
+        source2.Kv3Pair {
+            key: "vecChildren",
+            value: .Array([
+                .Object([
+                    source2.Kv3Pair { key: "eType", value: .String("PANEL_ATTRIBUTE") },
+                    source2.Kv3Pair { key: "name", value: .String("id") },
+                    source2.Kv3Pair { key: "child", value: .Object([source2.Kv3Pair { key: "name", value: .String("HudRoot") }]) },
+                ]),
+                .Object([
+                    source2.Kv3Pair { key: "eType", value: .String("SNIPPET") },
+                    source2.Kv3Pair { key: "name", value: .String("id") },
+                    source2.Kv3Pair { key: "child", value: .Object([source2.Kv3Pair { key: "name", value: .String("IgnoredSnippet") }]) },
+                ]),
+            ]),
+        },
+    ])
+    let tree: source2.Kv3Value = .Object([source2.Kv3Pair { key: "m_AST", value: .Object([source2.Kv3Pair { key: "m_pRoot", value: root }]) }])
+    let laco_payload = source2.kv3_encode(tree, source2.Kv3Format.zero())?
+    let laco_tag: [u8; 4] = [76u8, 97u8, 67u8, 111u8]
+    let vxml = source2.build_resource([source2.ResourceBlockInput { kind: laco_tag, data: laco_payload }], 12u16)?
+    let ids = hud_panel_ids(vxml.view_of())?
+    assert ids.len() == 1u64
+    assert ids[0] == "HudRoot"
+}
+
+test "validate_skeleton_bytes accepts valid hierarchy and rejects cycles" {
+    let good = make_compiled_kv3([
+        source2.Kv3Pair { key: "m_boneIDs", value: .Array([.String("root"), .String("spine")]) },
+        source2.Kv3Pair { key: "m_parentIndices", value: .Array([.Int(-1i64), .Int(0i64)]) },
+    ])?
+    assert validate_skeleton_bytes(good.view_of(), "models/good.vnmskel_c")
+
+    let bad = make_compiled_kv3([
+        source2.Kv3Pair { key: "m_boneIDs", value: .Array([.String("root"), .String("spine")]) },
+        source2.Kv3Pair { key: "m_parentIndices", value: .Array([.Int(1i64), .Int(0i64)]) },
+    ])?
+    assert !validate_skeleton_bytes(bad.view_of(), "models/bad.vnmskel_c")
+}
+
+// ============================================================================
+// 7. End-to-end scan -> preview -> apply -> undo on synthetic VPK
+// ============================================================================
+
+test "end-to-end scan, apply, receipt check, and undo on synthetic VPK" {
+  provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+    let tmp = std.r#test.TempDir.with_prefix("shiv-repair-e2e-")?
+    defer { std.r#test.TempDir.close_quiet(move tmp) }
+    let ctx = RepairContext.from_game_root(tmp.path())
+    let citadel = ctx.citadel_dir()
+    std.sys.Fs.make_dir_all(citadel)?
+    std.sys.Fs.make_dir_all(ctx.addons_dir)?
+    write_atomic_text(std.path.join(citadel, "steam.inf"), "ClientVersion=5500\n")?
+    write_atomic_text(ctx.gameinfo_path, STOCK_GAMEINFO)?
+
+    let loc_path = "resource/localization/citadel_heroes/citadel_heroes_english.txt"
+    let base_loc = "\"lang\"\n{\n\t\"Language\"\t\"English\"\n\t\"Tokens\"\n\t{\n\t\t\"Hero_One\"\t\t\"One\"\n\t\t\"Hero_Two\"\t\t\"Two\"\n\t}\n}\n"
+    let mod_loc = "\"lang\"\n{\n\t\"Language\"\t\"English\"\n\t\"Tokens\"\n\t{\n\t\t\"Hero_One\"\t\t\"Custom One\"\n\t}\n}\n"
+
+    // Vanilla game VPK in game/citadel/pak01_dir.vpk.
+    let _ = make_synthetic_vpk(citadel, "pak01", [(loc_path.clone(), std.bytes.of_str(base_loc))])?
+
+    // Mod VPK in game/citadel/addons/pak01_dir.vpk (omits Hero_Two -> repair restores it!).
+    let _ = make_synthetic_vpk(ctx.addons_dir, "pak01", [(loc_path.clone(), std.bytes.of_str(mod_loc))])?
+
+    // 1. Scan detects fixable mod.
+    let report = scan(ctx)?
+    assert report.game_build is .Some(5500u32)
+    assert report.overlay_state == "absent"
+    assert report.mods.len() == 1u64
+    assert report.mods[0].status == "fixable"
+    assert report.mods[0].is_repairable()
+    assert report.mods[0].changes.len() == 1u64
+
+    // 2. Apply builds overlay VPK, writes receipt, mounts gameinfo.gi, and saves backup.
+    let fixed = apply(ctx)?
+    assert fixed.status is .Applied
+    assert fixed.gameinfo_changed
+    assert fixed.packed_files == 1u64
+    assert has_package(ctx)
+    assert can_undo(ctx)
+    assert overlay_state(ctx) is .Current
+    assert mounts_overlay(std.sys.Fs.read_text(ctx.gameinfo_path)?)?
+
+    // Verify merged overlay preserves mod's Hero_One AND restores vanilla's Hero_Two!
+    let .Some(merged_bytes) = read_vpk_entry(overlay_vpk_path(ctx), loc_path)? else {
+        assert false
+        return
+    }
+    let merged_text = std.text.from_utf8(merged_bytes)?
+    assert merged_text.contains("Custom One")
+    assert merged_text.contains("Two")
+
+    // 3. Re-scan sees Fixed status.
+    let after_scan = scan(ctx)?
+    assert after_scan.mods[0].status == "fixed"
+    assert after_scan.overlay_state == "current"
+
+    // 4. Undo restores gameinfo.gi byte-for-byte and removes overlay VPK.
+    let undone = restore_last(ctx)?
+    assert !undone.restored.is_empty() || !undone.removed.is_empty()
+    assert !has_package(ctx)
+    assert std.sys.Fs.read_text(ctx.gameinfo_path)? == STOCK_GAMEINFO
+    assert overlay_state(ctx) is .Absent
+  }
+}

@@ -1,0 +1,797 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Core localization overlay analysis, 3-way KeyValues merging, compiled VData
+/// compatibility repairs, asset/model/animation checks, and VPK overlay packing.
+namespace shiv_repair
+
+pub const OVERLAY_VPK_NAME: str = "pak01_dir.vpk"
+priv const STALE_SNAPSHOT_THRESHOLD: u64 = 50u64
+
+/// True when `path` is a Valve localization `.txt` resource under `resource/localization/`.
+pub fn is_localization_path(path: str) -> bool {
+    let p = normalize_rel_path(path)
+    p.starts_with("resource/localization/") && p.ends_with(".txt")
+}
+
+/// True when `path` is a mergeable compiled Source 2 VData table (`scripts/*.vdata_c`).
+pub fn is_mergeable_compiled_data_path(path: str) -> bool {
+    let p = normalize_rel_path(path)
+    p.starts_with("scripts/") && p.ends_with(".vdata_c")
+}
+
+/// Return true if any VPK in `input` contains a resource the repair engine inspects.
+pub fn has_checkable_resources(input: LocalizationModInput) -> bool needs { std.sys.Fs } fails { RepairError } {
+    for vpk_path in input.vpks {
+        let entries = vpk_parser.VpkParser.parse_directory_from_file(vpk_path) catch {
+            e => fail .ModInvalid("Could not read VPK $vpk_path for mod ${input.mod_id}: ${vpk_parser.VpkError.message(e)}")
+        }
+        for entry in entries {
+            let p = entry.full_path
+            if source2.normalize_resource_path(p).is_none() { continue }
+            if is_localization_path(p)
+                || is_mergeable_compiled_data_path(p)
+                || is_model_path(p)
+                || is_skeleton_path(p)
+                || is_mesh_path(p)
+                || ends_with_ascii_ci(p, ".vmat_c")
+                || ends_with_ascii_ci(p, ".vxml_c")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Discover all localization resource paths referenced by `mods`.
+pub fn localization_paths(mods: [LocalizationModInput]) -> Set<str> needs { std.sys.Fs } fails { RepairError } {
+    let out: Set<str> = Set.new()
+    for input in mods {
+        for vpk_path in input.vpks {
+            let entries = vpk_parser.VpkParser.parse_directory_from_file(vpk_path) catch {
+                e => fail .ModInvalid("Could not read VPK $vpk_path for mod ${input.mod_id}: ${vpk_parser.VpkError.message(e)}")
+            }
+            for entry in entries {
+                if source2.normalize_resource_path(entry.full_path).is_some()
+                    && is_localization_path(entry.full_path)
+                {
+                    let _ = out.insert(normalize_rel_path(entry.full_path))
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Localization KeyValues token extraction & 3-way merge
+// ============================================================================
+
+pub struct ParsedLocalization {
+    pub language: str
+    pub tokens: Map<str, str>
+    pub order: Vec<str>
+    pub skipped_lines: Vec<u64>
+}
+
+/// Parse a Valve `"lang" { "Language" "..." "Tokens" { ... } }` localization file
+/// into ordered `(token, value)` pairs. Supports UTF-8 (with optional BOM) and line comments.
+pub fn parse_localization_text(raw: str) -> ParsedLocalization fails { RepairError } {
+    let text = if raw.len() >= 3u64 && raw.byte(0u64) == 0xEFu8 && raw.byte(1u64) == 0xBBu8 && raw.byte(2u64) == 0xBFu8 {
+        raw[3..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    let language = "English"
+    let tokens: Map<str, str> = Map.new()
+    let order: Vec<str> = []
+    let skipped: Vec<u64> = []
+
+    let in_tokens = false
+    let brace_depth: i64 = 0i64
+    let tokens_depth: i64 = -1i64
+    let raw_lines = text.lines()
+    for li in 0u64..raw_lines.len() {
+        let line = raw_lines[li].trim()
+        if line.is_empty() || line.starts_with("//") { continue }
+        if line == "{" {
+            brace_depth += 1i64
+            continue
+        }
+        if line == "}" {
+            if in_tokens && brace_depth == tokens_depth {
+                in_tokens = false
+                tokens_depth = -1i64
+            }
+            brace_depth -= 1i64
+            if brace_depth < 0i64 { brace_depth = 0i64 }
+            continue
+        }
+        // Check for `"Tokens"` header (with or without inline `{`).
+        if parse_leading_quoted(line) is .Some(k) {
+            if eq_ascii_ci(k, "Tokens") && !in_tokens {
+                in_tokens = true
+                if line.contains("{") {
+                    brace_depth += 1i64
+                }
+                tokens_depth = brace_depth + (if line.contains("{") { 0i64 } else { 1i64 })
+                continue
+            }
+            if eq_ascii_ci(k, "Language") && !in_tokens {
+                if parse_key_value_pair(line) is .Some((_, v)) {
+                    language = v
+                }
+                continue
+            }
+            if in_tokens {
+                match parse_key_value_pair(line) {
+                    .Some((tk, tv)) => {
+                        if !tokens.contains(tk) {
+                            order.push(tk.clone())
+                        }
+                        tokens.insert(tk, tv)
+                    }
+                    .None => skipped.push(li + 1u64)
+                }
+            }
+        } else if in_tokens {
+            skipped.push(li + 1u64)
+        }
+    }
+    ParsedLocalization { language, tokens, order, skipped_lines: skipped }
+}
+
+priv fn parse_leading_quoted(line: str) -> Option<str> {
+    if line.is_empty() || line.byte(0u64) != 34u8 { return .None }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 92u8 && i + 1u64 < line.len() {
+            out.push_byte(line.byte(i + 1u64))
+            i += 2u64
+        } else if b == 34u8 {
+            return .Some(out.to_str() catch { std.Malformed { .. } => return .None })
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn parse_key_value_pair(line: str) -> Option<(str, str)> {
+    let i: u64 = 0u64
+    while i < line.len() && is_ascii_ws_byte(line.byte(i)) { i += 1u64 }
+    if i >= line.len() || line.byte(i) != 34u8 { return .None }
+    i += 1u64
+    let key_b = std.bytes.Bytes.new()
+    let closed_k = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 92u8 && i + 1u64 < line.len() {
+            key_b.push_byte(line.byte(i + 1u64))
+            i += 2u64
+        } else if b == 34u8 {
+            i += 1u64
+            closed_k = true
+            break
+        } else {
+            key_b.push_byte(b)
+            i += 1u64
+        }
+    }
+    if !closed_k { return .None }
+    while i < line.len() && is_ascii_ws_byte(line.byte(i)) { i += 1u64 }
+    if i >= line.len() || line.byte(i) != 34u8 { return .None }
+    i += 1u64
+    let val_b = std.bytes.Bytes.new()
+    let closed_v = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 92u8 && i + 1u64 < line.len() {
+            let nb = line.byte(i + 1u64)
+            val_b.push_byte(92u8)
+            val_b.push_byte(nb)
+            i += 2u64
+        } else if b == 34u8 {
+            closed_v = true
+            break
+        } else {
+            val_b.push_byte(b)
+            i += 1u64
+        }
+    }
+    if !closed_v { return .None }
+    let key = key_b.to_str() catch { std.Malformed { .. } => return .None }
+    let val = val_b.to_str() catch { std.Malformed { .. } => return .None }
+    .Some((key, val))
+}
+
+/// Serialize a merged localization table back to Valve KeyValues `.txt` format.
+pub fn serialize_localization(loc: ParsedLocalization) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"lang\"\n{\n\t\"Language\"\t\"")
+    out.push_str(loc.language)
+    out.push_str("\"\n\t\"Tokens\"\n\t{\n")
+    for k in loc.order {
+        let v = loc.tokens.get_cloned(k) ?? ""
+        out.push_str("\t\t\"")
+        out.push_str(escape_kv_str(k))
+        out.push_str("\"\t\t\"")
+        out.push_str(v)
+        out.push_str("\"\n")
+    }
+    out.push_str("\t}\n}\n")
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn escape_kv_str(s: str) -> str {
+    s.replace("\"", "\\\"")
+}
+
+// ============================================================================
+// Compiled Data Table source & overlay plan
+// ============================================================================
+
+pub struct CompiledDataSource {
+    pub mod_id: str
+    pub source_vpk: str
+    pub priority: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct LocalizationOverlayFile {
+    pub rel_path: str
+    pub bytes: Vec<u8>
+}
+
+pub struct LocalizationOverlayPlan {
+    pub analysis: LocalizationOverlayAnalysis
+    pub files: Vec<LocalizationOverlayFile>
+    protected_paths: Set<str>
+}
+
+pub struct LocalizationOverlayApplyResult {
+    pub has_overlay: bool
+    pub overlay_path: str
+    pub packed_files: u64
+}
+
+pub fn LocalizationOverlayPlan.is_empty(plan: LocalizationOverlayPlan) -> bool {
+    plan.files.is_empty()
+}
+
+/// Build an overlay repair plan across `mods` (with only `enabled_mod_ids` opted into repairs).
+pub fn build_overlay_plan(
+    citadel_dir: str,
+    mods: [LocalizationModInput],
+    enabled_mod_ids: Set<str>,
+    history: VdataHistoryIndex,
+    resolutions: [LocalizationResolution],
+) -> LocalizationOverlayPlan needs { std.sys.Fs } fails { RepairError } {
+    let resources = ResourceSnapshot.open(citadel_dir, mods)?
+    let scope = RepairScope.new(mods, enabled_mod_ids, resources)
+    let analysis = LocalizationOverlayAnalysis.empty()
+    analysis.scanned_mods = mods.len()
+    for m in mods {
+        analysis.scanned_vpks += m.vpks.len()
+        if scope.includes_mod(m.mod_id) {
+            analysis.compatibility_mod_ids.push(m.mod_id.clone())
+        } else {
+            analysis.excluded_mod_ids.push(m.mod_id.clone())
+        }
+    }
+    analysis.protected_resources = scope.shared_resources(mods, resources)
+    let protected_paths: Set<str> = Set.new()
+    for pr in analysis.protected_resources {
+        let _ = protected_paths.insert(pr.file_path.clone())
+        for m in mods {
+            if scope.includes_mod(m.mod_id) {
+                if !vec_contains_str(analysis.incomplete_mod_ids.view_of(), m.mod_id) {
+                    analysis.incomplete_mod_ids.push(m.mod_id.clone())
+                }
+            }
+        }
+    }
+
+    let files: Vec<LocalizationOverlayFile> = []
+    let repaired_map: Map<str, Vec<u8>> = Map.new()
+    let resolution_map: Map<str, LocalizationResolution> = Map.new()
+    for r in resolutions {
+        resolution_map.insert(r.key.clone(), LocalizationResolution {
+            key: r.key.clone(),
+            mod_id: r.mod_id.clone(),
+            source_vpk: r.source_vpk.clone(),
+        })
+    }
+
+    // Group mod-provided files by normalized path in load order.
+    let loc_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
+    let vdata_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
+    let model_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
+    let skel_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
+    let priority: u64 = 0u64
+    for m in mods {
+        for vpk in m.vpks {
+            let vpk_name = path_file_name(vpk) ?? vpk.clone()
+            let entries = resources.list_mod_entries(vpk)
+            for raw in entries {
+                if source2.normalize_resource_path(raw).is_none() { continue }
+                let norm = normalize_rel_path(raw)
+                if !scope.includes_mod(m.mod_id) || scope.protects(norm) { continue }
+                if is_localization_path(norm) {
+                    let b = read_vpk_entry(vpk, raw)?
+                    if b is .Some(bytes) {
+                        push_source(mut loc_sources, norm, CompiledDataSource { mod_id: m.mod_id.clone(), source_vpk: vpk_name.clone(), priority, bytes })
+                    }
+                } else if is_mergeable_compiled_data_path(norm) {
+                    let b = read_vpk_entry(vpk, raw)?
+                    if b is .Some(bytes) {
+                        push_source(mut vdata_sources, norm, CompiledDataSource { mod_id: m.mod_id.clone(), source_vpk: vpk_name.clone(), priority, bytes })
+                    }
+                } else if is_model_path(norm) {
+                    let b = read_vpk_entry(vpk, raw)?
+                    if b is .Some(bytes) {
+                        push_source(mut model_sources, norm, CompiledDataSource { mod_id: m.mod_id.clone(), source_vpk: vpk_name.clone(), priority, bytes })
+                    }
+                } else if is_skeleton_path(norm) {
+                    let b = read_vpk_entry(vpk, raw)?
+                    if b is .Some(bytes) {
+                        push_source(mut skel_sources, norm, CompiledDataSource { mod_id: m.mod_id.clone(), source_vpk: vpk_name.clone(), priority, bytes })
+                    }
+                }
+            }
+            priority += 1u64
+        }
+    }
+
+    // 1. Merge localization text files.
+    let loc_keys = sorted_map_keys(loc_sources)
+    for path in loc_keys {
+        analysis.localization_files += 1u64
+        let srcs = loc_sources.get_view(path)
+        let .Some(sources) = srcs else { continue }
+        let base_bytes = resources.game_bytes(path)?
+        if merge_localization_file(path, base_bytes, sources.view_of(), resolution_map, mut analysis)? is .Some(merged_bytes) {
+            files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: merged_bytes })
+        }
+    }
+
+    // 2. Repair / merge compiled VData tables.
+    let vdata_keys = sorted_map_keys(vdata_sources)
+    for path in vdata_keys {
+        analysis.compiled_data_files += 1u64
+        let .Some(sources) = vdata_sources.get_view(path) else { continue }
+        let base_bytes = resources.game_bytes(path)?
+        if merge_vdata_file(path, base_bytes, sources.view_of(), history, mut analysis)? is .Some(merged_bytes) {
+            files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: merged_bytes })
+        }
+    }
+
+    // 3. Rebase compatible NM skeletons.
+    let skel_keys = sorted_map_keys(skel_sources)
+    for path in skel_keys {
+        let .Some(sources) = skel_sources.get_view(path) else { continue }
+        if sources.len() != 1u64 { continue }
+        let src = sources[0]
+        let .Some(base_bytes) = resources.game_bytes(path)? else { continue }
+        if rebase_nm_skeleton(src.bytes.view_of(), base_bytes.view_of()) is .Some(rebased) {
+            analysis.asset_repairs.push(AssetRepair {
+                mod_id: src.mod_id.clone(),
+                source_vpk: src.source_vpk.clone(),
+                file_path: path.clone(),
+                kind: AssetRepairKind.AnimationSkeletonRebased.as_str(),
+            })
+            repaired_map.insert(path.clone(), rebased)
+            files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: repaired_map.get_cloned(path) ?? [] })
+        }
+    }
+
+    // 4. Repair model camera interfaces & tagged sound bindings.
+    let model_keys = sorted_map_keys(model_sources)
+    for path in model_keys {
+        let .Some(sources) = model_sources.get_view(path) else { continue }
+        if sources.len() != 1u64 { continue }
+        let src = sources[0]
+        let .Some(base_bytes) = resources.game_bytes(path)? else { continue }
+        let current_bytes = src.bytes.clone()
+        let modified = false
+
+        if repair_model_camera(current_bytes.view_of(), base_bytes.view_of()) is .Some((cam_bytes, kind)) {
+            analysis.asset_repairs.push(AssetRepair {
+                mod_id: src.mod_id.clone(),
+                source_vpk: src.source_vpk.clone(),
+                file_path: path.clone(),
+                kind: kind.as_str(),
+            })
+            current_bytes = cam_bytes
+            modified = true
+        }
+        if repair_model_tagged_sounds(current_bytes.view_of(), base_bytes.view_of(), mut resources) is .Some(snd_bytes) {
+            analysis.asset_repairs.push(AssetRepair {
+                mod_id: src.mod_id.clone(),
+                source_vpk: src.source_vpk.clone(),
+                file_path: path.clone(),
+                kind: AssetRepairKind.TaggedSounds.as_str(),
+            })
+            current_bytes = snd_bytes
+            modified = true
+        }
+        if modified {
+            repaired_map.insert(path.clone(), current_bytes.clone())
+            files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: current_bytes })
+        }
+    }
+
+    // 5. Inspect material interfaces & RERL dependencies.
+    inspect_materials(mut resources, scope, mut analysis.asset_warnings)?
+
+    // 6. Advisory HUD layout checks.
+    analysis.hud_checks = analyze_hud_checks(mut resources)
+
+    // 7. Compute deterministic review fingerprint.
+    let fp_in = "${analysis.scanned_mods}:${analysis.localization_files}:${analysis.compiled_data_files}:${analysis.asset_repairs.len()}:${analysis.data_repairs.len()}:${analysis.asset_warnings.len()}:${analysis.data_warnings.len()}"
+    analysis.review_fingerprint = sha256_hex(std.bytes.of_str(fp_in).view_of())
+
+    LocalizationOverlayPlan { analysis, files, protected_paths }
+}
+
+/// Write a built `LocalizationOverlayPlan` into a packed VPK at `output_vpk`.
+/// Rejects any file that collides with a protected opted-out resource.
+pub fn write_overlay_plan(
+    plan: LocalizationOverlayPlan,
+    output_vpk: str,
+) -> LocalizationOverlayApplyResult needs { std.sys.Fs, std.sys.Clock } fails { RepairError } {
+    if plan.files.is_empty() {
+        return LocalizationOverlayApplyResult {
+            has_overlay: false,
+            overlay_path: output_vpk.clone(),
+            packed_files: 0u64,
+        }
+    }
+    for f in plan.files {
+        if plan.protected_paths.contains(normalize_rel_path(f.rel_path)) {
+            fail .ModInvalid("Compatibility is disabled for a mod providing ${f.rel_path}")
+        }
+    }
+    let parent = path_parent_opt(output_vpk) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail .Io("Failed to create overlay directory $parent: $e")
+        }
+    }
+    let stamp = compact_utc_now()
+    let stage_dir = std.path.join(if parent.is_empty() { "." } else { parent }, ".shiv-overlay-stage-$stamp")
+    std.sys.Fs.make_dir_all(stage_dir) catch {
+        e => fail .Io("Failed to create overlay staging directory $stage_dir: $e")
+    }
+    defer {
+        let _ = try std.sys.Fs.remove_tree(stage_dir)
+    }
+    for f in plan.files {
+        let dest = std.path.join(stage_dir, f.rel_path)
+        write_atomic_bytes(dest, f.bytes.view_of())?
+    }
+    let packed = source2.pack_directory(stage_dir, output_vpk) catch {
+        e => fail .Io("Failed to pack overlay VPK $output_vpk: ${source2.VpkManagerError.message(e)}")
+    }
+    LocalizationOverlayApplyResult {
+        has_overlay: true,
+        overlay_path: output_vpk.clone(),
+        packed_files: packed,
+    }
+}
+
+priv fn push_source(
+    mut map: Map<str, Vec<CompiledDataSource>>,
+    key: str,
+    move src: CompiledDataSource,
+) {
+    let list = map.get_cloned(key) ?? []
+    list.push(move src)
+    map.insert(key.clone(), list)
+}
+
+fn sorted_map_keys<V>(map: Map<str, V>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in map.keys_view() { keys.push(k.clone()) }
+    sort_strings(mut keys)
+    keys
+}
+
+priv fn merge_localization_file(
+    path: str,
+    base_bytes: Option<Vec<u8>>,
+    sources: [CompiledDataSource],
+    resolutions: Map<str, LocalizationResolution>,
+    mut analysis: LocalizationOverlayAnalysis,
+) -> Option<Vec<u8>> fails { RepairError } {
+    let .Some(base_raw) = base_bytes else { return .None }
+    let base_text = std.text.from_utf8(base_raw) catch {
+        _ => fail .GameLocalizationInvalid(path.clone())
+    }
+    let base_loc = parse_localization_text(base_text)?
+    let merged = ParsedLocalization {
+        language: base_loc.language.clone(),
+        tokens: Map.new(),
+        order: [],
+        skipped_lines: [],
+    }
+    for k in base_loc.order {
+        merged.order.push(k.clone())
+        merged.tokens.insert(k.clone(), base_loc.tokens.get_cloned(k) ?? "")
+    }
+    let changed_any = false
+    let restored_count: u64 = 0u64
+
+    // Track per-token candidate values across mods to detect conflicts.
+    let token_cands: Map<str, Vec<LocalizationCandidate>> = Map.new()
+    for src in sources {
+        let src_text_res = try std.text.from_utf8(src.bytes)
+        let .Ok(src_text) = src_text_res else {
+            analysis.parse_warnings.push(LocalizationParseWarning {
+                mod_id: src.mod_id.clone(),
+                file_path: path.clone(),
+                skipped_lines: [],
+                error: .Some("File is not valid UTF-8"),
+            })
+            continue
+        }
+        let parsed = parse_localization_text(src_text)?
+        if !parsed.skipped_lines.is_empty() {
+            analysis.parse_warnings.push(LocalizationParseWarning {
+                mod_id: src.mod_id.clone(),
+                file_path: path.clone(),
+                skipped_lines: parsed.skipped_lines,
+                error: .None,
+            })
+        }
+        // Check how many vanilla tokens the mod omits or changes.
+        let src_changed: u64 = 0u64
+        for bk in base_loc.order {
+            if !parsed.tokens.contains(bk) {
+                restored_count += 1u64
+            }
+        }
+        for tk in parsed.order {
+            let tv = parsed.tokens.get_cloned(tk) ?? ""
+            match base_loc.tokens.get_cloned(tk) {
+                .Some(bv) if bv == tv => {
+                    analysis.ignored_vanilla_tokens += 1u64
+                }
+                .Some(_) => {
+                    src_changed += 1u64
+                    analysis.changed_tokens += 1u64
+                    let cands = token_cands.get_cloned(tk) ?? []
+                    cands.push(LocalizationCandidate {
+                        mod_id: src.mod_id.clone(),
+                        source_vpk: src.source_vpk.clone(),
+                        value: tv,
+                        priority: src.priority,
+                    })
+                    token_cands.insert(tk.clone(), cands)
+                }
+                .None => {
+                    analysis.new_tokens += 1u64
+                    let cands = token_cands.get_cloned(tk) ?? []
+                    cands.push(LocalizationCandidate {
+                        mod_id: src.mod_id.clone(),
+                        source_vpk: src.source_vpk.clone(),
+                        value: tv,
+                        priority: src.priority,
+                    })
+                    token_cands.insert(tk.clone(), cands)
+                }
+            }
+        }
+        if src_changed >= STALE_SNAPSHOT_THRESHOLD {
+            analysis.snapshot_warnings.push(LocalizationSnapshotWarning {
+                mod_id: src.mod_id.clone(),
+                file_path: path.clone(),
+                changed_tokens: src_changed,
+                total_tokens: parsed.order.len(),
+            })
+        }
+    }
+
+    let ckeys = sorted_map_keys(token_cands)
+    for tk in ckeys {
+        let .Some(cands) = token_cands.get_view(tk) else { continue }
+        if cands.is_empty() { continue }
+        // Check if candidates disagree on value.
+        let winner = cands[0].clone()
+        let disagree = false
+        for c in cands.view_of() {
+            if c.value != winner.value { disagree = true }
+        }
+        let conflict_key = "$path::$tk"
+        if disagree {
+            let chosen: Option<LocalizationCandidate> = .None
+            if resolutions.get_view(conflict_key) is .Some(res) {
+                for c in cands.view_of() {
+                    if c.mod_id == res.mod_id && c.source_vpk == res.source_vpk {
+                        chosen = .Some(c.clone())
+                        break
+                    }
+                }
+            }
+            if chosen is .Some(ch) {
+                winner = ch
+            } else {
+                let c_copy: Vec<LocalizationCandidate> = []
+                for c in cands.view_of() {
+                    c_copy.push(LocalizationCandidate {
+                        mod_id: c.mod_id.clone(),
+                        source_vpk: c.source_vpk.clone(),
+                        value: c.value.clone(),
+                        priority: c.priority,
+                    })
+                }
+                analysis.conflicts.push(LocalizationConflict {
+                    key: conflict_key,
+                    file_path: path.clone(),
+                    token: tk.clone(),
+                    vanilla_value: base_loc.tokens.get_cloned(tk),
+                    candidates: c_copy,
+                })
+            }
+        }
+        if !merged.tokens.contains(tk) {
+            merged.order.push(tk.clone())
+        }
+        merged.tokens.insert(tk.clone(), winner.value.clone())
+        changed_any = true
+    }
+
+    if restored_count > 0u64 {
+        analysis.data_repairs.push(DataRepair {
+            mod_id: sources[0].mod_id.clone(),
+            source_vpk: sources[0].source_vpk.clone(),
+            file_path: path.clone(),
+            row_name: "",
+            kind: DataRepairKind.RestoredGameText.as_str(),
+            detail: "Restore $restored_count game text entries the mod leaves out",
+        })
+        changed_any = true
+    }
+    if !changed_any { return .None }
+    let out = serialize_localization(merged)
+    .Some(std.bytes.of_str(out))
+}
+
+priv fn merge_vdata_file(
+    path: str,
+    base_bytes: Option<Vec<u8>>,
+    sources: [CompiledDataSource],
+    history: VdataHistoryIndex,
+    mut analysis: LocalizationOverlayAnalysis,
+) -> Option<Vec<u8>> fails { RepairError } {
+    let .Some(base_raw) = base_bytes else { return .None }
+    let base_dec = decode_compiled_resource(base_raw.view_of(), path)?
+    let .Object(base_rows) = base_dec.root else { return .None }
+    let .Object(base_encs) = base_dec.encoding.children else { return .None }
+
+    let merged_rows = clone_kv3_pairs(base_rows.view_of())
+    let merged_encs = clone_kv3_enc_pairs(base_encs.view_of())
+    let enum_map_compat = EnumMapCompatibility.learn(base_rows.view_of())
+    let changed = false
+
+    for src in sources {
+        let src_dec_res = try decode_compiled_resource(src.bytes.view_of(), path)
+        let .Ok(src_dec) = src_dec_res else {
+            analysis.data_warnings.push(DataWarning {
+                mod_id: src.mod_id.clone(),
+                source_vpk: src.source_vpk.clone(),
+                file_path: path.clone(),
+                row_name: "",
+                kind: DataWarningKind.UnreadableData.as_str(),
+                field_path: "",
+                target_file: "",
+                target_row: "",
+                reason: DataWarningReason.UnreadableResource.as_str(),
+                detail: "Could not decode compiled VData table",
+            })
+            continue
+        }
+        let (_, evidence) = history.match_with_evidence(path, src_dec.root)
+        analysis.compiled_data_baselines.push(CompiledDataBaseline {
+            mod_id: src.mod_id.clone(),
+            source_vpk: src.source_vpk.clone(),
+            file_path: path.clone(),
+            evidence,
+        })
+        let .Object(src_rows) = src_dec.root else { continue }
+        let .Object(src_encs) = src_dec.encoding.children else { continue }
+        let enum_compat = EnumCompatibility.learn(base_rows.view_of(), base_encs.view_of(), src_rows.view_of())
+
+        // Detect omitted vanilla rows.
+        let omitted_rows: u64 = 0u64
+        for bp in base_rows {
+            if kv3_obj_get_ci(src_rows.view_of(), bp.key).is_none() {
+                omitted_rows += 1u64
+            }
+        }
+        if omitted_rows > 0u64 {
+            analysis.data_repairs.push(DataRepair {
+                mod_id: src.mod_id.clone(),
+                source_vpk: src.source_vpk.clone(),
+                file_path: path.clone(),
+                row_name: "",
+                kind: DataRepairKind.RestoredGameData.as_str(),
+                detail: "Restore $omitted_rows game data rows the mod leaves out",
+            })
+            changed = true
+        }
+
+        // Apply mod row changes & normalizations.
+        for sp in src_rows {
+            let row_val = source2.kv3_value_clone(sp.value)
+            let row_enc = kv3_enc_get_ci(src_encs.view_of(), sp.key) ?? source2.Kv3Encoding.leaf(source2.NODE_NULL, 0u8)
+            match kv3_obj_get_ci(base_rows.view_of(), sp.key) {
+                .Some(bv) if kv3_runtime_eq(bv, row_val) => {
+                    analysis.ignored_vanilla_rows += 1u64
+                    continue
+                }
+                .Some(_) => analysis.changed_rows += 1u64
+                .None => analysis.new_rows += 1u64
+            }
+            if enum_compat.normalize(mut row_val, mut row_enc)? > 0u64 {
+                analysis.data_repairs.push(DataRepair {
+                    mod_id: src.mod_id.clone(),
+                    source_vpk: src.source_vpk.clone(),
+                    file_path: path.clone(),
+                    row_name: sp.key.clone(),
+                    kind: DataRepairKind.CurrentReference.as_str(),
+                    detail: "Normalized retired enum prefix",
+                })
+                changed = true
+            }
+            let removed_keys = enum_map_compat.normalize(mut row_val, mut row_enc)?
+            if !removed_keys.is_empty() {
+                analysis.data_repairs.push(DataRepair {
+                    mod_id: src.mod_id.clone(),
+                    source_vpk: src.source_vpk.clone(),
+                    file_path: path.clone(),
+                    row_name: sp.key.clone(),
+                    kind: DataRepairKind.EnumMapEntry.as_str(),
+                    detail: "Removed retired modifier keys: ${std.text.join(removed_keys, ", ")}",
+                })
+                changed = true
+            }
+            if restore_hero_development_state(base_rows.view_of(), base_encs.view_of(), mut row_val, mut row_enc)? {
+                analysis.data_repairs.push(DataRepair {
+                    mod_id: src.mod_id.clone(),
+                    source_vpk: src.source_vpk.clone(),
+                    file_path: path.clone(),
+                    row_name: sp.key.clone(),
+                    kind: DataRepairKind.HeroDevelopmentState.as_str(),
+                    detail: "Restored missing m_eHeroDevelopmentState from matching current hero",
+                })
+                changed = true
+            }
+            kv3_obj_set_ci(mut merged_rows, sp.key, move row_val)
+            kv3_enc_set_ci(mut merged_encs, sp.key, move row_enc)
+            changed = true
+        }
+    }
+    if !changed { return .None }
+    let out_root: source2.Kv3Value = .Object(merged_rows)
+    let out_enc = source2.Kv3Encoding {
+        datatype: base_dec.encoding.datatype,
+        flag: base_dec.encoding.flag,
+        children: .Object(merged_encs),
+    }
+    let data = source2.kv3_encode_preserving(out_root, out_enc, base_dec.format) catch {
+        e => fail .ModInvalid("Failed to encode merged $path: ${source2.DecodeError.message(e)}")
+    }
+    let res = source2.resource_parse(base_raw.view_of()) catch {
+        e => fail .ModInvalid("Failed to parse base $path: ${source2.DecodeError.message(e)}")
+    }
+    let rebuilt = res.rebuild_with_data_preserving(data.view_of()) catch {
+        e => fail .ModInvalid("Failed to rebuild $path: ${source2.DecodeError.message(e)}")
+    }
+    .Some(rebuilt)
+}
