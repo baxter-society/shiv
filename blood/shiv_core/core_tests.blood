@@ -375,3 +375,59 @@ test "reset backup/restore and danger delete_all_mods" {
         assert(danger_peek(gp).installed_mods == 0u64)
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_core_pak_helpers() -> bool {
+    let p_dir: Option<ParsedPak> = parse_pak("pak42_dir.vpk")
+    let p_bad: Option<ParsedPak> = parse_pak("not_a_pak.vpk")
+    let ok_dir: bool = match p_dir {
+        .Some(pp) => pp.number == 42u32,
+        .None => false,
+    }
+    ok_dir
+        && p_bad.is_none()
+        && shard_name(1u32) == .Some("addons")
+        && shard_search_path(2u32) == .Some("citadel/addons2")
+        && is_live_addons_dir("/tmp/citadel/addons")
+}
+
+test "pak_slot and shard helpers satisfy zero heap allocation budget" {
+    assert zero_alloc_core_pak_helpers()
+}
+
+test "plan_reorder throughput for 25, 50, and 99 mods" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let sizes: Vec<u64> = [25u64, 50u64, 99u64]
+        for s_idx in 0u64..sizes.len() {
+            let n: u64 = sizes[s_idx]
+            let vpks: Vec<InstalledVpk> = Vec.with_capacity<InstalledVpk>(n)
+            for i in 0u64..n {
+                let slot: u32 = (i + 1u64).to_u32()
+                let file_name: str = "pak${pad_u64(slot.to_u64(), 2u64)}_dir.vpk"
+                vpks.push(InstalledVpk {
+                    file: "/tmp/addons/$file_name",
+                    pak: .Some(slot),
+                    enabled: true,
+                    chunks: [],
+                })
+            }
+            // Rotate last mod to front (worst-case move_mod shifting all n slots).
+            let rotated: Vec<InstalledVpk> = Vec.with_capacity<InstalledVpk>(n)
+            rotated.push(vpks[n - 1u64].clone())
+            for i in 0u64..(n - 1u64) {
+                rotated.push(vpks[i].clone())
+            }
+            let iters: u64 = 500u64
+            let t0: u64 = std.sys.Clock.now()
+            let total_moves: u64 = 0u64
+            for _ in 0u64..iters {
+                let plan: ReorderPlan = plan_reorder(rotated.view_of())?
+                total_moves += plan.moves.len()
+            }
+            let dt_ns: u64 = std.sys.Clock.now() - t0
+            assert total_moves == iters * n
+            let avg_ns: u64 = dt_ns / iters
+            std.sys.Stdio.eprintln("BENCH plan_reorder move_mod/$n: avg_us=${avg_ns / 1000u64} avg_ns=$avg_ns moves=${total_moves / iters}")
+        }
+    }
+}

@@ -21,22 +21,28 @@ On branch `feat/blood-rewrite`, Shiv is migrating from its shipped Rust + Rune c
 - **Install and update mods:** Browse and search 14,000+ Deadlock mods (with local cache, GameBanana fallback, and hero head icons in filters & mod cards), drag and drop `.zip`/`.rar`/`.7z`/`.vpk` files, or paste GameBanana / 1-click / direct download links. Update installed mods in place, catch file conflicts, and overflow past Source 2's 99-pak limit. In the Blood rewrite (`blood/shiv_api`), the 36 B `ModRow` SoA `CatalogIndex` averages **`0.021–0.032 ms`** per 14k-mod search (`--release`).
 - **CompLock built in ([deadlockconfig.com](https://deadlockconfig.com/)):** CompLock is Deadlock's competitive performance pack (~50% higher FPS). Shiv detects CompLock config and mod updates and updates them directly in place without replacing your `gameinfo.gi` or forcing manual pak file swaps, and loads custom HP Bar and Hitsound builds from the web builder straight into Shiv.
 - **Native Discord Rich Presence (opt-in, zero idle overhead):** Reads Deadlock's `-condebug` log to display your live hero portrait (5 art styles), game phase, match mode, party size, optional match timer, and a configurable tracker profile button (`Deadlock Labs`, `Deadchaps`, `Statlocker`, or `Deadlock API`). Runs automatically with zero background threads when off or out of game, or headlessly via Steam Launch Options (`shiv --launch-with-command -- %command%`).
-- **Fast and lightweight:** Native GPU UI designed to beat both DMM and Grimoire on startup, idle RAM, background CPU, catalog search, and scroll frame times. Historical Rust/Rune baseline numbers appear below; Blood `v0.0.23` measurements are pending Wave 4 (`perf-bench`). Once your mods are installed, you can launch Deadlock straight from Steam.
+- **Fast and lightweight:** Native GPU UI designed to beat both DMM and Grimoire on startup, idle RAM, background CPU, catalog search, and scroll frame times. Blood `v0.0.23` Wave 4 measurements (`4.79 MB` ELF, `69.7 MiB` steady-state headless render PSS, `0.021–0.024 ms` 14k-mod search, `0 B` heap live at exit) appear alongside the historical Rust/Rune baseline below. Once your mods are installed, you can launch Deadlock straight from Steam.
 - **Mod profiles & portable sharing:** Content-addressed VPK Vault (`citadel/.shiv/blobs/`) with zero-copy reflink/hardlink deduplication and a plain `citadel/addons/` folder (no symlinks required), crash-recoverable switching, offline `.modprofile.json` and Discord-ready `mp1:` share codes (GUI & CLI, two-way compatible with Grimoire), DMM share IDs, and Interchange v1 bundles.
 - **Extra tools:** Searchable `gameinfo.gi` ConVar editor with built-in FPS presets (`Pretty`, `Balanced`, `Sweaty`, `Potato`), themes (including live OS/Omarchy accent sync) & 8 languages, post-patch mod repair with preview/undo, and crosshair editor.
 
-## Benchmarks (Linux / Wayland, historical Rust/Rune baseline)
+## Benchmarks (Linux / Wayland, `lea`)
 
-Median of 3 runs on the same machine (`lea`: Ryzen 7 9800X3D, RTX 4090, NixOS/Hyprland; DMM & Grimoire on `2026-12-10`, shipped Rust/Rune Shiv `0.28.0` on `2026-12-11`) via [`scripts/bench_compare.py`](scripts/bench_compare.py). Full details in [docs/perf-results.md](docs/perf-results.md).
+Historical DMM (`2.4.0`), Grimoire (`1.35.1`), and Rust/Rune Shiv (`0.28.0–0.31.0`) rows come from [`docs/perf-results.md`](docs/perf-results.md) (3-run medians via [`scripts/bench_compare.py`](scripts/bench_compare.py)). Blood Shiv (`0.1.0`) and Rust Shiv (`0.33.1` binary/CLI) rows were measured locally on `lea` (Ryzen 7 9800X3D, RTX 4090, driver `620.85.02`); full methodology and caveats are in [docs/perf-results-blood.md](docs/perf-results-blood.md).
 
-| Metric | DMM (`2.4.0`) | Grimoire (`1.35.1`) | Rust/Rune Shiv (`0.28.0`) | **Blood Shiv (`v0.0.23`)** |
+| Metric | DMM (`2.4.0`)* | Grimoire (`1.35.1`)* | Rust/Rune Shiv (`0.28–0.33.1`) | **Blood Shiv (`0.1.0`, `v0.0.23`)** |
 | --- | --- | --- | --- | --- |
-| Startup to window mapped | `203 ms` | `529 ms` | `45 ms` | *pending Wave 4 measurement* |
-| Background RAM (PSS / RSS, 60 s) | `752 MB` / `1,049 MB` | `594 MB` / `1,099 MB` | `156 MB` / `251 MB` | *pending Wave 4 measurement* |
-| Background CPU (60 s idle) | `3.62 s` (`6.04%`) | `1.17 s` (`1.96%`) | `0.005 s` (`0.008%`) | *pending Wave 4 measurement* |
-| GPU VRAM (FG / BG) | `6 MiB` / `6 MiB` | `103 MiB` / `103 MiB` | `85 MiB` / `63 MiB` | *pending Wave 4 measurement* |
-| Package / Nix runtime closure | `76 MB` / `1.2 GiB` | `163 MB` / `1.6 GiB` | `48 MB` / `148 MiB` | *pending Wave 4 measurement* |
-| 14k-mod catalog search (`--release`) | — | — | `0.28–2.15 ms` (`v0.31.0` probe) | **`0.021–0.032 ms`** (`shiv_api` SoA bench) |
+| Stripped ELF / gzipped | `76 MB` pkg* | `163 MB` pkg* | `53.46 MB` / `23.72 MB` (`0.33.1` local) | **`4.79 MB` / `2.27 MB`** (`11.2×` smaller) |
+| Package / Nix runtime closure | `76 MB` / `1.2 GiB`* | `163 MB` / `1.6 GiB`* | `150.9 MiB` (`0.33.1` local) | **`~122.3 MiB`** (`117.7 MiB` `ldd` + ELF) |
+| Cold CLI `--version` / `--help` | — | — | `1.07 ms` / `0.98 ms` (`0.33.1` local) | `2.04 ms` / `1.86 ms` (dyn-link overhead) |
+| Startup to window mapped | `203 ms`* | `529 ms`* | `45 ms` (`0.28.0`)* | *pending live worker sweep* |
+| Steady-state PSS / Anon (RAM) | `752 MB` / `574 MB` BG* | `594 MB` / `278 MB` BG* | `156 MB` / `83 MB` BG (`0.28.0`)* | **`69.7 MiB` / `35.8 MiB`** (headless 600f)† |
+| Background CPU (60 s idle) | `3.62 s` (`6.04%`)* | `1.17 s` (`1.96%`)* | `0.005 s` (`0.008%`)* | *pending live worker sweep* |
+| GPU VRAM (FG / BG) | `6 MiB` / `6 MiB`* | `103 MiB` / `103 MiB`* | `85 MiB` / `63 MiB` (`0.28.0`)* | *pending live worker sweep* |
+| 14k-mod catalog search (`--release`) | — | — | `0.28–2.15 ms` (`0.31.0` probe)* | **`0.021–0.024 ms`** (`shiv_api` SoA bench) |
+| 14k-mod `"SHVC"` disk load (`--release`) | — | — | — | **`2.35 ms`** (`6.78 MiB` blob) |
+| Peak Blood heap (`--alloc --heap-live`) | — | — | — | **`6.4 MiB`** (`880` allocs, `0 B` live at exit) |
+
+\* Historical numbers from [docs/perf-results.md](docs/perf-results.md). † Headless GPU render (`--scene browse-brass --size 1440x810 --frames 600`, `6` threads; `screenshot()` readback spikes `VmRSS` to `360.6 MiB` / `PSS` `137.9 MiB`).
 
 Follow-up `v0.31.0` Rust/Rune passes on the same host brought startup to `44.8 ms`, idle VRAM to `55 MiB`, keystroke catalog search rebuilds to `0.28–2.15 ms` (`0` frames > 16 ms), 60 s scroll median to `1.16 ms` (`0` encode frames > 16 ms), and stripped Linux ELF size to `43.8 MiB` (`45.95 MB`).
 
