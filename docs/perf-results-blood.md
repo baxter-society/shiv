@@ -10,7 +10,7 @@ Wave 4 `perf-bench` measurements for the pure **Blood `v0.0.23`** rewrite (`shiv
 - **CPU:** `AMD Ryzen 7 9800X3D 8-Core Processor` (8 cores / 16 threads)
 - **RAM:** `60 GiB`
 - **GPU:** `NVIDIA GeForce RTX 4090`, driver `620.85.02`, `24,564 MiB` VRAM
-- **Blood toolchain:** `blood 0.0.23 (#c0c1fcf7, store vintage #ce5d0f30)` via `grisetio/blood-nix` (`blood-ui 29.0.1.1`)
+- **Blood `v0.0.24` / Shiv `0.34.0` full-parity binary update (2026-12-26):** Rebuilt after upgrading to Blood `v0.0.24` (`store vintage #e480e909`, `blood-nix 999e0a1`) and landing full Rust `v0.34.0` screen/backend/worker/CLI parity (`209/209` tests passing, `shiv-tool guards --strict` 0 errors / 0 debt): stripped ELF is **`10,659,408 B` (`10.66 MB`)**, `gzip -9` is **`5,022,222 B` (`5.02 MB`)** — still **`5.0×` smaller** than local Rust `0.33.1` (`53.46 MB`) and **`4.7×` smaller** gzipped (`23.72 MB`). RAM/PSS/search numbers below are from the earlier `v0.0.23` Wave 4 sweep and have not yet been re-measured on `v0.0.24`.
 - **Local Rust comparison binary:** `/nix/store/kfbw9zxs1bm4pdfalx89r60zfcrm4l6h-shiv-0.33.1/bin/shiv` (`shiv 0.33.1`)
 
 Commands run:

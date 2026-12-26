@@ -1,0 +1,585 @@
+/// Pure UI-side integration glue helpers connecting all 9 screens to `WorkerCmd` / `WorkerEvent`.
+/// Zero blocking I/O. Keeps `worker_apply.blood` modular and concise.
+namespace shiv_ui
+
+/// Propagate `running` state across every screen that locks destructive edits while Deadlock runs.
+pub fn sync_game_running_flags(mut s: ShellState, running: bool) {
+    s.game_running = running
+    s.repair.game_running = running
+    s.installed.game_running = running
+    s.profiles.game_running = running
+    s.settings.game_running = running
+    s.complock.game_running = running
+    s.crosshair.game_running = running
+    s.config.game_running = running
+}
+
+/// Hydrate all screen states from a loaded `shiv_core.AppSettings`.
+pub fn apply_app_settings_hydrated(mut s: ShellState, settings: shiv_core.AppSettings) {
+    s.settings.from_app_settings(settings)
+    s.repair.auto_fix_before_launch = settings.auto_fix_mods
+    s.complock.apply_prefs(settings.complock)
+    s.browse.favorites = Set.new()
+    for i in 0u64..settings.favorite_mods.len() {
+        let _ = s.browse.favorites.insert(settings.favorite_mods[i].clone())
+    }
+    s.updater.dismissed_tag = settings.dismissed_update_tag.clone()
+    s.app_settings = settings.clone()
+}
+
+/// Emit `WorkerCmd` effects for Browse messages.
+pub fn emit_effects_browse(s: ShellState, bmsg: BrowseMsg, mut out: Vec<WorkerCmd>) {
+    match bmsg {
+        .RetryLoad => {
+            let q = s.browse.search.trim()
+            if !q.is_empty() && s.browse.filtered.is_empty() {
+                out.push(.SearchFallbackGameBanana { query: q })
+            } else {
+                out.push(.RefreshCatalog { force: true })
+            }
+        }
+        .RefreshCatalog => out.push(.RefreshCatalog { force: true })
+        .SearchGameBananaFallback => {
+            let q = s.browse.search.trim()
+            if !q.is_empty() {
+                out.push(.SearchFallbackGameBanana { query: q })
+            }
+        }
+        .OpenDetail { mod_id } => {
+            out.push(.FetchDetailFiles { mod_id: mod_id.clone() })
+            out.push(.FetchDetailChangelog { mod_id: mod_id.clone(), page: 1u32 })
+            out.push(.FetchDetailComments { mod_id: mod_id.clone(), page: 1u32 })
+            if browse_find_mod(s.browse, mod_id) is .Some(dto) {
+                if shiv_app.thumb_url(dto) is .Some(url) {
+                    out.push(.FetchThumbnail { url, nsfw: dto.is_nsfw })
+                }
+            }
+        }
+        .SetDetailTab { tab } => {
+            if s.browse.detail is .Some(d) {
+                let mid = d.mod_dto.id.clone()
+                match tab {
+                    .Files => if d.files_status is .Idle { out.push(.FetchDetailFiles { mod_id: mid }) }
+                    .Changelog => if d.changes_status is .Idle { out.push(.FetchDetailChangelog { mod_id: mid, page: d.changes_page }) }
+                    .Comments => if d.comments_status is .Idle { out.push(.FetchDetailComments { mod_id: mid, page: d.comments_page }) }
+                    .PakContents => if d.pak_status is .Idle { out.push(.InspectModPaks { mod_id: mid }) }
+                    _ => {}
+                }
+            }
+        }
+        .DetailLoadMoreChanges => {
+            if s.browse.detail is .Some(d) {
+                out.push(.FetchDetailChangelog { mod_id: d.mod_dto.id.clone(), page: d.changes_page + 1u32 })
+            }
+        }
+        .DetailLoadMoreComments => {
+            if s.browse.detail is .Some(d) {
+                out.push(.FetchDetailComments { mod_id: d.mod_dto.id.clone(), page: d.comments_page + 1u32 })
+            }
+        }
+        .DetailOpenOnline { url } => {
+            if !url.trim().is_empty() { out.push(.OpenUrl { url: url.clone() }) }
+        }
+        .DetailCopyLink { url } => {
+            if !url.trim().is_empty() { out.push(.WriteClipboard { text: url.clone() }) }
+        }
+        .InstallOrUpdateMod { mod_id } => {
+            // Always resolve real archive downloads in worker (never download HTML remote_url!).
+            if browse_find_mod(s.browse, mod_id) is .Some(dto) {
+                out.push(.InstallCatalogMod { mod_id: dto.id.clone(), url: "", file_name: "" })
+            } else {
+                out.push(.ResolveModDownloads { mod_id: mod_id.clone() })
+            }
+        }
+        .ConfirmDownloadPicker => {
+            if s.browse.download_picker is .Some(picker) {
+                let pairs = download_picker_selected_pairs(picker)
+                if !pairs.is_empty() {
+                    out.push(.InstallSelectedFiles {
+                        mod_id: picker.mod_id.clone()
+                        files: pairs
+                        replace_existing: picker.replace_existing
+                    })
+                }
+            }
+        }
+        .ConfirmComponents => {
+            if s.browse.component_picker is .Some(cp) {
+                let pairs: Vec<(str, str)> = []
+                for i in 0u64..cp.plan.components.len() {
+                    let comp = cp.plan.components[i]
+                    if cp.selected_ids.contains(comp.id) {
+                        for j in 0u64..comp.files.len() {
+                            let cf = comp.files[j]
+                            if !cf.path.is_empty() {
+                                pairs.push((cf.artifact_id.clone(), cf.path.clone()))
+                            }
+                        }
+                    }
+                }
+                if !pairs.is_empty() {
+                    out.push(.InstallSelectedFiles {
+                        mod_id: cp.mod_id.clone()
+                        files: pairs
+                        replace_existing: true
+                    })
+                }
+            }
+        }
+        .AddRegistry => {
+            let url = s.browse.registry_url_input.trim()
+            if url.starts_with("https://") {
+                out.push(.ReviewRegistry { url })
+            }
+        }
+        .ConfirmPendingSource => {
+            if s.browse.pending_source_review is .Ready { url, .. } {
+                out.push(.ConfirmRegistry { url: url.clone() })
+            }
+        }
+        .ToggleRegistry { idx } => {
+            if idx < s.browse.registries.len() {
+                let src = s.browse.registries[idx]
+                out.push(.ToggleRegistry { id: src.source_id.clone(), enabled: !src.enabled })
+            }
+        }
+        .RemoveRegistry { idx } => {
+            if idx < s.browse.registries.len() {
+                out.push(.RemoveRegistry { id: s.browse.registries[idx].source_id.clone() })
+            }
+        }
+        .ToggleGameBananaSource => {
+            out.push(.SetGameBananaEnabled { enabled: !s.browse.gamebanana_enabled })
+        }
+        .ScrollWindow { first, end } => {
+            if s.boot is .Sample { return }
+            let hi = std.num.min<u64>(end, s.browse.filtered.len())
+            let queued: u64 = 0u64
+            for i in first..hi {
+                if queued >= 6u64 { break }
+                let idx = s.browse.filtered[i]
+                if idx >= s.browse.mods.len() { continue }
+                let dto = s.browse.mods[idx]
+                if shiv_app.thumb_url(dto) is .Some(url) && !s.browse.thumb_slots.contains_str(url) {
+                    out.push(.FetchThumbnail { url, nsfw: dto.is_nsfw })
+                    queued += 1u64
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Emit `WorkerCmd` effects for Installed messages.
+pub fn emit_effects_installed(s: ShellState, imsg: InstalledMsg, mut out: Vec<WorkerCmd>) {
+    match imsg {
+        .ToggleEnabled { mod_id } => {
+            let next_enabled = true
+            for i in 0u64..s.installed.entries.len() {
+                if s.installed.entries[i].mod_id == mod_id {
+                    next_enabled = !s.installed.entries[i].enabled
+                    break
+                }
+            }
+            out.push(.SetModEnabled { mod_id: mod_id.clone(), enabled: next_enabled })
+        }
+        .RemoveMod { mod_id } => out.push(.UninstallMod { mod_id: mod_id.clone() })
+        .CheckUpdates => out.push(.CheckModUpdates)
+        .UpdateAll => out.push(.UpdateAllMods)
+        .UpdateOne { mod_id } => out.push(.UpdateOneMod { mod_id: mod_id.clone() })
+        .BrowseLocalFile => out.push(.PickLocalModFile)
+        .OpenAddonsFolder => out.push(.OpenAddonsFolder)
+        .SubmitInstall => {
+            let trimmed = s.installed.install_modal.input.trim()
+            if !trimmed.is_empty() {
+                if s.installed.install_modal.mode_url {
+                    out.push(.InstallCatalogMod {
+                        mod_id: "url-install"
+                        url: trimmed.clone()
+                        file_name: shiv_core.path_basename(trimmed)
+                    })
+                } else {
+                    out.push(.InstallLocalPath { path: trimmed })
+                }
+            }
+        }
+        .BulkEnable => {
+            let ids: Vec<str> = []
+            for id in s.installed.selected_ids.items_view() { ids.push(id.clone()) }
+            if !ids.is_empty() { out.push(.BulkSetModEnabled { mod_ids: ids, enabled: true }) }
+        }
+        .BulkDisable => {
+            let ids: Vec<str> = []
+            for id in s.installed.selected_ids.items_view() { ids.push(id.clone()) }
+            if !ids.is_empty() { out.push(.BulkSetModEnabled { mod_ids: ids, enabled: false }) }
+        }
+        .ConfirmDelete => {
+            if s.installed.modal is .DeleteConfirm { targets, .. } {
+                let ids: Vec<str> = []
+                for i in 0u64..targets.len() {
+                    let (id, _) = targets[i]
+                    ids.push(id.clone())
+                }
+                if !ids.is_empty() { out.push(.BulkUninstallMods { mod_ids: ids }) }
+            }
+        }
+        .ReorderApply => {
+            if s.installed.modal is .Reorder { state: rs } {
+                let ordered_ids: Vec<str> = []
+                let locked_changes: Vec<(str, bool)> = []
+                for i in 0u64..rs.rows.len() {
+                    let e = rs.rows[i]
+                    ordered_ids.push(e.mod_id.clone())
+                    locked_changes.push((e.mod_id.clone(), e.locked))
+                }
+                out.push(.ApplyReorder { ordered_ids, locked_changes })
+            }
+        }
+        .SaveEdit => {
+            if s.installed.modal is .Edit { mod_id, name, pak_input, notes, position_locked, .. } {
+                let target_pak: Option<u32> = (try std.num.parse_u64(pak_input.trim())).ok().and_then { move v =>
+                    if v >= 1u64 && v <= 99u64 { .Some(v.to_u32()) } else { .None }
+                }
+                out.push(.SaveModEdit {
+                    mod_id: mod_id.clone()
+                    name: name.clone()
+                    notes: notes.clone()
+                    target_pak
+                    locked: position_locked
+                })
+            }
+        }
+        .SubmitLinkGb => {
+            if s.installed.modal is .LinkGb { mod_id, url_input, .. } && !url_input.trim().is_empty() {
+                out.push(.LinkModGameBanana { mod_id: mod_id.clone(), url: url_input.trim() })
+            }
+        }
+        .ConfirmRestore => {
+            if s.installed.modal is .Restore { mod_id, .. } {
+                out.push(.RestoreModBackup { mod_id: mod_id.clone() })
+            }
+        }
+        .ConfirmReplaceExisting | .ConfirmInstallAsNew => {
+            if s.installed.modal is .UpdateFile { path, .. } {
+                out.push(.InstallLocalPath { path: path.clone() })
+            }
+        }
+        .MoveUp { idx } => {
+            if idx > 0u64 && idx < s.installed.entries.len() {
+                let ids = glue_swap_ids(s.installed.entries.view_of(), idx, idx - 1u64)
+                out.push(.ReorderMods { ordered_ids: ids })
+            }
+        }
+        .MoveDown { idx } => {
+            if idx + 1u64 < s.installed.entries.len() {
+                let ids = glue_swap_ids(s.installed.entries.view_of(), idx, idx + 1u64)
+                out.push(.ReorderMods { ordered_ids: ids })
+            }
+        }
+        .DragEnd => {
+            if s.installed.drag.dragging_idx is .Some(from_idx) {
+                if s.installed.drag.hover_idx is .Some(to_idx) && from_idx != to_idx {
+                    let ids = glue_swap_ids(s.installed.entries.view_of(), from_idx, to_idx)
+                    out.push(.ReorderMods { ordered_ids: ids })
+                }
+            }
+        }
+        .OpenConflicts { mod_id } => out.push(.ScanConflicts { mod_id: mod_id.clone() })
+        .OpenConflictReport => out.push(.ScanConflicts { mod_id: "" })
+        .PrioritizeConflict { loser_id, winner_id } => out.push(.PrioritizeMod { loser_id: loser_id.clone(), winner_id: winner_id.clone() })
+        .DisableConflictLoser { mod_id } => out.push(.SetModEnabled { mod_id: mod_id.clone(), enabled: false })
+        .RevealMod { mod_id } => out.push(.RevealPath { path: mod_id.clone() })
+        _ => {}
+    }
+}
+
+priv fn glue_swap_ids(entries: [InstalledEntry], from_idx: u64, to_idx: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0u64..entries.len() {
+        ids.push(entries[i].mod_id.clone())
+    }
+    if from_idx < ids.len() && to_idx < ids.len() {
+        let tmp = ids[from_idx].clone()
+        ids[from_idx] = ids[to_idx].clone()
+        ids[to_idx] = tmp
+    }
+    ids
+}
+
+/// Emit `WorkerCmd` effects for Profiles messages.
+pub fn emit_effects_profiles(s: ShellState, pmsg: ProfilesMsg, mut out: Vec<WorkerCmd>) {
+    match pmsg {
+        .Switch { id } => out.push(.SwitchProfile { id: id.clone() })
+        .Clone { id } => out.push(.DuplicateProfile { id: id.clone() })
+        .ToggleProfileMod { profile_id, mod_id, enabled } => out.push(.ToggleProfileMod { profile_id: profile_id.clone(), mod_id: mod_id.clone(), enabled })
+        .OpenProfileFolder { id } => out.push(.OpenProfileFolder { id: id.clone() })
+        .ConfirmCreate => {
+            if s.profiles.modal is .CreateNew { name } {
+                let clean = name.trim()
+                if !clean.is_empty() { out.push(.CreateProfile { name: clean }) }
+            }
+        }
+        .ConfirmRename => {
+            if s.profiles.modal is .Rename { id, name } {
+                let clean = name.trim()
+                if !clean.is_empty() { out.push(.RenameProfile { id: id.clone(), name: clean }) }
+            }
+        }
+        .ConfirmDelete => {
+            if s.profiles.modal is .ConfirmDelete { id, .. } {
+                out.push(.DeleteProfile { id: id.clone() })
+            }
+        }
+        .OpenExportCode { id, .. } | .OpenShareModal { id, .. } => {
+            out.push(.ExportProfileCode { id: id.clone(), include_gameinfo: true, include_crosshair: false })
+        }
+        .ToggleIncludeGameinfo => {
+            match s.profiles.modal {
+                .ExportCode { id, include_gameinfo, include_crosshair, .. }
+                | .ShareUnified { id, include_gameinfo, include_crosshair, .. } => {
+                    out.push(.ExportProfileCode { id: id.clone(), include_gameinfo: !include_gameinfo, include_crosshair })
+                }
+                _ => {}
+            }
+        }
+        .ToggleIncludeCrosshair => {
+            match s.profiles.modal {
+                .ExportCode { id, include_gameinfo, include_crosshair, .. }
+                | .ShareUnified { id, include_gameinfo, include_crosshair, .. } => {
+                    out.push(.ExportProfileCode { id: id.clone(), include_gameinfo, include_crosshair: !include_crosshair })
+                }
+                _ => {}
+            }
+        }
+        .OpenExportFile { id, .. } => {
+            out.push(.ExportProfileFile { id: id.clone(), include_gameinfo: true, include_crosshair: false })
+        }
+        .SaveShareFile => {
+            match s.profiles.modal {
+                .ShareUnified { id, include_gameinfo, include_crosshair, .. }
+                | .ExportFile { id, include_gameinfo, include_crosshair, .. } => {
+                    out.push(.ExportProfileFile { id: id.clone(), include_gameinfo, include_crosshair })
+                }
+                _ => {}
+            }
+        }
+        .OpenDmmShare { id } => {
+            out.push(.UploadDmmShare { id: id.clone(), include_gameinfo: true, include_crosshair: false })
+        }
+        .UploadDmmShare => {
+            if s.profiles.modal is .ShareUnified { id, include_gameinfo, include_crosshair, .. } {
+                out.push(.UploadDmmShare { id: id.clone(), include_gameinfo, include_crosshair })
+            }
+        }
+        .CopyExportCode => {
+            match s.profiles.modal {
+                .ExportCode { code, .. } | .ShareUnified { code, .. } => {
+                    if !code.trim().is_empty() { out.push(.WriteClipboard { text: code.clone() }) }
+                }
+                .DmmShareId { share_id, .. } => {
+                    if !share_id.trim().is_empty() { out.push(.WriteClipboard { text: share_id.clone() }) }
+                }
+                _ => {}
+            }
+        }
+        .OpenInterchange { id } => out.push(.ExportInterchange { id: id.clone() })
+        .PickImportFile => out.push(.PickModProfileFile)
+        .ResolveImportShare => {
+            match s.profiles.modal {
+                .ImportUnified { input, .. } | .ImportCode { input, .. } => {
+                    if !input.trim().is_empty() { out.push(.ResolveProfileShare { input: input.trim() }) }
+                }
+                _ => {}
+            }
+        }
+        .ConfirmImportShare => {
+            if s.profiles.modal is .ImportUnified { input, target_name, .. } && !input.trim().is_empty() {
+                out.push(.CommitProfileShareImport {
+                    name: target_name.clone()
+                    code_or_path: input.trim()
+                    is_file: false
+                    apply_gameinfo: true
+                    apply_crosshair: true
+                })
+            }
+        }
+        .PickInterchangeBundle => out.push(.PickInterchangeBundle)
+        .ConfirmImportBundle => {
+            if s.profiles.modal is .ImportUnified { bundle_path, target_name, .. } && !bundle_path.trim().is_empty() {
+                out.push(.ImportInterchangeBundle { path: bundle_path.trim(), name: target_name.clone() })
+            }
+        }
+        .DetectManagers => out.push(.DetectManagers)
+        .SubmitImport => {
+            match s.profiles.modal {
+                .ImportCode { input, target_name } => {
+                    if !input.trim().is_empty() {
+                        out.push(.ImportProfileCode { code: input.trim(), name: target_name.clone() })
+                    }
+                }
+                .ImportFile { target_name, .. } => {
+                    out.push(.ImportProfileFile { name: target_name.clone() })
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Emit `WorkerCmd` effects for CompLock, Crosshair, and Config messages.
+pub fn emit_effects_studios(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd>) {
+    match msg {
+        .CompLock { msg: cmsg } => match cmsg {
+            .StageChanges => {
+                let opts: Vec<str> = []
+                for i in 0u64..s.complock.options.len() {
+                    if s.complock.options[i].enabled { opts.push(s.complock.options[i].id.clone()) }
+                }
+                out.push(.StageCompLock { fov: s.complock.fov_value.clone(), options: opts })
+            }
+            .ApplyStaged => out.push(.ApplyCompLock)
+            .UpdatePack => out.push(.UpdateCompLockPack)
+            .RestoreBackup => out.push(.RestoreCompLockBackup)
+            .InstallOptionPak { opt_id } => {
+                out.push(.InstallCompLockPak { mod_id: opt_id.clone(), title: opt_id.clone(), pak: opt_id.clone(), fov: s.complock.fov_value.clone(), convars: [] })
+            }
+            .InstallHudPak => {
+                out.push(.InstallCompLockPak { mod_id: "complock-hud", title: "CompLock HUD", pak: "hud", fov: s.complock.fov_value.clone(), convars: [] })
+            }
+            .ConfirmRemoveAll => out.push(.RemoveAllCompLock)
+            .OpenBuilderModal { kind } => out.push(.StartBuilderBridge { kind })
+            .CloseBuilderModal | .DiscardBuilderUpload => out.push(.StopBuilderBridge)
+            .CopyBuilderUrl => {
+                if s.complock.bridge_url is .Some(u) { out.push(.WriteClipboard { text: u.clone() }) }
+            }
+            .RestoreBuilderPak { kind } => out.push(.RestoreBuilderPak { kind })
+            .AcceptBuilderUpload => {
+                if s.complock.pending_upload is .Some(u) {
+                    out.push(.AcceptBuilderUpload { staged_path: u.staged_path.clone() })
+                }
+            }
+            .OpenExternalUrl { url } => if !url.trim().is_empty() { out.push(.OpenUrl { url: url.clone() }) }
+            _ => {}
+        }
+        .Config { msg: gmsg } => match gmsg {
+            .ApplyGameInfo => {
+                let edits: Vec<(str, str)> = []
+                for i in 0u64..s.config.convars.len() {
+                    let r = s.config.convars[i]
+                    if r.pending_value != r.value {
+                        edits.push((r.key.clone(), r.pending_value.clone()))
+                    }
+                }
+                if !edits.is_empty() { out.push(.ApplyGameInfo { edits }) }
+            }
+            // P0 fix: RevertGameInfo ONLY discards in-memory draft edits.
+            // RestoreOriginalGameInfo explicitly restores gameinfo.gi from disk backup.
+            .RestoreOriginalGameInfo => out.push(.RestoreGameInfo)
+            .SaveAutoexec => out.push(.SaveAutoexec { content: s.config.autoexec_text.clone() })
+            .CopyAutoexec => out.push(.CopyAutoexec { content: s.config.autoexec_text.clone() })
+            .ReloadAutoexec => out.push(.ReloadAutoexec)
+            .SaveLaunchOptions => out.push(.SaveLaunchOptions { options: s.config.launch_options.clone() })
+            .WriteLaunchOptionsNow => out.push(.WriteLaunchOptionsNow { options: s.config.launch_options.clone() })
+            .ReloadLaunchOptions => out.push(.ReloadLaunchOptions)
+            .ToggleVanilla => out.push(.SetVanillaMode { enabled: !s.config.vanilla_active })
+            .LaunchVanilla => out.push(.LaunchDeadlock { vanilla: true })
+            _ => {}
+        }
+        .Crosshair { msg: xmsg } => match xmsg {
+            .WriteToConfig => out.push(.ApplyCrosshair { cfg: s.crosshair.config })
+            .CopyShareCode | .ExportShareCode => out.push(.CopyCrosshairCode { cfg: s.crosshair.config })
+            .PasteShareCode => out.push(.PasteCrosshairCode)
+            .CopyCommands => out.push(.CopyCrosshairCommands { cfg: s.crosshair.config })
+            .ImportFromGame => out.push(.ImportCrosshairFromGame)
+            .SavePreset => {
+                let name = s.crosshair.preset_name_input.trim()
+                if !name.is_empty() { out.push(.SaveCrosshairPreset { name, cfg: s.crosshair.config }) }
+            }
+            .ApplyPreset { id } => out.push(.ApplyCrosshairPreset { id: id.clone() })
+            .DeletePreset { id } => out.push(.DeleteCrosshairPreset { id: id.clone() })
+            .ClearActivePreset => out.push(.ClearActiveCrosshairPreset)
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+/// Emit `WorkerCmd` effects for Settings, Updater, and Activity messages.
+pub fn emit_effects_settings_upd_act(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd>) {
+    match msg {
+        .Settings { msg: smsg } => match smsg {
+            .SetColorMode { mode } => if mode is .System { out.push(.RefreshOmarchyTheme) }
+            .PickGameFolder => out.push(.PickGameFolder)
+            .ApplyGamePath => out.push(.ApplyGamePath { path: s.settings.game_path.clone() })
+            .ResetGamePath => out.push(.ResetGamePath)
+            .RescanSteam => out.push(.RescanSteam)
+            .ToggleUriHandler => out.push(.ToggleUriHandler { register: !s.settings.uri_handler_registered })
+            .CopyRpcSteamCmd => out.push(.WriteClipboard { text: "shiv --launch-with-command -- %command%" })
+            .ToggleDiscordRpc => {
+                let next_rpc = s.app_settings.discord_rpc.clone()
+                next_rpc.enabled = !s.settings.discord_rpc_enabled
+                out.push(.SyncRpc { settings: next_rpc, account_id: .None })
+            }
+            .ToggleDiscordHero | .ToggleDiscordTimer | .SetDiscordPortraitStyle { .. } | .SetDiscordProfileSite { .. } => {
+                let next_app = s.settings.to_app_settings(s.app_settings)
+                out.push(.SyncRpc { settings: next_app.discord_rpc, account_id: .None })
+            }
+            .RequestCheckUpdates => out.push(.CheckSelfUpdate)
+            .RequestDeleteMods => out.push(.PeekDanger { for_configs: false })
+            .RequestResetConfigs => out.push(.PeekDanger { for_configs: true })
+            .ConfirmDeleteMods => out.push(.DeleteAllMods)
+            .ConfirmResetConfigs => out.push(.ResetAllConfigs { account_id: .None })
+            .Updater { msg: umsg } => emit_effects_updater(s.updater, umsg, mut out)
+            _ => {}
+        }
+        .Updater { msg: umsg } => emit_effects_updater(s.updater, umsg, mut out)
+        .Activity { msg: amsg } => match amsg {
+            .Cancel { id } => out.push(.CancelQueueItem { id })
+            .Retry { id } => out.push(.RetryQueueItem { id })
+            .ClearLog => out.push(.ClearActivityLog)
+            .CopyLog => out.push(.CopyActivityLog { text: activity_format_log_text(s.activity) })
+            .OpenFolder { path } => out.push(.RevealPath { path: path.clone() })
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+priv fn emit_effects_updater(u: UpdaterState, umsg: UpdaterMsg, mut out: Vec<WorkerCmd>) {
+    match umsg {
+        .CheckNow => out.push(.CheckSelfUpdate)
+        .ApplyUpdate => out.push(.ApplySelfUpdate)
+        .OpenReleaseNotes => if !u.release_url.trim().is_empty() { out.push(.OpenUrl { url: u.release_url.clone() }) }
+        .RestartNow => {
+            out.push(.RestartUpdatedApp)
+            out.push(.Shutdown)
+        }
+        _ => {}
+    }
+}
+
+/// Queue visible-window Browse thumbnails starting from `s.browse.scroll_first`.
+pub fn queue_visible_browse_thumbs_window(
+    s: ShellState,
+    mut requested: Set<str>,
+    mut out: Vec<WorkerCmd>,
+) {
+    if !(s.screen is .Browse) || s.boot is .Sample { return }
+    let start = std.num.min<u64>(s.browse.scroll_first, s.browse.filtered.len())
+    let limit = std.num.min<u64>(start + 30u64, s.browse.filtered.len())
+    let queued: u64 = 0u64
+    for i in start..limit {
+        if queued >= 4u64 { break }
+        let idx = s.browse.filtered[i]
+        if idx >= s.browse.mods.len() { continue }
+        let dto = s.browse.mods[idx]
+        if shiv_app.thumb_url(dto) is .Some(url) {
+            if !s.browse.thumb_slots.contains_str(url) && !requested.contains(url) {
+                let _ = requested.insert(url.clone())
+                out.push(.FetchThumbnail { url, nsfw: dto.is_nsfw })
+                queued += 1u64
+            }
+        }
+    }
+}

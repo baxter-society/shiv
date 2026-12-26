@@ -33,11 +33,20 @@ providing `blood` `0.0.24` and `blood-ui` with `wgpu-native v29.0.1.1`).
 | **Wave 1: `source2`** (`blood/source2`) | `9a9a1f3` (merged `9131e1c`) | **done** | `8/8` pass; `blood check` ok; `blood lint` 0 err / 0 warn (12 style advisories) | **Pure Blood, zero FFI!** Uses `std.compress.zstd` (`decompress` + `scan_frame` prefix for trailing `0xFFEEDD00`), `std.hash.crc32`, and `pkg/lz4` (`decompress_block_slice_at`). Covers shipped `default-features = false` subset (`Resource`, KV3 v1–v5, `pack_directory`, `material_repair`, `resource_id`, `hide_draw_calls`, `audio` MP3 params, `preview_report`, `VpkArchive`). |
 | **Wave 1: `shiv_platform`** (`blood/shiv_platform`) + Wayland DnD | `0e14084` (merged `74a3778`, `934ec64`) | **done** | `11/11` pass; `blood check` ok; `blood lint` 0 findings; `clang -Wall -Wextra -Werror` clean | C FFI shim (`libarchive`, `zlib`, `posix_spawnp`, `AF_UNIX`, `FICLONE` `reflink_or_copy`, `write_atomic`, `malloc_trim_zero`, `/proc/self/smaps_rollup` stats, Omarchy theme reader). Dependents must declare `allow_ffi: true` on `Dep { name: "shiv_platform" }`. **Debt:** `platform_shim.c` is 1,698 lines (over the 1,500-line guideline). |
 | **Wave 1: `shiv_api`** (`blood/shiv_api`) | `7fb60e9` | **done** | `15/15` pass (`--release`); `blood check` ok; `blood lint` 0 findings | Pure Blood, zero FFI. Bounded HTTP/TLS wrapper, streaming catalog JSON parser, **36 B `ModRow` SoA `CatalogIndex`** (14,000-mod search **`0.021–0.032 ms`** avg in `--release`, 6–10× faster than `0.2 ms` target), GameBanana, native `dmm-source` registries, GitHub Releases, Minisign (`std.crypto.ed25519` + `std.crypto.blake2b`) + raw Ed25519 + SHA-256, Deadlock assets, Deadlocker, crosshair codes. |
-| **Wave 2: `shiv_core`** (`blood/shiv_core`) | — | *in progress* | — | Porting `crates/shiv-core/src/**` (Steam discovery, `pak_slot`, `InstallPermit`/`InstallGuard`, Vault/profiles, `mp1:`, Interchange v1, CompLock, ConVars/FPS presets, crosshair, settings). |
-| **Wave 2: `shiv_repair`** (`blood/shiv_repair`) | — | *in progress* | — | Porting `crates/shiv-repair/src/**` (`mod_health`, `vdata_history`, `localization_overlay`, `repair_backup`, `api`). |
-| **Wave 2: `shiv_app`** (`blood/shiv_app`) | — | *in progress* | — | Porting `crates/shiv-app/src/**` (CLI, logging, `PackStore`, worker runtime, thumbnails, game locator, update target detection). |
-| **Wave 3: `shiv_ui`** (`blood/shiv_ui`) | — | *pending* | — | Native `pkg/ui` GPU shell, Brass Noir + themes, 8-locale i18n, virtualized screens, `ui.Scene` + `--headless-render` screenshots. |
-| **Wave 4: `shiv_tool` & `perf-bench`** | — | *pending* | — | Blood-native `guards` CLI, `platform_shim.c` split (`<= 1500` lines), Blood vs Rust/DMM/Grimoire measurements recorded in `docs/perf-results.md`. |
+| **Wave 2: `shiv_core`** (`blood/shiv_core`) | merged | **done** | Full parity: `pak_slot`, `InstallGuard`/`InstallPermit`, multi-shard `sidecar` reorder preview, `sync_shard_mounts`, `launch_options`, `crosshair`, `activity.json`, Vault/profiles, `mp1:`, Interchange v1, CompLock, ConVars. |
+| **Wave 2: `shiv_repair`** (`blood/shiv_repair`) | merged | **done** | All 10 parity modules wired into `localization_overlay.blood` & `api.blood`; bundled/synced `vdata-history.bin.lzma2`, sidecar grouping, `InstallGuard`, rollback, `ReviewRequired`, `observed-history.bin`. |
+| **Wave 2: `shiv_app`** (`blood/shiv_app`) | merged | **done** | CLI, logging, `PackStore`, `BuilderBridge` HTTP server loop, Discord `RpcRunner`, thumbnails, `game_locator`, `UpdateTarget`. |
+| **Wave 3: `shiv_ui`** (`blood/shiv_ui`) | merged | **done** | Native `pkg/ui` GPU shell, 53 themes, 8-locale i18n, full Rust `v0.34.0` screen & worker parity, zero-stub `workers/*.blood`, headless `ui.Scene` + `--headless-render` screenshots. |
+| **Wave 4: `shiv_tool` & `perf-bench`** | merged | **done** | Blood-native `guards` CLI (`0 errors, 0 debt`), `platform_shim.c` split (`1,236` lines `<= 1,500`), Blood vs Rust/DMM/Grimoire measurements recorded in `docs/perf-results-blood.md`. |
+
+### Blood `v0.0.24` `worker_violation` on `std.sys.Host`
+- `shiv_platform.PlatformSys` is already `pub shareable extern service`, and `run_live_window` / `run_worker_loop` check cleanly, **but `shiv_ui.main` is rejected on Blood `v0.0.24` when spawning `scope { fork { run_worker_loop(...) } }`**:
+  ```
+  [access] rejected worker_violation: the worker reaches an 'extern service' not declared 'shareable':
+  mark the foreign binding 'shareable extern service' only if its C functions are thread-safe,
+  or call it outside the fork (shiv_ui:shiv_ui.main) at blood/shiv_ui/main.blood:230:17 (expr 181)
+  ```
+  `run_live_window` therefore executes bounded per-tick command slices + non-blocking IPC / `BuilderBridge` / Discord RPC polling cooperatively outside `fork`, while keeping `run_worker_loop` and `make_worker_channels` ready for instant adoption once `std.sys.Host` marks its underlying stdlib `extern service`s `shareable`.
 
 **Wave 1 totals:** `69/69` tests passing (`27 kv_parser + 8 vpk_parser + 8 source2 + 11 shiv_platform + 15 shiv_api`).
 
