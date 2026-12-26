@@ -1,0 +1,292 @@
+/// Release Minisign signature verification and raw Ed25519 verification for CompLock feeds.
+///
+/// Mirrors `crates/shiv-api/src/signature.rs`:
+/// - Supports Minisign public keys (`Ed` + 8-byte key_id + 32-byte Ed25519 pubkey)
+/// - Supports both Minisign legacy (`Ed`, un-prehashed) and modern (`ED`, BLAKE2b-512 prehashed)
+/// - Verifies key_id match, message signature, and global signature over `sig || trusted_comment`
+/// - Streams file contents through `std.crypto.Blake2b` for `ED` prehashed signatures
+namespace shiv_api
+
+priv const MINISIGN_PUBKEY_LEN: u64 = 42u64
+priv const MINISIGN_SIG_LEN: u64 = 74u64
+priv const ED25519_SIG_LEN: u64 = 64u64
+priv const TRUSTED_COMMENT_PREFIX: str = "trusted comment: "
+priv const STREAM_CHUNK_BYTES: u64 = 65_536u64
+priv const MAX_LEGACY_FILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Decoded Minisign Ed25519 public key.
+@derive(Copy)
+pub struct MinisignPublicKey {
+    pub key_id: [u8; 8],
+    pub key: [u8; 32],
+}
+
+/// Decoded Minisign signature block.
+pub struct MinisignSignature {
+    pub prehashed: bool,
+    pub key_id: [u8; 8],
+    pub sig: [u8; 64],
+    pub trusted_comment: str,
+    pub global_sig: [u8; 64],
+}
+
+priv fn decode_b64_strict(text: str) -> Vec<u8> fails { ApiError } {
+    let trimmed: str = text.trim()
+    if trimmed.is_empty() {
+        fail .Signature { detail: "empty base64 field" }
+    }
+    std.enc.base64_decode_vec_with(
+        std.bytes.of_str(trimmed).view_of(),
+        .Standard,
+        .Strict,
+    ) catch {
+        std.Malformed { .. } => fail .Signature { detail: "invalid base64 encoding" },
+    }
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") {
+        line[0u64..(line.len() - 1u64)].clone()
+    } else {
+        line.clone()
+    }
+}
+
+/// Decode a Minisign public key from its base64 string (single line or 2-line `.pub` format).
+pub fn parse_minisign_public_key(public_key: str) -> MinisignPublicKey fails { ApiError } {
+    let trimmed: str = public_key.trim()
+    if trimmed.is_empty() {
+        fail .Signature { detail: "update signing key is empty" }
+    }
+    let key_line: str = trimmed.clone()
+    let lines: Vec<str> = trimmed.lines()
+    if lines.len() >= 2u64 {
+        key_line = strip_cr(lines[1u64])
+    }
+    let raw: Vec<u8> = decode_b64_strict(key_line)?
+    if raw.len() != MINISIGN_PUBKEY_LEN {
+        fail .Signature { detail: "update signing key has unexpected length ${raw.len()}" }
+    }
+    // Algorithm id must be "Ed" (0x45, 0x64).
+    if raw[0u64] != 0x45u8 || raw[1u64] != 0x64u8 {
+        fail .Signature { detail: "unsupported minisign public key algorithm" }
+    }
+    let key_id: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 { key_id[i] = raw[2u64 + i] }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { key[i] = raw[10u64 + i] }
+    MinisignPublicKey { key_id, key }
+}
+
+/// Decode a 4-line `.minisig` signature document.
+pub fn parse_minisign_signature(signature_text: str) -> MinisignSignature fails { ApiError } {
+    let lines: Vec<str> = signature_text.lines()
+    if lines.len() < 4u64 {
+        fail .Signature { detail: "release signature must have 4 lines" }
+    }
+    let sig_line: str = strip_cr(lines[1u64])
+    let raw_sig: Vec<u8> = decode_b64_strict(sig_line)?
+    if raw_sig.len() != MINISIGN_SIG_LEN {
+        fail .Signature { detail: "release signature has unexpected length ${raw_sig.len()}" }
+    }
+    let alg0: u8 = raw_sig[0u64]
+    let alg1: u8 = raw_sig[1u64]
+    let prehashed: bool = false
+    if alg0 == 0x45u8 && alg1 == 0x44u8 {
+        prehashed = true
+    } else if alg0 == 0x45u8 && alg1 == 0x64u8 {
+        prehashed = false
+    } else {
+        fail .Signature { detail: "unsupported minisign signature algorithm" }
+    }
+    let key_id: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 { key_id[i] = raw_sig[2u64 + i] }
+    let sig: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 { sig[i] = raw_sig[10u64 + i] }
+
+    let comment_line: str = strip_cr(lines[2u64])
+    if !comment_line.starts_with(TRUSTED_COMMENT_PREFIX) {
+        fail .Signature { detail: "missing trusted comment prefix" }
+    }
+    let trusted_comment: str = comment_line[TRUSTED_COMMENT_PREFIX.len()..comment_line.len()].clone()
+
+    let global_line: str = strip_cr(lines[3u64])
+    let raw_global: Vec<u8> = decode_b64_strict(global_line)?
+    if raw_global.len() != ED25519_SIG_LEN {
+        fail .Signature { detail: "global signature has unexpected length ${raw_global.len()}" }
+    }
+    let global_sig: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 { global_sig[i] = raw_global[i] }
+
+    MinisignSignature { prehashed, key_id, sig, trusted_comment, global_sig }
+}
+
+priv fn check_key_id_and_global(
+    pk: MinisignPublicKey,
+    ms: MinisignSignature,
+) fails { ApiError } {
+    for i in 0u64..8u64 {
+        if pk.key_id[i] != ms.key_id[i] {
+            fail .Signature { detail: "signature key id does not match public key" }
+        }
+    }
+    let global_msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + ms.trusted_comment.len())
+    for i in 0u64..64u64 { global_msg.push_byte(ms.sig[i]) }
+    global_msg.push_str(ms.trusted_comment)
+    let gsig: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for i in 0u64..64u64 { gsig.push(ms.global_sig[i]) }
+    if std.crypto.ed25519_verify_bytes(pk.key, global_msg.view_of(), gsig.view_of()) != .Valid {
+        fail .Signature { detail: "global signature verification failed" }
+    }
+}
+
+/// Verify that `data` carries a valid Minisign signature made by `public_key`.
+pub fn verify_release_signature_bytes(
+    public_key: str,
+    signature_text: str,
+    data: [u8],
+) fails { ApiError } {
+    let pk: MinisignPublicKey = parse_minisign_public_key(public_key)?
+    let ms: MinisignSignature = parse_minisign_signature(signature_text)?
+    for i in 0u64..8u64 {
+        if pk.key_id[i] != ms.key_id[i] {
+            fail .Signature { detail: "signature key id does not match public key" }
+        }
+    }
+    let sig_vec: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for i in 0u64..64u64 { sig_vec.push(ms.sig[i]) }
+    let ok: std.crypto.SignatureCheck = if ms.prehashed {
+        let digest: [u8; 64] = std.crypto.blake2b_512(data)
+        let dig_vec: Vec<u8> = Vec.with_capacity<u8>(64u64)
+        for i in 0u64..64u64 { dig_vec.push(digest[i]) }
+        std.crypto.ed25519_verify_bytes(pk.key, dig_vec.view_of(), sig_vec.view_of())
+    } else {
+        std.crypto.ed25519_verify_bytes(pk.key, data, sig_vec.view_of())
+    }
+    if ok != .Valid {
+        fail .Signature { detail: "release signature verification failed" }
+    }
+    check_key_id_and_global(pk, ms)?
+}
+
+/// Verify that the file at `path` carries a valid Minisign signature made by `public_key`.
+/// Prehashed (`ED`) signatures stream through BLAKE2b-512 with bounded memory.
+pub fn verify_release_signature(
+    public_key: str,
+    signature_text: str,
+    path: str,
+) needs { std.sys.Fs } fails { ApiError } {
+    let pk: MinisignPublicKey = parse_minisign_public_key(public_key)?
+    let ms: MinisignSignature = parse_minisign_signature(signature_text)?
+    for i in 0u64..8u64 {
+        if pk.key_id[i] != ms.key_id[i] {
+            fail .Signature { detail: "signature key id does not match public key" }
+        }
+    }
+    if !ms.prehashed {
+        let data: Vec<u8> = std.sys.Fs.read(path) catch {
+            e => fail .Io { detail: "cannot read $path" },
+        }
+        if data.len() > MAX_LEGACY_FILE_BYTES {
+            fail .Signature { detail: "legacy un-prehashed file exceeds limit" }
+        }
+        let sig_vec: Vec<u8> = Vec.with_capacity<u8>(64u64)
+        for i in 0u64..64u64 { sig_vec.push(ms.sig[i]) }
+        if std.crypto.ed25519_verify_bytes(pk.key, data.view_of(), sig_vec.view_of()) != .Valid {
+            fail .Signature { detail: "release signature verification failed" }
+        }
+        return check_key_id_and_global(pk, ms)?
+    }
+    let data: Vec<u8> = std.sys.Fs.read(path) catch {
+        e => fail .Io { detail: "cannot read $path" },
+    }
+    let hasher: std.crypto.Blake2b = std.crypto.Blake2b.new()
+    let off: u64 = 0u64
+    while off < data.len() {
+        let end: u64 = std.num.min<u64>(off + STREAM_CHUNK_BYTES, data.len())
+        hasher.update(data.view_of()[off..end])
+        off = end
+    }
+    let digest: [u8; 64] = hasher.finish()
+    let dig_vec: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for i in 0u64..64u64 { dig_vec.push(digest[i]) }
+    let sig_vec: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for i in 0u64..64u64 { sig_vec.push(ms.sig[i]) }
+    if std.crypto.ed25519_verify_bytes(pk.key, dig_vec.view_of(), sig_vec.view_of()) != .Valid {
+        fail .Signature { detail: "release signature verification failed" }
+    }
+    check_key_id_and_global(pk, ms)?
+}
+
+/// Raw RFC 8032 Ed25519 verification helper for CompLock signed pack-data feeds.
+pub fn verify_ed25519_raw(
+    public_key: [u8],
+    message: [u8],
+    signature: [u8],
+) fails { ApiError } {
+    if public_key.len() != 32u64 {
+        fail .Signature { detail: "Ed25519 public key must be 32 bytes" }
+    }
+    if signature.len() != 64u64 {
+        fail .Signature { detail: "Ed25519 signature must be 64 bytes" }
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { key[i] = public_key[i] }
+    if std.crypto.ed25519_verify_bytes(key, message, signature) != .Valid {
+        fail .Signature { detail: "Ed25519 signature verification failed" }
+    }
+}
+
+/// Verify a raw Ed25519 signature encoded as base64 against a base64 32-byte public key.
+pub fn verify_ed25519_base64(
+    public_key_b64: str,
+    message: [u8],
+    signature_b64: str,
+) fails { ApiError } {
+    let pk: Vec<u8> = decode_b64_strict(public_key_b64)?
+    let sig: Vec<u8> = decode_b64_strict(signature_b64)?
+    verify_ed25519_raw(pk.view_of(), message, sig.view_of())?
+}
+
+/// Verify a raw Ed25519 signature encoded as hex against a hex 32-byte public key.
+pub fn verify_ed25519_hex(
+    public_key_hex: str,
+    message: [u8],
+    signature_hex: str,
+) fails { ApiError } {
+    let pk: Vec<u8> = std.enc.hex_decode_vec(public_key_hex.trim()) catch {
+        std.Malformed { .. } => fail .Signature { detail: "invalid hex Ed25519 public key" },
+    }
+    let sig: Vec<u8> = std.enc.hex_decode_vec(signature_hex.trim()) catch {
+        std.Malformed { .. } => fail .Signature { detail: "invalid hex Ed25519 signature" },
+    }
+    verify_ed25519_raw(pk.view_of(), message, sig.view_of())?
+}
+
+/// Lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h.update(data)
+    let digest: [u8; 32] = h.finish()
+    std.enc.hex_32(digest)
+}
+
+/// Verify that `data` matches `expected_hex` (case-insensitive SHA-256 digest, ignoring optional trailing filename).
+pub fn verify_sha256(expected_line: str, data: [u8]) fails { ApiError } {
+    let trimmed: str = expected_line.trim()
+    let hex_part: str = trimmed.clone()
+    for i in 0u64..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b == 32u8 || b == 9u8 {
+            hex_part = trimmed[0u64..i].clone()
+            break
+        }
+    }
+    if hex_part.len() != 64u64 {
+        fail .Signature { detail: "expected 64-char SHA-256 hex digest" }
+    }
+    let actual: str = sha256_hex(data)
+    if !eq_ascii_ci(actual, hex_part) {
+        fail .Signature { detail: "SHA-256 mismatch: expected $hex_part, got $actual" }
+    }
+}

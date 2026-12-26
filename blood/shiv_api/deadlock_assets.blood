@@ -1,0 +1,254 @@
+/// Deadlock hero metadata client (`api.deadlock-api.com`) for Discord Rich Presence and hero icons.
+namespace shiv_api
+
+pub const DEADLOCK_API_ORIGIN: str = "https://api.deadlock-api.com"
+priv const MAX_HERO_JSON_BYTES: u64 = 128u64 * 1024u64
+priv const MAX_HEROES_LIST_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+/// Compact hero head icon entry used by Browse filters and mod cards.
+@derive(std.Eq, std.Show)
+pub struct HeroIconEntry {
+    pub name: str,
+    pub class_name: str,
+    pub icon_url: str,
+}
+
+/// Hero display metadata and portrait URLs fetched from the Deadlock API.
+@derive(std.Eq, std.Show)
+pub struct HeroAsset {
+    pub name: str,
+    pub hideout_text: str = "",
+    pub icon_hero_card: Option<str> = .None,
+    pub hero_card_gloat: Option<str> = .None,
+    pub hero_card_critical: Option<str> = .None,
+    pub icon_image_small: Option<str> = .None,
+}
+
+/// Static display-name fallback for active heroes, keyed by normalized `hero_*` key.
+pub fn hero_display_fallback(hero_key: str) -> Option<str> {
+    match hero_key {
+        "hero_abrams" | "hero_atlas" => .Some("Abrams"),
+        "hero_fencer" => .Some("Apollo"),
+        "hero_baba" => .Some("Baba"),
+        "hero_bebop" => .Some("Bebop"),
+        "hero_punkgoat" => .Some("Billy"),
+        "hero_nano" => .Some("Calico"),
+        "hero_unicorn" => .Some("Celeste"),
+        "hero_deadpack" => .Some("Deadman Danny"),
+        "hero_drifter" => .Some("Drifter"),
+        "hero_dynamo" => .Some("Dynamo"),
+        "hero_necro" => .Some("Graves"),
+        "hero_archer" | "hero_orion" => .Some("Grey Talon"),
+        "hero_haze" => .Some("Haze"),
+        "hero_astro" => .Some("Holliday"),
+        "hero_inferno" => .Some("Infernus"),
+        "hero_ivy" | "hero_tengu" => .Some("Ivy"),
+        "hero_kelvin" => .Some("Kelvin"),
+        "hero_geist" | "hero_ghost" => .Some("Lady Geist"),
+        "hero_lash" => .Some("Lash"),
+        "hero_mcginnis" | "hero_forge" => .Some("McGinnis"),
+        "hero_vampirebat" => .Some("Mina"),
+        "hero_mirage" => .Some("Mirage"),
+        "hero_digger" | "hero_krill" => .Some("Mo & Krill"),
+        "hero_nurse" => .Some("Nurse Harrow"),
+        "hero_bookworm" => .Some("Paige"),
+        "hero_chrono" => .Some("Paradox"),
+        "hero_pocket" | "hero_synth" => .Some("Pocket"),
+        "hero_ratking" => .Some("Rat King"),
+        "hero_familiar" => .Some("Rem"),
+        "hero_gigawatt_prisoner" | "hero_gigawatt" => .Some("Seven"),
+        "hero_shiv" => .Some("Shiv"),
+        "hero_werewolf" => .Some("Silver"),
+        "hero_magician" => .Some("Sinclair"),
+        "hero_chessmaster" => .Some("Solomon"),
+        "hero_doorman" => .Some("The Doorman"),
+        "hero_priest" => .Some("Venator"),
+        "hero_frank" => .Some("Victor"),
+        "hero_hornet" => .Some("Vindicta"),
+        "hero_artist" => .Some("Violet"),
+        "hero_viscous" => .Some("Viscous"),
+        "hero_viper" => .Some("Vyper"),
+        "hero_warden" => .Some("Warden"),
+        "hero_wraith" => .Some("Wraith"),
+        "hero_yamato" => .Some("Yamato"),
+        _ => .None,
+    }
+}
+
+priv fn title_case_hero_key(hero_key: str) -> str {
+    let raw: str = if hero_key.starts_with("hero_") {
+        hero_key[5u64..hero_key.len()].clone()
+    } else {
+        hero_key.clone()
+    }
+    let parts: Vec<str> = raw.split("_")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let first_word: bool = true
+    for i in 0u64..parts.len() {
+        let p: str = parts[i]
+        if p.is_empty() { continue }
+        if !first_word { out.push_byte(32u8) }
+        first_word = false
+        let c0: u8 = p.byte(0u64)
+        if c0 >= 97u8 && c0 <= 122u8 {
+            out.push_byte(c0 - 32u8)
+        } else {
+            out.push_byte(c0)
+        }
+        if p.len() > 1u64 {
+            out.push_str(p[1u64..p.len()].clone())
+        }
+    }
+    let res: str = out.to_str() catch { std.Malformed { .. } => hero_key.clone() }
+    if res.is_empty() { hero_key.clone() } else { res }
+}
+
+/// Offline fallback `HeroAsset` using the static hero display-name table.
+pub fn HeroAsset.fallback(hero_key: str) -> HeroAsset {
+    let name: str = match hero_display_fallback(hero_key) {
+        .Some(n) => n,
+        .None => title_case_hero_key(hero_key),
+    }
+    HeroAsset { name }
+}
+
+/// Accept only safe HTTPS URLs without userinfo, whitespace, or control bytes (max 2048 bytes).
+pub fn sanitize_https_url(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    let trimmed: str = s.trim()
+    if trimmed.is_empty() || trimmed.len() > 2048u64 || has_control_or_ws(trimmed) {
+        return .None
+    }
+    if !is_https(trimmed) { return .None }
+    let .Some(auth) = url_authority(trimmed) else { return .None }
+    if auth.contains("@") || auth.contains("\\") { return .None }
+    .Some(trimmed)
+}
+
+/// Parse `/v1/assets/heroes` JSON array into `Vec<HeroIconEntry>`, preferring small WebP head icons.
+pub fn parse_hero_icons_bytes(bytes: [u8]) -> Vec<HeroIconEntry> fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid hero icons JSON" },
+    }
+    if !root.is_array() {
+        fail .Parse { detail: "expected JSON array of Deadlock heroes" }
+    }
+    let out: Vec<HeroIconEntry> = Vec.with_capacity<HeroIconEntry>(64u64)
+    for i in 0u64..root.len() {
+        let .Some(row) = root.at_view(i) else { continue }
+        let .Some(raw_name) = row.get_view("name").and_then { move v => v.as_str() } else { continue }
+        let name: str = raw_name.trim()
+        if name.is_empty() { continue }
+        let .Some(images) = row.get_view("images") else { continue }
+        let icon: Option<str> = sanitize_https_url(images.get_view("icon_image_small_webp").and_then { move v => v.as_str() })
+        if icon is .None {
+            icon = sanitize_https_url(images.get_view("minimap_image_webp").and_then { move v => v.as_str() })
+        }
+        if icon is .None {
+            icon = sanitize_https_url(images.get_view("icon_image_small").and_then { move v => v.as_str() })
+        }
+        if icon is .None {
+            icon = sanitize_https_url(images.get_view("minimap_image").and_then { move v => v.as_str() })
+        }
+        let .Some(icon_url) = icon else { continue }
+        let class_name: str = row.get_view("class_name").and_then { move v => v.as_str() }.map { move s => s.trim() } ?? ""
+        out.push(HeroIconEntry { name, class_name, icon_url })
+    }
+    out
+}
+
+/// Parse `/v1/assets/heroes/by-name/{name}` JSON object into `HeroAsset`.
+pub fn parse_hero_asset_bytes(hero_key: str, bytes: [u8]) -> HeroAsset fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid hero asset JSON" },
+    }
+    let raw_name_opt: Option<str> = root.get_view("name").and_then { move v => v.as_str() }
+    let trimmed_name_opt: Option<str> = raw_name_opt.map { move s => s.trim() }
+    let name: str = match trimmed_name_opt {
+        .Some(n) => if n.is_empty() { HeroAsset.fallback(hero_key).name } else { n },
+        .None => HeroAsset.fallback(hero_key).name,
+    }
+    let hideout_text: str = root.get_view("hideout_rich_presence").and_then { move v => v.as_str() }.map { move s => s.trim() } ?? ""
+    match root.get_view("images") {
+        .Some(images) => HeroAsset {
+            name,
+            hideout_text,
+            icon_hero_card: sanitize_https_url(images.get_view("icon_hero_card").and_then { move v => v.as_str() }),
+            hero_card_gloat: sanitize_https_url(images.get_view("hero_card_gloat").and_then { move v => v.as_str() }),
+            hero_card_critical: sanitize_https_url(images.get_view("hero_card_critical").and_then { move v => v.as_str() }),
+            icon_image_small: sanitize_https_url(images.get_view("icon_image_small").and_then { move v => v.as_str() }),
+        },
+        .None => HeroAsset { name, hideout_text },
+    }
+}
+
+/// Fetch hero head icon URLs from `api.deadlock-api.com`.
+pub fn fetch_hero_icons() -> Vec<HeroIconEntry> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    fetch_hero_icons_from(DEADLOCK_API_ORIGIN, false)?
+}
+
+/// Fetch hero head icon URLs from `base_origin` with single-origin enforcement and 4 MiB cap.
+pub fn fetch_hero_icons_from(
+    base_origin: str,
+    allow_http: bool = false,
+) -> Vec<HeroIconEntry> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let .Some(orig) = origin_of(base_origin) else {
+        fail .RedirectRefused { detail: "invalid hero API origin: $base_origin" }
+    }
+    let url: str = "${trim_trailing_slash(base_origin)}/v1/assets/heroes"
+    let reply: HttpReply = http_get_bounded(
+        url,
+        [HeaderPair { name: "Accept", value: "application/json" }],
+        .Some([orig]),
+        MAX_HEROES_LIST_BYTES,
+        allow_http,
+    )?
+    parse_hero_icons_bytes(reply.body.view_of())?
+}
+
+/// Fetch hero metadata from `api.deadlock-api.com`.
+pub fn fetch_hero_asset(
+    hero_key: str,
+) -> HeroAsset needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    fetch_hero_asset_from(DEADLOCK_API_ORIGIN, hero_key, false)?
+}
+
+/// Fetch hero metadata from `base_origin`, trying `hero_key`, stripped key, and fallback name.
+pub fn fetch_hero_asset_from(
+    base_origin: str,
+    hero_key: str,
+    allow_http: bool = false,
+) -> HeroAsset needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let .Some(orig) = origin_of(base_origin) else {
+        fail .RedirectRefused { detail: "invalid hero API origin: $base_origin" }
+    }
+    let base: str = trim_trailing_slash(base_origin)
+    let candidates: Vec<str> = [hero_key.clone()]
+    let stripped: str = if hero_key.starts_with("hero_") {
+        hero_key[5u64..hero_key.len()].clone()
+    } else {
+        hero_key.clone()
+    }
+    if stripped != hero_key { candidates.push(stripped) }
+    if hero_display_fallback(hero_key) is .Some(name) && !candidates.contains(name) {
+        candidates.push(name)
+    }
+    let last_err: ApiError = .Network { detail: "unknown hero: $hero_key" }
+    for i in 0u64..candidates.len() {
+        let url: str = "$base/v1/assets/heroes/by-name/${encode_segment(candidates[i])}"
+        let res: Result<HttpReply, ApiError> = try {
+            http_get_bounded(
+                url,
+                [HeaderPair { name: "Accept", value: "application/json" }],
+                .Some([orig.clone()]),
+                MAX_HERO_JSON_BYTES,
+                allow_http,
+            )?
+        }
+        match res {
+            .Ok(reply) => return parse_hero_asset_bytes(hero_key, reply.body.view_of())?,
+            .Err(e) => { last_err = e },
+        }
+    }
+    fail last_err
+}
