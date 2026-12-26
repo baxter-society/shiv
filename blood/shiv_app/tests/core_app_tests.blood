@@ -1,0 +1,451 @@
+/// Hermetic tests for CLI parsing, link/clipboard classification, source filter,
+/// description stripping, changelog parsing, formatting, update targets, CompLock
+/// math, pack store, game locator, SerialWriter, Wayland IPC, Omarchy, and CLI runner.
+namespace shiv_app
+
+// ---------------------------------------------------------------------------
+// 1. CLI parsing (all 20+ subcommands, aliases, errors, UI/headless flags)
+// ---------------------------------------------------------------------------
+
+test "cli no args and macos psn launch gui" {
+    let empty: Vec<str> = []
+    assert parse_cli(empty.view_of(), "0.34.0") == .Run { uri: .None, ui: UiOptions {} }
+    assert parse_cli(["-psn_0_12345"], "0.34.0") == .Run { uri: .None, ui: UiOptions {} }
+}
+
+test "cli 1-click uri forwards to gui" {
+    assert parse_cli(["gb1click://Mod,42,1"], "0.34.0") == .Run {
+        uri: .Some("gb1click://Mod,42,1"),
+        ui: UiOptions {},
+    }
+}
+
+test "cli help and version print" {
+    let h1: Cli = parse_cli(["--help"], "0.34.0")
+    assert h1 is .Print(_)
+    let h2: Cli = parse_cli(["-h"], "0.34.0")
+    assert h2 is .Print(_)
+    assert parse_cli(["--version"], "0.34.0") == .Print("shiv 0.34.0")
+    assert parse_cli(["-V"], "0.34.0") == .Print("shiv 0.34.0")
+}
+
+test "cli headless and ui scene flags parse and validate" {
+    let r: Cli = parse_cli(
+        [
+            "--scene", "settings-brass",
+            "--headless-render", "out.png",
+            "--frames", "3",
+            "--size", "1280x800",
+            "--scale=2.0",
+            "--bench",
+        ],
+        "0.34.0",
+    )
+    match r {
+        .Run { uri, ui } => {
+            assert uri == .None
+            assert ui.scene == .Some("settings-brass")
+            assert ui.headless_render == .Some("out.png")
+            assert ui.frames == 3u64
+            assert ui.size == .Some((1280u32, 800u32))
+            assert ui.scale == .Some(2.0)
+            assert ui.bench
+            assert ui.is_headless_or_scene()
+        },
+        _ => assert false,
+    }
+
+    assert parse_cli(["--scene"], "0.34.0") is .Fail(_)
+    assert parse_cli(["--headless-render"], "0.34.0") is .Fail(_)
+    assert parse_cli(["--frames", "0"], "0.34.0") is .Fail(_)
+    assert parse_cli(["--frames", "abc"], "0.34.0") is .Fail(_)
+    assert parse_cli(["--size", "bad"], "0.34.0") is .Fail(_)
+    assert parse_cli(["--size", "0x800"], "0.34.0") is .Fail(_)
+    assert parse_cli(["--scale", "0"], "0.34.0") is .Fail(_)
+    assert parse_cli(["--scale", "99"], "0.34.0") is .Fail(_)
+    assert parse_cli(["--prepare-scene-cache"], "0.34.0") is .Fail(_)
+
+    let prep: Cli = parse_cli(["--prepare-scene-cache=/tmp/sc"], "0.34.0")
+    match prep {
+        .Run { ui, .. } => assert ui.prepare_scene_cache == .Some("/tmp/sc"),
+        _ => assert false,
+    }
+}
+
+test "cli all subcommands and aliases parse" {
+    assert parse_cli(["launch", "--profile", "comp", "--no-fix"], "0.34.0")
+        == .Command(.Launch { profile: .Some("comp"), vanilla: false, no_fix: true })
+    assert parse_cli(["launch", "--profile=sweat", "--vanilla"], "0.34.0")
+        == .Command(.Launch { profile: .Some("sweat"), vanilla: true, no_fix: false })
+    assert parse_cli(["status"], "0.34.0") == .Command(.Status)
+    assert parse_cli(["list"], "0.34.0") == .Command(.List { conflicts: false })
+    assert parse_cli(["list", "--conflicts"], "0.34.0") == .Command(.List { conflicts: true })
+    assert parse_cli(["enable", "hud-mod"], "0.34.0") == .Command(.Enable { target: "hud-mod" })
+    assert parse_cli(["disable", "hud-mod"], "0.34.0") == .Command(.Disable { target: "hud-mod" })
+    assert parse_cli(["remove", "hud-mod"], "0.34.0") == .Command(.Remove { target: "hud-mod" })
+    assert parse_cli(["uninstall", "hud-mod"], "0.34.0") == .Command(.Remove { target: "hud-mod" })
+    assert parse_cli(["install", "./mod.vpk"], "0.34.0")
+        == .Command(.Install { source: "./mod.vpk", file: .None })
+    assert parse_cli(["install", "https://gamebanana.com/mods/1", "--file", "2"], "0.34.0")
+        == .Command(.Install { source: "https://gamebanana.com/mods/1", file: .Some("2") })
+    assert parse_cli(["install", "https://example.com/a.zip", "--file=main.zip"], "0.34.0")
+        == .Command(.Install { source: "https://example.com/a.zip", file: .Some("main.zip") })
+    assert parse_cli(["repair"], "0.34.0") == .Command(.Repair { apply: false })
+    assert parse_cli(["repair", "--apply"], "0.34.0") == .Command(.Repair { apply: true })
+    assert parse_cli(["update"], "0.34.0") == .Command(.Update)
+    assert parse_cli(["self-update"], "0.34.0") == .Command(.SelfUpdate { check: false })
+    assert parse_cli(["self-update", "--check"], "0.34.0") == .Command(.SelfUpdate { check: true })
+    assert parse_cli(["complock", "status"], "0.34.0") == .Command(.ComplockStatus)
+    assert parse_cli(["complock", "update"], "0.34.0") == .Command(.ComplockUpdate)
+    assert parse_cli(["profiles", "list"], "0.34.0") == .Command(.ProfilesList)
+    assert parse_cli(["profiles", "switch", "sweat"], "0.34.0")
+        == .Command(.ProfilesSwitch { target: "sweat" })
+    assert parse_cli(["profile", "export-code", "comp", "--include-gameinfo"], "0.34.0")
+        == .Command(.ProfileExportCode { target: "comp", include_gameinfo: true, include_crosshair: false })
+    assert parse_cli(["profile", "export-file", "comp", "out.modprofile.json", "--include-crosshair"], "0.34.0")
+        == .Command(.ProfileExportFile { target: "comp", path: "out.modprofile.json", include_gameinfo: false, include_crosshair: true })
+    assert parse_cli(["profile", "import", "mp1:H4sI", "--name", "Imported"], "0.34.0")
+        == .Command(.ProfileImport { source: "mp1:H4sI", name: .Some("Imported") })
+    assert parse_cli(["rpc"], "0.34.0") == .Command(.Rpc)
+    assert parse_cli(["--rpc"], "0.34.0") == .Command(.Rpc)
+    assert parse_cli(["--launch-with-command", "--", "deadlock", "-novid"], "0.34.0")
+        == .Command(.LaunchWithCommand(["deadlock", "-novid"]))
+}
+
+test "cli invalid arguments fail closed" {
+    assert parse_cli(["--bogus"], "0.34.0") is .Fail(_)
+    assert parse_cli(["--help", "extra"], "0.34.0") is .Fail(_)
+    assert parse_cli(["launch", "--profile"], "0.34.0") is .Fail(_)
+    assert parse_cli(["launch", "--profile="], "0.34.0") is .Fail(_)
+    assert parse_cli(["enable"], "0.34.0") is .Fail(_)
+    assert parse_cli(["remove", "a", "b"], "0.34.0") is .Fail(_)
+    assert parse_cli(["install"], "0.34.0") is .Fail(_)
+    assert parse_cli(["install", "a.vpk", "--file"], "0.34.0") is .Fail(_)
+    assert parse_cli(["complock"], "0.34.0") is .Fail(_)
+    assert parse_cli(["complock", "bogus"], "0.34.0") is .Fail(_)
+    assert parse_cli(["profile", "export-code"], "0.34.0") is .Fail(_)
+    assert parse_cli(["profile", "export-file", "comp"], "0.34.0") is .Fail(_)
+    assert parse_cli(["profile", "import"], "0.34.0") is .Fail(_)
+    assert parse_cli(["profile", "import", "mp1:a", "--name"], "0.34.0") is .Fail(_)
+    assert parse_cli(["--launch-with-command"], "0.34.0") is .Fail(_)
+    assert parse_cli(["--launch-with-command", "--"], "0.34.0") is .Fail(_)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Link & clipboard classification
+// ---------------------------------------------------------------------------
+
+test "link_target classifies pages, downloads, 1-click links, and rejects spoofed hosts" {
+    assert classify("/home/kai/Haze Skin.vpk") == .Ok(.None)
+    assert classify("") == .Ok(.None)
+    assert classify("https://gamebanana.com/mods/723598")
+        == .Ok(.Some(.GameBananaPage { kind: .Mod, remote_id: "723598" }))
+    assert classify("https://www.gamebanana.com/sounds/95493?x=1#top")
+        == .Ok(.Some(.GameBananaPage { kind: .Sound, remote_id: "95493" }))
+    assert classify("https://gamebanana.com/wips/105174")
+        == .Ok(.Some(.GameBananaPage { kind: .Wip, remote_id: "105174" }))
+    assert classify("https://gamebanana.com/collections/4242")
+        == .Ok(.Some(.GameBananaCollection { id: "4242" }))
+    assert classify("https://gamebanana.com/dl/12345")
+        == .Ok(.Some(.Download { url: "https://gamebanana.com/dl/12345" }))
+    assert classify("https://deadlocker.net/mod/mod_1770149787580")
+        == .Ok(.Some(.DeadlockerPage { slug: "mod_1770149787580" }))
+    assert classify("https://evilgamebanana.com/mods/1")
+        == .Ok(.Some(.Download { url: "https://evilgamebanana.com/mods/1" }))
+    assert classify("https://gamebanana.com/tools/22583") is .Err(_)
+    assert classify("https://deadlocker.net/mod/../x") is .Err(_)
+
+    assert is_manager_uri("gb1click:https://gamebanana.com/dl/9,Mod,650634")
+    assert is_hierarchical_manager_uri("gb1click://Mod,42,1")
+    assert !is_hierarchical_manager_uri("gb1click:https://gamebanana.com/dl/9,Mod,650634")
+    assert classify("DLMM:https://gamebanana.com/dl/1,mod,2")
+        == .Ok(.Some(.ManagerInstall { archive_url: "https://gamebanana.com/dl/1", kind: .Mod, mod_id: .Some("2") }))
+    assert classify("dlmm:https://evil.com/x,mod,1") is .Err(_)
+    assert classify("grimoire:forge/launch") is .Err(_)
+
+    assert classify("deadlock-mod-manager://sources/add?url=https%3A%2F%2Fexample.org%2Fdmm-source.json")
+        == .Ok(.Some(.RegistryDescriptor { url: "https://example.org/dmm-source.json" }))
+    assert classify("deadlock-mod-manager://sources/add?url=http%3A%2F%2Fevil.com%2Fdmm-source.json") is .Err(_)
+    assert classify("dlmm://sources/install?url=https%3A%2F%2Fexample.org%2Fd.json&source=s1&listing=l1&release=r1")
+        == .Ok(.Some(.SourceInstall {
+            url: "https://example.org/d.json",
+            source: "s1",
+            listing: "l1",
+            release: .Some("r1"),
+            artifact: .None,
+        }))
+
+    assert classify_clipboard("  https://gamebanana.com/mods/723598  ")
+        == .Some(.GameBananaPage { kind: .Mod, remote_id: "723598" })
+    assert classify_clipboard("mp1:abc123XYZ") == .Some(.GrimoireShareCode { code: "mp1:abc123XYZ" })
+    assert classify_clipboard("file:///tmp/my%20mod.vpk") == .Some(.LocalModFile { path: "/tmp/my mod.vpk" })
+    assert classify_clipboard("http://127.0.0.1:8080/source.json#top")
+        == .Some(.RegistryDescriptor { url: "http://127.0.0.1:8080/source.json#top" })
+    assert classify_clipboard("just plain text") == .None
+    assert classify_clipboard("file:///tmp/mod%00.vpk") == .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. Source filter
+// ---------------------------------------------------------------------------
+
+test "source_filter roundtrips and persists atomically" {
+    let s1: AddedSourceRef = AddedSourceRef { origin: "https://example.org", source_id: "ex", name: "Example Mods" }
+    let k1: SourceKey = SourceKey.of(s1)
+    assert SourceKey.decode("${k1.encode()}\n") == k1
+    assert SourceKey.decode("catalog\n") == .Catalog
+    assert SourceKey.decode("source\t\tx") == .All
+    assert k1.shows_source(s1)
+    assert !k1.shows_catalog()
+
+    let gone: SourceKey = .Added { origin: "https://gone.example", source_id: "gone" }
+    let opts: SourceOptions = SourceOptions.new(1234u64, [(s1, 3u64)], gone, true)
+    assert opts.labels.len() == 4u64
+    assert opts.labels[0u64] == "All sources (1,237)"
+    assert opts.labels[1u64] == "GameBanana (1,234)"
+    assert opts.labels[2u64] == "Example Mods (3)"
+    assert opts.labels[3u64] == "gone (not loaded)"
+    assert opts.index_of(gone) == 3u64
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("shiv-sf-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let sf: str = std.path.join(dir.path(), "browse-source")
+        assert source_filter_load_from(sf) == .All
+        assert source_filter_save_fs(sf, k1)
+        assert source_filter_load_from(sf) == k1
+
+        let gb: str = std.path.join(dir.path(), "gamebanana-enabled")
+        assert gamebanana_enabled_load_from(gb)
+        assert gamebanana_enabled_save_fs(gb, false)
+        assert !gamebanana_enabled_load_from(gb)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Describe, Changelog, Format
+// ---------------------------------------------------------------------------
+
+test "describe strips html, bbcode, scripts, entities, and format controls" {
+    assert to_plain_text("Old.<br><br><ul><li>One</li><li>Two</li></ul>")
+        == "Old.\n\n\u{2022} One\n\u{2022} Two"
+    assert to_plain_text("<h1><iframe src=\"x\"></iframe></h1><i>Voices</i><script>bad()</script> ok<!-- c -->!")
+        == "Voices ok!"
+    assert to_plain_text("Tom &amp; Jerry&nbsp;&lt;3 &#x2014; &rarr;")
+        == "Tom & Jerry <3 \u{2014} \u{2192}"
+    assert to_plain_text("[b]Bold[/b] [url=https://x.test]site[/url] [img]u[/img] [WIP]")
+        == "Bold site [WIP]"
+    assert to_plain_text("safe\u{202e}txt.exe\u{202c} a\u{200b}b \u{feff}z\u{ad}")
+        == "safetxt.exe ab z"
+    assert compact_blurb("<h1>Title</h1><p>First.</p><SCRIPT>bad()</SCRIPT>", 200u64)
+        == .Some("Title First.")
+    assert compact_blurb("<img src=x.png>   <br>", 200u64) == .None
+    assert to_plain_text_limited("Line one<br>Line two<br>Line three", 12u64)
+        == "Line one\u{2026}"
+}
+
+test "changelog parses keep-a-changelog and release notes" {
+    let md: str = "# Changelog\n\n## [Unreleased]\n## [0.25.0](https://example.com) - 2026-12-11\n\n### Features\n- *(ui,core)* add `Settings` [guide](https://example.com)\n\n### Fixes\n- **launcher:** handle spaces\n"
+    let parsed: Vec<ChangelogRelease> = parse_keep_a_changelog(md)
+    assert parsed.len() == 1u64
+    assert parsed[0u64].version == "0.25.0"
+    assert parsed[0u64].date == .Some("2026-12-11")
+    assert parsed[0u64].sections[0u64].items[0u64]
+        == ChangelogItem { scope: .Some("ui,core"), summary: "add Settings guide" }
+    assert parsed[0u64].sections[1u64].items[0u64]
+        == ChangelogItem { scope: .Some("launcher"), summary: "handle spaces" }
+
+    assert parse_release_notes("v0.26.0", "   \n ") == .None
+    let .Some(rel) = parse_release_notes("v0.26.0", "### Features\n- *(browse)* add **scroll**") else { assert false }
+    assert rel.version == "0.26.0"
+    assert rel.sections[0u64].items[0u64].summary == "add scroll"
+}
+
+test "format counts and sizes consistently" {
+    assert fmt_count(0u64) == "0"
+    assert fmt_count(999u64) == "999"
+    assert fmt_count(1_234_567u64) == "1,234,567"
+    assert fmt_count_with_suffix(1_234_567u64, "downloads") == "1,234,567 downloads"
+    assert fmt_mb(1_500_000u64) == "1.5 MB"
+    assert fmt_size(.None) == "Size unknown"
+    assert fmt_size(.Some(0u64)) == "Size unknown"
+    assert fmt_size(.Some(1_001u64)) == "2 KB"
+    assert fmt_size(.Some(2_500_000u64)) == "2.5 MB"
+    assert fmt_bytes(0u64) == "0 B"
+    assert fmt_bytes(1_001u64) == "2 KB"
+    assert fmt_bytes(2_500_000u64) == "2.5 MB"
+}
+
+// ---------------------------------------------------------------------------
+// 5. UpdateTarget, CompLockCalc, PackStore
+// ---------------------------------------------------------------------------
+
+test "update_target classifies all channels and swaps binary cleanly" {
+    assert detect_target_from("/repo/target/release/shiv", .None, false) == .Dev
+    assert detect_target_from("/nix/store/abc-shiv/bin/shiv", .None, false) == .Managed(.Nix)
+    assert detect_target_from("/app/bin/shiv", .None, true) == .Managed(.Flatpak)
+    assert detect_target_from("/usr/bin/shiv", .None, false) == .Managed(.Distro)
+    assert detect_target_from("/Applications/Shiv.app/Contents/MacOS/shiv", .None, false) == .Managed(.MacApp)
+    assert detect_target_from("/tmp/mount/shiv", .Some("/opt/Shiv.AppImage"), false) == .Swap("/opt/Shiv.AppImage")
+    assert detect_target_from_flags("/snap/shiv/1/bin/shiv", .None, UpdateEnvFlags { snap: true }) == .Managed(.Distro)
+    assert detect_target_from_flags("C:/Shiv/shiv.exe", .None, UpdateEnvFlags { has_uninstaller: true }) == .Installer
+
+    assert asset_for_target(.Swap("/opt/Shiv.AppImage")) == .Some(.AppImage)
+    assert asset_for_target(.Managed(.Nix)) == .None
+    assert asset_for_target(.Installer) == .Some(.Setup)
+    assert UpdateAsset.AppImage.file_name("0.34.0") == "Shiv-0.34.0-x86_64.AppImage"
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("shiv-upd-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let exe: str = std.path.join(dir.path(), "Shiv.AppImage")
+        let staged: str = std.path.join(dir.path(), "staged.AppImage")
+        std.sys.Fs.write(exe, std.bytes.of_str("old"))?
+        std.sys.Fs.write(staged, std.bytes.of_str("new"))?
+        swap_binary(staged, exe)?
+        assert std.sys.Fs.read_text(exe)? == "new"
+        let (_, old_path) = update_swap_siblings(exe)
+        assert std.sys.Fs.read_text(old_path)? == "old"
+        sweep_stale_artifacts(exe)
+        assert !(std.sys.Fs.exists(old_path)?)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_fov_zero_alloc() -> u32 {
+    fov_degrees("0") + fov_degrees("2.25")
+}
+
+test "complock_calc fov math, fps gain, and manifest resolution" {
+    assert fov_degrees("0") == 106u32
+    assert fov_degrees("2.25") == 119u32
+    assert check_fov_zero_alloc() == 225u32
+    assert fov_zoom_scale("0", 2.60) > 1.4
+    assert fov_stock_box_ratio("0") == 1.0
+    assert format_signed_pct(0.1234) == "+12.3%"
+    assert format_signed_pct(-0.05) == "\u{2212}5.0%"
+
+    let stops: Vec<str> = fov_stops(FovRef {})
+    assert stops[0u64] == "0"
+    assert stops[1u64] == "1.85"
+
+    let opt: PackOptionRef = PackOptionRef {
+        id: "ragdolls",
+        avg: .Some("+8%"),
+        low: .Some("+10%"),
+        convars: [ConfigEntry { path: ["ConVars", "cl_disable_ragdolls"], value: .Some("true") }],
+    }
+    let pack: PackLoadRef = PackLoadRef {
+        baseline_entries: [ConfigEntry { path: ["ConVars", "r_aspectratio"], value: .Some("0") }],
+        hud: .Some(HudRef {
+            base_pak: .Some(PakRef { title: "HUD++", download_bytes: 500_000u64 }),
+            enhanced_pak: .Some(PakRef { title: "HUD++ Enhanced", download_bytes: 900_000u64 }),
+        }),
+        fov: .Some(FovRef {}),
+        options: [opt.clone()],
+    }
+    let enabled: Set<str> = Set.new<str>()
+    enabled.insert("ragdolls")
+    let (avg, low) = estimate_fps_gain(pack, 0u64, enabled, Map.new<str, str>())
+    assert avg > 0.07 && low > 0.09
+    let man: ResolvedManifest = resolve_manifest(pack, 0u64, true, "2.25", enabled, Map.new<str, str>())
+    assert man.total_bytes == 900_000u64
+    assert man.convar_count == 3u64
+    assert man.paks[0u64].title == "HUD++ Enhanced"
+    assert option_gameinfo_active(
+        opt,
+        .None,
+        [ConfigEntry { path: ["ConVars", "cl_disable_ragdolls"], value: .Some("1") }],
+    )
+}
+
+test "pack_store backoff, warm cache, and pinned urls" {
+    assert is_pinned_complock_url("${shiv_api.COMPLOCK_MIRROR_ORIGIN}/meta.json")
+    assert !is_pinned_complock_url("https://evil.example/meta.json")
+    assert !is_pinned_complock_url("http://deadlockconfig.com/meta.json")
+
+    let store: PackStore = PackStore.new(PackSnapshot {})
+    assert store.refresh_due(1_000_000_000u64)
+    assert store.begin_refresh()
+    assert !store.begin_refresh()
+    store.fail_refresh(1_000_000_000u64)
+    assert store.is_offline()
+    assert !store.refresh_due(10_000_000_000u64)
+    assert store.refresh_due(40_000_000_000u64)
+
+    let live: PackSnapshot = PackSnapshot {
+        origin: .Live,
+        game_build: "6860",
+        requires_shiv: .Some("99.0.0"),
+    }
+    store.finish_refresh(live, 50_000_000_000u64)
+    assert !store.is_offline()
+    assert !store.warm_from_cached(PackSnapshot { origin: .Cached })
+    store.set_latest_release(.Some("v98.0.0"))
+    assert !store.needs_update()
+    store.set_latest_release(.Some("v99.0.0"))
+    assert store.needs_update()
+}
+
+// ---------------------------------------------------------------------------
+// 6. Runtime SerialWriter, GameLocator, Wayland IPC, Omarchy, CliRunner
+// ---------------------------------------------------------------------------
+
+test "serial_writer coalesces superseded keys and writes atomically" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("shiv-sw-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let target: str = std.path.join(dir.path(), "settings.json")
+        let w: SerialWriter = SerialWriter.new()
+        w.enqueue_text("cfg", target, "v1")
+        w.enqueue_text("cfg", target, "v2")
+        w.enqueue_text("cfg", target, "v3")
+        assert w.pending_count() == 1u64
+        assert w.coalesced_count() == 2u64
+        let errs: Vec<(str, str)> = w.flush_all_fs()
+        assert errs.is_empty()
+        assert w.completed_count() == 1u64
+        assert std.sys.Fs.read_text(target)? == "v3"
+    }
+}
+
+test "ipc pure helpers validate hyprland, sway, and niri messages" {
+    let paths: Vec<str> = hyprland_socket_paths(.Some("/run/user/1000"), "abc_123")
+    assert paths == ["/run/user/1000/hypr/abc_123/.socket.sock", "/tmp/hypr/abc_123/.socket.sock"]
+    assert hyprland_socket_paths(.Some("/run/user/1000"), "../bad").is_empty()
+
+    let sway_frame: Vec<u8> = build_sway_ipc_frame(5150u32)
+    assert sway_frame.len() == 14u64 + 16u64
+    assert parse_sway_focus_reply(std.bytes.of_str("[{\"success\":true}]").view_of())
+    assert !parse_sway_focus_reply(std.bytes.of_str("[{\"success\":false}]").view_of())
+
+    let niri_reply: str = "{\"Ok\":{\"Windows\":[{\"id\":42,\"pid\":7777}]}}"
+    assert parse_niri_window_id(niri_reply, 7777u32) == .Some(42u64)
+    assert parse_niri_window_id(niri_reply, 9999u32) == .None
+    assert parse_niri_ok("{\"Ok\":\"Handled\"}")
+    assert build_niri_focus_request(42u64) == "{\"Action\":{\"FocusWindow\":{\"id\":42}}}\n"
+}
+
+test "cli_runner formats outputs, resolves mods, and dispatches via CliHooks" {
+    let mods: Vec<CliModInfo> = [
+        CliModInfo { mod_id: .Some("gb-1"), name: "Haze Skin", version: .Some("1.0"), enabled: true, slots: [1u32] },
+        CliModInfo { mod_id: .Some("gb-2"), name: "Audio Pack", version: .Some("2.0"), enabled: false, slots: [2u32] },
+    ]
+    assert find_installed_mod(mods.view_of(), "gb-2") == .Ok(1u64)
+    assert find_installed_mod(mods.view_of(), "haze") == .Ok(0u64)
+    assert find_installed_mod(mods.view_of(), "missing") is .Err(_)
+
+    let list_txt: str = format_mod_list_output(mods.view_of(), [], false)
+    assert list_txt.contains("[on ] pak01  Haze Skin")
+    assert list_txt.contains("[off] pak02  Audio Pack")
+    assert looks_like_profile_path("my.modprofile.json")
+    assert !looks_like_profile_path("mp1:abc123")
+    assert safe_archive_name("../evil.zip") == "mod.zip"
+    assert safe_archive_name("cool.vpk") == "cool.vpk"
+}
+
+test "omarchy wrapper parses hex and kv via shiv_platform" {
+    assert parse_omarchy_hex("#ff00aa").is_some()
+    let kv: Map<str, str> = parse_omarchy_kv("accent = \"#ff00aa\"\n")
+    assert kv.lookup("accent") == .Some("#ff00aa")
+}

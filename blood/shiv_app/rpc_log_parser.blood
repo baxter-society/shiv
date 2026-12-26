@@ -1,0 +1,435 @@
+/// Zero-regex Deadlock `console.log` event parser and incremental log reader.
+namespace shiv_app
+
+/// Maximum tail window scanned on initial resync (10 MiB).
+pub const RESYNC_BYTES: u64 = 10u64 * 1024u64 * 1024u64
+priv const MAX_READ_CHUNK_BYTES: u64 = 10u64 * 1024u64 * 1024u64
+
+priv fn is_hideout_map(m: str) -> bool {
+    m == "dl_hideout"
+}
+
+priv fn first_word(s: str) -> Option<str> {
+    let t: str = s.trim()
+    if t.is_empty() { return .None }
+    let tb: Vec<u8> = std.bytes.of_str(t)
+    for i in 0u64..tb.len() {
+        if is_ascii_ws(tb[i]) {
+            return .Some(t[0u64..i].clone())
+        }
+    }
+    .Some(t)
+}
+
+priv fn take_ident(s: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let end: u64 = b.len()
+    for i in 0u64..b.len() {
+        if !(is_ascii_alnum(b[i]) || b[i] == 95u8) {
+            end = i
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+/// Normalize a raw hero identifier into lowercase `hero_<name>`, stripping `_v<digits>`.
+pub fn normalize_hero_key(raw: str) -> str {
+    let lower: str = ascii_lower_str(raw)
+    let base: str = match rsplit_once_byte(lower, 95u8) {
+        .Some((head, suffix)) => {
+            if suffix.len() > 1u64 && suffix.starts_with("v")
+                && all_ascii_digits(suffix[1u64..suffix.len()])
+            {
+                head
+            } else {
+                lower
+            }
+        },
+        .None => lower,
+    }
+    if base.starts_with("hero_") { base } else { "hero_$base" }
+}
+
+priv fn parse_steam3_account_id(line: str) -> Option<u32> {
+    let .Some((_, after)) = split_once_str(line, "[U:1:") else { return .None }
+    let .Some((digits, _)) = split_once_byte(after, 93u8) else { return .None }
+    if !all_ascii_digits(digits) { return .None }
+    let id: u64 = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if id == 0u64 || id > std.u32.MAX.to_u64() { return .None }
+    .Some(id.to_u32())
+}
+
+priv fn parse_party_event(line: str) -> Option<(u64, str, u64)> {
+    let .Some((_, rest)) = split_once_str(line, "CMsgGCToClientPartyEvent:") else { return .None }
+    let .Some((_, inside)) = split_once_byte(rest, 123u8) else { return .None }
+    let .Some((body, _)) = split_once_byte(inside, 125u8) else { return .None }
+    let .Some((_, after_party)) = split_once_str(body, "party_id:") else { return .None }
+    let .Some(pid_s) = first_word(after_party) else { return .None }
+    let party_id: u64 = std.num.parse_u64(pid_s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let .Some((_, after_event)) = split_once_str(after_party, "event:") else { return .None }
+    let .Some(event_name) = first_word(after_event) else { return .None }
+    if !event_name.starts_with("k_e") { return .None }
+    let .Some((_, after_acct)) = split_once_str(after_event, "initiator_account_id:") else { return .None }
+    let .Some(acct_s) = first_word(after_acct) else { return .None }
+    let account_id: u64 = std.num.parse_u64(acct_s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some((party_id, event_name, account_id))
+}
+
+priv fn parse_created_physics(line: str) -> Option<str> {
+    let .Some((_, rest)) = split_once_str(line, "[Client] Created physics for") else { return .None }
+    first_word(rest)
+}
+
+priv fn parse_map_info(line: str) -> Option<str> {
+    let .Some((_, rest)) = split_once_str(line, "[Client] Map:") else { return .None }
+    let .Some(after_q) = strip_prefix_str(rest.trim(), "\"") else { return .None }
+    let .Some((map, _)) = split_once_byte(after_q, 34u8) else { return .None }
+    if map.is_empty() { .None } else { .Some(map) }
+}
+
+priv fn parse_lobby_lifecycle(line: str) -> Option<bool> {
+    let .Some((_, rest)) = split_once_str(line, "Lobby ") else { return .None }
+    let parts: Vec<str> = rest.trim().split(" ")
+    if parts.len() < 5u64 { return .None }
+    if !all_ascii_digits(parts[0u64]) || parts[1u64] != "for" || parts[2u64] != "Match"
+        || !all_ascii_digits(parts[3u64])
+    {
+        return .None
+    }
+    if parts[4u64] == "created" {
+        .Some(true)
+    } else if parts[4u64] == "destroyed" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_server_connect(line: str) -> Option<str> {
+    let .Some((_, rest)) = split_once_str(line, "[Client] CL:") else { return .None }
+    let .Some((_, after_to)) = split_once_str(rest, "Connected to '") else { return .None }
+    let .Some((addr, _)) = split_once_byte(after_to, 39u8) else { return .None }
+    if addr.is_empty() { .None } else { .Some(addr) }
+}
+
+priv fn parse_loaded_hero(line: str) -> Option<str> {
+    let .Some((_, rest)) = split_once_str(line, "[Server] Loaded hero ") else { return .None }
+    let .Some((slot, after_slash)) = split_once_byte(rest, 47u8) else { return .None }
+    if !all_ascii_digits(slot) { return .None }
+    let hero: str = take_ident(after_slash)
+    if hero.starts_with("hero_") { .Some(hero) } else { .None }
+}
+
+priv fn parse_client_hero_vmdl(line: str) -> Option<str> {
+    let .Some((_, rest)) = split_once_str(line, "VMDL Camera Pose Success!") else { return .None }
+    let .Some((_, after_models)) = split_once_str(rest, "models/heroes") else { return .None }
+    let after_prefix: str = match strip_prefix_str(after_models, "/") {
+        .Some(s) => s,
+        .None => match strip_prefix_str(after_models, "_wip/") {
+            .Some(s) => s,
+            .None => match strip_prefix_str(after_models, "_staging/") {
+                .Some(s) => s,
+                .None => return .None,
+            },
+        },
+    }
+    let .Some((hero, _)) = split_once_byte(after_prefix, 47u8) else { return .None }
+    let ident: str = take_ident(hero)
+    if !ident.is_empty() && ident.len() == hero.len() { .Some(ident) } else { .None }
+}
+
+priv fn parse_server_disconnect(line: str) -> Option<str> {
+    let .Some((_, rest)) = split_once_str(line, "[Client] Disconnecting from server:") else { return .None }
+    first_word(rest)
+}
+
+priv fn parse_loop_mode_menu(line: str) -> bool {
+    match split_once_str(line, "LoopMode:") {
+        .Some((_, rest)) => rest.trim().starts_with("menu"),
+        .None => false,
+    }
+}
+
+priv fn parse_change_game_state(line: str) -> Option<(str, u32)> {
+    let .Some((_, rest)) = split_once_str(line, "ChangeGameState:") else { return .None }
+    let parts: Vec<str> = rest.trim().split(" ")
+    if parts.len() < 2u64 { return .None }
+    let .Some(inner) = strip_prefix_str(parts[1u64], "(") else { return .None }
+    let .Some(digits) = strip_suffix_str(inner, ")") else { return .None }
+    let id: u64 = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some((ascii_lower_str(parts[0u64]), id.to_u32()))
+}
+
+priv fn parse_hideout_lobby_state(line: str) -> Option<i64> {
+    let .Some((_, rest)) = split_once_str(line, "[Hideout] Hideout Lobby Connection State:") else { return .None }
+    let parts: Vec<str> = rest.trim().split(" ")
+    if parts.len() < 2u64 { return .None }
+    let .Some(inner) = strip_prefix_str(parts[1u64], "(") else { return .None }
+    let .Some(digits) = strip_suffix_str(inner, ")") else { return .None }
+    let id: i64 = std.num.parse_i64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(id)
+}
+
+priv fn parse_host_activate(line: str) -> Option<str> {
+    let .Some((_, rest)) = split_once_str(line, "[HostStateManager] Host activate:") else { return .None }
+    let .Some((_, after_open)) = rsplit_once_byte(rest, 40u8) else { return .None }
+    let .Some((map, _)) = split_once_byte(after_open, 41u8) else { return .None }
+    if map.is_empty() { .None } else { .Some(map) }
+}
+
+priv fn parse_server_shutdown(line: str) -> Option<str> {
+    let .Some((_, rest)) = split_once_str(line, "[Server] SV:") else { return .None }
+    let .Some((_, after)) = split_once_str(rest, "Server shutting down:") else { return .None }
+    first_word(after)
+}
+
+priv fn parse_precaching_heroes(line: str) -> Option<u32> {
+    let .Some((_, rest)) = split_once_str(line, "Precaching ") else { return .None }
+    let .Some((digits, _)) = split_once_str(rest, " heroes in CCitadelGameRules") else { return .None }
+    let count: u64 = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(count.to_u32())
+}
+
+priv fn parse_player_info(line: str) -> Option<u32> {
+    let .Some((_, rest)) = split_once_str(line, "[Client] Players:") else { return .None }
+    let parts: Vec<str> = rest.trim().split(" ")
+    if parts.len() < 6u64 { return .None }
+    let count: u64 = std.num.parse_u64(parts[0u64]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let .Some(bots_digits) = strip_prefix_str(parts[1u64], "(") else { return .None }
+    if !all_ascii_digits(bots_digits) || parts[2u64] != "bots)" || parts[3u64] != "/" {
+        return .None
+    }
+    if !all_ascii_digits(parts[4u64]) || parts[5u64] != "humans" {
+        return .None
+    }
+    .Some(count.to_u32())
+}
+
+priv fn parse_bot_init(line: str) -> bool {
+    let .Some((_, rest)) = split_once_str(line, "Initializing bot for player slot ") else { return false }
+    let .Some((slot, after)) = split_once_byte(rest, 58u8) else { return false }
+    all_ascii_digits(slot) && after.trim().starts_with("k_ECitadelBotDifficulty_")
+}
+
+priv fn try_infer_mode(mut state: GameState) {
+    if state.match_mode != .Unknown || state.pending_player_count == 0u32 {
+        return
+    }
+    if state.map_name == .Some("dl_midtown") {
+        if state.pending_player_count >= 9u32 {
+            state.match_mode = .Standard
+        } else if state.pending_player_count >= 4u32 {
+            state.match_mode = .StreetBrawl
+        }
+    }
+}
+
+priv fn apply_map(mut state: GameState, map_name: str, now_ns: u64) {
+    if state.phase == .Spectating { return }
+    let m: str = ascii_lower_str(map_name)
+    if m.is_empty() || m == "<empty>" { return }
+    if is_hideout_map(m) {
+        state.enter_hideout()
+        state.map_name = .Some(m)
+        return
+    }
+    state.map_name = .Some(m.clone())
+    state.match_mode = .Unknown
+    if m == "new_player_basics" {
+        state.match_mode = .TrainingRange
+    } else if m == "street_test" || m == "street_test_bridge" {
+        state.match_mode = .Standard
+    } else if m == "dl_midtown" && state.local_server {
+        state.match_mode = .Explore
+    } else if m == "dl_midtown" && state.bot_match_pending {
+        state.match_mode = .BotMatch
+    }
+    match state.phase {
+        .MatchIntro | .InQueue | .MainMenu | .Hideout | .InMatch | .PostMatch => {
+            state.enter_match(now_ns)
+            try_infer_mode(mut state)
+        },
+        _ => (),
+    }
+}
+
+priv fn enter_match_intro_if_ready(mut state: GameState) {
+    state.prepare_match_hero_tracking()
+    match state.phase {
+        .MainMenu | .Hideout | .InQueue | .MatchIntro => state.enter_match_intro(),
+        _ => (),
+    }
+}
+
+priv fn end_active_match(mut state: GameState) {
+    match state.phase {
+        .InMatch | .MatchIntro | .Spectating => state.end_match(),
+        _ => (),
+    }
+}
+
+/// Process a single `console.log` line and update `state` in place.
+pub fn process_line(line: str, mut state: GameState, now_ns: u64 = 1u64) {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() { return }
+
+    if state.local_account_id.is_none() {
+        if parse_steam3_account_id(trimmed) is .Some(id) {
+            state.local_account_id = .Some(id)
+        }
+    }
+    if parse_party_event(trimmed) is .Some((party_id, ev, acct)) {
+        state.apply_party_event(party_id, ev, acct)
+    }
+
+    let hideout_map: bool = match state.map_name {
+        .Some(m) => is_hideout_map(m),
+        .None => false,
+    }
+
+    if parse_created_physics(trimmed) is .Some(map) {
+        apply_map(mut state, map, now_ns)
+        return
+    }
+    if parse_map_info(trimmed) is .Some(map) {
+        if map != "start" {
+            apply_map(mut state, map, now_ns)
+            return
+        }
+    }
+    if trimmed.contains("k_EMsgClientToGCStartMatchmaking") {
+        if state.phase == .Hideout || state.phase == .MainMenu {
+            state.enter_queue()
+        }
+        return
+    }
+    if trimmed.contains("k_EMsgClientToGCStopMatchmaking") {
+        state.bot_match_pending = false
+        if state.phase == .InQueue {
+            state.leave_queue()
+        }
+        return
+    }
+    if parse_lobby_lifecycle(trimmed) is .Some(created) {
+        if created { enter_match_intro_if_ready(mut state) } else { state.end_match() }
+        return
+    }
+    if trimmed.contains("Playing Broadcast") {
+        state.enter_spectating()
+        state.hideout_loaded = false
+        return
+    }
+    if parse_server_connect(trimmed) is .Some(addr) {
+        let low_addr: str = ascii_lower_str(addr)
+        if !low_addr.contains("loopback") {
+            state.local_server = low_addr.starts_with("127.0.0.1")
+            enter_match_intro_if_ready(mut state)
+        }
+        return
+    }
+    if parse_loaded_hero(trimmed) is .Some(hero) {
+        if state.phase != .Hideout || state.hideout_loaded {
+            state.apply_hero_signal(normalize_hero_key(hero))
+        }
+        return
+    }
+    if parse_client_hero_vmdl(trimmed) is .Some(hero) {
+        state.apply_hero_signal(normalize_hero_key(hero))
+        return
+    }
+    if parse_server_disconnect(trimmed) is .Some(reason) {
+        let up: str = ascii_upper_str(reason)
+        if up.contains("EXITING") {
+            state.reset()
+        } else if !up.contains("LOOPDEACTIVATE") {
+            end_active_match(mut state)
+        }
+        return
+    }
+    if parse_loop_mode_menu(trimmed) {
+        end_active_match(mut state)
+        return
+    }
+    if parse_change_game_state(trimmed) is .Some((name, id)) {
+        if state.phase != .Spectating && !hideout_map && !state.hideout_loaded {
+            if name == "matchintro" || id == 4u32 {
+                state.enter_match_intro()
+            } else if name == "gameinprogress" || name == "inprogress" || id == 7u32 {
+                state.start_match(now_ns)
+            } else if name == "postgame" || id == 6u32 {
+                state.end_match()
+            }
+        }
+        return
+    }
+    if parse_hideout_lobby_state(trimmed) is .Some(lobby_id) {
+        if lobby_id == 0i64 && state.phase == .Hideout {
+            state.clear_party()
+        }
+        return
+    }
+    if parse_host_activate(trimmed) is .Some(map) {
+        if is_hideout_map(ascii_lower_str(map)) {
+            state.hideout_loaded = true
+        }
+        return
+    }
+    if parse_server_shutdown(trimmed) is .Some(reason) {
+        if ascii_upper_str(reason).contains("EXITING") {
+            state.reset()
+        }
+        return
+    }
+    if trimmed.contains("Dispatching EventAppShutdown_t") || trimmed.contains("Source2Shutdown") {
+        state.reset()
+        return
+    }
+    if parse_precaching_heroes(trimmed) is .Some(count) {
+        if count > 0u32 { state.hideout_loaded = false }
+        return
+    }
+    if parse_player_info(trimmed) is .Some(count) {
+        if state.phase == .Hideout && hideout_map && count > 0u32 {
+            state.apply_hideout_player_count(count)
+        } else if state.phase == .MatchIntro || state.phase == .InMatch {
+            if count > 0u32 && count > state.pending_player_count {
+                state.pending_player_count = count
+            }
+            if state.phase == .InMatch {
+                try_infer_mode(mut state)
+            }
+        }
+        return
+    }
+    if parse_bot_init(trimmed) {
+        if (state.phase == .MatchIntro || state.phase == .InMatch) && state.match_mode == .Unknown {
+            state.match_mode = .BotMatch
+        }
+        return
+    }
+    if trimmed.contains("CCitadel_PlayController::StartBotMatch") {
+        state.bot_match_pending = true
+    }
+}
+
+/// Incrementally read newly appended lines starting at `offset`, returning `(lines, new_offset)`.
+/// When `skip_partial` is true, drops the potentially cut first line at the seek boundary.
+pub fn read_lines_from(path: str, offset: u64, skip_partial: bool) -> (Vec<str>, u64) needs { std.sys.Fs } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(path, .Read)? }
+    let .Ok(fd) = fd_res else { return ([], offset) }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let read_res: Result<u64, std.sys.IoError> = try { std.sys.Fs.read_at(fd, offset, MAX_READ_CHUNK_BYTES, mut buf)? }
+    let close_res: Result<(), std.sys.IoError> = try { std.sys.Fs.close(move fd)? }
+    if close_res is .Err(_) { () }
+    let .Ok(read_n) = read_res else { return ([], offset) }
+    if read_n == 0u64 { return ([], offset) }
+    let text: str = std.text.from_utf8_lossy(buf.view_of())
+    let raw_lines: Vec<str> = text.lines()
+    let out: Vec<str> = []
+    let start: u64 = if skip_partial { 1u64 } else { 0u64 }
+    for i in start..raw_lines.len() {
+        out.push(raw_lines[i].clone())
+    }
+    (out, offset + read_n)
+}

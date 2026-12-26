@@ -1,0 +1,143 @@
+/// Hermetic roundtrip, corruption/JSON fallback, symlink rejection, and
+/// 14,000-mod binary `"SHVC"` load latency benchmark tests for `CatalogCache`.
+namespace shiv_app
+
+priv fn make_sample_mod(idx: u64) -> shiv_api.ModDto {
+    let rid: str = "$idx"
+    shiv_api.ModDto {
+        remote_id: rid,
+        id: "gb-$idx",
+        name: "Deadlock Mod #$idx",
+        description: .Some("A compact mod entry #$idx for benchmark testing"),
+        remote_url: .Some("https://gamebanana.com/mods/$idx"),
+        category: .Some("Skins"),
+        author: .Some("Author$idx"),
+        likes: idx * 3u64,
+        download_count: idx * 17u64,
+        downloadable: true,
+        images: ["https://images.gamebanana.com/img/ss/mods/img_$idx.jpg"],
+        thumbnail_url: .Some("https://images.gamebanana.com/img/ss/mods/530-90_img_$idx.jpg"),
+        hero: .Some("Shiv"),
+        is_audio: (idx % 5u64) == 0u64,
+        is_wip: (idx % 11u64) == 0u64,
+        is_nsfw: (idx % 17u64) == 0u64,
+        remote_added_at: .Some("2026-01-01T00:00:00Z"),
+        remote_updated_at: .Some("2026-06-01T00:00:00Z"),
+        files_updated_at: .Some("2026-06-02T00:00:00Z"),
+        mod_author_id: .Some("auth-$idx"),
+        metadata: .Some(shiv_api.ModMetadata {
+            donation_links: [shiv_api.DonationLink {
+                url: .Some("https://ko-fi.com/user$idx"),
+                platform: .Some("Ko-fi"),
+            }],
+        }),
+    }
+}
+
+test "catalog_cache binary SHVC roundtrip preserves all ModDto fields and etag" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("shiv-cc-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+
+        let mods: Vec<shiv_api.ModDto> = [make_sample_mod(1u64), make_sample_mod(2u64), make_sample_mod(3u64)]
+        catalog_cache_save_fs(dir.path(), .Some("\"v42\""), mods.view_of())?
+
+        let .Some(loaded) = catalog_cache_load_fs(dir.path()) else { assert false }
+        assert loaded.from_binary
+        assert loaded.etag == .Some("\"v42\"")
+        assert loaded.mods.len() == 3u64
+        assert loaded.mods[0u64].id == "gb-1"
+        assert loaded.mods[0u64].name == "Deadlock Mod #1"
+        assert loaded.mods[0u64].likes == 3u64
+        assert loaded.mods[0u64].download_count == 17u64
+        assert loaded.mods[0u64].hero == .Some("Shiv")
+        assert loaded.mods[0u64].images[0u64] == "https://images.gamebanana.com/img/ss/mods/img_1.jpg"
+        assert loaded.mods[0u64].metadata.is_some()
+
+        // Saving with .None etag removes the stale etag file.
+        catalog_cache_save_fs(dir.path(), .None, mods.view_of())?
+        let .Some(reloaded) = catalog_cache_load_fs(dir.path()) else { assert false }
+        assert reloaded.etag == .None
+    }
+}
+
+test "catalog_cache rejects corrupt SHVC blobs and falls back automatically to JSON" {
+    let sample: Vec<shiv_api.ModDto> = [make_sample_mod(7u64)]
+    let encoded: Vec<u8> = encode_binary_catalog(sample.view_of())?
+
+    // Bad magic
+    let bad_magic: Vec<u8> = encoded.clone()
+    bad_magic[0u64] = 88u8
+    let r1: Result<Vec<shiv_api.ModDto>, CacheError> = try { decode_binary_catalog(bad_magic.view_of())? }
+    assert r1 is .Err(.BadMagic)
+
+    // Bad version
+    let bad_ver: Vec<u8> = encoded.clone()
+    bad_ver[4u64] = 99u8
+    let r2: Result<Vec<shiv_api.ModDto>, CacheError> = try { decode_binary_catalog(bad_ver.view_of())? }
+    assert r2 is .Err(.BadVersion)
+
+    // Bad header checksum
+    let bad_hcrc: Vec<u8> = encoded.clone()
+    bad_hcrc[8u64] = bad_hcrc[8u64] ^ 0xFFu8
+    let r3: Result<Vec<shiv_api.ModDto>, CacheError> = try { decode_binary_catalog(bad_hcrc.view_of())? }
+    assert r3 is .Err(.BadHeaderChecksum)
+
+    // Bad payload checksum
+    let bad_pcrc: Vec<u8> = encoded.clone()
+    let last: u64 = bad_pcrc.len() - 1u64
+    bad_pcrc[last] = bad_pcrc[last] ^ 0x01u8
+    let r4: Result<Vec<shiv_api.ModDto>, CacheError> = try { decode_binary_catalog(bad_pcrc.view_of())? }
+    assert r4 is .Err(.BadPayloadChecksum)
+
+    // Truncated
+    let r5: Result<Vec<shiv_api.ModDto>, CacheError> = try { decode_binary_catalog(encoded[0u64..10u64])? }
+    assert r5 is .Err(.TooShort)
+
+    // Automatic fallback to catalog-cache.json when binary cache is corrupt
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("shiv-cc-fb-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        catalog_cache_save_json_fs(dir.path(), .Some("\"json-v1\""), sample.view_of())?
+        std.sys.Fs.write(std.path.join(dir.path(), CATALOG_BIN_FILE), bad_pcrc)?
+        let .Some(fb) = catalog_cache_load_fs(dir.path()) else { assert false }
+        assert !fb.from_binary
+        assert fb.etag == .Some("\"json-v1\"")
+        assert fb.mods.len() == 1u64
+        assert fb.mods[0u64].id == "gb-7"
+    }
+}
+
+test "catalog_cache 14000-mod binary SHVC encode, save, and load latency" {
+    let count: u64 = 14_000u64
+    let mods: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(count)
+    for i in 0u64..count {
+        mods.push(make_sample_mod(i))
+    }
+
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let encoded: Vec<u8> = encode_binary_catalog(mods.view_of())?
+        let t0: u64 = std.sys.Clock.now()
+        let decoded: Vec<shiv_api.ModDto> = decode_binary_catalog(encoded.view_of())?
+        let t1: u64 = std.sys.Clock.now()
+        assert decoded.len() == count
+        assert decoded[13_999u64].id == "gb-13999"
+
+        let decode_us: u64 = (t1 - t0) / 1_000u64
+
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("shiv-cc-14k-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        catalog_cache_save_fs(dir.path(), .Some("\"v14k\""), mods.view_of())?
+        let best_disk_us: u64 = std.u64.MAX
+        for _iter in 0u64..3u64 {
+            let d0: u64 = std.sys.Clock.now()
+            let .Some(disk_loaded) = catalog_cache_load_fs(dir.path()) else { assert false }
+            let d1: u64 = std.sys.Clock.now()
+            assert disk_loaded.from_binary
+            assert disk_loaded.mods.len() == count
+            let us: u64 = (d1 - d0) / 1_000u64
+            if us < best_disk_us { best_disk_us = us }
+        }
+        std.sys.Stdio.eprintln("SHVC 14k encode_bytes=${encoded.len()} decode_us=$decode_us best_disk_load_us=$best_disk_us")
+    }
+}

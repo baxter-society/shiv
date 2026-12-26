@@ -1,0 +1,330 @@
+/// On-demand, token-authenticated loopback HTTP bridge (`127.0.0.1` ephemeral port)
+/// allowing CompLock web builders to send compiled `.vpk` packages directly into Shiv.
+namespace shiv_app
+
+pub const MAX_BUILDER_HEADER_BYTES: u64 = 16u64 * 1024u64
+pub const MAX_BUILDER_PAK_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_BUILDER_CONNS: u64 = 8u64
+
+pub const MIRROR_HPBAR_BUILDER_URL: str = "https://deadlockconfig.com/hpbars"
+pub const MIRROR_HITSOUND_BUILDER_URL: str = "https://deadlockconfig.com/hitsound"
+
+/// Web builder flavor supported by `BuilderBridge`.
+@derive(std.Eq, std.Show, Copy)
+pub enum BuilderKind {
+    HpBars,
+    Hitsound,
+}
+
+/// Wire identifier expected in the `X-Shiv-Kind` header.
+pub fn BuilderKind.as_str(k: BuilderKind) -> str {
+    match k {
+        .HpBars => "hpbars",
+        .Hitsound => "hitsound",
+    }
+}
+
+/// Parse the `X-Shiv-Kind` header value (case-insensitive).
+pub fn BuilderKind.from_header(raw: str) -> Option<BuilderKind> {
+    let low: str = ascii_lower_str(raw.trim())
+    if low == "hpbars" {
+        .Some(.HpBars)
+    } else if low == "hitsound" {
+        .Some(.Hitsound)
+    } else {
+        .None
+    }
+}
+
+/// Base HTTPS URL for opening this builder on the CompLock mirror.
+pub fn BuilderKind.base_url(k: BuilderKind) -> str {
+    match k {
+        .HpBars => MIRROR_HPBAR_BUILDER_URL,
+        .Hitsound => MIRROR_HITSOUND_BUILDER_URL,
+    }
+}
+
+/// Whether the bridge freshly installed a builder pak or replaced an existing one.
+@derive(std.Eq, std.Show, Copy)
+pub enum BuilderInstallAction {
+    Installed,
+    Updated,
+}
+
+/// Staged builder `.vpk` awaiting explicit user confirmation before installation.
+@derive(std.Eq, std.Show)
+pub struct PendingBuilderUpload {
+    pub kind: BuilderKind,
+    pub staged_path: str,
+    pub byte_len: u64,
+    pub existing_mod_id: Option<str> = .None,
+    pub existing_name: Option<str> = .None,
+    pub existing_pak: Option<str> = .None,
+}
+
+/// Summary emitted after a builder `.vpk` is installed or updated cleanly on disk.
+@derive(std.Eq, std.Show)
+pub struct BuilderInstallEvent {
+    pub kind: BuilderKind,
+    pub action: BuilderInstallAction,
+    pub mod_id: str,
+    pub name: str,
+    pub pak: Option<str> = .None,
+}
+
+/// Parsed HTTP/1.1 request head.
+pub struct ParsedHttpHeader {
+    pub method: str,
+    pub path: str,
+    pub headers: Map<str, str>,
+    pub body_prefix: Vec<u8>,
+}
+
+/// HTTP header parse errors.
+@derive(std.Eq, std.Show)
+pub enum HttpHeaderError {
+    TooLarge,
+    BadRequest(str),
+}
+
+/// Validation failure returned by `validate_builder_post`.
+@derive(std.Eq, std.Show)
+pub struct BridgeHttpError {
+    pub status: u16,
+    pub reason: str,
+    pub message: str,
+}
+
+/// Constant-time byte-slice equality for bearer token verification.
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..a.len() {
+        diff |= a[i] ^ b[i]
+    }
+    diff == 0u8
+}
+
+/// Generate a 64-hex-char per-session bearer token from OS CSPRNG.
+pub fn generate_bridge_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64)?
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Validate the `Authorization: Bearer <token>` header in constant time.
+pub fn bridge_auth_ok(headers: Map<str, str>, expected_token: str) -> bool {
+    let .Some(val) = headers.lookup("authorization") else { return false }
+    let tok_opt: Option<str> = match strip_prefix_str(val, "Bearer ") {
+        .Some(t) => .Some(t),
+        .None => strip_prefix_str(val, "bearer "),
+    }
+    let .Some(raw_tok) = tok_opt else { return false }
+    ct_eq(std.bytes.of_str(raw_tok.trim()).view_of(), std.bytes.of_str(expected_token).view_of())
+}
+
+/// Check that the `Origin` header matches `allowed_origin` exactly (no wildcards or suffixes).
+pub fn bridge_origin_ok(headers: Map<str, str>, allowed_origin: str) -> bool {
+    match headers.lookup("origin") {
+        .Some(orig) => orig == allowed_origin,
+        .None => false,
+    }
+}
+
+/// Parse an HTTP/1.1 request head bounded by `MAX_BUILDER_HEADER_BYTES`.
+pub fn parse_http_header(raw: [u8]) -> ParsedHttpHeader fails { HttpHeaderError } {
+    let .Some(header_end) = find_bytes_4(raw, 13u8, 10u8, 13u8, 10u8) else {
+        if raw.len() >= MAX_BUILDER_HEADER_BYTES {
+            fail .TooLarge
+        }
+        fail .BadRequest("Incomplete HTTP header.")
+    }
+    if header_end > MAX_BUILDER_HEADER_BYTES {
+        fail .TooLarge
+    }
+    let head_str: str = std.text.from_utf8_slice(raw[0u64..header_end]) catch { _ => fail .BadRequest("Invalid UTF-8 headers.") }
+    let lines: Vec<str> = head_str.split("\r\n")
+    if lines.is_empty() {
+        fail .BadRequest("Missing request line.")
+    }
+    let req_parts: Vec<str> = lines[0u64].split(" ")
+    if req_parts.len() < 2u64 || req_parts[0u64].is_empty() || req_parts[1u64].is_empty() {
+        fail .BadRequest("Malformed request line.")
+    }
+    let method: str = ascii_upper_str(req_parts[0u64])
+    let path: str = match split_once_byte(req_parts[1u64], 63u8) {
+        .Some((p, _)) => p,
+        .None => req_parts[1u64].clone(),
+    }
+    let headers: Map<str, str> = Map.new<str, str>()
+    for i in 1u64..lines.len() {
+        if lines[i].is_empty() { continue }
+        let .Some((k, v)) = split_once_byte(lines[i], 58u8) else { continue }
+        headers.insert(ascii_lower_str(k.trim()), v.trim())
+    }
+    let body_prefix: Vec<u8> = []
+    for i in (header_end + 4u64)..raw.len() {
+        body_prefix.push(raw[i])
+    }
+    ParsedHttpHeader {
+        method: method,
+        path: path,
+        headers: headers,
+        body_prefix: body_prefix,
+    }
+}
+
+/// Validate headers for `POST /v1/builder-pak` (auth, kind, no chunked TE, bounded Content-Length).
+pub fn validate_builder_post(req: ParsedHttpHeader, expected_token: str) -> Result<(BuilderKind, u64), BridgeHttpError> {
+    if !bridge_auth_ok(req.headers, expected_token) {
+        return .Err(BridgeHttpError { status: 401u16, reason: "Unauthorized", message: "Unauthorized." })
+    }
+    let kind_opt: Option<BuilderKind> = match req.headers.lookup("x-shiv-kind") {
+        .Some(v) => BuilderKind.from_header(v),
+        .None => .None,
+    }
+    let .Some(kind) = kind_opt else {
+        return .Err(BridgeHttpError { status: 400u16, reason: "Bad Request", message: "Missing or invalid X-Shiv-Kind." })
+    }
+    if req.headers.contains("transfer-encoding") {
+        return .Err(BridgeHttpError { status: 400u16, reason: "Bad Request", message: "Chunked encoding not supported." })
+    }
+    let .Some(cl_str) = req.headers.lookup("content-length") else {
+        return .Err(BridgeHttpError { status: 400u16, reason: "Bad Request", message: "Missing Content-Length." })
+    }
+    let content_len: u64 = std.num.parse_u64(cl_str) catch { _ => {
+        return .Err(BridgeHttpError { status: 400u16, reason: "Bad Request", message: "Invalid Content-Length." })
+    } }
+    if content_len == 0u64 {
+        return .Err(BridgeHttpError { status: 400u16, reason: "Bad Request", message: "Empty VPK body." })
+    }
+    if content_len > MAX_BUILDER_PAK_BYTES {
+        return .Err(BridgeHttpError { status: 413u16, reason: "Payload Too Large", message: "Uploaded VPK exceeds 16 MiB limit." })
+    }
+    .Ok((kind, content_len))
+}
+
+/// Format CORS headers for `origin` (or just `Vary: Origin` when refused).
+pub fn bridge_cors_headers(origin: Option<str>) -> str {
+    match origin {
+        .Some(orig) => "Access-Control-Allow-Origin: $orig\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Shiv-Kind\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n",
+        .None => "Vary: Origin\r\n",
+    }
+}
+
+/// Build a JSON error payload.
+pub fn bridge_error_json(message: str) -> str {
+    "{\"ok\":false,\"error\":\"${json_escape_str(message)}\"}"
+}
+
+/// Build a `202 Accepted` pending-upload JSON payload.
+pub fn bridge_pending_json(name: str, pak: Option<str>) -> str {
+    let pak_field: str = match pak {
+        .Some(p) => "\"${json_escape_str(p)}\"",
+        .None => "null",
+    }
+    "{\"ok\":true,\"action\":\"pending\",\"name\":\"${json_escape_str(name)}\",\"pak\":$pak_field}"
+}
+
+/// Build an HTTP/1.1 `204 No Content` response.
+pub fn build_empty_http_response(status: u16, reason: str, origin: Option<str>) -> str {
+    "HTTP/1.1 $status $reason\r\nContent-Length: 0\r\nConnection: close\r\n${bridge_cors_headers(origin)}\r\n"
+}
+
+/// Build an HTTP/1.1 JSON response.
+pub fn build_json_http_response(status: u16, reason: str, origin: Option<str>, body: str) -> str {
+    let len: u64 = body.len()
+    "HTTP/1.1 $status $reason\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: $len\r\nConnection: close\r\n${bridge_cors_headers(origin)}\r\n$body"
+}
+
+/// Full mirror URL carrying `?shiv_port=...&shiv_token=...` for one-click `Send to Shiv`.
+pub fn builder_launch_url(kind: BuilderKind, port: u16, token: str) -> str {
+    "${kind.base_url()}?shiv_port=$port&shiv_token=$token"
+}
+
+/// Bound `127.0.0.1` loopback HTTP listener for CompLock web builder uploads.
+pub linear struct BuilderBridge {
+    listener: std.os.Fd,
+    port: u16,
+    token: str,
+    allowed_origin: str,
+    stopped: bool,
+}
+
+/// Bind `BuilderBridge` to an ephemeral `127.0.0.1:0` TCP port with a fresh CSPRNG token.
+pub fn BuilderBridge.bind(allowed_origin: str) -> BuilderBridge needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let port: u16 = std.sys.Net.local_port(listener) catch { e => {
+        let close_res: Result<(), std.sys.IoError> = try { std.sys.Net.close(move listener)? }
+        if close_res is .Err(_) { () }
+        fail e
+    } }
+    let tok: str = generate_bridge_token() catch { e => {
+        let close_res: Result<(), std.sys.IoError> = try { std.sys.Net.close(move listener)? }
+        if close_res is .Err(_) { () }
+        fail e
+    } }
+    BuilderBridge {
+        listener: move listener,
+        port: port,
+        token: tok,
+        allowed_origin: allowed_origin.clone(),
+        stopped: false,
+    }
+}
+
+/// Ephemeral loopback TCP port the bridge is listening on.
+pub fn BuilderBridge.port(b: BuilderBridge) -> u16 { b.port }
+
+/// Per-session bearer token paired with `shiv_port`.
+pub fn BuilderBridge.token(b: BuilderBridge) -> str { b.token.clone() }
+
+/// Full URL to open a builder page pre-paired with this bridge.
+pub fn BuilderBridge.builder_url(b: BuilderBridge, kind: BuilderKind) -> str {
+    builder_launch_url(kind, b.port, b.token)
+}
+
+/// Route one request head + body validation into an HTTP response string.
+/// Returns `.Some((kind, content_len, body_prefix))` when caller should read & stage a POST body.
+pub fn route_bridge_request(
+    req: ParsedHttpHeader,
+    allowed_origin: str,
+    expected_token: str,
+) -> (str, Option<(BuilderKind, u64)>) {
+    if !bridge_origin_ok(req.headers, allowed_origin) {
+        return (build_json_http_response(403u16, "Forbidden", .None, bridge_error_json("Origin not allowed.")), .None)
+    }
+    let cors: Option<str> = .Some(allowed_origin.clone())
+    if req.method == "OPTIONS" && (req.path == "/v1/health" || req.path == "/v1/builder-pak") {
+        return (build_empty_http_response(204u16, "No Content", cors), .None)
+    }
+    if req.method == "GET" && req.path == "/v1/health" {
+        if !bridge_auth_ok(req.headers, expected_token) {
+            return (build_json_http_response(401u16, "Unauthorized", cors, bridge_error_json("Unauthorized.")), .None)
+        }
+        return (build_json_http_response(200u16, "OK", cors, "{\"ok\":true,\"service\":\"shiv\"}"), .None)
+    }
+    if req.method == "POST" && req.path == "/v1/builder-pak" {
+        match validate_builder_post(req, expected_token) {
+            .Ok((kind, clen)) => return ("", .Some((kind, clen))),
+            .Err(err) => return (build_json_http_response(err.status, err.reason, cors, bridge_error_json(err.message)), .None),
+        }
+    }
+    if req.path == "/v1/health" || req.path == "/v1/builder-pak" {
+        return (build_json_http_response(405u16, "Method Not Allowed", cors, bridge_error_json("Method not allowed.")), .None)
+    }
+    (build_json_http_response(404u16, "Not Found", cors, bridge_error_json("Not found.")), .None)
+}
+
+/// Remove a discarded staged builder upload file.
+pub fn discard_pending_upload(upload: PendingBuilderUpload) -> bool needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(upload.staged_path)? }
+    res.is_ok()
+}
+
+/// Close the underlying TCP listener socket.
+pub fn BuilderBridge.close(move b: BuilderBridge) -> bool needs { std.sys.Net } {
+    let BuilderBridge { listener, .. } = move b
+    let res: Result<(), std.sys.IoError> = try { std.sys.Net.close(move listener)? }
+    res.is_ok()
+}

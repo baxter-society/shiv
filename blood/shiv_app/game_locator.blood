@@ -1,0 +1,104 @@
+/// Cached game-install discovery honoring explicit settings and `SHIV_GAME_ROOT` overrides.
+///
+/// Decoupled from `shiv_core` via a minimal `GamePaths` struct and locator seam so
+/// Wave 2 merge plugs `shiv_core.game.locate` directly into `locate_game_with`.
+namespace shiv_app
+
+/// TTL for cached auto-detection results (3 seconds in nanoseconds).
+pub const GAME_LOCATE_TTL_NS: u64 = 3_000_000_000u64
+
+/// Canonical filesystem layout of a Deadlock installation.
+@derive(std.Eq, std.Show)
+pub struct GamePaths {
+    pub root: str,
+}
+
+/// Construct `GamePaths` from the Deadlock root directory.
+pub fn GamePaths.from_root(root: str) -> GamePaths {
+    GamePaths { root: root.clone() }
+}
+
+/// Path to `game/citadel`.
+pub fn GamePaths.citadel_dir(p: GamePaths) -> str {
+    std.path.join(std.path.join(p.root, "game"), "citadel")
+}
+
+/// Path to `game/citadel/addons`.
+pub fn GamePaths.addons_dir(p: GamePaths) -> str {
+    std.path.join(p.citadel_dir(), "addons")
+}
+
+/// Path to `game/citadel/gameinfo.gi`.
+pub fn GamePaths.gameinfo_path(p: GamePaths) -> str {
+    std.path.join(p.citadel_dir(), "gameinfo.gi")
+}
+
+/// Path to `game/citadel/console.log`.
+pub fn GamePaths.console_log(p: GamePaths) -> str {
+    std.path.join(p.citadel_dir(), "console.log")
+}
+
+/// Stateful game-location cache honoring Settings override and `SHIV_GAME_ROOT`.
+pub struct GameLocator {
+    override_root: Option<str> = .None,
+    cached_paths: Option<GamePaths> = .None,
+    cached_at_ns: u64 = 0u64,
+}
+
+/// Create a fresh locator cache with no override set.
+pub fn GameLocator.new() -> GameLocator {
+    GameLocator {}
+}
+
+/// Override the detected Deadlock directory (from Settings) and clear cache.
+pub fn GameLocator.set_override(mut loc: GameLocator, root: Option<str>) {
+    loc.override_root = match root {
+        .Some(r) => {
+            let t: str = r.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+    loc.cached_paths = .None
+    loc.cached_at_ns = 0u64
+}
+
+/// Drop any cached auto-detection result.
+pub fn GameLocator.clear_cache(mut loc: GameLocator) {
+    loc.cached_paths = .None
+    loc.cached_at_ns = 0u64
+}
+
+/// Locate Deadlock, preferring `SHIV_GAME_ROOT`, then the Settings override,
+/// then a fresh TTL-cached lookup from `detect`.
+pub fn GameLocator.locate_with(
+    mut loc: GameLocator,
+    allow_env_override: bool,
+    detect: || -> Result<GamePaths, str>,
+) -> Result<GamePaths, str> needs { std.sys.Clock, std.sys.Env } {
+    if allow_env_override {
+        if std.sys.Env.var("SHIV_GAME_ROOT") is .Some(env_root) {
+            let t: str = env_root.trim()
+            if !t.is_empty() {
+                return .Ok(GamePaths.from_root(t))
+            }
+        }
+    }
+    if loc.override_root is .Some(ovr) {
+        return .Ok(GamePaths.from_root(ovr))
+    }
+    let now: u64 = std.sys.Clock.now()
+    if loc.cached_paths is .Some(cached) {
+        if now >= loc.cached_at_ns && (now - loc.cached_at_ns) < GAME_LOCATE_TTL_NS {
+            return .Ok(cached.clone())
+        }
+    }
+    match detect() {
+        .Ok(found) => {
+            loc.cached_paths = .Some(found.clone())
+            loc.cached_at_ns = now
+            .Ok(found)
+        },
+        .Err(e) => .Err(e),
+    }
+}
