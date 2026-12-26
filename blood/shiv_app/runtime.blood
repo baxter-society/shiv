@@ -1,0 +1,217 @@
+/// Process memory release, coalesced background atomic disk writer (`SerialWriter`),
+/// and validated external link opening shared across Shiv frontends.
+namespace shiv_app
+
+/// Return freed heap pages back to the OS (`malloc_trim(0)` on glibc Linux).
+pub fn release_freed_memory() -> bool needs { shiv_platform.PlatformSys } {
+    shiv_platform.malloc_trim_zero()
+}
+
+/// Coalesce and decommit freed backend heap pages when entering idle rest.
+pub fn compact_heap_at_rest() -> bool needs { shiv_platform.PlatformSys } {
+    shiv_platform.malloc_trim_zero()
+}
+
+/// Read OS-native process private memory stats via `shiv_platform`.
+pub fn process_memory_stats() -> shiv_platform.MemoryStats needs { shiv_platform.PlatformSys } fails { shiv_platform.Error } {
+    let st: shiv_platform.MemoryStats = shiv_platform.self_memory_stats()?
+    st
+}
+
+/// Format an internal worker failure payload into a user-facing error message.
+pub fn panic_text(detail: str) -> str {
+    let d: str = if detail.trim().is_empty() { "unknown cause" } else { detail.trim() }
+    "Shiv hit an internal error and stopped this task ($d). Try again; if it keeps happening, please report it."
+}
+
+/// Validate `url` as a safe web link and open it in the OS browser.
+/// Returns `Ok(false)` when a non-web URL is intentionally ignored.
+pub fn open_system_link(url: str) -> bool needs { shiv_platform.PlatformSys } fails { shiv_platform.Error } {
+    if !shiv_platform.validate_url(url) {
+        return false
+    }
+    shiv_platform.open_url(url)?
+    true
+}
+
+/// One queued write job for `SerialWriter`.
+@derive(std.Eq)
+pub struct SaveJob {
+    pub key: str,
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+/// Serialized, coalescing atomic disk writer.
+///
+/// Rapid saves targeting the same `key` overwrite the pending slot before the
+/// background worker executes them, so bursts of edits never spawn a thread per
+/// save or race older bytes over newer state. Zero polling: workers park on
+/// `std.sync.Channel.recv()`.
+pub struct SerialWriter {
+    pending: Map<str, SaveJob>,
+    order: Vec<str>,
+    writes_completed: u64 = 0u64,
+    writes_coalesced: u64 = 0u64,
+}
+
+/// Create an empty coalescing writer.
+pub fn SerialWriter.new() -> SerialWriter {
+    SerialWriter {
+        pending: Map.new<str, SaveJob>(),
+        order: [],
+        writes_completed: 0u64,
+        writes_coalesced: 0u64,
+    }
+}
+
+/// Queue a write under `key`, replacing any unstarted save with the same key.
+pub fn SerialWriter.enqueue(mut w: SerialWriter, key: str, path: str, move bytes: Vec<u8>) {
+    if w.pending.contains(key) {
+        w.writes_coalesced += 1u64
+    } else {
+        w.order.push(key.clone())
+    }
+    w.pending.insert(key.clone(), SaveJob { key: key.clone(), path: path.clone(), bytes: move bytes })
+}
+
+/// Queue a UTF-8 text write under `key`, coalescing superseded edits.
+pub fn SerialWriter.enqueue_text(mut w: SerialWriter, key: str, path: str, text: str) {
+    w.enqueue(key, path, std.bytes.of_str(text))
+}
+
+/// Number of distinct keys waiting to flush.
+pub fn SerialWriter.pending_count(w: SerialWriter) -> u64 {
+    w.order.len()
+}
+
+/// Total number of atomic writes completed so far.
+pub fn SerialWriter.completed_count(w: SerialWriter) -> u64 {
+    w.writes_completed
+}
+
+/// Total number of superseded writes coalesced away before hitting disk.
+pub fn SerialWriter.coalesced_count(w: SerialWriter) -> u64 {
+    w.writes_coalesced
+}
+
+/// Drain and atomically flush all pending jobs in FIFO key order.
+/// Returns the list of `(key, error_message)` for any writes that failed.
+pub fn SerialWriter.flush_all(mut w: SerialWriter) -> Vec<(str, str)> needs { shiv_platform.PlatformSys, std.sys.Fs } {
+    let errs: Vec<(str, str)> = []
+    let keys: Vec<str> = std.mem.take(mut w.order)
+    let jobs: Map<str, SaveJob> = std.mem.replace(mut w.pending, Map.new<str, SaveJob>())
+    for i in 0u64..keys.len() {
+        let key: str = keys[i]
+        let .Some(job) = jobs.remove(key) else { continue }
+        if path_parent_str(job.path) is .Some(dir) {
+            let mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir)? }
+            if mk is .Err(e) {
+                errs.push((job.key, "$e"))
+                continue
+            }
+        }
+        let res: Result<(), shiv_platform.Error> = try {
+            shiv_platform.write_atomic(job.path, job.bytes.view_of())?
+        }
+        match res {
+            .Ok(()) => w.writes_completed += 1u64,
+            .Err(e) => errs.push((job.key, "$e")),
+        }
+    }
+    errs
+}
+
+/// Drain and atomically flush all pending jobs using pure `std.sys.Fs`.
+pub fn SerialWriter.flush_all_fs(mut w: SerialWriter) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let errs: Vec<(str, str)> = []
+    let keys: Vec<str> = std.mem.take(mut w.order)
+    let jobs: Map<str, SaveJob> = std.mem.replace(mut w.pending, Map.new<str, SaveJob>())
+    for i in 0u64..keys.len() {
+        let key: str = keys[i]
+        let .Some(job) = jobs.remove(key) else { continue }
+        let res: Result<(), std.sys.IoError> = try {
+            write_atomic_fs(job.path, job.bytes.view_of())?
+        }
+        match res {
+            .Ok(()) => w.writes_completed += 1u64,
+            .Err(e) => errs.push((job.key, "$e")),
+        }
+    }
+    errs
+}
+
+/// Event-loop-friendly background writer handle backed by a zero-poll MPMC channel.
+///
+/// Send jobs with `submit` / `submit_text`, drain them in a dedicated worker loop
+/// calling `run_serial_writer_loop` (which parks on `Channel.recv()` with zero CPU
+/// when idle), and call `close` on shutdown.
+pub linear struct AsyncSerialWriter {
+    tx: std.sync.Sink<SaveJob>,
+    stopped: std.sync.Atomic<bool>,
+}
+
+/// Start-up pair connecting the UI handle (`AsyncSerialWriter`) to a parked worker.
+pub linear struct SerialWriterPair {
+    pub writer: AsyncSerialWriter,
+    pub rx: std.sync.Channel<SaveJob>,
+}
+
+/// Create a new channel-backed writer pair. The worker parks cleanly on `rx.recv()`.
+pub fn make_serial_writer_pair() -> SerialWriterPair {
+    let rx: std.sync.Channel<SaveJob> = std.sync.Channel.unbounded<SaveJob>()
+    let tx: std.sync.Sink<SaveJob> = rx.sink()
+    SerialWriterPair {
+        writer: AsyncSerialWriter {
+            tx: move tx,
+            stopped: std.sync.Atomic.new<bool>(false),
+        },
+        rx: move rx,
+    }
+}
+
+/// Queue a binary atomic write for the parked background writer worker.
+pub fn AsyncSerialWriter.submit(w: AsyncSerialWriter, key: str, path: str, move bytes: Vec<u8>) -> bool {
+    if w.stopped.load(.Acquire) { return false }
+    let job: SaveJob = SaveJob { key: key.clone(), path: path.clone(), bytes: move bytes }
+    match w.tx.try_send(move job) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Queue a text atomic write for the parked background writer worker.
+pub fn AsyncSerialWriter.submit_text(w: AsyncSerialWriter, key: str, path: str, text: str) -> bool {
+    w.submit(key, path, std.bytes.of_str(text))
+}
+
+/// Signal the background worker to drain queued items and exit.
+pub fn AsyncSerialWriter.close(move w: AsyncSerialWriter) {
+    let AsyncSerialWriter { tx, stopped } = move w
+    stopped.store(true, .Release)
+    std.sync.Sink.release(move tx)
+}
+
+/// Parked worker body: blocks on `rx.recv()` (zero polling), coalesces any
+/// burst of queued jobs targeting the same key, and atomically writes the latest.
+pub fn run_serial_writer_loop(move rx: std.sync.Channel<SaveJob>) -> u64 needs { shiv_platform.PlatformSys, std.sys.Fs } {
+    let batch: SerialWriter = SerialWriter.new()
+    let total_written: u64 = 0u64
+    loop {
+        let first_res: Result<SaveJob, std.sync.ChannelClosed> = try { rx.recv()? }
+        let .Ok(first) = first_res else { break }
+        batch.enqueue(first.key, first.path, move first.bytes)
+        // Coalesce any additional jobs already queued without waiting.
+        loop {
+            match rx.try_recv() {
+                .Ok(extra) => batch.enqueue(extra.key, extra.path, move extra.bytes),
+                .Err(_) => break,
+            }
+        }
+        let before: u64 = batch.completed_count()
+        let _errs = batch.flush_all()
+        total_written += batch.completed_count() - before
+    }
+    std.sync.Channel.release(move rx)
+    total_written
+}

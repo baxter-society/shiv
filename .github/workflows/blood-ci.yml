@@ -1,0 +1,152 @@
+name: Blood CI
+
+on:
+  push:
+    branches: [feat/blood-rewrite]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_LINUX_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+  WGPU_VERSION: "v29.0.1.1"
+  WGPU_LINUX_SHA256: "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+
+jobs:
+  linux:
+    name: Linux (check, lint, test, guards, release, screenshots)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native build & headless Vulkan dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang lld pkg-config unzip \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libfontconfig1-dev libharfbuzz-dev \
+            libvulkan-dev mesa-vulkan-drivers \
+            libarchive-dev libzstd-dev zlib1g-dev libdbus-1-dev \
+            webp fonts-inter fonts-jetbrains-mono fonts-dejavu-core fonts-noto-cjk
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/$archive"
+          echo "${BLOOD_LINUX_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.local/blood"
+          chmod +x "$HOME/.local/blood/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Install wgpu-native ${{ env.WGPU_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="wgpu-linux-x86_64-release.zip"
+          url="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/${archive}"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/$archive"
+          echo "${WGPU_LINUX_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$HOME/.local/wgpu-native"
+          unzip -q "$RUNNER_TEMP/$archive" -d "$HOME/.local/wgpu-native"
+
+      - name: Make ui-cc.sh executable
+        run: chmod +x blood/scripts/ui-cc.sh
+
+      - name: Check and lint all packages
+        run: |
+          blood --version
+          blood check kv_parser vpk_parser source2 shiv_platform shiv_api shiv_core shiv_repair shiv_app shiv_ui shiv_tool
+          blood lint kv_parser vpk_parser source2 shiv_platform shiv_api shiv_core shiv_repair shiv_app shiv_ui shiv_tool
+
+      - name: Run Blood tests (all 9 packages + shiv_tool)
+        run: |
+          TEST_FILES=$(find blood/kv_parser blood/vpk_parser blood/source2 blood/shiv_platform blood/shiv_api blood/shiv_core blood/shiv_repair blood/shiv_app blood/shiv_ui blood/shiv_tool -name "*test*.blood" | sort)
+          BLOOD_HOST_CC=clang BLOOD_CC="$PWD/blood/scripts/ui-cc.sh" \
+            blood test $TEST_FILES
+
+      - name: Build and run shiv_tool guardrails (strict mode)
+        run: |
+          mkdir -p target
+          blood build shiv_tool.main -o target/shiv-tool
+          ./target/shiv-tool guards . --strict
+
+      - name: Build release binary and report stripped size
+        run: |
+          mkdir -p target
+          BLOOD_HOST_CC=clang BLOOD_CC="$PWD/blood/scripts/ui-cc.sh" \
+            blood build shiv_ui.main --release -o target/shiv
+          strip -o target/shiv-stripped target/shiv
+          ls -lh target/shiv target/shiv-stripped
+
+      - name: Render all 8 canonical Brass Noir screenshots via lavapipe
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/screenshots"
+          export LD_LIBRARY_PATH="$HOME/.local/wgpu-native/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          render() {
+            scene="$1"
+            out="$2"
+            ./target/shiv --scene "$scene" --size 1440x810 --headless-render "$RUNNER_TEMP/screenshots/${out}.png"
+            test -s "$RUNNER_TEMP/screenshots/${out}.png"
+            cwebp -q 88 -m 6 "$RUNNER_TEMP/screenshots/${out}.png" -o "$RUNNER_TEMP/screenshots/${out}.webp"
+          }
+          render complock-brass shiv-complock
+          render browse-brass shiv-browse
+          render installed shiv-installed
+          render profiles shiv-profiles
+          render profiles-share shiv-profiles-share
+          render gameinfo shiv-performance
+          render crosshair shiv-crosshair
+          render settings-theme-picker shiv-settings
+          ./target/shiv-stripped --scene settings-brass --size 1440x810 --headless-render "$RUNNER_TEMP/screenshots/stripped-smoke.png"
+          test -s "$RUNNER_TEMP/screenshots/stripped-smoke.png"
+
+      - name: Package portable testable Linux tarball
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/pkg-linux"
+          mkdir -p "$stage"
+          install -m755 target/shiv-stripped "$stage/shiv"
+          install -m644 "$HOME/.local/wgpu-native/lib/libwgpu_native.so" "$stage/libwgpu_native.so"
+          cp -r blood/shiv_ui/assets "$stage/ui-assets"
+          cat > "$stage/shiv-run" << 'EOF'
+          #!/bin/sh
+          set -eu
+          dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          export LD_LIBRARY_PATH="$dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export SHIV_UI_ASSETS_DIR="${SHIV_UI_ASSETS_DIR:-$dir/ui-assets}"
+          exec "$dir/shiv" "$@"
+          EOF
+          chmod +x "$stage/shiv-run"
+          tar -czf "$RUNNER_TEMP/shiv-blood-linux-x86_64.tar.gz" -C "$stage" shiv libwgpu_native.so ui-assets shiv-run
+          ls -lh "$RUNNER_TEMP/shiv-blood-linux-x86_64.tar.gz"
+
+      - name: Upload portable Linux binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: shiv-blood-linux-x86_64
+          path: ${{ runner.temp }}/shiv-blood-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+      - name: Upload canonical headless screenshots
+        uses: actions/upload-artifact@v7
+        with:
+          name: shiv-blood-screenshots
+          path: |
+            ${{ runner.temp }}/screenshots/*.png
+            ${{ runner.temp }}/screenshots/*.webp
+          if-no-files-found: error

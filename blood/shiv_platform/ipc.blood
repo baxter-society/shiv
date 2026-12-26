@@ -1,0 +1,223 @@
+/// Unix domain socket helpers: single-instance URI forwarding + Discord IPC framed client.
+namespace shiv_platform
+
+pub const MAX_DEEP_LINK_BYTES: u64 = 2048u64
+pub const MAX_DISCORD_FRAME_BYTES: u64 = 1048576u64 // 1 MiB safety cap
+
+/// Validates `deadlock-mod-manager://` or `shiv://` single-instance deep links.
+pub fn validate_deep_link(uri: str) -> bool {
+    if uri.is_empty() || uri.len() > MAX_DEEP_LINK_BYTES { return false }
+    if uri.byte(0) == 45u8 { return false }
+    for i in 0..uri.len() {
+        let b = uri.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 { return false }
+    }
+    let lower = to_ascii_lower_ipc(uri)
+    if lower.starts_with("deadlock-mod-manager://") { return uri.len() > 23u64 }
+    if lower.starts_with("shiv://") { return uri.len() > 7u64 }
+    false
+}
+
+priv fn to_ascii_lower_ipc(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns the default single-instance `AF_UNIX` socket path.
+/// Prefers `$XDG_RUNTIME_DIR/shiv-instance.sock` when short enough; otherwise creates/verifies
+/// a per-UID `0700` directory at `/tmp/shiv-<uid>/instance.sock`.
+pub fn single_instance_socket_path() -> str needs { PlatformSys, std.sys.Env } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(v) && !v.trim().is_empty() {
+        let candidate = std.path.join(v.trim(), "shiv-instance.sock")
+        if candidate.len() < 104u64 {
+            return candidate
+        }
+    }
+    let uid = PlatformSys.geteuid()
+    let dir = "/tmp/shiv-$uid"
+    let _ = PlatformSys.ensure_private_dir(std.bytes.of_str(dir))
+    std.path.join(dir, "instance.sock")
+}
+
+/// Ensures `dir` exists as a non-symlink directory owned by the effective UID with mode `0700`.
+pub fn ensure_private_dir(dir: str) -> () needs { PlatformSys } fails { Error } {
+    let rc = PlatformSys.ensure_private_dir(std.bytes.of_str(dir))
+    check_code(rc)?
+}
+
+/// Listening `AF_UNIX` socket handle for single-instance URI forwarding.
+pub linear struct UnixListener {
+    pub handle: u64
+    pub path: str
+}
+
+/// Connected `AF_UNIX` socket stream handle.
+pub linear struct UnixStream {
+    pub handle: u64
+}
+
+pub fn UnixListener.bind(path: str) -> UnixListener needs { PlatformSys } fails { Error } {
+    let tok: u64 = 0u64
+    let rc = PlatformSys.unix_listen(std.bytes.of_str(path), mut tok)
+    check_code(rc)?
+    UnixListener { handle: tok, path: path.clone() }
+}
+
+/// Accepts a single client connection; returns `.None` on timeout.
+pub fn UnixListener.accept(listener: UnixListener, timeout_ms: u32) -> Option<UnixStream> needs { PlatformSys } fails { Error } {
+    let ctok: u64 = 0u64
+    let rc = PlatformSys.unix_accept(listener.handle, timeout_ms, mut ctok)
+    if rc == SHIV_TIMEOUT { return .None }
+    check_code(rc)?
+    .Some(UnixStream { handle: ctok })
+}
+
+pub fn UnixListener.close(move listener: UnixListener) -> () needs { PlatformSys } {
+    let UnixListener { handle, path } = listener
+    let _ = PlatformSys.unix_close(handle)
+    let _ = PlatformSys.unix_unlink(std.bytes.of_str(path))
+}
+
+pub fn UnixStream.connect(path: str, timeout_ms: u32) -> UnixStream needs { PlatformSys } fails { Error } {
+    let tok: u64 = 0u64
+    let rc = PlatformSys.unix_connect(std.bytes.of_str(path), timeout_ms, mut tok)
+    if rc == SHIV_TIMEOUT { fail .Timeout }
+    check_code(rc)?
+    UnixStream { handle: tok }
+}
+
+pub fn UnixStream.send_all(stream: UnixStream, data: [u8], timeout_ms: u32) -> () needs { PlatformSys } fails { Error } {
+    let rc = PlatformSys.unix_send_all(stream.handle, data, timeout_ms)
+    if rc == SHIV_TIMEOUT { fail .Timeout }
+    check_code(rc)?
+}
+
+pub fn UnixStream.recv(stream: UnixStream, max_bytes: u64, timeout_ms: u32) -> Vec<u8> needs { PlatformSys } fails { Error } {
+    let tok: u64 = 0u64
+    let len: u64 = 0u64
+    let rc = PlatformSys.unix_recv(stream.handle, max_bytes, timeout_ms, mut tok, mut len)
+    if rc == SHIV_TIMEOUT { fail .Timeout }
+    check_code(rc)?
+    take_buf(tok, len)?
+}
+
+pub fn UnixStream.recv_exact(stream: UnixStream, exact_bytes: u64, timeout_ms: u32) -> Vec<u8> needs { PlatformSys } fails { Error } {
+    let tok: u64 = 0u64
+    let len: u64 = 0u64
+    let rc = PlatformSys.unix_recv_exact(stream.handle, exact_bytes, timeout_ms, mut tok, mut len)
+    if rc == SHIV_TIMEOUT { fail .Timeout }
+    check_code(rc)?
+    take_buf(tok, len)?
+}
+
+pub fn UnixStream.close(move stream: UnixStream) -> () needs { PlatformSys } {
+    let UnixStream { handle } = stream
+    let _ = PlatformSys.unix_close(handle)
+}
+
+/// Sends a validated deep-link URI to a running instance listening at `sock_path`.
+pub fn forward_deep_link(sock_path: str, uri: str, timeout_ms: u32) -> () needs { PlatformSys } fails { Error } {
+    if !validate_deep_link(uri) { fail .InvalidUrl }
+    let stream = UnixStream.connect(sock_path, timeout_ms)?
+    defer stream.close()
+    stream.send_all(std.bytes.of_str(uri), timeout_ms)?
+}
+
+// ============================================================================
+// Discord IPC framing: little-endian [opcode: u32, length: u32, json_bytes]
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct DiscordHeader {
+    pub opcode: u32
+    pub length: u32
+}
+
+pub struct DiscordFrame {
+    pub opcode: u32
+    pub payload: str
+}
+
+/// Encodes a Discord IPC frame: little-endian `[opcode: u32, len: u32, json_bytes]`.
+pub fn encode_discord_frame(opcode: u32, json_payload: str) -> Vec<u8> fails { Error } {
+    if json_payload.len() > MAX_DISCORD_FRAME_BYTES { fail .TooLarge }
+    let buf = std.bytes.Bytes.with_capacity(8u64 + json_payload.len())
+    buf.push_u32_le(opcode)
+    buf.push_u32_le(json_payload.len().to_u32())
+    buf.push_str(json_payload)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes an 8-byte little-endian Discord IPC frame header.
+pub fn decode_discord_header(hdr: [u8]) -> DiscordHeader fails { Error } {
+    if hdr.len() != 8u64 { fail .InvalidArg }
+    let opcode = hdr[0].to_u32()
+        | (hdr[1].to_u32() << 8u32)
+        | (hdr[2].to_u32() << 16u32)
+        | (hdr[3].to_u32() << 24u32)
+    let length = hdr[4].to_u32()
+        | (hdr[5].to_u32() << 8u32)
+        | (hdr[6].to_u32() << 16u32)
+        | (hdr[7].to_u32() << 24u32)
+    if length.to_u64() > MAX_DISCORD_FRAME_BYTES { fail .TooLarge }
+    DiscordHeader { opcode, length }
+}
+
+/// Lists standard Linux `discord-ipc-0..9` socket candidate paths (including Flatpak & Snap).
+pub fn discord_ipc_candidates() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(v) && !v.trim().is_empty() {
+        let base = v.trim()
+        dirs.push(base.clone())
+        dirs.push(std.path.join(base, "app/com.discordapp.Discord"))
+        dirs.push(std.path.join(base, "snap.discord"))
+    }
+    if std.sys.Env.var("TMPDIR") is .Some(t) && !t.trim().is_empty() {
+        dirs.push(t.trim())
+    }
+    dirs.push("/tmp")
+
+    let out: Vec<str> = []
+    for d in dirs {
+        for i in 0..10 {
+            out.push(std.path.join(d, "discord-ipc-$i"))
+        }
+    }
+    out
+}
+
+pub fn discord_send_frame(stream: UnixStream, opcode: u32, json_payload: str, timeout_ms: u32) -> () needs { PlatformSys } fails { Error } {
+    let frame = encode_discord_frame(opcode, json_payload)?
+    stream.send_all(frame, timeout_ms)?
+}
+
+pub fn discord_recv_frame(stream: UnixStream, timeout_ms: u32) -> DiscordFrame needs { PlatformSys } fails { Error } {
+    let hdr_bytes = stream.recv_exact(8u64, timeout_ms)?
+    let hdr = decode_discord_header(hdr_bytes)?
+    let body = if hdr.length == 0u32 {
+        []
+    } else {
+        stream.recv_exact(hdr.length.to_u64(), timeout_ms)?
+    }
+    let payload = if body.is_empty() {
+        ""
+    } else {
+        std.text.from_utf8(body) catch { _ => fail .MalformedUtf8 }
+    }
+    DiscordFrame { opcode: hdr.opcode, payload }
+}
+
+/// Connects to the first available `discord-ipc-0..9` socket.
+pub fn discord_connect_any(timeout_ms: u32) -> Option<UnixStream> needs { PlatformSys, std.sys.Env } {
+    for path in discord_ipc_candidates() {
+        match move (try UnixStream.connect(path, timeout_ms)) {
+            .Ok(s) => return .Some(s)
+            .Err(_) => continue
+        }
+    }
+    .None
+}

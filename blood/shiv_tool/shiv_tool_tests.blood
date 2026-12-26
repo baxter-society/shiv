@@ -1,0 +1,119 @@
+/// Hermetic `MemFs` tests for every `shiv_tool` guardrail check.
+namespace shiv_tool
+
+priv fn write_mem(rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = (try std.path.parent(rel)).ok() ?? ""
+    if parent != "" && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(rel, content)?
+}
+
+priv fn make_clean_repo() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pkgs: [str; 10] = [
+        "kv_parser", "vpk_parser", "source2",
+        "shiv_platform", "shiv_api", "shiv_core",
+        "shiv_repair", "shiv_app", "shiv_ui", "shiv_tool",
+    ]
+    for i in 0u64..pkgs.len() {
+        write_mem("blood/${pkgs[i]}/package.blood", "Package { name: \"${pkgs[i]}\" }\n")?
+    }
+    write_mem("blood-lint.json", "{\"allow\": [], \"affine\": []}\n")?
+    write_mem("blood/shiv_core/pak_slot.blood", "priv fn file_pak_numbers(a: str) {}\n")?
+}
+
+test "clean repo passes all guards cleanly on MemFs" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        let report = run_all_checks(".")
+        assert report.errors.len() == 0u64
+        assert report.debt.len() == 0u64
+    }
+}
+
+test "package boundary guard rejects lib deps on shiv_ui ui and shiv_tool" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/shiv_core/package.blood",
+            "Package { name: \"shiv_core\", deps: [Dep { name: \"shiv_ui\" }, Dep { name: \"ui\" }] }\n",
+        )?
+        write_mem(
+            "blood/shiv_app/package.blood",
+            "Package { name: \"shiv_app\", deps: [Dep { name: \"shiv_tool\" }] }\n",
+        )?
+        let errors = check_blood_boundaries(".")
+        assert errors.len() == 3u64
+    }
+}
+
+test "blood-lint.json guard requires empty allow array" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        assert check_blood_lint_config(".").len() == 0u64
+        write_mem("blood-lint.json", "{\"allow\": [\"clone_in_loop\"]}\n")?
+        assert check_blood_lint_config(".").len() == 1u64
+        write_mem("blood-lint.json", "{bad json")?
+        assert check_blood_lint_config(".").len() == 1u64
+    }
+}
+
+test "pak_slot privacy guard blocks pub visibility and external callers" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem("blood/shiv_core/pak_slot.blood", "pub fn file_pak_numbers(a: str) {}\n")?
+        write_mem("blood/shiv_core/other.blood", "fn bad() { let _ = file_pak_numbers(\"x\") }\n")?
+        let errors = check_pak_slot_privacy(".")
+        assert errors.len() == 2u64
+    }
+}
+
+test "UI event-loop guard blocks Fs Process Net http sleep and platform FFI" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/shiv_ui/sample_view.blood",
+            "// std.sys.Fs.read_text(\"ignored\")\nfn draw() {\n  let _ = std.sys.Fs.read_text(\"bad\")\n  let _ = http.get(\"bad\")\n}\n",
+        )?
+        write_mem("blood/shiv_ui/ui_kit.blood", "fn k() { std.sys.Clock.sleep(10) }\n")?
+        write_mem("blood/shiv_ui/theme.blood", "fn t() { let _ = std.sys.Process.run(\"x\") }\n")?
+        write_mem("blood/shiv_ui/icons.blood", "fn ic() { let _ = std.sys.Net.dial(\"x\") }\n")?
+        write_mem("blood/shiv_ui/worker_io.blood", "fn ok() { let _ = std.sys.Fs.read_text(\"ok\") }\n")?
+        let errors = check_view_event_loop_guards(".")
+        assert errors.len() == 5u64
+    }
+}
+
+test "private string guard detects personal home paths tailnet hosts and CGNAT IPs" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        write_mem(
+            "blood/shiv_core/a.blood",
+            "let p = \"/home/alice/secret\"\nlet h = \"box.internal.ts.net\"\nlet ip = \"100.64.1.2\"\nlet ok1 = \"/home/player/demo\"\nlet ok2 = \"demo.example.ts.net\"\n",
+        )?
+        write_mem("blood/shiv_core/a_tests.blood", "let p = \"/home/alice/test\"\n")?
+        write_mem(".github/workflows/ci.yml", "HOST=100.100.5.6\n")?
+        let errors = check_private_strings(".")
+        assert errors.len() == 4u64
+    }
+}
+
+test "file size and folder shape guards separate hard errors from known Phase 6 debt" {
+    provide { std.sys.MemFs } {
+        make_clean_repo()?
+        let big = std.bytes.Bytes.with_capacity(FILE_SIZE_LIMIT + 10u64)
+        for _ in 0u64..(FILE_SIZE_LIMIT + 10u64) { big.push_byte('\n') }
+        let big_s = big.to_str()?
+        write_mem("blood/shiv_platform/platform_shim.c", big_s)?
+        write_mem("blood/shiv_core/huge.blood", big_s)?
+        for idx in 0u64..(MAX_DIR_BLOOD_FILES + 2u64) {
+            write_mem("blood/shiv_core/f$idx.blood", "")?
+            write_mem("blood/shiv_api/f$idx.blood", "")?
+        }
+        let report = GuardReport {}
+        check_blood_file_sizes(".", mut report)
+        check_blood_folder_shapes(".", mut report)
+        assert report.debt.len() == 2u64
+        assert report.errors.len() == 2u64
+    }
+}

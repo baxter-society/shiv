@@ -1,0 +1,464 @@
+namespace source2
+
+// Numeric tags for KV3 binary node types (VRF `KV3BinaryNodeType`).
+pub const NODE_NULL: u8 = 1u8
+pub const NODE_BOOLEAN: u8 = 2u8
+pub const NODE_INT64: u8 = 3u8
+pub const NODE_UINT64: u8 = 4u8
+pub const NODE_DOUBLE: u8 = 5u8
+pub const NODE_STRING: u8 = 6u8
+pub const NODE_BINARY_BLOB: u8 = 7u8
+pub const NODE_ARRAY: u8 = 8u8
+pub const NODE_OBJECT: u8 = 9u8
+pub const NODE_ARRAY_TYPED: u8 = 10u8
+pub const NODE_INT32: u8 = 11u8
+pub const NODE_UINT32: u8 = 12u8
+pub const NODE_BOOLEAN_TRUE: u8 = 13u8
+pub const NODE_BOOLEAN_FALSE: u8 = 14u8
+pub const NODE_INT64_ZERO: u8 = 15u8
+pub const NODE_INT64_ONE: u8 = 16u8
+pub const NODE_DOUBLE_ZERO: u8 = 17u8
+pub const NODE_DOUBLE_ONE: u8 = 18u8
+pub const NODE_FLOAT: u8 = 19u8
+pub const NODE_INT16: u8 = 20u8
+pub const NODE_UINT16: u8 = 21u8
+pub const NODE_INT8: u8 = 22u8
+pub const NODE_INT32_AS_BYTE: u8 = 23u8
+pub const NODE_ARRAY_TYPE_BYTE_LENGTH: u8 = 24u8
+pub const NODE_ARRAY_TYPE_AUXILIARY_BUFFER: u8 = 25u8
+pub const NODE_UINT32_ZERO: u8 = 26u8
+pub const NODE_UINT32_ONE: u8 = 27u8
+
+/// The 16-byte KV3 format GUID from the payload header.
+@derive(Eq, Show, Copy)
+pub struct Kv3Format {
+    pub bytes: [u8; 16],
+}
+
+/// Construct an all-zero KV3 format GUID (useful in tests and generic payloads).
+pub fn Kv3Format.zero() -> Kv3Format {
+    Kv3Format { bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+}
+
+/// Read the 16-byte format GUID from a binary KV3 payload (bytes 4..20).
+pub fn Kv3Format.from_payload(data: [u8]) -> Kv3Format fails { DecodeError } {
+    if data.len() < 20u64 {
+        fail .Truncated(0u64, 20u64, data.len())
+    }
+    let g: [u8; 16] = [
+        data[4u64], data[5u64], data[6u64], data[7u64],
+        data[8u64], data[9u64], data[10u64], data[11u64],
+        data[12u64], data[13u64], data[14u64], data[15u64],
+        data[16u64], data[17u64], data[18u64], data[19u64],
+    ]
+    Kv3Format { bytes: g }
+}
+
+/// Structural encoding details not represented by `Kv3Value`.
+@derive(Eq, Show, Copy)
+pub struct Kv3EncodingStats {
+    pub version: u32 = 0u32
+    pub nodes: u64 = 0u64
+    pub flagged_nodes: u64 = 0u64
+    pub typed_arrays: u64 = 0u64
+    pub auxiliary_arrays: u64 = 0u64
+    pub narrow_numbers: u64 = 0u64
+    pub unsupported_v4_types: u64 = 0u64
+}
+
+/// Key/value entry in an insertion-ordered KV3 object.
+pub struct Kv3Pair {
+    pub key: str
+    pub value: Kv3Value
+}
+
+/// A decoded KV3 value tree preserving object insertion order.
+pub enum Kv3Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Double(f64),
+    String(str),
+    Binary(Vec<u8>),
+    Array(Vec<Kv3Value>),
+    Object(Vec<Kv3Pair>),
+}
+
+/// Key/encoding entry in an insertion-ordered KV3 encoding object.
+pub struct Kv3EncPair {
+    pub key: str
+    pub encoding: Kv3Encoding
+}
+
+/// Child encoding metadata for a `Kv3Encoding` node.
+pub enum Kv3EncodingChildren {
+    None,
+    Array(Vec<Kv3Encoding>),
+    Object(Vec<Kv3EncPair>),
+}
+
+/// Wire encoding metadata for a decoded `Kv3Value` node.
+pub struct Kv3Encoding {
+    pub datatype: u8
+    pub flag: u8
+    pub children: Kv3EncodingChildren
+}
+
+/// Create a leaf `Kv3Encoding` with no children.
+pub fn Kv3Encoding.leaf(datatype: u8, flag: u8) -> Kv3Encoding {
+    Kv3Encoding { datatype: datatype, flag: flag, children: .None }
+}
+
+/// Deep-clone a `Kv3Value`.
+pub fn kv3_value_clone(v: Kv3Value) -> Kv3Value {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(i) => .Int(i),
+        .UInt(u) => .UInt(u),
+        .Double(d) => .Double(d),
+        .String(s) => .String(s.clone()),
+        .Binary(b) => {
+            let out: Vec<u8> = copy_slice(b.view_of(), 0u64, b.len())
+            .Binary(move out)
+        },
+        .Array(items) => {
+            let out: Vec<Kv3Value> = Vec.with_capacity<Kv3Value>(items.len())
+            for i in 0..items.len() {
+                out.push(kv3_value_clone(items[i]))
+            }
+            .Array(move out)
+        },
+        .Object(pairs) => {
+            let out: Vec<Kv3Pair> = Vec.with_capacity<Kv3Pair>(pairs.len())
+            for i in 0..pairs.len() {
+                out.push(Kv3Pair { key: pairs[i].key.clone(), value: kv3_value_clone(pairs[i].value) })
+            }
+            .Object(move out)
+        },
+    }
+}
+
+/// Deep-clone a `Kv3Encoding`.
+pub fn kv3_encoding_clone(e: Kv3Encoding) -> Kv3Encoding {
+    let ch: Kv3EncodingChildren = match e.children {
+        .None => .None,
+        .Array(items) => {
+            let out: Vec<Kv3Encoding> = Vec.with_capacity<Kv3Encoding>(items.len())
+            for i in 0..items.len() {
+                out.push(kv3_encoding_clone(items[i]))
+            }
+            .Array(move out)
+        },
+        .Object(pairs) => {
+            let out: Vec<Kv3EncPair> = Vec.with_capacity<Kv3EncPair>(pairs.len())
+            for i in 0..pairs.len() {
+                out.push(Kv3EncPair { key: pairs[i].key.clone(), encoding: kv3_encoding_clone(pairs[i].encoding) })
+            }
+            .Object(move out)
+        },
+    }
+    Kv3Encoding { datatype: e.datatype, flag: e.flag, children: move ch }
+}
+
+/// Exact structural equality for `Kv3Value` (strict float bit equality matching Rust `PartialEq`).
+pub fn kv3_value_eq(a: Kv3Value, b: Kv3Value) -> bool {
+    match a {
+        .Null => if b is .Null { true } else { false },
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Int(x) => match b { .Int(y) => x == y, _ => false },
+        .UInt(x) => match b { .UInt(y) => x == y, _ => false },
+        .Double(x) => match b { .Double(y) => x == y, _ => false },
+        .String(x) => match b { .String(y) => x == y, _ => false },
+        .Binary(x) => match b { .Binary(y) => bytes_eq(x.view_of(), y.view_of()), _ => false },
+        .Array(x) => match b {
+            .Array(y) => {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() {
+                    if !kv3_value_eq(x[i], y[i]) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object(x) => match b {
+            .Object(y) => {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() {
+                    if x[i].key != y[i].key { return false }
+                    if !kv3_value_eq(x[i].value, y[i].value) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+/// Approximate structural equality for `Kv3Value` (doubles within `1e-6`).
+pub fn kv3_value_approx_eq(a: Kv3Value, b: Kv3Value) -> bool {
+    match a {
+        .Double(x) => match b {
+            .Double(y) => std.f64.abs(x - y) < 0.000001,
+            _ => false,
+        },
+        .Array(x) => match b {
+            .Array(y) => {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() {
+                    if !kv3_value_approx_eq(x[i], y[i]) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object(x) => match b {
+            .Object(y) => {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() {
+                    if x[i].key != y[i].key { return false }
+                    if !kv3_value_approx_eq(x[i].value, y[i].value) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        _ => kv3_value_eq(a, b),
+    }
+}
+
+/// Structural equality for `Kv3Encoding`.
+pub fn kv3_encoding_eq(a: Kv3Encoding, b: Kv3Encoding) -> bool {
+    if a.datatype != b.datatype || a.flag != b.flag { return false }
+    match a.children {
+        .None => if b.children is .None { true } else { false },
+        .Array(xa) => match b.children {
+            .Array(ya) => {
+                if xa.len() != ya.len() { return false }
+                for i in 0..xa.len() {
+                    if !kv3_encoding_eq(xa[i], ya[i]) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object(xo) => match b.children {
+            .Object(yo) => {
+                if xo.len() != yo.len() { return false }
+                for i in 0..xo.len() {
+                    if xo[i].key != yo[i].key { return false }
+                    if !kv3_encoding_eq(xo[i].encoding, yo[i].encoding) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+/// Whether this encoding occupies an IEEE 754 single-precision lane.
+pub fn Kv3Encoding.is_float(e: Kv3Encoding) -> bool {
+    e.datatype == NODE_FLOAT
+}
+
+/// Find the index of `key` inside a `Kv3Value.Object`.
+pub fn Kv3Value.find_key_index(v: Kv3Value, key: str) -> Option<u64> {
+    match v {
+        .Object(pairs) => {
+            for i in 0..pairs.len() {
+                if pairs[i].key == key { return .Some(i) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Look up a child value by key in an object.
+pub fn Kv3Value.get_cloned(v: Kv3Value, key: str) -> Option<Kv3Value> {
+    match v {
+        .Object(pairs) => {
+            for i in 0..pairs.len() {
+                if pairs[i].key == key { return .Some(kv3_value_clone(pairs[i].value)) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Look up a child string value by key.
+pub fn Kv3Value.as_str(v: Kv3Value) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Extract an `i64` from an `Int` or fitting `UInt` node.
+pub fn Kv3Value.as_int(v: Kv3Value) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i),
+        .UInt(u) => if u <= 9223372036854775807u64 { .Some(u.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Extract a `u64` from a `UInt` or non-negative `Int` node.
+pub fn Kv3Value.as_uint(v: Kv3Value) -> Option<u64> {
+    match v {
+        .UInt(u) => .Some(u),
+        .Int(i) => if i >= 0 { .Some(i.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Extract a `bool` from a `Bool` node.
+pub fn Kv3Value.as_bool(v: Kv3Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+/// Extract an `f64` from a `Double`, `Int`, or `UInt` node.
+pub fn Kv3Value.as_f64(v: Kv3Value) -> Option<f64> {
+    match v {
+        .Double(d) => .Some(d),
+        .Int(i) => .Some(i.to_f64()),
+        .UInt(u) => .Some(u.to_f64()),
+        _ => .None,
+    }
+}
+
+/// View the items of an `Array` node.
+pub fn Kv3Value.as_array_view(v: view Kv3Value) -> Option<[Kv3Value]> from { v } {
+    match v {
+        .Array(items) => .Some(items.view_of()),
+        _ => .None,
+    }
+}
+
+/// View the key/value pairs of an `Object` node.
+pub fn Kv3Value.as_object_view(v: view Kv3Value) -> Option<[Kv3Pair]> from { v } {
+    match v {
+        .Object(pairs) => .Some(pairs.view_of()),
+        _ => .None,
+    }
+}
+
+/// Find the index of `key` inside a `Kv3Encoding.Object`.
+pub fn Kv3Encoding.find_key_index(e: Kv3Encoding, key: str) -> Option<u64> {
+    match e.children {
+        .Object(pairs) => {
+            for i in 0..pairs.len() {
+                if pairs[i].key == key { return .Some(i) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Look up a child `Kv3Encoding` by key.
+pub fn Kv3Encoding.get_cloned(e: Kv3Encoding, key: str) -> Option<Kv3Encoding> {
+    match e.children {
+        .Object(pairs) => {
+            for i in 0..pairs.len() {
+                if pairs[i].key == key { return .Some(kv3_encoding_clone(pairs[i].encoding)) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// View the items of an array `Kv3Encoding`.
+pub fn Kv3Encoding.as_array_view(e: view Kv3Encoding) -> Option<[Kv3Encoding]> from { e } {
+    match e.children {
+        .Array(items) => .Some(items.view_of()),
+        _ => .None,
+    }
+}
+
+/// Replace the value at `key` inside a `Kv3Value.Object`, returning whether it was found.
+pub fn kv3_object_set(mut obj: Kv3Value, key: str, move new_val: Kv3Value) -> bool {
+    let taken: Kv3Value = std.mem.replace<Kv3Value>(mut obj, .Null)
+    match move taken {
+        .Object(pairs) => {
+            let found: bool = false
+            for i in 0..pairs.len() {
+                if pairs[i].key == key {
+                    pairs[i].value = move new_val
+                    found = true
+                    break
+                }
+            }
+            obj = .Object(move pairs)
+            found
+        },
+        other => {
+            obj = move other
+            false
+        },
+    }
+}
+
+/// Replace the encoding at `key` inside a `Kv3Encoding.Object`, returning whether it was found.
+pub fn kv3_enc_object_set(mut enc: Kv3Encoding, key: str, move new_enc: Kv3Encoding) -> bool {
+    let taken: Kv3EncodingChildren = std.mem.replace<Kv3EncodingChildren>(mut enc.children, .None)
+    match move taken {
+        .Object(pairs) => {
+            let found: bool = false
+            for i in 0..pairs.len() {
+                if pairs[i].key == key {
+                    pairs[i].encoding = move new_enc
+                    found = true
+                    break
+                }
+            }
+            enc.children = .Object(move pairs)
+            found
+        },
+        other => {
+            enc.children = move other
+            false
+        },
+    }
+}
+
+/// Visit every string node in depth-first order, allowing in-place rewrites.
+pub fn kv3_for_each_string_mut(mut v: Kv3Value, f: |str| -> str from { f }) {
+    let taken: Kv3Value = std.mem.replace<Kv3Value>(mut v, .Null)
+    match move taken {
+        .String(s) => {
+            v = .String(f(s))
+        },
+        .Array(items) => {
+            for i in 0..items.len() {
+                kv3_for_each_string_mut(mut items[i], f)
+            }
+            v = .Array(move items)
+        },
+        .Object(pairs) => {
+            for i in 0..pairs.len() {
+                kv3_for_each_string_mut(mut pairs[i].value, f)
+            }
+            v = .Object(move pairs)
+        },
+        other => {
+            v = move other
+        },
+    }
+}
+
+/// Convenience helper: create an empty `Kv3Pair` array as `Kv3Value.Object`.
+pub fn kv3_object(move pairs: Vec<Kv3Pair>) -> Kv3Value {
+    .Object(move pairs)
+}
+
+/// Convenience helper: create a `Kv3Pair`.
+pub fn kv3_pair(key: str, move value: Kv3Value) -> Kv3Pair {
+    Kv3Pair { key: key.clone(), value: move value }
+}

@@ -1,0 +1,589 @@
+/// Command-line flag and subcommand parsing for `shiv`.
+/// Covers 100% of `crates/shiv-app/src/cli.rs` plus headless rendering & bench flags.
+namespace shiv_app
+
+/// Headless CLI subcommands executed before opening the GUI.
+@derive(std.Eq, std.Show)
+pub enum CliCommand {
+    Launch { profile: Option<str>, vanilla: bool, no_fix: bool },
+    Status,
+    List { conflicts: bool },
+    Enable { target: str },
+    Disable { target: str },
+    Remove { target: str },
+    Install { source: str, file: Option<str> },
+    Repair { apply: bool },
+    Update,
+    SelfUpdate { check: bool },
+    ComplockStatus,
+    ComplockUpdate,
+    ProfilesList,
+    ProfilesSwitch { target: str },
+    ProfileExportCode { target: str, include_gameinfo: bool, include_crosshair: bool },
+    ProfileExportFile { target: str, path: str, include_gameinfo: bool, include_crosshair: bool },
+    ProfileImport { source: str, name: Option<str> },
+    Rpc,
+    LaunchWithCommand(Vec<str>),
+}
+
+/// Optional GUI / headless-render / benchmark flags passed when launching the app.
+@derive(std.Eq, std.Show)
+pub struct UiOptions {
+    pub scene: Option<str> = .None,
+    pub headless_render: Option<str> = .None,
+    pub frames: u64 = 1u64,
+    pub size: Option<(u32, u32)> = .None,
+    pub scale: Option<f64> = .None,
+    pub bench: bool = false,
+    pub after_update: bool = false,
+    pub prepare_scene_cache: Option<str> = .None,
+}
+
+/// True when any headless/probe/bench flag requires skipping single-instance lock.
+pub fn UiOptions.is_headless_or_scene(opts: UiOptions) -> bool {
+    opts.scene.is_some()
+        || opts.headless_render.is_some()
+        || opts.bench
+        || opts.prepare_scene_cache.is_some()
+}
+
+/// Outcome of parsing `argv[1..]`.
+@derive(std.Eq, std.Show)
+pub enum Cli {
+    /// Open the window (or render headlessly), optionally forwarding a 1-click URI.
+    Run { uri: Option<str>, ui: UiOptions },
+    /// Run a headless subcommand and exit.
+    Command(CliCommand),
+    /// Print this to stdout and exit 0.
+    Print(str),
+    /// Print this to stderr and exit 2.
+    Fail(str),
+}
+
+pub const CLI_USAGE: str = """
+Shiv — minimal mod manager for Deadlock
+
+USAGE:
+    shiv [OPTIONS]
+    shiv <URI>
+    shiv <SUBCOMMAND>
+
+OPTIONS:
+    -h, --help                   Print help
+    -V, --version                Print version
+    --scene <name>               Open directly on a showcase scene
+    --headless-render <png>      Render scene headlessly to a PNG path
+    --frames <N>                 Number of frames to render headlessly
+    --size <WxH>                 Window / headless viewport size (e.g. 1280x800)
+    --scale <S>                  UI display scale factor (e.g. 1.0, 2.0)
+    --bench                      Run built-in benchmark suite and exit
+    --prepare-scene-cache <dir>  Populate catalog cache for showcase scenes
+
+SUBCOMMANDS:
+    launch [--profile <name|id>] [--vanilla] [--no-fix]
+        Sync shard mounts, auto-repair if enabled, launch Deadlock, and exit
+    status
+        Print game root, active profile, health, and installed mod counts
+    list [--conflicts]
+        List installed mods and optionally show conflicting VPK file pairs
+    enable <mod>
+        Enable an installed mod by id or name
+    disable <mod>
+        Disable an installed mod by id or name
+    remove <mod>
+        Uninstall an installed mod by id or name
+    install <path|url> [--file <name|index>]
+        Install a local .vpk/.zip/.7z/.rar or a GameBanana / 1-click / direct URL
+    repair [--apply]
+        Scan installed mods for Valve-patch breakages (apply fixes with --apply)
+    update
+        Update installed catalog mods and CompLock packs/config
+    complock status | update
+        Inspect or update installed CompLock packs and gameinfo.gi config
+    self-update [--check]
+        Check for and install the latest Shiv release
+    profiles list
+        List local mod profiles
+    profiles switch <name|id>
+        Activate another local mod profile
+    profile export-code <name|id> [--include-gameinfo] [--include-crosshair]
+        Print a portable mp1: share code for a profile
+    profile export-file <name|id> <path> [--include-gameinfo] [--include-crosshair]
+        Write a portable .modprofile.json file for a profile
+    profile import <code-or-path> [--name <name>]
+        Import a profile from an mp1: share code or .modprofile(.json) file
+    rpc | --rpc
+        Run Discord Rich Presence headlessly until Deadlock closes
+    --launch-with-command -- <cmd...>
+        Launch Steam's %command% with -condebug and run headless Discord RPC
+"""
+
+priv fn get_arg(args: [str], idx: u64) -> Option<str> {
+    if idx < args.len() { .Some(args[idx].clone()) } else { .None }
+}
+
+priv fn slice_from(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in start..args.len() {
+        out.push(args[i].clone())
+    }
+    out
+}
+
+priv fn parse_size_arg(raw: str) -> Option<(u32, u32)> {
+    let lower: str = ascii_lower_str(raw.trim())
+    let .Some((ws, hs)) = split_once_byte(lower, 120u8) else { return .None }
+    let w: u64 = std.num.parse_u64(ws) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let h: u64 = std.num.parse_u64(hs) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if w == 0u64 || h == 0u64 || w > 16384u64 || h > 16384u64 {
+        return .None
+    }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
+priv fn parse_scale_arg(raw: str) -> Option<f64> {
+    let s: f64 = std.num.parse_f64(raw.trim()) catch { std.Malformed { .. } => return .None }
+    if !(s > 0.0) || s > 8.0 { return .None }
+    .Some(s)
+}
+
+priv fn is_ui_flag(arg: str) -> bool {
+    arg == "--scene" || arg.starts_with("--scene=")
+        || arg == "--headless-render" || arg.starts_with("--headless-render=")
+        || arg == "--frames" || arg.starts_with("--frames=")
+        || arg == "--size" || arg.starts_with("--size=")
+        || arg == "--scale" || arg.starts_with("--scale=")
+        || arg == "--bench"
+        || arg == "--after-update"
+        || arg == "--prepare-scene-cache" || arg.starts_with("--prepare-scene-cache=")
+}
+
+/// Parse `args` (`argv[1..]`) into `Cli`.
+pub fn parse_cli(args: [str], version: str) -> Cli {
+    if args.is_empty() {
+        return .Run { uri: .None, ui: UiOptions {} }
+    }
+    if args.len() == 1u64 && args[0u64].starts_with("-psn_") {
+        return .Run { uri: .None, ui: UiOptions {} }
+    }
+
+    let first: str = args[0u64]
+    if is_ui_flag(first) {
+        return parse_ui_run(args)
+    }
+    if first == "-h" || first == "--help" {
+        if args.len() == 1u64 {
+            return .Print(CLI_USAGE)
+        }
+        return .Fail("unexpected argument: ${args[1u64]}")
+    }
+    if first == "-V" || first == "--version" {
+        if args.len() == 1u64 {
+            return .Print("shiv $version")
+        }
+        return .Fail("unexpected argument: ${args[1u64]}")
+    }
+    if first == "launch" {
+        return parse_launch(slice_from(args, 1u64).view_of())
+    }
+    if first == "status" {
+        if args.len() == 1u64 {
+            return .Command(.Status)
+        }
+        return .Fail("unexpected argument to `status`: ${args[1u64]}")
+    }
+    if first == "list" {
+        return parse_list(slice_from(args, 1u64).view_of())
+    }
+    if first == "enable" {
+        return parse_mod_target("enable", slice_from(args, 1u64).view_of(), 0u8)
+    }
+    if first == "disable" {
+        return parse_mod_target("disable", slice_from(args, 1u64).view_of(), 1u8)
+    }
+    if first == "remove" || first == "uninstall" {
+        return parse_mod_target("remove", slice_from(args, 1u64).view_of(), 2u8)
+    }
+    if first == "install" {
+        return parse_install(slice_from(args, 1u64).view_of())
+    }
+    if first == "repair" {
+        return parse_repair(slice_from(args, 1u64).view_of())
+    }
+    if first == "update" {
+        if args.len() == 1u64 {
+            return .Command(.Update)
+        }
+        return .Fail("unexpected argument to `update`: ${args[1u64]}")
+    }
+    if first == "self-update" {
+        return parse_self_update(slice_from(args, 1u64).view_of())
+    }
+    if first == "complock" {
+        return parse_complock(slice_from(args, 1u64).view_of())
+    }
+    if first == "profile" || first == "profiles" {
+        return parse_profiles(slice_from(args, 1u64).view_of())
+    }
+    if first == "rpc" || first == "--rpc" {
+        if args.len() == 1u64 {
+            return .Command(.Rpc)
+        }
+        return .Fail("unexpected argument to `rpc`: ${args[1u64]}")
+    }
+    if first == "--launch-with-command" {
+        return parse_launch_with_command(slice_from(args, 1u64).view_of())
+    }
+    if args.len() == 1u64 && is_manager_uri(first) {
+        return .Run { uri: .Some(first.clone()), ui: UiOptions {} }
+    }
+    .Fail("unknown argument: $first\n\n$CLI_USAGE")
+}
+
+priv fn parse_ui_run(args: [str]) -> Cli {
+    let ui: UiOptions = UiOptions {}
+    let uri: Option<str> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let arg: str = args[idx]
+        if arg == "--bench" {
+            ui.bench = true
+        } else if arg == "--after-update" {
+            ui.after_update = true
+        } else if arg == "--scene" {
+            idx += 1u64
+            let .Some(val) = get_arg(args, idx) else { return .Fail("--scene requires a value") }
+            if val.trim().is_empty() { return .Fail("--scene requires a non-empty value") }
+            ui.scene = .Some(val)
+        } else if strip_prefix_str(arg, "--scene=") is .Some(val) {
+            if val.trim().is_empty() { return .Fail("--scene requires a non-empty value") }
+            ui.scene = .Some(val)
+        } else if arg == "--headless-render" {
+            idx += 1u64
+            let .Some(val) = get_arg(args, idx) else { return .Fail("--headless-render requires a PNG path") }
+            if val.trim().is_empty() { return .Fail("--headless-render requires a non-empty PNG path") }
+            ui.headless_render = .Some(val)
+        } else if strip_prefix_str(arg, "--headless-render=") is .Some(val) {
+            if val.trim().is_empty() { return .Fail("--headless-render requires a non-empty PNG path") }
+            ui.headless_render = .Some(val)
+        } else if arg == "--frames" {
+            idx += 1u64
+            let .Some(val) = get_arg(args, idx) else { return .Fail("--frames requires a number") }
+            let n: u64 = std.num.parse_u64(val) catch { std.Malformed { .. } | std.Overflow { .. } => return .Fail("invalid --frames value: $val") }
+            if n == 0u64 { return .Fail("--frames must be at least 1") }
+            ui.frames = n
+        } else if strip_prefix_str(arg, "--frames=") is .Some(val) {
+            let n: u64 = std.num.parse_u64(val) catch { std.Malformed { .. } | std.Overflow { .. } => return .Fail("invalid --frames value: $val") }
+            if n == 0u64 { return .Fail("--frames must be at least 1") }
+            ui.frames = n
+        } else if arg == "--size" {
+            idx += 1u64
+            let .Some(val) = get_arg(args, idx) else { return .Fail("--size requires WxH") }
+            let .Some(sz) = parse_size_arg(val) else { return .Fail("invalid --size value: $val") }
+            ui.size = .Some(sz)
+        } else if strip_prefix_str(arg, "--size=") is .Some(val) {
+            let .Some(sz) = parse_size_arg(val) else { return .Fail("invalid --size value: $val") }
+            ui.size = .Some(sz)
+        } else if arg == "--scale" {
+            idx += 1u64
+            let .Some(val) = get_arg(args, idx) else { return .Fail("--scale requires a number") }
+            let .Some(sc) = parse_scale_arg(val) else { return .Fail("invalid --scale value: $val") }
+            ui.scale = .Some(sc)
+        } else if strip_prefix_str(arg, "--scale=") is .Some(val) {
+            let .Some(sc) = parse_scale_arg(val) else { return .Fail("invalid --scale value: $val") }
+            ui.scale = .Some(sc)
+        } else if arg == "--prepare-scene-cache" {
+            idx += 1u64
+            let .Some(val) = get_arg(args, idx) else { return .Fail("--prepare-scene-cache requires a directory path") }
+            if val.trim().is_empty() { return .Fail("--prepare-scene-cache requires a non-empty directory path") }
+            ui.prepare_scene_cache = .Some(val)
+        } else if strip_prefix_str(arg, "--prepare-scene-cache=") is .Some(val) {
+            if val.trim().is_empty() { return .Fail("--prepare-scene-cache requires a non-empty directory path") }
+            ui.prepare_scene_cache = .Some(val)
+        } else if arg == "-h" || arg == "--help" {
+            return .Print(CLI_USAGE)
+        } else if uri.is_none() && is_manager_uri(arg) {
+            uri = .Some(arg.clone())
+        } else {
+            return .Fail("unknown option: $arg")
+        }
+        idx += 1u64
+    }
+    .Run { uri: uri, ui: ui }
+}
+
+priv fn parse_launch(args: [str]) -> Cli {
+    let profile: Option<str> = .None
+    let vanilla: bool = false
+    let no_fix: bool = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let arg: str = args[idx]
+        if arg == "--vanilla" {
+            vanilla = true
+        } else if arg == "--no-fix" {
+            no_fix = true
+        } else if arg == "--profile" {
+            idx += 1u64
+            let .Some(val) = get_arg(args, idx) else { return .Fail("--profile requires a value") }
+            profile = .Some(val)
+        } else if strip_prefix_str(arg, "--profile=") is .Some(val) {
+            if val.is_empty() { return .Fail("--profile requires a non-empty value") }
+            profile = .Some(val)
+        } else if arg == "-h" || arg == "--help" {
+            return .Print(CLI_USAGE)
+        } else {
+            return .Fail("unknown option for `launch`: $arg")
+        }
+        idx += 1u64
+    }
+    .Command(.Launch { profile: profile, vanilla: vanilla, no_fix: no_fix })
+}
+
+priv fn parse_repair(args: [str]) -> Cli {
+    let apply: bool = false
+    for i in 0u64..args.len() {
+        let arg: str = args[i]
+        if arg == "--apply" {
+            apply = true
+        } else if arg == "-h" || arg == "--help" {
+            return .Print(CLI_USAGE)
+        } else {
+            return .Fail("unknown option for `repair`: $arg")
+        }
+    }
+    .Command(.Repair { apply: apply })
+}
+
+priv fn parse_list(args: [str]) -> Cli {
+    let conflicts: bool = false
+    for i in 0u64..args.len() {
+        let arg: str = args[i]
+        if arg == "--conflicts" {
+            conflicts = true
+        } else if arg == "-h" || arg == "--help" {
+            return .Print(CLI_USAGE)
+        } else {
+            return .Fail("unknown option for `list`: $arg")
+        }
+    }
+    .Command(.List { conflicts: conflicts })
+}
+
+priv fn parse_mod_target(verb: str, args: [str], kind: u8) -> Cli {
+    if args.is_empty() {
+        return .Fail("`$verb` requires a mod name or id")
+    }
+    if args.len() > 1u64 {
+        return .Fail("too many arguments for `$verb`")
+    }
+    let target: str = args[0u64]
+    if target == "-h" || target == "--help" {
+        return .Print(CLI_USAGE)
+    }
+    if target.trim().is_empty() || target.starts_with("-") {
+        return .Fail("invalid argument for `$verb`: $target")
+    }
+    if kind == 0u8 {
+        .Command(.Enable { target: target.clone() })
+    } else if kind == 1u8 {
+        .Command(.Disable { target: target.clone() })
+    } else {
+        .Command(.Remove { target: target.clone() })
+    }
+}
+
+priv fn parse_install(args: [str]) -> Cli {
+    let source: Option<str> = .None
+    let file: Option<str> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let arg: str = args[idx]
+        if arg == "--file" {
+            idx += 1u64
+            let .Some(val) = get_arg(args, idx) else { return .Fail("--file requires a value") }
+            if val.trim().is_empty() { return .Fail("--file requires a non-empty value") }
+            file = .Some(val)
+        } else if strip_prefix_str(arg, "--file=") is .Some(val) {
+            if val.trim().is_empty() { return .Fail("--file requires a non-empty value") }
+            file = .Some(val)
+        } else if arg == "-h" || arg == "--help" {
+            return .Print(CLI_USAGE)
+        } else if arg.starts_with("-") {
+            return .Fail("unknown option for `install`: $arg")
+        } else if !arg.trim().is_empty() && source.is_none() {
+            source = .Some(arg.clone())
+        } else {
+            return .Fail("unexpected argument to `install`: $arg")
+        }
+        idx += 1u64
+    }
+    let .Some(src) = source else { return .Fail("`install` requires a local path or URL") }
+    .Command(.Install { source: src, file: file })
+}
+
+priv fn parse_self_update(args: [str]) -> Cli {
+    let check: bool = false
+    for i in 0u64..args.len() {
+        let arg: str = args[i]
+        if arg == "--check" {
+            check = true
+        } else if arg == "-h" || arg == "--help" {
+            return .Print(CLI_USAGE)
+        } else {
+            return .Fail("unknown option for `self-update`: $arg")
+        }
+    }
+    .Command(.SelfUpdate { check: check })
+}
+
+priv fn parse_complock(args: [str]) -> Cli {
+    if args.len() == 1u64 {
+        let sub: str = args[0u64]
+        if sub == "status" { return .Command(.ComplockStatus) }
+        if sub == "update" { return .Command(.ComplockUpdate) }
+        if sub == "-h" || sub == "--help" { return .Print(CLI_USAGE) }
+    }
+    .Fail("`complock` requires `status` or `update`\n\n$CLI_USAGE")
+}
+
+priv fn parse_profiles(args: [str]) -> Cli {
+    if args.is_empty() {
+        return .Fail("invalid arguments for `profiles`\n\n$CLI_USAGE")
+    }
+    let sub: str = args[0u64]
+    let rest: Vec<str> = slice_from(args, 1u64)
+    if sub == "list" && rest.is_empty() {
+        return .Command(.ProfilesList)
+    }
+    if sub == "switch" {
+        if rest.len() == 1u64 && !rest[0u64].trim().is_empty() {
+            return .Command(.ProfilesSwitch { target: rest[0u64].clone() })
+        }
+        return .Fail("invalid arguments for `profiles switch`\n\n$CLI_USAGE")
+    }
+    if sub == "export-code" {
+        return parse_profile_export_code(rest.view_of())
+    }
+    if sub == "export-file" {
+        return parse_profile_export_file(rest.view_of())
+    }
+    if sub == "import" {
+        return parse_profile_import(rest.view_of())
+    }
+    if (sub == "-h" || sub == "--help") && rest.is_empty() {
+        return .Print(CLI_USAGE)
+    }
+    .Fail("invalid arguments for `profiles`\n\n$CLI_USAGE")
+}
+
+priv fn parse_profile_export_code(args: [str]) -> Cli {
+    let target: Option<str> = .None
+    let include_gameinfo: bool = false
+    let include_crosshair: bool = false
+    for i in 0u64..args.len() {
+        let arg: str = args[i]
+        if arg == "--include-gameinfo" {
+            include_gameinfo = true
+        } else if arg == "--include-crosshair" {
+            include_crosshair = true
+        } else if arg == "-h" || arg == "--help" {
+            return .Print(CLI_USAGE)
+        } else if arg.starts_with("-") {
+            return .Fail("unknown option for `profile export-code`: $arg")
+        } else if !arg.trim().is_empty() && target.is_none() {
+            target = .Some(arg.clone())
+        } else {
+            return .Fail("unexpected argument to `profile export-code`: $arg")
+        }
+    }
+    let .Some(t) = target else { return .Fail("`profile export-code` requires a profile name or id") }
+    .Command(.ProfileExportCode {
+        target: t,
+        include_gameinfo: include_gameinfo,
+        include_crosshair: include_crosshair,
+    })
+}
+
+priv fn parse_profile_export_file(args: [str]) -> Cli {
+    let target: Option<str> = .None
+    let path: Option<str> = .None
+    let include_gameinfo: bool = false
+    let include_crosshair: bool = false
+    for i in 0u64..args.len() {
+        let arg: str = args[i]
+        if arg == "--include-gameinfo" {
+            include_gameinfo = true
+        } else if arg == "--include-crosshair" {
+            include_crosshair = true
+        } else if arg == "-h" || arg == "--help" {
+            return .Print(CLI_USAGE)
+        } else if arg.starts_with("-") {
+            return .Fail("unknown option for `profile export-file`: $arg")
+        } else if !arg.trim().is_empty() && target.is_none() {
+            target = .Some(arg.clone())
+        } else if !arg.trim().is_empty() && path.is_none() {
+            path = .Some(arg.clone())
+        } else {
+            return .Fail("unexpected argument to `profile export-file`: $arg")
+        }
+    }
+    match (target, path) {
+        (.Some(t), .Some(p)) => .Command(.ProfileExportFile {
+            target: t,
+            path: p,
+            include_gameinfo: include_gameinfo,
+            include_crosshair: include_crosshair,
+        }),
+        _ => .Fail("`profile export-file` requires a profile name/id and output path"),
+    }
+}
+
+priv fn parse_profile_import(args: [str]) -> Cli {
+    let source: Option<str> = .None
+    let name: Option<str> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let arg: str = args[idx]
+        if arg == "--name" {
+            idx += 1u64
+            let .Some(val) = get_arg(args, idx) else { return .Fail("--name requires a value") }
+            if val.trim().is_empty() { return .Fail("--name requires a non-empty value") }
+            name = .Some(val)
+        } else if strip_prefix_str(arg, "--name=") is .Some(val) {
+            if val.trim().is_empty() { return .Fail("--name requires a non-empty value") }
+            name = .Some(val)
+        } else if arg == "-h" || arg == "--help" {
+            return .Print(CLI_USAGE)
+        } else if arg.starts_with("-") {
+            return .Fail("unknown option for `profile import`: $arg")
+        } else if !arg.trim().is_empty() && source.is_none() {
+            source = .Some(arg.clone())
+        } else {
+            return .Fail("unexpected argument to `profile import`: $arg")
+        }
+        idx += 1u64
+    }
+    let .Some(src) = source else {
+        return .Fail("`profile import` requires an mp1: share code or .modprofile(.json) path")
+    }
+    .Command(.ProfileImport { source: src, name: name })
+}
+
+priv fn parse_launch_with_command(args: [str]) -> Cli {
+    let sep: Option<u64> = .None
+    for i in 0u64..args.len() {
+        if args[i] == "--" {
+            sep = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = sep else {
+        return .Fail("--launch-with-command requires `-- <command>`\n\n$CLI_USAGE")
+    }
+    let cmd: Vec<str> = slice_from(args, idx + 1u64)
+    if cmd.is_empty() {
+        return .Fail("--launch-with-command requires a command after `--`\n\n$CLI_USAGE")
+    }
+    .Command(.LaunchWithCommand(cmd))
+}

@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Bounded scanner for model metadata text (`m_modelInfo.m_keyValueText`).
+/// Preserves authored text verbatim and declines unsupported syntax.
+namespace shiv_repair
+
+@derive(Eq, Show)
+pub struct TextField {
+    pub name: str
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub struct ModelTextFields {
+    pub closing: u64
+    pub fields: Vec<TextField>
+}
+
+priv struct ModelTextCursor {
+    text: str
+    pos: u64
+}
+
+priv fn ModelTextCursor.peek(c: ModelTextCursor) -> Option<u8> {
+    if c.pos < c.text.len() { .Some(c.text.byte(c.pos)) } else { .None }
+}
+
+priv fn ModelTextCursor.expect(mut c: ModelTextCursor, byte: u8) -> bool {
+    if c.peek() is .Some(b) && b == byte {
+        c.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn ModelTextCursor.space(mut c: ModelTextCursor) -> bool {
+    while true {
+        while c.pos < c.text.len() {
+            let b = c.text.byte(c.pos)
+            if is_ascii_ws_byte(b) || b == 44u8 {
+                c.pos += 1u64
+            } else {
+                break
+            }
+        }
+        if c.pos + 1u64 < c.text.len()
+            && c.text.byte(c.pos) == 47u8
+            && c.text.byte(c.pos + 1u64) == 47u8
+        {
+            while c.pos < c.text.len() && c.text.byte(c.pos) != 10u8 {
+                c.pos += 1u64
+            }
+        } else if c.pos + 1u64 < c.text.len()
+            && c.text.byte(c.pos) == 47u8
+            && c.text.byte(c.pos + 1u64) == 42u8
+        {
+            c.pos += 2u64
+            let closed = false
+            while c.pos + 1u64 < c.text.len() {
+                if c.text.byte(c.pos) == 42u8 && c.text.byte(c.pos + 1u64) == 47u8 {
+                    c.pos += 2u64
+                    closed = true
+                    break
+                }
+                c.pos += 1u64
+            }
+            if !closed { return false }
+        } else {
+            return true
+        }
+    }
+    true
+}
+
+priv fn ModelTextCursor.quoted(mut c: ModelTextCursor) -> bool {
+    // Decline triple-quoted multiline strings.
+    if c.pos + 2u64 < c.text.len()
+        && c.text.byte(c.pos) == 34u8
+        && c.text.byte(c.pos + 1u64) == 34u8
+        && c.text.byte(c.pos + 2u64) == 34u8
+    {
+        return false
+    }
+    if !c.expect(34u8) { return false }
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        if b == 34u8 {
+            c.pos += 1u64
+            return true
+        }
+        if b == 92u8 {
+            c.pos += 1u64
+            if c.pos >= c.text.len() { return false }
+            c.pos += 1u64
+        } else {
+            c.pos += 1u64
+        }
+    }
+    false
+}
+
+priv fn ModelTextCursor.skip_value(mut c: ModelTextCursor, depth: u64) -> bool {
+    if depth > 64u64 { return false }
+    if !c.space() { return false }
+    let .Some(b) = c.peek() else { return false }
+    if b == 34u8 {
+        return c.quoted()
+    }
+    if b == 123u8 {
+        c.pos += 1u64
+        while true {
+            if !c.space() { return false }
+            if c.peek() is .Some(nb) && nb == 125u8 {
+                c.pos += 1u64
+                return true
+            }
+            let start = c.pos
+            while c.peek() is .Some(kb) && (is_ascii_alnum_byte(kb) || kb == 95u8 || kb == 46u8) {
+                c.pos += 1u64
+            }
+            if c.pos == start { return false }
+            if !c.space() || !c.expect(61u8) || !c.skip_value(depth + 1u64) {
+                return false
+            }
+        }
+        return false
+    }
+    if b == 91u8 {
+        c.pos += 1u64
+        while true {
+            if !c.space() { return false }
+            if c.peek() is .Some(nb) && nb == 93u8 {
+                c.pos += 1u64
+                return true
+            }
+            if !c.skip_value(depth + 1u64) { return false }
+        }
+        return false
+    }
+    let start = c.pos
+    while c.peek() is .Some(sb) {
+        if is_ascii_ws_byte(sb) || sb == 44u8 || sb == 125u8 || sb == 93u8 {
+            break
+        }
+        if sb == 34u8 {
+            if !c.quoted() { return false }
+        } else {
+            c.pos += 1u64
+        }
+    }
+    c.pos > start
+}
+
+/// Scan top-level `name = value` fields inside a model `m_keyValueText` object.
+pub fn model_text_root_fields(text: str) -> Option<ModelTextFields> {
+    let c = ModelTextCursor { text: text.clone(), pos: 0u64 }
+    if !c.space() { return .None }
+    if c.pos < text.len() && text[c.pos..text.len()].starts_with("<!--") {
+        let rest = text[c.pos..text.len()]
+        let end_idx = rest.find("-->") catch { NotFound => return .None }
+        c.pos += end_idx + 3u64
+    }
+    if !c.space() || !c.expect(123u8) { return .None }
+    let fields: Vec<TextField> = []
+    let seen: Set<str> = Set.new()
+    while true {
+        if !c.space() { return .None }
+        if c.peek() is .Some(b) && b == 125u8 {
+            let closing = c.pos
+            c.pos += 1u64
+            if !c.space() || c.peek().is_some() { return .None }
+            return .Some(ModelTextFields { closing, fields })
+        }
+        let start = c.pos
+        while c.peek() is .Some(kb) && (is_ascii_alnum_byte(kb) || kb == 95u8 || kb == 46u8) {
+            c.pos += 1u64
+        }
+        if c.pos == start { return .None }
+        let name = text[start..c.pos].clone()
+        if !c.space() || !c.expect(61u8) || !c.space() || !c.skip_value(0u64) {
+            return .None
+        }
+        if !seen.insert(ascii_lower(name)) {
+            return .None
+        }
+        fields.push(TextField { name, start, end: c.pos })
+    }
+    .None
+}
+
+/// Case-insensitive lookup of a top-level field scanned by `model_text_root_fields`.
+pub fn model_text_field(fields: ModelTextFields, name: str) -> Option<TextField> {
+    for f in fields.fields {
+        if eq_ascii_ci(f.name, name) {
+            return .Some(TextField { name: f.name.clone(), start: f.start, end: f.end })
+        }
+    }
+    .None
+}
+
+/// Extract the trimmed RHS value from a `name = value` assignment string.
+pub fn model_text_assigned_value(assignment: str) -> Option<str> {
+    match split_once(assignment, "=") {
+        .Some((_, rhs)) => .Some(rhs.trim())
+        .None => .None
+    }
+}
+
+/// Extract raw element substrings from a KV3 text array `[ item1 item2 ]`.
+pub fn model_text_array_items(value: str) -> Option<Vec<str>> {
+    let c = ModelTextCursor { text: value.clone(), pos: 0u64 }
+    if !c.space() || !c.expect(91u8) { return .None }
+    let items: Vec<str> = []
+    while true {
+        if !c.space() { return .None }
+        if c.peek() is .Some(b) && b == 93u8 {
+            c.pos += 1u64
+            break
+        }
+        let start = c.pos
+        if !c.skip_value(0u64) { return .None }
+        items.push(value[start..c.pos].clone())
+    }
+    if !c.space() || c.peek().is_some() { return .None }
+    .Some(items)
+}
+
+/// Parse the resource path from a `resource:"path"` KV3 text token.
+pub fn model_text_resource_name(item: str) -> Option<str> {
+    let trimmed = item.trim()
+    let .Some(quoted) = strip_prefix(trimmed, "resource:") else { return .None }
+    let decoded = try std.json.decode<str>(quoted)
+    match decoded {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}

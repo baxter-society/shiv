@@ -1,0 +1,162 @@
+namespace source2
+
+/// Audio metadata extracted from MPEG frame headers for `.vsnd_c` replacement.
+@derive(Eq, Show, Copy)
+pub struct VsndParams {
+    pub rate: u32
+    pub channels: u32
+    pub sample_count: u32
+    pub duration: f64
+    pub looped: bool
+}
+
+@derive(Copy)
+priv struct Mp3FrameHeader {
+    pub sample_rate: u32
+    pub channels: u32
+    pub samples_per_frame: u32
+    pub bitrate_bps: u32
+    pub padding: u32
+    pub coef: u32
+    pub layer1: bool
+}
+
+priv fn mp3_rate_v1(idx: u64) -> u32 {
+    if idx == 0u64 { 44100u32 } else if idx == 1u64 { 48000u32 } else { 32000u32 }
+}
+
+priv fn mp3_rate_v2(idx: u64) -> u32 {
+    if idx == 0u64 { 22050u32 } else if idx == 1u64 { 24000u32 } else { 16000u32 }
+}
+
+priv fn mp3_rate_v25(idx: u64) -> u32 {
+    if idx == 0u64 { 11025u32 } else if idx == 1u64 { 12000u32 } else { 8000u32 }
+}
+
+priv fn mp3_br_v1_l3(idx: u64) -> u32 {
+    let table: [u32; 15] = [0u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 160u32, 192u32, 224u32, 256u32, 320u32]
+    table[idx]
+}
+
+priv fn mp3_br_v1_l1(idx: u64) -> u32 {
+    let table: [u32; 15] = [0u32, 32u32, 64u32, 96u32, 128u32, 160u32, 192u32, 224u32, 256u32, 288u32, 320u32, 352u32, 384u32, 416u32, 448u32]
+    table[idx]
+}
+
+priv fn mp3_br_v2_l3(idx: u64) -> u32 {
+    let table: [u32; 15] = [0u32, 8u32, 16u32, 24u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 144u32, 160u32]
+    table[idx]
+}
+
+priv fn mp3_br_v2_l1(idx: u64) -> u32 {
+    let table: [u32; 15] = [0u32, 32u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 144u32, 160u32, 176u32, 192u32, 224u32, 256u32]
+    table[idx]
+}
+
+priv fn parse_mp3_header(bytes: [u8], at: u64) -> Option<Mp3FrameHeader> {
+    if at + 4u64 > bytes.len() { return .None }
+    let b0: u8 = bytes[at]
+    let b1: u8 = bytes[at + 1u64]
+    let b2: u8 = bytes[at + 2u64]
+    let b3: u8 = bytes[at + 3u64]
+    if b0 != 0xFFu8 || (b1 & 0xE0u8) != 0xE0u8 { return .None }
+    let version: u8 = (b1 >> 3u8) & 0x03u8
+    let layer: u8 = (b1 >> 1u8) & 0x03u8
+    if version == 1u8 || layer == 0u8 { return .None }
+    let bitrate_idx: u64 = ((b2 >> 4u8) & 0x0Fu8).to_u64()
+    let rate_idx: u64 = ((b2 >> 2u8) & 0x03u8).to_u64()
+    let padding: u32 = ((b2 >> 1u8) & 0x01u8).to_u32()
+    let chan_mode: u8 = (b3 >> 6u8) & 0x03u8
+    if bitrate_idx == 0u64 || bitrate_idx == 15u64 || rate_idx == 3u64 { return .None }
+    let is_v1: bool = version == 3u8
+    let layer3: bool = layer == 1u8
+    let layer1: bool = layer == 3u8
+    let sample_rate: u32 = if version == 3u8 { mp3_rate_v1(rate_idx) } else if version == 2u8 { mp3_rate_v2(rate_idx) } else { mp3_rate_v25(rate_idx) }
+    let bitrate_kbps: u32 = if is_v1 && layer1 {
+        mp3_br_v1_l1(bitrate_idx)
+    } else if is_v1 {
+        mp3_br_v1_l3(bitrate_idx)
+    } else if layer1 {
+        mp3_br_v2_l1(bitrate_idx)
+    } else {
+        mp3_br_v2_l3(bitrate_idx)
+    }
+    if bitrate_kbps == 0u32 { return .None }
+    let samples_per_frame: u32 = if layer1 { 384u32 } else if layer3 && !is_v1 { 576u32 } else { 1152u32 }
+    let coef: u32 = if layer1 { 12u32 } else if layer3 && !is_v1 { 72u32 } else { 144u32 }
+    let channels: u32 = if chan_mode == 3u8 { 1u32 } else { 2u32 }
+    .Some(Mp3FrameHeader {
+        sample_rate: sample_rate,
+        channels: channels,
+        samples_per_frame: samples_per_frame,
+        bitrate_bps: bitrate_kbps * 1000u32,
+        padding: padding,
+        coef: coef,
+        layer1: layer1,
+    })
+}
+
+priv fn mp3_frame_len(h: Mp3FrameHeader) -> u64 {
+    let n: u32 = h.coef * h.bitrate_bps / h.sample_rate
+    let len: u32 = if h.layer1 { (n + h.padding) * 4u32 } else { n + h.padding }
+    len.to_u64()
+}
+
+priv fn skip_id3v2(data: [u8]) -> u64 {
+    if data.len() < 10u64 { return 0u64 }
+    if data[0u64] != 73u8 || data[1u64] != 68u8 || data[2u64] != 51u8 { return 0u64 }
+    let size: u64 = (data[6u64].to_u64() << 21u64)
+        | (data[7u64].to_u64() << 14u64)
+        | (data[8u64].to_u64() << 7u64)
+        | data[9u64].to_u64()
+    10u64 + size
+}
+
+priv fn find_first_mp3_frame(data: [u8], from: u64) -> Option<u64> {
+    let idx: u64 = from
+    while idx + 4u64 <= data.len() {
+        if data[idx] == 0xFFu8 && parse_mp3_header(data, idx).is_some() {
+            return .Some(idx)
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+/// Return `true` if `bytes` contain an MPEG audio frame sync (after any ID3v2 tag).
+pub fn is_mp3(bytes: [u8]) -> bool {
+    find_first_mp3_frame(bytes, skip_id3v2(bytes)).is_some()
+}
+
+/// Parse an MP3 stream's sample rate, channels, sample count, and duration from its frame headers.
+pub fn mp3_params(mp3: [u8], looped: bool) -> VsndParams fails { VpkManagerError } {
+    let start: u64 = skip_id3v2(mp3)
+    let .Some(cursor) = find_first_mp3_frame(mp3, start) else {
+        fail .Audio("not an MP3: no MPEG audio frame sync found")
+    }
+    let .Some(first) = parse_mp3_header(mp3, cursor) else {
+        fail .Audio("not an MP3: invalid first frame")
+    }
+    let rate: u32 = first.sample_rate
+    let channels: u32 = first.channels
+    let total_samples: u64 = 0u64
+    while cursor + 4u64 <= mp3.len() {
+        let .Some(frame) = parse_mp3_header(mp3, cursor) else { break }
+        total_samples += frame.samples_per_frame.to_u64()
+        let flen: u64 = mp3_frame_len(frame)
+        if flen == 0u64 { break }
+        cursor += flen
+    }
+    if total_samples == 0u64 {
+        fail .Audio("not an MP3: no audio frames decoded")
+    }
+    let sample_count: u32 = if total_samples > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { total_samples.to_u32() }
+    let duration: f64 = sample_count.to_f64() / rate.to_f64()
+    VsndParams {
+        rate: rate,
+        channels: channels,
+        sample_count: sample_count,
+        duration: duration,
+        looped: looped,
+    }
+}

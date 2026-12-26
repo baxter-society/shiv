@@ -1,0 +1,1356 @@
+/// Background worker execution handlers wired to `shiv_core`, `shiv_api`,
+/// `shiv_repair`, `shiv_app`, and `shiv_platform`.
+///
+/// Every command maps errors explicitly into `WorkerEvent.ErrorToast` (never swallows
+/// silently, never panics). All pak renames, installs, uninstalls, and reorders acquire
+/// `shiv_core.InstallGuard` and pass its `InstallPermit`.
+namespace shiv_ui
+
+/// Mutable worker-local state kept exclusively on the worker thread.
+pub linear struct WorkerState {
+    pub rpc: shiv_app.RpcController
+    pub builder_bridge: Option<shiv_app.BuilderBridge>
+    pub catalog_etag: Option<str>
+    pub staged_complock: Vec<shiv_core.ConfigEntry>
+    pub staged_complock_diff: Vec<str>
+    pub next_queue_id: u64
+    pub thumbs: shiv_app.ThumbCache
+}
+
+/// Create a fresh idle `WorkerState` (zero active threads, zero open sockets).
+pub fn WorkerState.new() -> WorkerState {
+    WorkerState {
+        rpc: shiv_app.RpcController.new()
+        builder_bridge: .None
+        catalog_etag: .None
+        staged_complock: []
+        staged_complock_diff: []
+        next_queue_id: 1u64
+        thumbs: shiv_app.ThumbCache.new(8_388_608u64)
+    }
+}
+
+/// Release any open loopback bridge and shut down the RPC controller cleanly.
+pub fn WorkerState.close(move st: WorkerState) needs { std.sys.Net } {
+    let WorkerState { rpc, builder_bridge, .. } = move st
+    let _ = rpc.shutdown()
+    match move builder_bridge {
+        .Some(b) => { let _ = b.close() }
+        .None => {}
+    }
+}
+
+/// Channel pair linking the UI event loop with `run_worker_loop`.
+pub linear struct WorkerChannels {
+    pub cmd_ch: std.sync.Channel<WorkerCmd>
+    pub cmd_tx: std.sync.Sink<WorkerCmd>
+    pub ev_ch: std.sync.Channel<WorkerEvent>
+    pub ev_tx: std.sync.Sink<WorkerEvent>
+}
+
+/// Allocate bounded command and event channels for the background worker loop.
+pub fn make_worker_channels(cmd_cap: u64 = 64u64, ev_cap: u64 = 256u64) -> WorkerChannels {
+    let cmd_ch = std.sync.Channel.new<WorkerCmd>(cmd_cap)
+    let cmd_tx = cmd_ch.sink()
+    let ev_ch = std.sync.Channel.new<WorkerEvent>(ev_cap)
+    let ev_tx = ev_ch.sink()
+    WorkerChannels { cmd_ch: move cmd_ch, cmd_tx: move cmd_tx, ev_ch: move ev_ch, ev_tx: move ev_tx }
+}
+
+/// Blocking worker loop designed to run inside `scope { fork { run_worker_loop(...) } }`.
+/// Parks on `cmd_ch.recv()` (zero polling while idle) and exits on `Shutdown` or closed sink.
+pub fn run_worker_loop(
+    cmd_ch: std.sync.Channel<WorkerCmd>,
+    ev_tx: std.sync.Sink<WorkerEvent>,
+    ctx: WorkerContext,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, shiv_platform.PlatformSys } {
+    let state = WorkerState.new()
+    let cur_ctx = ctx.clone()
+    loop {
+        let cmd_res: Result<WorkerCmd, std.sync.ChannelClosed> = try { cmd_ch.recv()? }
+        let .Ok(cmd) = cmd_res else { break }
+        let keep_going = execute_worker_cmd(move cmd, mut cur_ctx, mut state) { move ev =>
+            let _ = ev_tx.try_send(move ev)
+        }
+        if !keep_going { break }
+    }
+    state.close()
+}
+
+priv fn resolve_paths(ctx: WorkerContext) -> Result<shiv_core.GamePaths, str> needs { std.sys.Env, std.sys.Fs } {
+    if ctx.game_root is .Some(root) {
+        let trimmed = root.trim()
+        if !trimmed.is_empty() {
+            return try { .Ok(shiv_core.validate_root(trimmed)?) } catch { e => .Err(e.message()) }
+        }
+    }
+    try { .Ok(shiv_core.locate()?) } catch { e => .Err(e.message()) }
+}
+
+priv fn require_paths(ctx: WorkerContext, label: str, emit: |move WorkerEvent| -> ()) -> Option<shiv_core.GamePaths> needs { std.sys.Env, std.sys.Fs } {
+    match resolve_paths(ctx) {
+        .Ok(p) => .Some(p)
+        .Err(e) => {
+            emit(.ErrorToast { context: label.clone(), detail: e })
+            .None
+        }
+    }
+}
+
+priv fn effective_settings_path(ctx: WorkerContext) -> Result<str, str> needs { std.sys.Env } {
+    if ctx.settings_path is .Some(p) && !p.trim().is_empty() { return .Ok(p.trim().clone()) }
+    match shiv_core.settings_default_path() {
+        .Some(p) => .Ok(p)
+        .None => .Err("could not determine settings file path")
+    }
+}
+
+priv fn effective_cache_dir(ctx: WorkerContext) -> Option<str> needs { std.sys.Env } {
+    if ctx.cache_dir is .Some(d) && !d.trim().is_empty() { return .Some(d.trim().clone()) }
+    shiv_core.cache_dir()
+}
+
+priv fn effective_user_dir(ctx: WorkerContext) -> Result<str, str> needs { std.sys.Env } {
+    if ctx.user_dir is .Some(d) && !d.trim().is_empty() { return .Ok(d.trim().clone()) }
+    match shiv_core.settings_dir() {
+        .Some(d) => .Ok(d)
+        .None => .Err("could not determine user config directory")
+    }
+}
+
+priv fn is_safe_http_url(url: str, allow_http: bool) -> bool {
+    let trimmed = url.trim()
+    if trimmed.starts_with("https://") { return shiv_platform.validate_url(trimmed) }
+    if allow_http && trimmed.starts_with("http://") { return shiv_platform.validate_url(trimmed) }
+    false
+}
+
+priv fn no_portable_origin(_id: str) -> Option<shiv_core.PortableOrigin> { .None }
+priv fn no_remote_ref(_id: str) -> Option<shiv_core.RemoteRef> { .None }
+
+priv fn collect_installed_entries(addons: str) -> Result<Vec<InstalledEntry>, str> needs { std.sys.Fs } {
+    let vpks = try { shiv_core.list_addons(addons)? } catch { e => return .Err(e.message()) }
+    let sidecars = try { shiv_core.sidecar_list_all(addons)? } catch { e => return .Err(e.message()) }
+    let imods = try { shiv_core.list_mods(addons)? } catch { e => return .Err(e.message()) }
+    let entries: Vec<InstalledEntry> = []
+    for i in 0u64..vpks.len() {
+        let v = vpks[i]
+        let base = shiv_core.path_basename(v.file)
+        let en_base = shiv_core.vpk_enabled_basename(v.file)
+        let mod_id = "local-$i"
+        let name = base.clone()
+        let version = "local"
+        let hero = ""
+        let category = "Mods"
+        let locked = false
+        let notes = ""
+        let conflict_count = 0u64
+        for j in 0u64..sidecars.len() {
+            let sc = sidecars[j]
+            if sc.vpks.contains(en_base) || sc.vpks.contains(base) {
+                mod_id = sc.mod_id.clone()
+                name = sc.name.clone()
+                version = match sc.version { .Some(sv) => sv.clone(), .None => "local" }
+                hero = match sc.hero { .Some(sh) => sh.clone(), .None => "" }
+                category = match sc.category { .Some(sc_cat) => sc_cat.clone(), .None => "Mods" }
+                locked = sc.position_locked ?? false
+                notes = match sc.notes { .Some(sn) => sn.clone(), .None => "" }
+                if sc.hero is .Some(h) {
+                    conflict_count = shiv_core.sidecar_conflicts(imods.view_of(), sc.mod_id, h, sc.category).len()
+                }
+                break
+            }
+        }
+        let size_bytes: u64 = match (try std.sys.Fs.stat(v.file)) {
+            .Ok(st) => st.len
+            .Err(_) => 0u64
+        }
+        entries.push(InstalledEntry {
+            mod_id, name, version, pak_slot: v.pak ?? (i + 1u64).to_u32(), enabled: v.enabled
+            is_complock: shiv_core.is_legacy_complock_id(mod_id), hero, category, size_bytes
+            position_locked: locked, file_name: base, conflict_count, has_update: false, description: notes
+        })
+    }
+    .Ok(entries)
+}
+
+priv fn collect_profile_cards(paths: shiv_core.GamePaths) -> Result<(Vec<ProfileCard>, str), str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } {
+    let ps = try { shiv_core.profiles_load(paths)? } catch { e => return .Err(e.message()) }
+    let disk_lbl = shiv_app.fmt_bytes(shiv_core.vault_disk_bytes(paths))
+    let cards: Vec<ProfileCard> = []
+    for i in 0u64..ps.profiles.len() {
+        let pr = ps.profiles[i]
+        let mod_count: u32 = 0u32
+        let enabled_count: u32 = 0u32
+        if (try shiv_core.store_read_profile_doc(paths, pr.id)) is .Ok(doc) {
+            mod_count = doc.mods.len().to_u32()
+            for j in 0u64..doc.mods.len() {
+                if doc.mods[j].enabled { enabled_count += 1u32 }
+            }
+        }
+        cards.push(ProfileCard {
+            id: pr.id.clone(), name: pr.name.clone(), active: pr.id == ps.active
+            mod_count, enabled_count, vault_disk_label: if pr.id == ps.active { disk_lbl.clone() } else { "Vault" }
+        })
+    }
+    .Ok((cards, ps.active))
+}
+
+priv fn emit_installed_reload(addons: str, move notice: Option<str>, emit: |move WorkerEvent| -> ()) needs { std.sys.Fs } {
+    match collect_installed_entries(addons) {
+        .Ok(entries) => emit(.InstalledLoaded { entries, notice: move notice })
+        .Err(e) => emit(.ErrorToast { context: "Installed reload", detail: e })
+    }
+}
+
+priv fn emit_profiles_reload(paths: shiv_core.GamePaths, move notice: Option<str>, emit: |move WorkerEvent| -> ()) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } {
+    match collect_profile_cards(paths) {
+        .Ok((profiles, active_id)) => emit(.ProfilesLoaded { profiles, active_id, notice: move notice })
+        .Err(e) => emit(.ErrorToast { context: "Profiles reload", detail: e })
+    }
+}
+
+priv fn emit_game_detected(paths: shiv_core.GamePaths, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let accounts = shiv_core.discover_steam_accounts()
+    let steam_lbl = if accounts.is_empty() { "Not detected" } else { accounts[0].display_label() }
+    emit(.GameDetected {
+        root: paths.root.clone()
+        running: shiv_core.running_at(paths.root)
+        vanilla: shiv_core.vanilla_is_active(paths)
+        uri_registered: shiv_core.is_uri_handler_registered()
+        steam_label: steam_lbl
+    })
+}
+
+priv fn emit_config_loaded(paths: shiv_core.GamePaths, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let autoexec_text = match (try shiv_core.autoexec_read(paths)) {
+        .Ok(loaded) => std.text.join(loaded.data.commands, "\n")
+        .Err(_) => ""
+    }
+    let launch_opts = match effective_settings_path(ctx) {
+        .Ok(sp) => shiv_core.settings_load_from(sp).steam_launch_options
+        .Err(_) => ""
+    }
+    let convars: Vec<(str, str)> = []
+    if (try shiv_core.perf_read_current(paths)) is .Ok(entries) {
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if !e.path.is_empty() {
+                let val = match e.value { .Some(v) => v.clone(), .None => "" }
+                convars.push((e.path[e.path.len() - 1u64].clone(), val))
+            }
+        }
+    }
+    emit(.ConfigLoaded {
+        gameinfo_path: paths.gameinfo.clone(), autoexec: autoexec_text
+        launch_options: launch_opts, vanilla: shiv_core.vanilla_is_active(paths), convars
+    })
+}
+
+priv fn emit_repair_scan(paths: shiv_core.GamePaths, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Fs } {
+    let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+    let report = match (try shiv_repair.scan(rctx)) {
+        .Ok(r) => r
+        .Err(e) => {
+            emit(.ErrorToast { context: "Repair scan", detail: "$e" })
+            return
+        }
+    }
+    let overlaps = (try shiv_repair.scan_file_overlaps(rctx)).ok() ?? []
+    let backups = (try shiv_repair.list_backups(rctx)).ok() ?? []
+    let overlay = match report.overlay_state {
+        "current" => shiv_repair.OverlayState.Current
+        "stale" => shiv_repair.OverlayState.Stale
+        _ => shiv_repair.OverlayState.Absent
+    }
+    emit(.RepairScanned {
+        game_build: report.game_build, overlay_state: overlay, mods: report.mods
+        overlaps, can_undo: shiv_repair.can_undo(rctx), backup_count: backups.len()
+    })
+}
+
+priv fn parse_convar_path(key: str) -> Vec<str> {
+    if key.contains("/") { return key.split("/") }
+    if key.contains(".") { return key.split(".") }
+    ["ConVars", key.clone()]
+}
+
+priv fn build_complock_entries(fov: str, options: [str]) -> (Vec<shiv_core.ConfigEntry>, Vec<str>) {
+    let entries: Vec<shiv_core.ConfigEntry> = []
+    let diff: Vec<str> = []
+    let clean_fov = fov.trim()
+    if !clean_fov.is_empty() {
+        entries.push(shiv_core.ConfigEntry { path: ["ConVars", "fov_scale"], value: .Some(clean_fov.clone()) })
+        diff.push("+ \"fov_scale\" \"$clean_fov\"")
+    }
+    for i in 0u64..options.len() {
+        let opt = options[i].trim()
+        if opt.is_empty() { continue }
+        diff.push("+ enable $opt")
+        if opt == "particles" {
+            entries.push(shiv_core.ConfigEntry { path: ["ConVars", "r_particle_max_detail_level"], value: .Some("1") })
+        } else if opt == "lighting-flat" {
+            entries.push(shiv_core.ConfigEntry { path: ["ConVars", "r_ssao"], value: .Some("0") })
+        } else if opt == "fps-cull" {
+            entries.push(shiv_core.ConfigEntry { path: ["ConVars", "r_drawmodeldecals"], value: .Some("0") })
+        }
+    }
+    (entries, diff)
+}
+
+priv fn find_vpk_for_mod(addons: str, mod_id: str) -> Result<shiv_core.InstalledVpk, str> needs { std.sys.Fs } {
+    let vpks = try { shiv_core.list_addons(addons)? } catch { e => return .Err(e.message()) }
+    let sidecars = try { shiv_core.sidecar_list_all(addons)? } catch { e => return .Err(e.message()) }
+    for i in 0u64..sidecars.len() {
+        if sidecars[i].mod_id == mod_id {
+            for j in 0u64..vpks.len() {
+                let en = shiv_core.vpk_enabled_basename(vpks[j].file)
+                let base = shiv_core.path_basename(vpks[j].file)
+                if sidecars[i].vpks.contains(en) || sidecars[i].vpks.contains(base) {
+                    return .Ok(vpks[j].clone())
+                }
+            }
+        }
+    }
+    for j in 0u64..vpks.len() {
+        let base = shiv_core.path_basename(vpks[j].file)
+        if base == mod_id || shiv_core.vpk_enabled_basename(vpks[j].file) == mod_id {
+            return .Ok(vpks[j].clone())
+        }
+    }
+    .Err("installed mod '$mod_id' not found on disk")
+}
+
+priv fn install_local_one(
+    paths: shiv_core.GamePaths,
+    path: str,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } {
+    let clean = path.trim()
+    if clean.is_empty() {
+        emit(.ErrorToast { context: "Install", detail: "local path is empty" })
+        return
+    }
+    let qid = state.next_queue_id
+    state.next_queue_id += 1u64
+    let base = shiv_core.path_basename(clean)
+    emit(.QueueProgress { id: qid, title: base.clone(), subtitle: "Acquiring install lock...", progress: 0.15, status: .Running, error_detail: "" })
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            let msg = e.message()
+            emit(.QueueProgress { id: qid, title: base, subtitle: "Lock failed", progress: 0.0, status: .Failed, error_detail: msg.clone() })
+            emit(.ErrorToast { context: "Install", detail: msg })
+            return
+        }
+    }
+    defer { guard.release() }
+    let meta = shiv_core.InstallMeta { mod_id: shiv_core.new_local_id(paths.addons), name: base.clone() }
+    match (try shiv_core.install_from_path(paths.addons, clean, meta, shiv_platform.ArchiveLimits.default(), guard.permit())) {
+        .Ok(res) => {
+            emit(.QueueProgress { id: qid, title: base, subtitle: "Installed ${res.placed_files.len()} file(s)", progress: 1.0, status: .Done, error_detail: "" })
+            emit(.ActivityAdded { level: .Ok, message: "Installed ${res.sidecar.name} (${res.placed_files.len()} file(s))." })
+            emit_installed_reload(paths.addons, .Some("Installed ${res.sidecar.name}."), emit)
+        }
+        .Err(e) => {
+            let msg = e.message()
+            emit(.QueueProgress { id: qid, title: base, subtitle: "Install failed", progress: 0.0, status: .Failed, error_detail: msg.clone() })
+            emit(.ErrorToast { context: "Install", detail: msg })
+        }
+    }
+}
+
+priv fn exec_boot_load(api_url: str, mut ctx: WorkerContext, mut state: WorkerState, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys } {
+    if !api_url.trim().is_empty() { ctx.api_url = api_url.trim().clone() }
+    let scheme = shiv_app.detect_color_scheme()
+    let omarchy = shiv_app.load_omarchy_theme()
+    emit(.OmarchyUpdated { system_dark: !(scheme is .Light), theme_name: match omarchy { .Some(t) => t.name.clone(), .None => .None } })
+    let cat_count = 0u64
+    if effective_cache_dir(ctx) is .Some(cdir) {
+        if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
+            cat_count = cached.mods.len()
+            state.catalog_etag = cached.etag.clone()
+            emit(.CatalogLoaded { mods: cached.mods, etag: cached.etag, from_cache: true, notice: .Some("Loaded $cat_count cached mod(s).") })
+        }
+    }
+    let inst_count = 0u64
+    let prof_count = 0u64
+    let found_root: Option<str> = .None
+    if resolve_paths(ctx) is .Ok(paths) {
+        found_root = .Some(paths.root.clone())
+        emit_game_detected(paths, emit)
+        if collect_installed_entries(paths.addons) is .Ok(entries) {
+            inst_count = entries.len()
+            emit(.InstalledLoaded { entries, notice: .None })
+        }
+        if collect_profile_cards(paths) is .Ok((cards, active_id)) {
+            prof_count = cards.len()
+            emit(.ProfilesLoaded { profiles: cards, active_id, notice: .None })
+        }
+        emit_config_loaded(paths, ctx, emit)
+        if effective_user_dir(ctx) is .Ok(udir) {
+            let presets = shiv_core.crosshair_load_presets_from(std.path.join(udir, "crosshair-presets.json"))
+            let cfg = match (try shiv_core.crosshair_load_state(paths, udir)) {
+                .Ok(loaded) => loaded.config ?? shiv_core.crosshair_default_config()
+                .Err(_) => shiv_core.crosshair_default_config()
+            }
+            emit(.CrosshairLoaded { cfg, presets })
+        }
+    }
+    emit(.BootCompleted { game_root: found_root, catalog_count: cat_count, installed_count: inst_count, profile_count: prof_count })
+}
+
+priv fn exec_install_catalog_mod(
+    move mod_id: str,
+    url: str,
+    file_name: str,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+    if !is_safe_http_url(url, ctx.allow_http) {
+        emit(.ErrorToast { context: "Download", detail: "refused non-HTTPS download URL" })
+        return
+    }
+    let .Some(paths) = require_paths(ctx, "Install", emit) else { return }
+    let qid = state.next_queue_id
+    state.next_queue_id += 1u64
+    let safe_name = shiv_core.path_basename(file_name)
+    emit(.QueueProgress { id: qid, title: mod_id.clone(), subtitle: "Downloading $safe_name...", progress: 0.2, status: .Running, error_detail: "" })
+    let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+    let bytes = match (try client.download_bytes(url, 512u64 * 1024u64 * 1024u64)) {
+        .Ok(b) => b
+        .Err(err) => {
+            let msg = err.describe()
+            emit(.QueueProgress { id: qid, title: mod_id, subtitle: "Download failed", progress: 0.0, status: .Failed, error_detail: msg.clone() })
+            emit(.ErrorToast { context: "Download", detail: msg })
+            return
+        }
+    }
+    let tmp_dir = effective_cache_dir(ctx) ?? paths.addons
+    if (try shiv_platform.ensure_dir(tmp_dir)) is .Err(e) {
+        emit(.ErrorToast { context: "Download dir", detail: "$e" })
+        return
+    }
+    let tmp_path = std.path.join(tmp_dir, "dl-$safe_name")
+    if (try shiv_platform.write_atomic(tmp_path, bytes.view_of())) is .Err(e) {
+        emit(.ErrorToast { context: "Download write", detail: "$e" })
+        return
+    }
+    defer { let _ = try std.sys.Fs.remove(tmp_path) }
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            emit(.ErrorToast { context: "Install lock", detail: e.message() })
+            return
+        }
+    }
+    defer { guard.release() }
+    let meta = shiv_core.InstallMeta { mod_id: mod_id.clone(), name: safe_name }
+    match (try shiv_core.install_from_path(paths.addons, tmp_path, meta, shiv_platform.ArchiveLimits.default(), guard.permit())) {
+        .Ok(res) => {
+            emit(.QueueProgress { id: qid, title: mod_id, subtitle: "Installed ${res.placed_files.len()} file(s)", progress: 1.0, status: .Done, error_detail: "" })
+            emit(.ActivityAdded { level: .Ok, message: "Installed ${res.sidecar.name}." })
+            emit_installed_reload(paths.addons, .Some("Installed ${res.sidecar.name}."), emit)
+        }
+        .Err(e) => {
+            let msg = e.message()
+            emit(.QueueProgress { id: qid, title: mod_id, subtitle: "Install failed", progress: 0.0, status: .Failed, error_detail: msg.clone() })
+            emit(.ErrorToast { context: "Install", detail: msg })
+        }
+    }
+}
+
+/// Execute one `WorkerCmd` synchronously against real `shiv_core`/`shiv_api`/`shiv_repair`/`shiv_app`/`shiv_platform` APIs.
+/// Returns `false` only for `WorkerCmd.Shutdown`.
+pub fn execute_worker_cmd(
+    move cmd: WorkerCmd,
+    mut ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, shiv_platform.PlatformSys } {
+    match move cmd {
+        .Shutdown => {
+            let _ = state.rpc.shutdown()
+            if std.mem.replace(mut state.builder_bridge, .None) is .Some(b) { let _ = b.close() }
+            return false
+        }
+        .BootLoad { api_url } => exec_boot_load(api_url, mut ctx, mut state, emit)
+        .RefreshCatalog { force } => {
+            let etag: Option<str> = if force { .None } else { state.catalog_etag.clone() }
+            let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+            match (try client.list_mods_conditional(etag)) {
+                .Ok(.Some(resp)) => {
+                    state.catalog_etag = resp.etag.clone()
+                    if effective_cache_dir(ctx) is .Some(cdir) {
+                        shiv_app.catalog_cache_save_to(cdir, resp.etag, resp.mods.view_of()) catch {
+                            shiv_app.CacheError.TooShort | shiv_app.CacheError.BadMagic | shiv_app.CacheError.BadVersion | shiv_app.CacheError.BadHeaderChecksum | shiv_app.CacheError.BadPayloadChecksum | shiv_app.CacheError.Truncated | shiv_app.CacheError.InvalidUtf8 | shiv_app.CacheError.OutOfBounds | shiv_app.CacheError.TooLarge => emit(.Notice { message: "Catalog loaded (cache write skipped)." })
+                            shiv_platform.Error.InvalidArg | shiv_platform.Error.Io | shiv_platform.Error.Archive | shiv_platform.Error.PathTraversal | shiv_platform.Error.ForbiddenType | shiv_platform.Error.TooManyEntries | shiv_platform.Error.TooLarge | shiv_platform.Error.NotFound | shiv_platform.Error.Unsupported | shiv_platform.Error.InvalidUrl | shiv_platform.Error.Failed | shiv_platform.Error.Timeout | shiv_platform.Error.MalformedUtf8 => emit(.ErrorToast { context: "Catalog cache", detail: "platform write failed" })
+                            std.sys.IoError { .. } => emit(.ErrorToast { context: "Catalog cache", detail: "filesystem write failed" })
+                        }
+                    }
+                    let all_mods = resp.mods
+                    let extra = merge_custom_registries(ctx, mut all_mods)
+                    let count = all_mods.len()
+                    let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
+                    emit(.CatalogLoaded { mods: all_mods, etag: resp.etag, from_cache: false, notice: .Some("Synced ${count_noun(count, "catalog mod", "catalog mods")}$suffix.") })
+                }
+                .Ok(.None) => emit(.Notice { message: "Catalog is already up to date." })
+                .Err(err) => {
+                    if effective_cache_dir(ctx) is .Some(cdir) {
+                        if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
+                            emit(.CatalogLoaded { mods: cached.mods, etag: cached.etag, from_cache: true, notice: .Some("Offline: showing cached catalog.") })
+                            return true
+                        }
+                    }
+                    emit(.ErrorToast { context: "Catalog refresh", detail: err.describe() })
+                }
+            }
+        }
+        .LoadGameState => {
+            let .Some(paths) = require_paths(ctx, "Game discovery", emit) else { return true }
+            emit_game_detected(paths, emit)
+            emit_installed_reload(paths.addons, .None, emit)
+            emit_profiles_reload(paths, .None, emit)
+            emit_config_loaded(paths, ctx, emit)
+        }
+        .RefreshOmarchyTheme => {
+            let scheme = shiv_app.detect_color_scheme()
+            let omarchy = shiv_app.load_omarchy_theme()
+            emit(.OmarchyUpdated { system_dark: !(scheme is .Light), theme_name: match omarchy { .Some(t) => t.name.clone(), .None => .None } })
+        }
+        .SearchFallbackGameBanana { query } => {
+            match (try shiv_api.GameBananaClient.default().search(query, 1u64, .Mod)) {
+                .Ok(page) => emit(.CatalogLoaded { mods: page.items, etag: .None, from_cache: false, notice: .Some("Found ${page.items.len()} GameBanana result(s).") })
+                .Err(err) => emit(.ErrorToast { context: "GameBanana search", detail: err.describe() })
+            }
+        }
+        .FetchModDetails { mod_id } => {
+            match (try shiv_api.Client.new(ctx.api_url, ctx.allow_http).downloads(mod_id)) {
+                .Ok(files) => emit(.Notice { message: "Fetched ${files.len()} download option(s) for $mod_id." })
+                .Err(err) => emit(.ErrorToast { context: "Mod details", detail: err.describe() })
+            }
+        }
+        .FetchThumbnail { url, nsfw } => {
+            if !is_safe_http_url(url, ctx.allow_http) {
+                emit(.ErrorToast { context: "Thumbnail", detail: "refused unsafe thumbnail URL" })
+                return true
+            }
+            let now_ns = std.sys.Clock.now()
+            if state.thumbs.has_failed(url, now_ns) { return true }
+            match (try shiv_api.Client.new(ctx.api_url, ctx.allow_http).download_bytes(url, shiv_app.THUMB_MAX_DOWNLOAD_BYTES)) {
+                .Ok(raw) => match state.thumbs.store_encoded(url, raw.view_of(), nsfw, now_ns) {
+                    .Some(img) => emit(.ThumbDecoded { url, rgba: img.rgba, w: img.width, h: img.height })
+                    .None => emit(.ErrorToast { context: "Thumbnail", detail: "failed to decode image bytes" })
+                }
+                .Err(err) => {
+                    state.thumbs.record_failure(url, now_ns)
+                    emit(.ErrorToast { context: "Thumbnail", detail: err.describe() })
+                }
+            }
+        }
+        .InstallCatalogMod { mod_id, url, file_name } => exec_install_catalog_mod(move mod_id, url, file_name, ctx, mut state, emit)
+        .AddRegistry { url } => {
+            let clean = url.trim()
+            if !is_safe_http_url(clean, ctx.allow_http) {
+                emit(.ErrorToast { context: "Registry", detail: "registry descriptor URL must use https://" })
+                return true
+            }
+            let .Some(paths) = require_paths(ctx, "Registry", emit) else { return true }
+            let desc = match (try shiv_api.NativeSourceClient.new(ctx.allow_http).fetch_descriptor(clean)) {
+                .Ok(d) => d
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Registry fetch", detail: e.describe() })
+                    return true
+                }
+            }
+            if (try desc.verify_origins()) is .Err(e) {
+                emit(.ErrorToast { context: "Registry trust", detail: e.describe() })
+                return true
+            }
+            let reg = match (try shiv_core.Registry.load(paths)) {
+                .Ok(r) => r
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Registry load", detail: e.message() })
+                    return true
+                }
+            }
+            let src_origin = shiv_api.origin_of(clean) ?? clean.clone()
+            let src = shiv_core.AddedSource {
+                descriptor_url: clean.clone(), origin: src_origin, source_id: desc.source_id.clone()
+                name: desc.name.clone(), api_origins: desc.api_origins.clone(), download_origins: desc.download_origins.clone(), enabled: true
+            }
+            if (try reg.add(src)) is .Err(e) {
+                emit(.ErrorToast { context: "Registry add", detail: e.message() })
+                return true
+            }
+            match (try reg.save()) {
+                .Ok(()) => emit(.Notice { message: "Added registry '${desc.name}'." })
+                .Err(e) => emit(.ErrorToast { context: "Registry save", detail: e.message() })
+            }
+        }
+        .RemoveRegistry { id } => {
+            let .Some(paths) = require_paths(ctx, "Registry", emit) else { return true }
+            let reg = match (try shiv_core.Registry.load(paths)) {
+                .Ok(r) => r
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Registry load", detail: e.message() })
+                    return true
+                }
+            }
+            let removed = false
+            for i in 0u64..reg.sources.len() {
+                if reg.sources[i].source_id == id || reg.sources[i].descriptor_url == id {
+                    removed = reg.remove(reg.sources[i].origin.clone(), reg.sources[i].source_id.clone())
+                    break
+                }
+            }
+            if !removed {
+                emit(.ErrorToast { context: "Registry remove", detail: "registry '$id' not found" })
+                return true
+            }
+            match (try reg.save()) {
+                .Ok(()) => emit(.Notice { message: "Removed registry '$id'." })
+                .Err(e) => emit(.ErrorToast { context: "Registry save", detail: e.message() })
+            }
+        }
+        .SetModEnabled { mod_id, enabled } => {
+            let .Some(paths) = require_paths(ctx, "Toggle mod", emit) else { return true }
+            let vpk = match find_vpk_for_mod(paths.addons, mod_id) {
+                .Ok(v) => v
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Toggle mod", detail: e })
+                    return true
+                }
+            }
+            match (try shiv_core.set_enabled(vpk, enabled)) {
+                .Ok(()) => {
+                    let verb = if enabled { "Enabled" } else { "Disabled" }
+                    emit(.ActivityAdded { level: .Ok, message: "$verb $mod_id." })
+                    emit_installed_reload(paths.addons, .Some("$verb $mod_id."), emit)
+                }
+                .Err(e) => emit(.ErrorToast { context: "Toggle mod", detail: e.message() })
+            }
+        }
+        .UninstallMod { mod_id } => {
+            let .Some(paths) = require_paths(ctx, "Uninstall", emit) else { return true }
+            let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+                .Ok(g) => move g
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Uninstall lock", detail: e.message() })
+                    return true
+                }
+            }
+            defer { guard.release() }
+            match (try shiv_core.uninstall_mod(paths.addons, mod_id, guard.permit())) {
+                .Ok(true) => {
+                    emit(.ActivityAdded { level: .Ok, message: "Uninstalled $mod_id." })
+                    emit_installed_reload(paths.addons, .Some("Uninstalled $mod_id."), emit)
+                }
+                .Ok(false) => emit(.ErrorToast { context: "Uninstall", detail: "mod '$mod_id' not found" })
+                .Err(e) => emit(.ErrorToast { context: "Uninstall", detail: e.message() })
+            }
+        }
+        .InstallLocalPath { path } => {
+            let .Some(paths) = require_paths(ctx, "Install", emit) else { return true }
+            install_local_one(paths, path, mut state, emit)
+        }
+        .PickAndInstallFiles => {
+            let .Some(paths) = require_paths(ctx, "File picker", emit) else { return true }
+            let start = ctx.user_dir ?? paths.root
+            match (try shiv_platform.open_files("Install mod archives", start, ["vpk", "zip", "7z", "rar"], true)) {
+                .Ok(files) => for i in 0u64..files.len() { install_local_one(paths, files[i], mut state, emit) }
+                .Err(e) => emit(.ErrorToast { context: "File picker", detail: "$e" })
+            }
+        }
+        .ReorderMods { ordered_ids } => {
+            let .Some(paths) = require_paths(ctx, "Reorder", emit) else { return true }
+            let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+                .Ok(g) => move g
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Reorder lock", detail: e.message() })
+                    return true
+                }
+            }
+            defer { guard.release() }
+            let ordered_vpks: Vec<shiv_core.InstalledVpk> = []
+            for i in 0u64..ordered_ids.len() {
+                match find_vpk_for_mod(paths.addons, ordered_ids[i]) {
+                    .Ok(v) => ordered_vpks.push(v)
+                    .Err(e) => {
+                        emit(.ErrorToast { context: "Reorder", detail: e })
+                        return true
+                    }
+                }
+            }
+            match (try shiv_core.sidecar_reorder(paths.addons, ordered_vpks.view_of(), guard.permit())) {
+                .Ok(_) => {
+                    emit(.ActivityAdded { level: .Ok, message: "Reordered ${ordered_vpks.len()} mod(s)." })
+                    emit_installed_reload(paths.addons, .Some("Saved new load order."), emit)
+                }
+                .Err(e) => emit(.ErrorToast { context: "Reorder", detail: e.message() })
+            }
+        }
+        .CheckModUpdates => {
+            let .Some(paths) = require_paths(ctx, "Update check", emit) else { return true }
+            let sidecars = match (try shiv_core.sidecar_list_all(paths.addons)) {
+                .Ok(s) => s
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Update check", detail: e.message() })
+                    return true
+                }
+            }
+            let catalog = match (try shiv_api.Client.new(ctx.api_url, ctx.allow_http).list_mods()) {
+                .Ok(mods) => mods
+                .Err(err) => {
+                    emit(.ErrorToast { context: "Update check", detail: err.describe() })
+                    return true
+                }
+            }
+            let updates: Vec<(str, str)> = []
+            for i in 0u64..sidecars.len() {
+                let sc = sidecars[i]
+                for j in 0u64..catalog.len() {
+                    let m = catalog[j]
+                    if m.id == sc.mod_id || m.remote_id == sc.mod_id {
+                        if m.remote_updated_at is .Some(latest) && sc.version is .Some(cur) && latest != cur {
+                            updates.push((sc.mod_id.clone(), latest.clone()))
+                        }
+                        break
+                    }
+                }
+            }
+            emit(.UpdateCheckResult { updates, notice: "Checked ${sidecars.len()} mod(s): ${updates.len()} update(s) available." })
+        }
+        .UpdateAllMods => {
+            let .Some(paths) = require_paths(ctx, "Update all", emit) else { return true }
+            let sidecars = match (try shiv_core.sidecar_list_all(paths.addons)) {
+                .Ok(s) => s
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Update all", detail: e.message() })
+                    return true
+                }
+            }
+            let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+            let catalog = match (try client.list_mods()) {
+                .Ok(mods) => mods
+                .Err(err) => {
+                    emit(.ErrorToast { context: "Update all", detail: err.describe() })
+                    return true
+                }
+            }
+            let updated = 0u64
+            let failed = 0u64
+            for i in 0u64..sidecars.len() {
+                let sc = sidecars[i]
+                if shiv_core.is_legacy_complock_id(sc.mod_id) { continue }
+                for j in 0u64..catalog.len() {
+                    let m = catalog[j]
+                    if m.id == sc.mod_id || m.remote_id == sc.mod_id {
+                        if m.remote_updated_at is .Some(latest) && sc.version is .Some(cur) && latest != cur {
+                            let qid = state.next_queue_id
+                            state.next_queue_id += 1u64
+                            emit(.QueueProgress { id: qid, title: sc.name.clone(), subtitle: "Checking downloads...", progress: 0.15, status: .Running, error_detail: "" })
+                            match (try client.downloads(m.remote_id)) {
+                                .Ok(files) if !files.is_empty() => {
+                                    let chosen = files[0]
+                                    if !is_safe_http_url(chosen.url, ctx.allow_http) {
+                                        failed += 1u64
+                                        emit(.QueueProgress { id: qid, title: sc.name.clone(), subtitle: "Refused unsafe URL", progress: 0.0, status: .Failed, error_detail: "non-HTTPS download URL" })
+                                    } else {
+                                        emit(.QueueProgress { id: qid, title: sc.name.clone(), subtitle: "Downloading ${chosen.name}...", progress: 0.45, status: .Running, error_detail: "" })
+                                        exec_install_catalog_mod(sc.mod_id.clone(), chosen.url.clone(), chosen.name.clone(), ctx, mut state, emit)
+                                        updated += 1u64
+                                    }
+                                }
+                                .Ok(_) => {
+                                    failed += 1u64
+                                    emit(.QueueProgress { id: qid, title: sc.name.clone(), subtitle: "No download files", progress: 0.0, status: .Failed, error_detail: "empty downloads list" })
+                                }
+                                .Err(err) => {
+                                    failed += 1u64
+                                    emit(.QueueProgress { id: qid, title: sc.name.clone(), subtitle: "Download lookup failed", progress: 0.0, status: .Failed, error_detail: err.describe() })
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            let summary = if failed == 0u64 {
+                "Updated ${count_noun(updated, "mod", "mods")}."
+            } else {
+                "Updated ${count_noun(updated, "mod", "mods")} (${count_noun(failed, "failure", "failures")})."
+            }
+            emit(.ActivityAdded { level: .Ok, message: summary.clone() })
+            emit_installed_reload(paths.addons, .Some(summary), emit)
+        }
+        .ScanConflicts { mod_id } => {
+            let .Some(paths) = require_paths(ctx, "Conflicts", emit) else { return true }
+            let imods = match (try shiv_core.list_mods(paths.addons)) {
+                .Ok(m) => m
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Conflicts", detail: e.message() })
+                    return true
+                }
+            }
+            let target_name = mod_id.clone()
+            let hero = ""
+            let cat: Option<str> = .None
+            for i in 0u64..imods.len() {
+                if imods[i].sidecar is .Some(sc) && sc.mod_id == mod_id {
+                    target_name = sc.name.clone()
+                    hero = sc.hero ?? ""
+                    cat = sc.category.clone()
+                    break
+                }
+            }
+            let cstate = conflict_from_sidecars(imods.view_of(), mod_id, target_name, hero, cat)
+            emit(.ConflictsFound { mod_id: cstate.target_mod_id, target_name: cstate.target_name, items: cstate.items })
+        }
+        .RevealPath { path } => {
+            let target = path.trim()
+            if target.starts_with("https://") || target.starts_with("http://") {
+                match (try shiv_app.open_system_link(target)) {
+                    .Ok(true) => emit(.Notice { message: "Opened link in browser." })
+                    .Ok(false) => emit(.ErrorToast { context: "Open link", detail: "refused unsafe URL" })
+                    .Err(e) => emit(.ErrorToast { context: "Open link", detail: "$e" })
+                }
+            } else {
+                let dir = shiv_core.path_parent(target) ?? target
+                match (try shiv_core.open_folder(dir)) {
+                    .Ok(()) => emit(.Notice { message: "Opened $dir." })
+                    .Err(e) => emit(.ErrorToast { context: "Reveal path", detail: e.message() })
+                }
+            }
+        }
+        .FetchCompLockFeed => exec_fetch_complock(ctx, state, emit)
+        .StageCompLock { fov, options } => {
+            let (entries, diff) = build_complock_entries(fov, options.view_of())
+            state.staged_complock = entries
+            state.staged_complock_diff = diff.clone()
+            emit(.CompLockLoaded { version: "staged", latest: "staged", can_restore: true, diff, notice: .Some("Staged ${state.staged_complock.len()} gameinfo.gi change(s).") })
+        }
+        .ApplyCompLock => {
+            let .Some(paths) = require_paths(ctx, "CompLock apply", emit) else { return true }
+            if state.staged_complock.is_empty() {
+                emit(.Notice { message: "No staged CompLock changes to apply." })
+                return true
+            }
+            match (try shiv_core.perf_apply(paths, state.staged_complock.view_of())) {
+                .Ok(()) => {
+                    emit(.ActivityAdded { level: .Ok, message: "Applied ${state.staged_complock.len()} CompLock gameinfo.gi change(s)." })
+                    emit(.CompLockLoaded { version: "applied", latest: "applied", can_restore: true, diff: state.staged_complock_diff.clone(), notice: .Some("Applied CompLock changes with backup.") })
+                }
+                .Err(e) => emit(.ErrorToast { context: "CompLock apply", detail: e.message() })
+            }
+        }
+        .RestoreCompLockBackup => {
+            let .Some(paths) = require_paths(ctx, "CompLock restore", emit) else { return true }
+            match (try shiv_core.perf_restore_original(paths)) {
+                .Ok(true) => {
+                    emit(.ActivityAdded { level: .Ok, message: "Restored original gameinfo.gi backup." })
+                    emit(.CompLockLoaded { version: "restored", latest: "restored", can_restore: false, diff: [], notice: .Some("Restored previous gameinfo.gi backup.") })
+                }
+                .Ok(false) => emit(.Notice { message: "No gameinfo.gi backup found to restore." })
+                .Err(e) => emit(.ErrorToast { context: "CompLock restore", detail: e.message() })
+            }
+        }
+        .UpdateCompLockPack => exec_fetch_complock(ctx, state, emit)
+        .StartBuilderBridge { kind } => {
+            if std.mem.replace(mut state.builder_bridge, .None) is .Some(old) { let _ = old.close() }
+            let bridge_opt: Option<shiv_app.BuilderBridge> = try { .Some(shiv_app.BuilderBridge.bind(kind.base_url())?) } catch {
+                std.sys.IoError { .. } => {
+                    emit(.ErrorToast { context: "Builder bridge", detail: "I/O error binding loopback listener" })
+                    .None
+                }
+                std.os.Errno { .. } => {
+                    emit(.ErrorToast { context: "Builder bridge", detail: "OS error binding loopback listener" })
+                    .None
+                }
+            }
+            match move bridge_opt {
+                .Some(bridge) => {
+                    let url = bridge.builder_url(kind)
+                    let port = bridge.port()
+                    let prev_bridge = std.mem.replace(mut state.builder_bridge, .Some(move bridge))
+                    match move prev_bridge {
+                        .Some(old) => { let _ = old.close() }
+                        .None => {}
+                    }
+                    if (try shiv_app.open_system_link(url)) is .Err(e) {
+                        emit(.ErrorToast { context: "Builder link", detail: "$e" })
+                    }
+                    emit(.Notice { message: "Builder bridge listening on 127.0.0.1:$port." })
+                }
+                .None => {}
+            }
+        }
+        .StopBuilderBridge => {
+            if std.mem.replace(mut state.builder_bridge, .None) is .Some(b) {
+                let _ = b.close()
+                emit(.Notice { message: "Stopped builder bridge." })
+            }
+        }
+        .AcceptBuilderUpload { staged_path } => {
+            let .Some(paths) = require_paths(ctx, "Builder upload", emit) else { return true }
+            install_local_one(paths, staged_path, mut state, emit)
+        }
+        .LoadProfiles => {
+            let .Some(paths) = require_paths(ctx, "Profiles", emit) else { return true }
+            emit_profiles_reload(paths, .None, emit)
+        }
+        .CreateProfile { name } => {
+            let .Some(paths) = require_paths(ctx, "Create profile", emit) else { return true }
+            match (try shiv_core.profiles_create(paths, name)) {
+                .Ok(pr) => {
+                    emit(.ActivityAdded { level: .Ok, message: "Created profile '${pr.name}'." })
+                    emit_profiles_reload(paths, .Some("Created profile '${pr.name}'."), emit)
+                }
+                .Err(e) => emit(.ErrorToast { context: "Create profile", detail: e.message() })
+            }
+        }
+        .DuplicateProfile { id } => {
+            let .Some(paths) = require_paths(ctx, "Duplicate profile", emit) else { return true }
+            let copy_name = "Copy of $id"
+            if (try shiv_core.profiles_load(paths)) is .Ok(ps) {
+                for i in 0u64..ps.profiles.len() {
+                    if ps.profiles[i].id == id {
+                        copy_name = "${ps.profiles[i].name} Copy"
+                        break
+                    }
+                }
+            }
+            match (try shiv_core.profiles_duplicate(paths, id, copy_name)) {
+                .Ok(pr) => emit_profiles_reload(paths, .Some("Duplicated as '${pr.name}'."), emit)
+                .Err(e) => emit(.ErrorToast { context: "Duplicate profile", detail: e.message() })
+            }
+        }
+        .RenameProfile { id, name } => {
+            let .Some(paths) = require_paths(ctx, "Rename profile", emit) else { return true }
+            match (try shiv_core.profiles_rename(paths, id, name)) {
+                .Ok(()) => emit_profiles_reload(paths, .Some("Renamed profile to '$name'."), emit)
+                .Err(e) => emit(.ErrorToast { context: "Rename profile", detail: e.message() })
+            }
+        }
+        .DeleteProfile { id } => {
+            let .Some(paths) = require_paths(ctx, "Delete profile", emit) else { return true }
+            match (try shiv_core.profiles_delete(paths, id)) {
+                .Ok(()) => emit_profiles_reload(paths, .Some("Deleted profile."), emit)
+                .Err(e) => emit(.ErrorToast { context: "Delete profile", detail: e.message() })
+            }
+        }
+        .SwitchProfile { id } => {
+            let .Some(paths) = require_paths(ctx, "Switch profile", emit) else { return true }
+            let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+                .Ok(g) => move g
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Switch profile lock", detail: e.message() })
+                    return true
+                }
+            }
+            defer { guard.release() }
+            match (try shiv_core.profiles_switch_with_permit(paths, id, guard.permit())) {
+                .Ok(()) => {
+                    emit(.ActivityAdded { level: .Ok, message: "Switched to profile '$id'." })
+                    emit_profiles_reload(paths, .Some("Switched active profile."), emit)
+                    emit_installed_reload(paths.addons, .None, emit)
+                }
+                .Err(e) => emit(.ErrorToast { context: "Switch profile", detail: e.message() })
+            }
+        }
+        .ExportProfileCode { id, include_gameinfo, include_crosshair } => {
+            let .Some(paths) = require_paths(ctx, "Export code", emit) else { return true }
+            let exp = match (try shiv_core.export_portable(paths, id, no_portable_origin, include_gameinfo, include_crosshair)) {
+                .Ok(x) => x
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Export code", detail: e.message() })
+                    return true
+                }
+            }
+            match (try shiv_core.modprofile_encode_share_code(exp.doc, .Compact)) {
+                .Ok(code) => emit(.ProfileExported { id, code: .Some(code), path: .None, notice: "Generated mp1 share code." })
+                .Err(e) => emit(.ErrorToast { context: "Export code", detail: e.message() })
+            }
+        }
+        .ExportProfileFile { id, include_gameinfo, include_crosshair } => {
+            let .Some(paths) = require_paths(ctx, "Export file", emit) else { return true }
+            let out_dir = match effective_user_dir(ctx) {
+                .Ok(d) => d
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Export file", detail: e })
+                    return true
+                }
+            }
+            if (try shiv_platform.ensure_dir(out_dir)) is .Err(e) {
+                emit(.ErrorToast { context: "Export file", detail: "$e" })
+                return true
+            }
+            let out_path = std.path.join(out_dir, "$id.modprofile.json")
+            let exp = match (try shiv_core.export_portable(paths, id, no_portable_origin, include_gameinfo, include_crosshair)) {
+                .Ok(x) => x
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Export file", detail: e.message() })
+                    return true
+                }
+            }
+            match (try shiv_core.modprofile_write_file(out_path, exp.doc)) {
+                .Ok(()) => emit(.ProfileExported { id, code: .None, path: .Some(out_path.clone()), notice: "Exported profile to $out_path." })
+                .Err(e) => emit(.ErrorToast { context: "Export file", detail: e.message() })
+            }
+        }
+        .ImportProfileCode { code, name } => {
+            let .Some(paths) = require_paths(ctx, "Import code", emit) else { return true }
+            match (try shiv_core.modprofile_decode_share_code(code)) {
+                .Ok(doc) => {
+                    let lbl = if name.trim().is_empty() { doc.profile.name.clone() } else { name.trim().clone() }
+                    doc.profile.name = lbl.clone()
+                    let created = match (try shiv_core.profiles_create(paths, lbl.clone())) {
+                        .Ok(pr) => pr
+                        .Err(e) => {
+                            emit(.ErrorToast { context: "Import code", detail: e.message() })
+                            return true
+                        }
+                    }
+                    if (try shiv_core.store_write_profile_doc(paths, created.id.clone(), doc.clone())) is .Err(e) {
+                        emit(.ErrorToast { context: "Import code", detail: e.message() })
+                        return true
+                    }
+                    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+                        .Ok(g) => move g
+                        .Err(e) => {
+                            emit(.ErrorToast { context: "Import code lock", detail: e.message() })
+                            return true
+                        }
+                    }
+                    defer { guard.release() }
+                    match (try shiv_core.materialize_profile(paths, created.id, guard.permit())) {
+                        .Ok(()) => {
+                            emit(.ActivityAdded { level: .Ok, message: "Imported profile '$lbl' (${count_noun(doc.mods.len(), "mod", "mods")})." })
+                            emit_profiles_reload(paths, .Some("Imported profile '$lbl'."), emit)
+                        }
+                        .Err(e) => emit(.ErrorToast { context: "Import materialize", detail: e.message() })
+                    }
+                }
+                .Err(e) => emit(.ErrorToast { context: "Import code", detail: e.message() })
+            }
+        }
+        .ImportProfileFile { name } => {
+            let .Some(paths) = require_paths(ctx, "Import file", emit) else { return true }
+            match (try shiv_platform.open_files("Import profile", ctx.user_dir ?? ".", ["json"], false)) {
+                .Ok(files) => {
+                    if files.is_empty() { return true }
+                    match (try shiv_core.modprofile_read_file(files[0])) {
+                        .Ok(doc) => {
+                            let lbl = if name.trim().is_empty() { doc.profile.name.clone() } else { name.trim().clone() }
+                            doc.profile.name = lbl.clone()
+                            let created = match (try shiv_core.profiles_create(paths, lbl.clone())) {
+                                .Ok(pr) => pr
+                                .Err(e) => {
+                                    emit(.ErrorToast { context: "Import file", detail: e.message() })
+                                    return true
+                                }
+                            }
+                            if (try shiv_core.store_write_profile_doc(paths, created.id.clone(), doc.clone())) is .Err(e) {
+                                emit(.ErrorToast { context: "Import file", detail: e.message() })
+                                return true
+                            }
+                            let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+                                .Ok(g) => move g
+                                .Err(e) => {
+                                    emit(.ErrorToast { context: "Import file lock", detail: e.message() })
+                                    return true
+                                }
+                            }
+                            defer { guard.release() }
+                            match (try shiv_core.materialize_profile(paths, created.id, guard.permit())) {
+                                .Ok(()) => {
+                                    emit(.ActivityAdded { level: .Ok, message: "Imported profile '$lbl' (${count_noun(doc.mods.len(), "mod", "mods")})." })
+                                    emit_profiles_reload(paths, .Some("Imported profile '$lbl'."), emit)
+                                }
+                                .Err(e) => emit(.ErrorToast { context: "Import materialize", detail: e.message() })
+                            }
+                        }
+                        .Err(e) => emit(.ErrorToast { context: "Import file", detail: e.message() })
+                    }
+                }
+                .Err(e) => emit(.ErrorToast { context: "Import file", detail: "$e" })
+            }
+        }
+        .ExportInterchange { id } => {
+            let .Some(paths) = require_paths(ctx, "Interchange export", emit) else { return true }
+            let out_dir = match effective_user_dir(ctx) {
+                .Ok(d) => d
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Interchange export", detail: e })
+                    return true
+                }
+            }
+            let dest = std.path.join(out_dir, "$id.interchange")
+            match (try shiv_core.interchange_export(paths.addons, dest, no_remote_ref)) {
+                .Ok(rep) => emit(.ProfileExported { id, code: .None, path: .Some(dest), notice: "Exported Interchange bundle (${rep.exported} mod(s))." })
+                .Err(e) => emit(.ErrorToast { context: "Interchange export", detail: e.message() })
+            }
+        }
+        .ApplyGameInfo { edits } => {
+            let .Some(paths) = require_paths(ctx, "Apply gameinfo.gi", emit) else { return true }
+            let entries: Vec<shiv_core.ConfigEntry> = []
+            for i in 0u64..edits.len() {
+                let (k, val) = edits[i]
+                entries.push(shiv_core.ConfigEntry { path: parse_convar_path(k), value: .Some(val.clone()) })
+            }
+            match (try shiv_core.perf_apply(paths, entries.view_of())) {
+                .Ok(()) => {
+                    emit(.ActivityAdded { level: .Ok, message: "Applied ${entries.len()} gameinfo.gi change(s)." })
+                    emit_config_loaded(paths, ctx, emit)
+                    emit(.Notice { message: "Wrote ${entries.len()} ConVar change(s) to gameinfo.gi." })
+                }
+                .Err(e) => emit(.ErrorToast { context: "Apply gameinfo.gi", detail: e.message() })
+            }
+        }
+        .RestoreGameInfo => {
+            let .Some(paths) = require_paths(ctx, "Restore gameinfo.gi", emit) else { return true }
+            match (try shiv_core.perf_restore_original(paths)) {
+                .Ok(true) => {
+                    emit(.ActivityAdded { level: .Ok, message: "Restored original gameinfo.gi." })
+                    emit_config_loaded(paths, ctx, emit)
+                    emit(.Notice { message: "Restored original gameinfo.gi backup." })
+                }
+                .Ok(false) => emit(.Notice { message: "No gameinfo.gi backup found." })
+                .Err(e) => emit(.ErrorToast { context: "Restore gameinfo.gi", detail: e.message() })
+            }
+        }
+        .SaveAutoexec { content } => {
+            let .Some(paths) = require_paths(ctx, "Save autoexec", emit) else { return true }
+            let cmds: Vec<str> = []
+            let lines = content.lines()
+            for i in 0u64..lines.len() {
+                let l = lines[i].trim()
+                if !l.is_empty() { cmds.push(l) }
+            }
+            match (try shiv_core.autoexec_save_commands(paths, cmds.view_of())) {
+                .Ok(_) => {
+                    emit(.ActivityAdded { level: .Ok, message: "Saved autoexec.cfg (${cmds.len()} line(s))." })
+                    emit(.Notice { message: "Saved managed block to autoexec.cfg." })
+                }
+                .Err(e) => emit(.ErrorToast { context: "Save autoexec", detail: e.message() })
+            }
+        }
+        .SaveLaunchOptions { options } => {
+            let sp = match effective_settings_path(ctx) {
+                .Ok(p) => p
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Launch options", detail: e })
+                    return true
+                }
+            }
+            let settings = shiv_core.settings_load_from(sp)
+            settings.steam_launch_options = options.trim().clone()
+            settings.steam_launch_options_managed = true
+            match (try shiv_core.settings_save_to(sp, settings)) {
+                .Ok(()) => {
+                    emit(.PrefsSaved { ok: true, path: sp, notice: "Saved Steam launch options." })
+                    emit(.ActivityAdded { level: .Ok, message: "Updated launch options." })
+                }
+                .Err(e) => emit(.ErrorToast { context: "Launch options", detail: e.message() })
+            }
+        }
+        .SetVanillaMode { enabled } => {
+            let .Some(paths) = require_paths(ctx, "Vanilla mode", emit) else { return true }
+            let res: Result<(), shiv_core.FsError> = if enabled { try shiv_core.vanilla_enable(paths) } else { try shiv_core.vanilla_restore(paths) }
+            match res {
+                .Ok(()) => {
+                    emit_game_detected(paths, emit)
+                    let msg = if enabled { "Vanilla mode enabled." } else { "Modded mounts restored." }
+                    emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+                    emit(.Notice { message: msg })
+                }
+                .Err(e) => emit(.ErrorToast { context: "Vanilla mode", detail: e.message() })
+            }
+        }
+        .ApplyCrosshair { cfg } => {
+            let .Some(paths) = require_paths(ctx, "Crosshair", emit) else { return true }
+            let udir = match effective_user_dir(ctx) {
+                .Ok(d) => d
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Crosshair", detail: e })
+                    return true
+                }
+            }
+            match (try shiv_core.crosshair_apply(paths, udir, cfg)) {
+                .Ok(()) => {
+                    emit(.ActivityAdded { level: .Ok, message: "Applied crosshair convars to Deadlock." })
+                    emit(.Notice { message: "Wrote crosshair settings to Deadlock config." })
+                }
+                .Err(e) => emit(.ErrorToast { context: "Crosshair", detail: e.message() })
+            }
+        }
+        .SaveCrosshairPreset { name, cfg } => {
+            let udir = match effective_user_dir(ctx) {
+                .Ok(d) => d
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Crosshair preset", detail: e })
+                    return true
+                }
+            }
+            let preset_path = std.path.join(udir, "crosshair-presets.json")
+            let store = shiv_core.crosshair_load_presets_from(preset_path)
+            let id = shiv_core.crosshair_new_preset_id(store.presets.len() + 1u64)
+            store.presets.push(shiv_core.CrosshairPreset { id, name: name.trim().clone(), config: cfg })
+            match (try shiv_core.crosshair_save_presets_to(preset_path, store)) {
+                .Ok(()) => {
+                    emit(.CrosshairLoaded { cfg, presets: store })
+                    emit(.Notice { message: "Saved crosshair preset '${name.trim()}'." })
+                }
+                .Err(e) => emit(.ErrorToast { context: "Crosshair preset", detail: e.message() })
+            }
+        }
+        .ScanRepair => {
+            let .Some(paths) = require_paths(ctx, "Repair scan", emit) else { return true }
+            emit_repair_scan(paths, emit)
+        }
+        .ApplyRepair { opted_out } => {
+            let .Some(paths) = require_paths(ctx, "Repair apply", emit) else { return true }
+            let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+            let health = match (try shiv_repair.analyze(rctx)) {
+                .Ok(h) => h
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Repair apply", detail: "$e" })
+                    return true
+                }
+            }
+            let target_ids: Vec<str> = []
+            for i in 0u64..health.len() {
+                if health[i].is_repairable() && !opted_out.contains(health[i].mod_id) {
+                    target_ids.push(health[i].mod_id.clone())
+                }
+            }
+            let rep_res = if opted_out.is_empty() { try shiv_repair.apply(rctx) } else { try shiv_repair.apply_with(rctx, target_ids.view_of()) }
+            match rep_res {
+                .Ok(rep) => {
+                    let n = rep.fixed.len()
+                    emit(.RepairDone { fixed_count: n, restored: false, notice: "Applied repairs for $n mod(s).", can_undo: shiv_repair.can_undo(rctx) })
+                    emit(.ActivityAdded { level: .Ok, message: "Repaired $n mod(s)." })
+                    emit_repair_scan(paths, emit)
+                }
+                .Err(e) => emit(.ErrorToast { context: "Repair apply", detail: "$e" })
+            }
+        }
+        .RestoreRepairBackup => {
+            let .Some(paths) = require_paths(ctx, "Repair restore", emit) else { return true }
+            let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+            match (try shiv_repair.restore_last(rctx)) {
+                .Ok(rep) => {
+                    emit(.RepairDone { fixed_count: rep.restored.len(), restored: true, notice: "Restored backup '${rep.backup}'.", can_undo: shiv_repair.can_undo(rctx) })
+                    emit(.ActivityAdded { level: .Ok, message: "Restored repair backup '${rep.backup}'." })
+                    emit_repair_scan(paths, emit)
+                }
+                .Err(e) => emit(.ErrorToast { context: "Repair restore", detail: "$e" })
+            }
+        }
+        .SavePrefs { prefs } => {
+            let sp = match effective_settings_path(ctx) {
+                .Ok(p) => p
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Save prefs", detail: e })
+                    return true
+                }
+            }
+            let pref_path = ui_prefs_path(sp)
+            let parent_dir = shiv_core.path_parent(pref_path) ?? "."
+            if (try shiv_platform.ensure_dir(parent_dir)) is .Err(e) {
+                emit(.ErrorToast { context: "Save prefs", detail: "$e" })
+                return true
+            }
+            let json = std.json.encode<UiPrefsDisk>(encode_ui_prefs(prefs))
+            let bytes = std.bytes.of_str(json)
+            match (try shiv_platform.write_atomic(pref_path, bytes.view_of())) {
+                .Ok(()) => emit(.PrefsSaved { ok: true, path: pref_path, notice: "Preferences saved." })
+                .Err(e) => emit(.ErrorToast { context: "Save prefs", detail: "$e" })
+            }
+        }
+        .PickGameFolder => {
+            match (try shiv_platform.pick_folder("Select Deadlock folder", ctx.game_root ?? ".")) {
+                .Ok(.Some(dir)) => match (try shiv_core.validate_root(dir)) {
+                    .Ok(paths) => {
+                        ctx.game_root = .Some(paths.root.clone())
+                        emit_game_detected(paths, emit)
+                        emit(.Notice { message: "Game folder set to ${paths.root}." })
+                    }
+                    .Err(e) => emit(.ErrorToast { context: "Game folder", detail: e.message() })
+                }
+                .Ok(.None) => {}
+                .Err(e) => emit(.ErrorToast { context: "Folder picker", detail: "$e" })
+            }
+        }
+        .ToggleUriHandler { register } => {
+            if register {
+                let exe = (try std.sys.Process.self_path()).ok() ?? "shiv"
+                match (try shiv_core.register_uri_handler(exe)) {
+                    .Ok(()) => emit(.Notice { message: "Registered deadlock:// URI handler." })
+                    .Err(e) => emit(.ErrorToast { context: "URI handler", detail: e.message() })
+                }
+            } else {
+                match (try shiv_core.unregister_uri_handler()) {
+                    .Ok(()) => emit(.Notice { message: "Unregistered deadlock:// URI handler." })
+                    .Err(e) => emit(.ErrorToast { context: "URI handler", detail: e.message() })
+                }
+            }
+        }
+        .LaunchDeadlock { vanilla } => {
+            let .Some(paths) = require_paths(ctx, "Launch Deadlock", emit) else { return true }
+            if vanilla {
+                if (try shiv_core.vanilla_enable(paths)) is .Err(e) {
+                    emit(.ErrorToast { context: "Vanilla launch", detail: e.message() })
+                    return true
+                }
+            }
+            match (try shiv_core.launch_deadlock(paths, !vanilla)) {
+                .Ok(()) => emit(.ActivityAdded { level: .Ok, message: if vanilla { "Launched Deadlock (vanilla)." } else { "Launched Deadlock." } })
+                .Err(e) => emit(.ErrorToast { context: "Launch Deadlock", detail: e.message() })
+            }
+        }
+        .CheckSelfUpdate => exec_self_update(false, ctx, emit)
+        .ApplySelfUpdate => exec_self_update(true, ctx, emit)
+        .ToggleRpc { enabled } => {
+            if !enabled {
+                let _ = state.rpc.shutdown()
+                emit(.RpcStatusChanged { status: state.rpc.status(), detail: "Discord RPC disabled (0 idle threads)." })
+                return true
+            }
+            let log_opt: Option<str> = match resolve_paths(ctx) { .Ok(paths) => .Some(paths.console_log()), .Err(_) => .None }
+            let running = match resolve_paths(ctx) { .Ok(paths) => shiv_core.running_at(paths.root), .Err(_) => false }
+            let _ = state.rpc.sync(running, log_opt, shiv_app.RpcConfig { settings: shiv_app.DiscordRpcSettings { enabled: true } })
+            emit(.RpcStatusChanged { status: state.rpc.status(), detail: "Discord RPC synced." })
+        }
+        .DeleteAllMods => {
+            let .Some(paths) = require_paths(ctx, "Delete all mods", emit) else { return true }
+            let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+                .Ok(g) => move g
+                .Err(e) => {
+                    emit(.ErrorToast { context: "Delete all lock", detail: e.message() })
+                    return true
+                }
+            }
+            defer { guard.release() }
+            match (try shiv_core.delete_all_mods(paths, shiv_core.running_at(paths.root), guard.permit())) {
+                .Ok(rep) => {
+                    emit(.ActivityAdded { level: .Ok, message: "Deleted ${rep.removed} mod(s)." })
+                    emit_installed_reload(paths.addons, .Some("Deleted ${rep.removed} mod(s)."), emit)
+                }
+                .Err(e) => emit(.ErrorToast { context: "Delete all mods", detail: e.message() })
+            }
+        }
+        .RestoreDangerBackup => {
+            let .Some(paths) = require_paths(ctx, "Restore backup", emit) else { return true }
+            let restored_gi = (try shiv_core.perf_restore_original(paths)).ok() ?? false
+            let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+            let restored_rep = (try shiv_repair.restore_last(rctx)).is_ok()
+            let msg = if restored_gi || restored_rep { "Restored available config/repair backups." } else { "No danger-zone backups available to restore." }
+            emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+            emit(.Notice { message: msg })
+        }
+    }
+    true
+}

@@ -1,0 +1,467 @@
+/// `gameinfo.gi` read/apply/restore, classification (`Ok`/`Outdated`/`Edited`/`Reset`),
+/// and `.shiv-orig` diff/snapshot restoration.
+namespace shiv_core
+
+/// Classification of the on-disk `gameinfo.gi` relative to Shiv's recorded write.
+@derive(Copy, Eq, Show)
+pub enum GameinfoState {
+    Ok
+    Outdated
+    Reset
+    Edited
+}
+
+/// Size and IEEE CRC-32 of a `gameinfo.gi` written by Shiv.
+@derive(Copy, Eq, Show)
+pub struct GameinfoStamp {
+    pub size: u64
+    pub crc: u32
+}
+
+/// Stored write record in `<addons>/.shiv/gameinfo.json`.
+@derive(Eq, Show, std.Json)
+pub struct GameinfoRecord {
+    pub size: u64
+    pub crc: u32
+    @std.Json(omit_empty)
+    pub expected: Option<str> = .None
+}
+
+/// Compute `GameinfoStamp` of UTF-8 text `text`.
+pub fn gameinfo_stamp(text: str) -> GameinfoStamp {
+    let bytes = std.bytes.of_str(text)
+    GameinfoStamp {
+        size: bytes.len()
+        crc: std.hash.crc32(bytes.view_of())
+    }
+}
+
+priv fn gi_record_path(addons: str) -> str {
+    std.path.join(std.path.join(addons, SIDECAR_DIR), PERF_GAMEINFO_RECORD)
+}
+
+/// Where `perf_apply` stores the pre-Shiv `gameinfo.gi` backup.
+pub fn perf_original_backup_path(paths: GamePaths) -> str {
+    "${paths.gameinfo}$PERF_ORIGINAL_SUFFIX"
+}
+
+/// Load `<addons>/.shiv/gameinfo.json` if readable.
+pub fn load_gameinfo_record(addons: str) -> Option<GameinfoRecord> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try read_regular_string_limited(gi_record_path(addons), 4_194_304u64)
+    let .Some(text) = text_opt else { return .None }
+    .Some(std.json.decode<GameinfoRecord>(text) catch { std.json.Bad { .. } => return .None })
+}
+
+/// Atomically persist the `gameinfo.gi` stamp and expected text.
+pub fn store_gameinfo_record(
+    addons: str,
+    written: str,
+    expected: str,
+) -> () needs { std.sys.Fs } fails { PerfError } {
+    let stamp = gameinfo_stamp(written)
+    let rec = GameinfoRecord { size: stamp.size, crc: stamp.crc, expected: .Some(expected.clone()) }
+    let encoded = std.json.encode<GameinfoRecord>(rec)
+    let dir = std.path.join(addons, SIDECAR_DIR)
+    ensure_dir(dir) catch {
+        e => fail .Io { action: "create", path: dir, detail: e.message() },
+    }
+    let path = gi_record_path(addons)
+    write_atomic(path, std.bytes.of_str(encoded).view_of()) catch {
+        e => fail .Io { action: "replace", path, detail: e.message() },
+    }
+}
+
+priv fn cfg_search_paths_object(doc: kv_parser.SourceDocument) -> Option<(u64, u64, u64)> {
+    for i in 0u64..doc.sites.len() {
+        let s = doc.sites[i]
+        if s.path.len() == 3u64
+            && eq_ascii_ci(s.path[1u64], "FileSystem")
+            && eq_ascii_ci(s.path[2u64], "SearchPaths") {
+            match s.kind {
+                .Object { open, close } => return .Some((s.key_start, open, close))
+                .Scalar { .. } => ()
+            }
+        }
+    }
+    .None
+}
+
+priv fn cfg_mounts_addons(doc: kv_parser.SourceDocument, any_shard: bool) -> bool {
+    for i in 0u64..doc.sites.len() {
+        let s = doc.sites[i]
+        if s.path.len() == 4u64
+            && eq_ascii_ci(s.path[1u64], "FileSystem")
+            && eq_ascii_ci(s.path[2u64], "SearchPaths") {
+            match s.kind {
+                .Scalar { value, .. } => {
+                    let norm = ascii_lower(slash_normalize(value))
+                    if norm == "citadel/addons" { return true }
+                    if any_shard && norm.starts_with("citadel/addons") { return true }
+                }
+                .Object { .. } => ()
+            }
+        }
+    }
+    false
+}
+
+/// True when `current` equals `expected`, or matches outside `FileSystem/SearchPaths`
+/// while `current` still mounts `citadel/addons`.
+pub fn gameinfo_paths_same(current: str, expected: str) -> bool {
+    if current == expected { return true }
+    let .Ok(cdoc) = (try kv_parser.SourceDocument.parse(current, complock_kv_options())) else { return false }
+    let .Ok(edoc) = (try kv_parser.SourceDocument.parse(expected, complock_kv_options())) else { return false }
+    let .Some((cs, _, cc)) = cfg_search_paths_object(cdoc) else { return false }
+    let .Some((es, _, ec)) = cfg_search_paths_object(edoc) else { return false }
+    if current[0u64..cs] != expected[0u64..es] || current[(cc + 1u64)..current.len()] != expected[(ec + 1u64)..expected.len()] {
+        return false
+    }
+    cfg_mounts_addons(cdoc, false)
+}
+
+/// Classify `current` `gameinfo.gi` against `expected` and optional previously recorded write stamp.
+pub fn classify_gameinfo(
+    current: str,
+    expected: str,
+    written: Option<GameinfoStamp>,
+) -> GameinfoState {
+    if gameinfo_paths_same(current, expected) {
+        return .Ok
+    }
+    let stamp = gameinfo_stamp(current)
+    if written is .Some(w) {
+        if w == stamp { return .Outdated }
+    }
+    let has_addons = match (try kv_parser.SourceDocument.parse(current, complock_kv_options())) {
+        .Ok(doc) => cfg_mounts_addons(doc, true)
+        .Err(_) => false
+    }
+    if has_addons { .Edited } else { .Reset }
+}
+
+priv fn cfg_normalize_eol(text: str, crlf: bool) -> str {
+    if crlf {
+        text.replace("\r\n", "\n").replace("\n", "\r\n")
+    } else {
+        text.replace("\r\n", "\n")
+    }
+}
+
+priv fn preserve_live_search_paths(
+    live_path: str,
+    live_text: str,
+    target_path: str,
+    target_text: str,
+) -> str fails { PerfError } {
+    let ldoc = kv_parser.SourceDocument.parse(live_text, complock_kv_options()) catch {
+        e => fail .Unparsable { path: live_path.clone(), reason: std.text.show(e) },
+    }
+    let tdoc = kv_parser.SourceDocument.parse(target_text, complock_kv_options()) catch {
+        e => fail .Unparsable { path: target_path.clone(), reason: std.text.show(e) },
+    }
+    let live_sp = cfg_search_paths_object(ldoc)
+    let target_sp = cfg_search_paths_object(tdoc)
+    let live_mounted = cfg_mounts_addons(ldoc, false)
+    if live_sp is .Some((_, lo, lc)) {
+        if target_sp is .Some((_, to, tc)) {
+            let live_block = live_text[lo..(lc + 1u64)].clone()
+            let norm = cfg_normalize_eol(live_block, target_text.contains("\r\n"))
+            let out = "${target_text[0u64..to]}$norm${target_text[(tc + 1u64)..target_text.len()]}"
+            let _ = kv_parser.SourceDocument.parse(out, complock_kv_options()) catch {
+                e => fail .Unparsable { path: target_path.clone(), reason: std.text.show(e) },
+            }
+            return out
+        }
+    }
+    if live_mounted && target_sp.is_none() {
+        fail .Unparsable {
+            path: target_path.clone()
+            reason: "gameinfo.gi has no FileSystem/SearchPaths section"
+        }
+    }
+    target_text.clone()
+}
+
+priv fn cfg_vanilla_active(paths: GamePaths) -> bool needs { std.sys.Fs } {
+    path_exists("${paths.gameinfo}.vanilla-bak")
+}
+
+priv fn gi_read_utf8(path: str) -> str needs { std.sys.Fs } fails { PerfError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail .Io { action: "read", path: path.clone(), detail: e.kind.message() },
+    }
+    std.text.from_utf8(bytes) catch {
+        _ => fail .NotText { path: path.clone() },
+    }
+}
+
+priv fn gi_resolve(path: str) -> str needs { std.sys.Fs } fails { PerfError } {
+    resolve_file(path) catch {
+        e => fail .Io { action: "resolve", path: path.clone(), detail: e.message() },
+    }
+}
+
+/// Read all scalar settings below the `GameInfo` root (excluding `FileSystem`).
+/// Last occurrence of a duplicate key wins at its first position.
+pub fn perf_read_current(paths: GamePaths) -> Vec<ConfigEntry> needs { std.sys.Fs } fails { PerfError } {
+    let path = gi_resolve(paths.gameinfo)?
+    let text = gi_read_utf8(path)?
+    let doc = kv_parser.SourceDocument.parse(text, complock_kv_options()) catch {
+        e => fail .Unparsable { path, reason: std.text.show(e) },
+    }
+    collect_scalar_entries(doc)
+}
+
+priv fn collect_scalar_entries(doc: kv_parser.SourceDocument) -> Vec<ConfigEntry> {
+    let out: Vec<ConfigEntry> = []
+    let seen: Map<str, u64> = Map.new()
+    for i in 0u64..doc.sites.len() {
+        let s = doc.sites[i]
+        match s.kind {
+            .Scalar { value, .. } => {
+                if s.path.len() < 3u64 { continue }
+                let rel = s.path.slice(1u64, s.path.len())
+                if eq_ascii_ci(rel[0u64], "FileSystem") { continue }
+                let key = config_path_key(rel.view_of())
+                match seen.lookup(key) {
+                    .Some(idx) => out[idx].value = .Some(value.clone())
+                    .None => {
+                        seen.insert(key, out.len())
+                        out.push(ConfigEntry { path: rel, value: .Some(value.clone()) })
+                    }
+                }
+            }
+            .Object { .. } => ()
+        }
+    }
+    out
+}
+
+priv fn collect_commented_off_paths(
+    text: str,
+    doc: kv_parser.SourceDocument,
+) -> Vec<Vec<str>> {
+    let objs: Vec<(Vec<str>, u64, u64)> = []
+    for i in 0u64..doc.sites.len() {
+        let s = doc.sites[i]
+        if s.path.len() < 2u64 { continue }
+        match s.kind {
+            .Object { open, close } => {
+                objs.push((s.path.slice(1u64, s.path.len()), open, close))
+            }
+            .Scalar { .. } => ()
+        }
+    }
+    let out: Vec<Vec<str>> = []
+    let lines = perf_split_lines(text)
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let trimmed = line.content.trim()
+        if !trimmed.starts_with(PERF_OFF_TAG) { continue }
+        let rest = trimmed[PERF_OFF_TAG.len()..trimmed.len()]
+        let .Some((key, _, _)) = perf_parse_entry_line(rest) else { continue }
+        let best_depth: u64 = 0u64
+        let best_parent: Option<Vec<str>> = .None
+        for j in 0u64..objs.len() {
+            let (p, o, c) = objs[j]
+            if !eq_ascii_ci(p[0u64], "FileSystem") && line.start > o && line.start < c {
+                if p.len() >= best_depth {
+                    best_depth = p.len()
+                    best_parent = .Some(p.clone())
+                }
+            }
+        }
+        if best_parent is .Some(parent) {
+            let full = parent.clone()
+            full.push(key)
+            out.push(full)
+        }
+    }
+    out
+}
+
+/// Apply `entries` to `gameinfo.gi` atomically with `.shiv-orig` and rolling `.bak` backups.
+pub fn perf_apply(
+    paths: GamePaths,
+    entries: [ConfigEntry],
+) -> () needs { std.sys.Fs } fails { PerfError } {
+    if cfg_vanilla_active(paths) { fail .VanillaActive }
+    let path = gi_resolve(paths.gameinfo)?
+    let text = gi_read_utf8(path)?
+    let edited = perf_edit_gameinfo(path, text, entries)?
+    if edited == text { return () }
+
+    let orig_path = "${path}$PERF_ORIGINAL_SUFFIX"
+    let bak_path = "${path}$PERF_BACKUP_SUFFIX"
+    let written: Option<GameinfoStamp> = match load_gameinfo_record(paths.addons) {
+        .Some(r) => .Some(GameinfoStamp { size: r.size, crc: r.crc })
+        .None => .None
+    }
+    let state = classify_gameinfo(text, edited, written)
+    if !path_exists(orig_path) || state == .Reset {
+        write_atomic(orig_path, std.bytes.of_str(text).view_of()) catch {
+            e => fail .Io { action: "replace", path: orig_path, detail: e.message() },
+        }
+    }
+    write_atomic(bak_path, std.bytes.of_str(text).view_of()) catch {
+        e => fail .Io { action: "replace", path: bak_path, detail: e.message() },
+    }
+    write_atomic(path, std.bytes.of_str(edited).view_of()) catch {
+        e => fail .Io { action: "replace", path: path.clone(), detail: e.message() },
+    }
+    let rec_res = try store_gameinfo_record(paths.addons, edited, edited)
+    if rec_res is .Err(err) {
+        let _ = try write_atomic(path, std.bytes.of_str(text).view_of())
+        fail err
+    }
+}
+
+/// Restore `gameinfo.gi` from `.shiv-orig` (or `.bak`), preserving live `FileSystem/SearchPaths`.
+/// Returns `false` when neither backup exists.
+pub fn perf_restore_original(paths: GamePaths) -> bool needs { std.sys.Fs } fails { PerfError } {
+    if cfg_vanilla_active(paths) { fail .VanillaActive }
+    let path = gi_resolve(paths.gameinfo)?
+    let orig = "${path}$PERF_ORIGINAL_SUFFIX"
+    let bak = "${path}$PERF_BACKUP_SUFFIX"
+    let backup = if path_exists(orig) {
+        orig
+    } else if path_exists(bak) {
+        bak.clone()
+    } else {
+        return false
+    }
+    let text = gi_read_utf8(path)?
+    let raw_restored = gi_read_utf8(backup)?
+    let _ = kv_parser.SourceDocument.parse(raw_restored, complock_kv_options()) catch {
+        e => fail .Unparsable { path: backup.clone(), reason: std.text.show(e) },
+    }
+    let restored = preserve_live_search_paths(path, text, backup, raw_restored)?
+    write_atomic(bak, std.bytes.of_str(text).view_of()) catch {
+        e => fail .Io { action: "replace", path: bak, detail: e.message() },
+    }
+    write_atomic(path, std.bytes.of_str(restored).view_of()) catch {
+        e => fail .Io { action: "replace", path: path.clone(), detail: e.message() },
+    }
+    let rec_res = try store_gameinfo_record(paths.addons, restored, restored)
+    if rec_res is .Err(err) {
+        let _ = try write_atomic(path, std.bytes.of_str(text).view_of())
+        fail err
+    }
+    true
+}
+
+/// Compute the minimal set of `ConfigEntry` edits needed to reproduce live `gameinfo.gi`
+/// starting from `gameinfo.gi.shiv-orig`.
+pub fn perf_diff_from_original(paths: GamePaths) -> Vec<ConfigEntry> needs { std.sys.Fs } fails { PerfError } {
+    let path = gi_resolve(paths.gameinfo)?
+    let orig_path = "${path}$PERF_ORIGINAL_SUFFIX"
+    if !path_exists(orig_path) { return [] }
+    let orig_text = gi_read_utf8(orig_path)?
+    let live_text = gi_read_utf8(path)?
+    let orig_doc = kv_parser.SourceDocument.parse(orig_text, complock_kv_options()) catch {
+        e => fail .Unparsable { path: orig_path, reason: std.text.show(e) },
+    }
+    let live_doc = kv_parser.SourceDocument.parse(live_text, complock_kv_options()) catch {
+        e => fail .Unparsable { path, reason: std.text.show(e) },
+    }
+    let orig_entries = collect_scalar_entries(orig_doc)
+    let live_entries = collect_scalar_entries(live_doc)
+    let orig_idx: Map<str, u64> = Map.new()
+    for i in 0u64..orig_entries.len() {
+        orig_idx.insert(config_path_key(orig_entries[i].path.view_of()), i)
+    }
+    let live_idx: Map<str, u64> = Map.new()
+    for i in 0u64..live_entries.len() {
+        live_idx.insert(config_path_key(live_entries[i].path.view_of()), i)
+    }
+    let diff: Vec<ConfigEntry> = []
+    let emitted: Set<str> = Set.new()
+    for i in 0u64..live_entries.len() {
+        let le = live_entries[i]
+        let key = config_path_key(le.path.view_of())
+        let lval = le.value ?? ""
+        let changed = match orig_idx.lookup(key) {
+            .Some(oi) => !perf_values_equal(orig_entries[oi].value ?? "", lval)
+            .None => true
+        }
+        if changed {
+            let _ = emitted.insert(key)
+            diff.push(le.clone())
+        }
+    }
+    for i in 0u64..orig_entries.len() {
+        let oe = orig_entries[i]
+        let key = config_path_key(oe.path.view_of())
+        if !live_idx.contains(key) && emitted.insert(key) {
+            diff.push(ConfigEntry { path: oe.path.clone(), value: .None })
+        }
+    }
+    let commented = collect_commented_off_paths(live_text, live_doc)
+    for i in 0u64..commented.len() {
+        let p = commented[i]
+        let key = config_path_key(p.view_of())
+        if !live_idx.contains(key) && emitted.insert(key) {
+            diff.push(ConfigEntry { path: p.clone(), value: .None })
+        }
+    }
+    diff
+}
+
+/// Apply `entries` on top of `.shiv-orig` (or live `gameinfo.gi` if `.shiv-orig` is absent),
+/// preserving live `FileSystem/SearchPaths`. Passing `[]` restores stock settings cleanly.
+pub fn perf_apply_from_original(
+    paths: GamePaths,
+    entries: [ConfigEntry],
+) -> () needs { std.sys.Fs } fails { PerfError } {
+    if cfg_vanilla_active(paths) { fail .VanillaActive }
+    let path = gi_resolve(paths.gameinfo)?
+    let live_text = gi_read_utf8(path)?
+    let orig_path = "${path}$PERF_ORIGINAL_SUFFIX"
+    let base_text = if path_exists(orig_path) {
+        gi_read_utf8(orig_path)?
+    } else if entries.len() == 0u64 {
+        return ()
+    } else {
+        live_text.clone()
+    }
+    let edited = perf_edit_gameinfo(path, base_text, entries)?
+    let next = preserve_live_search_paths(path, live_text, path, edited)?
+    if next == live_text { return () }
+    if !path_exists(orig_path) {
+        write_atomic(orig_path, std.bytes.of_str(live_text).view_of()) catch {
+            e => fail .Io { action: "replace", path: orig_path, detail: e.message() },
+        }
+    }
+    let bak_path = "${path}$PERF_BACKUP_SUFFIX"
+    write_atomic(bak_path, std.bytes.of_str(live_text).view_of()) catch {
+        e => fail .Io { action: "replace", path: bak_path, detail: e.message() },
+    }
+    write_atomic(path, std.bytes.of_str(next).view_of()) catch {
+        e => fail .Io { action: "replace", path: path.clone(), detail: e.message() },
+    }
+    let rec_res = try store_gameinfo_record(paths.addons, next, next)
+    if rec_res is .Err(err) {
+        let _ = try write_atomic(path, std.bytes.of_str(live_text).view_of())
+        fail err
+    }
+}
+
+/// Validate that `perf_apply_from_original` would succeed without touching disk.
+pub fn perf_check_apply_from_original(
+    paths: GamePaths,
+    entries: [ConfigEntry],
+) -> () needs { std.sys.Fs } fails { PerfError } {
+    if cfg_vanilla_active(paths) { fail .VanillaActive }
+    let path = gi_resolve(paths.gameinfo)?
+    let live_text = gi_read_utf8(path)?
+    let orig_path = "${path}$PERF_ORIGINAL_SUFFIX"
+    let base_text = if path_exists(orig_path) {
+        gi_read_utf8(orig_path)?
+    } else if entries.len() == 0u64 {
+        return ()
+    } else {
+        live_text.clone()
+    }
+    let edited = perf_edit_gameinfo(path, base_text, entries)?
+    let _ = preserve_live_search_paths(path, live_text, path, edited)?
+}

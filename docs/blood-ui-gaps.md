@@ -1,0 +1,87 @@
+# Blood Rewrite Ledger and `pkg/ui` Platform Gaps
+
+Live status of **Shiv**'s rewrite to **Blood `v0.0.23`** (`f3fc22cb`) with
+`grisetio/blood-nix` **`40f6e6e`** (`40f6e6e652f96ac43daf1692b8e2359e31df7a5c`,
+providing `blood` `0.0.23` and `blood-ui` with `wgpu-native v29.0.1.1`).
+
+> [!NOTE]
+> This document supersedes the earlier pre-implementation audit
+> `docs/blood-rewrite-gaps.md` (which targeted Blood `v0.0.19` → `e616a21d`).
+> All Wave 1 numbers and findings below are verified against the merged commits
+> on `feat/blood-rewrite`.
+
+## Pins and toolchain
+
+- **Workspace toolchain:** `workspace.blood` specifies `toolchain: "0.0.23"`.
+- **Nix flake:** `flake.nix` pins `github:grisetio/blood-nix/40f6e6e652f96ac43daf1692b8e2359e31df7a5c`
+  (`blood` `0.0.23` + `blood-ui` `wgpu-native v29.0.1.1`). `blood-ui` lives in
+  `buildInputs` alongside `zstd`, `zlib`, `libarchive`, `dbus.lib`, and
+  `vulkan-loader`.
+- **Toolchain trap:** Host `PATH` may carry Blood `0.0.22`; run every `blood`,
+  `just`, and build command inside `nix develop`.
+- **Vendored `pkg/*`:** 25 workspace packages under `pkg/` (`abi`, `color`,
+  `fuzzy`, `html`, `http`, `http.tls`, `image`, `log`, `lz4`, `motion`,
+  `schedule`, `semver`, `time`, `tls`, `tls.io`, `ui`, `ui.app`, `ui.authority`,
+  `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`, `verify`, `xz`, `zip`).
+
+## Wave Progress Ledger
+
+| Wave / Package | Commit | Status | Tests / Verification | Key Notes |
+|---|---|---|---|---|
+| **Wave 1: `kv_parser`** (`blood/kv_parser`) | `9a9a1f3` (merged `9131e1c`) | **done** | `27/27` pass; `blood check` ok; `blood lint` 0 err / 0 warn (1 style advisory `bool_param_flag`) | Pure Blood (`caps: []`), zero FFI. 1024 B default token limit, comment/order-preserving serializer, Valve conditions, diff engine, `gameinfo.gi` helpers. |
+| **Wave 1: `vpk_parser`** (`blood/vpk_parser`) | `9a9a1f3` (merged `9131e1c`) | **done** | `8/8` pass; `blood check` ok; `blood lint` 0 findings | Pure Blood (`caps: [.Fs]`), zero FFI. Uses `std.hash.crc32`, `std.hash.Xxh64`, `std.crypto.Sha256`. |
+| **Wave 1: `source2`** (`blood/source2`) | `9a9a1f3` (merged `9131e1c`) | **done** | `8/8` pass; `blood check` ok; `blood lint` 0 err / 0 warn (12 style advisories) | **Pure Blood, zero FFI!** Uses `std.compress.zstd` (`decompress` + `scan_frame` prefix for trailing `0xFFEEDD00`), `std.hash.crc32`, and `pkg/lz4` (`decompress_block_slice_at`). Covers shipped `default-features = false` subset (`Resource`, KV3 v1–v5, `pack_directory`, `material_repair`, `resource_id`, `hide_draw_calls`, `audio` MP3 params, `preview_report`, `VpkArchive`). |
+| **Wave 1: `shiv_platform`** (`blood/shiv_platform`) + Wayland DnD | `0e14084` (merged `74a3778`, `934ec64`) | **done** | `11/11` pass; `blood check` ok; `blood lint` 0 findings; `clang -Wall -Wextra -Werror` clean | C FFI shim (`libarchive`, `zlib`, `posix_spawnp`, `AF_UNIX`, `FICLONE` `reflink_or_copy`, `write_atomic`, `malloc_trim_zero`, `/proc/self/smaps_rollup` stats, Omarchy theme reader). Dependents must declare `allow_ffi: true` on `Dep { name: "shiv_platform" }`. **Debt:** `platform_shim.c` is 1,698 lines (over the 1,500-line guideline). |
+| **Wave 1: `shiv_api`** (`blood/shiv_api`) | `7fb60e9` | **done** | `15/15` pass (`--release`); `blood check` ok; `blood lint` 0 findings | Pure Blood, zero FFI. Bounded HTTP/TLS wrapper, streaming catalog JSON parser, **36 B `ModRow` SoA `CatalogIndex`** (14,000-mod search **`0.021–0.032 ms`** avg in `--release`, 6–10× faster than `0.2 ms` target), GameBanana, native `dmm-source` registries, GitHub Releases, Minisign (`std.crypto.ed25519` + `std.crypto.blake2b`) + raw Ed25519 + SHA-256, Deadlock assets, Deadlocker, crosshair codes. |
+| **Wave 2: `shiv_core`** (`blood/shiv_core`) | — | *in progress* | — | Porting `crates/shiv-core/src/**` (Steam discovery, `pak_slot`, `InstallPermit`/`InstallGuard`, Vault/profiles, `mp1:`, Interchange v1, CompLock, ConVars/FPS presets, crosshair, settings). |
+| **Wave 2: `shiv_repair`** (`blood/shiv_repair`) | — | *in progress* | — | Porting `crates/shiv-repair/src/**` (`mod_health`, `vdata_history`, `localization_overlay`, `repair_backup`, `api`). |
+| **Wave 2: `shiv_app`** (`blood/shiv_app`) | — | *in progress* | — | Porting `crates/shiv-app/src/**` (CLI, logging, `PackStore`, worker runtime, thumbnails, game locator, update target detection). |
+| **Wave 3: `shiv_ui`** (`blood/shiv_ui`) | — | *pending* | — | Native `pkg/ui` GPU shell, Brass Noir + themes, 8-locale i18n, virtualized screens, `ui.Scene` + `--headless-render` screenshots. |
+| **Wave 4: `shiv_tool` & `perf-bench`** | — | *pending* | — | Blood-native `guards` CLI, `platform_shim.c` split (`<= 1500` lines), Blood vs Rust/DMM/Grimoire measurements recorded in `docs/perf-results.md`. |
+
+**Wave 1 totals:** `69/69` tests passing (`27 kv_parser + 8 vpk_parser + 8 source2 + 11 shiv_platform + 15 shiv_api`).
+
+## Important Runtime Findings
+
+### `pkg/tls` and `pkg/http` (discovered in Wave 1 `shiv_api`)
+- **`pkg/tls` is TLS 1.3 only** — no TLS 1.2 fallback, no session resumption, no 0-RTT, no client certificate auth, no OCSP/CRL, and unaudited pre-alpha status. Trust roots come from `std.sys.TlsRoots` (`caps: [.Fs]`). Verify against every production endpoint (Deadlock Mods API, GameBanana, GitHub Releases/Pages, `deadlock-api.com`) during live integration testing.
+- **`pkg/http` streaming byte limit:** `http.Client.Live` / `ClientFetch` does **not** enforce `ClientRequest.max_response_bytes` during streaming `open`. `blood/shiv_api/http.blood` compensates by enforcing explicit byte ceilings on every buffered and streaming read loop (`append_bounded`) and failing closed.
+- **`Accept-Encoding`:** `http.Client.Decompress` supports `gzip`, `deflate`, and `zstd` (no `br` yet).
+- **Caller capabilities:** live HTTP functions require `needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }`.
+
+### Pure-Blood codecs eliminate planned FFI
+- Contrary to the earlier `v0.0.19` gap audit, Blood `v0.0.23`'s stdlib includes pure-Blood **`std.compress.zstd`** (`decompress`, `decompress_into`, `decompress_with_dict`, `compress`, `scan_frame`) and **`std.hash.crc32`**, so `blood/source2` needed **zero C FFI** (no `libzstd` wrapper, no `allow_ffi: true` on dependents).
+- Archive extraction (`.zip`/`.7z`/`.rar`/`.rar5`/`.tar`) and raw-DEFLATE still use `libarchive` + `zlib` inside `blood/shiv_platform/platform_shim.c`.
+
+## Local `pkg/*` Patches
+
+- **`pkg/ui/linux/wayland_linux.c`** (commit `0e14084`): minimal surgical patch under `#ifdef UI_LINUX_SHELL_UNITY` wiring `wl_data_offer` / `enter` / `leave` / `drop` for `text/uri-list` into a bounded 128 KiB mutex-guarded queue exposed via `blood_linux_drain_file_drops(uint8_t *out, uint64_t cap)`. Bridged via weak symbol in `blood/shiv_platform/platform_shim.c` (`shiv_platform.drain_dropped_files`). Verified clean under `clang -std=c23 -Wall -Wextra` and `blood check shiv_ui`.
+
+## Remaining Linux `pkg/ui` Items
+
+1. **Wayland horizontal scroll** (`pkg/ui/linux/wayland_linux.c:730`) — filters out non-vertical axes (`if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;`).
+2. **X11 cursor shapes** — `x11_set_cursor` exists in `pkg/ui/linux/x11_linux.c:1740` (using core X11 cursor font glyphs `xcb_cursor_t` in `shell_linux.h`), while Wayland uses `wp_cursor_shape_device_v1`. Verify all cursor shapes (`resize`, `pointer`, `text`, `grab`) visually under X11/XWayland.
+3. **AT-SPI2 accessibility (`UI_CAP_A11Y`)** — still gated off (`UI_LINUX_A11Y_ENABLED == 0` in `pkg/ui/linux/shell_linux.c` and `shell_linux.h`).
+4. **`pkg/ui/desktop` stubbed on Linux** — `pkg/ui/desktop/package.blood` still links `desktop_stub.c` on Linux (`open_files`, `save_file`, `open_url`, notifications return unsupported). Shiv works around this cleanly via `blood/shiv_platform` (`posix_spawnp` + `xdg-open` + `zenity`/`kdialog` + `wl-copy`/`wl-paste`/`xclip`).
+5. **Sortable reorder list** — no built-in `sortable` widget in `ui.kit`; implemented in `shiv_ui` using pointer input and `pkg/motion` springs.
+6. **External-dep `Cap.Unsafe` policy** — `pkg/*` stays vendored locally inside the workspace until Blood allows `Cap.Unsafe` on external `.blood/pkgs/*` dependencies.
+7. **Known `shiv_platform` file-size debt** — `blood/shiv_platform/platform_shim.c` is 1,698 lines; split into focused C translation units (e.g. archive / ipc / desktop / fs) before enforcing `<= 1500` lines in `shiv_tool guards`.
+
+## Optional Mod Foundry Features (Explicitly Out of Scope)
+
+Matching shipped Rust `shiv` (`default-features = false`), these optional features are **not** ported:
+- `vpkmanager` `audio-edit` (`symphonia`)
+- `vpkmanager` `texture-edit` (`bcdec_rs`, `intel_tex_2`, `rayon`, `image`)
+- `source2-model` `full` (`meshopt`, `texture2ddecoder`)
+
+## Upstream Sync Checklist
+
+When bumping Blood beyond `v0.0.23` (`f3fc22cb`) / `grisetio/blood-nix` (`40f6e6e`):
+
+1. Re-apply the `pkg/ui/linux/wayland_linux.c` `blood_linux_drain_file_drops` patch (or drop it if upstream promotes `CAP_FILE_DROP` in `pkg/ui/window/caps.blood` and implements `wl_data_device` URI drop).
+2. Re-check `pkg/tls` for TLS 1.2 fallback, session resumption, and security audit status.
+3. Re-check `pkg/http` for built-in streaming `max_response_bytes` enforcement and `br` (Brotli) decompression.
+4. Re-check `pkg/ui/linux/wayland_linux.c` for horizontal scroll (`WL_POINTER_AXIS_HORIZONTAL_SCROLL`).
+5. Re-check `pkg/ui/linux/shell_linux.c` for `UI_LINUX_A11Y_ENABLED` / AT-SPI2 readiness.
+6. Re-check `pkg/ui/desktop/package.blood` for a real Linux backend replacing `desktop_stub.c`.
+7. Run `nix develop -c blood check`, `blood lint`, `blood test`, `blood build shiv_ui.main -o target/shiv`, and verify headless `--scene ... --headless-render ...` screenshots before committing the bump.

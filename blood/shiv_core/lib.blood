@@ -1,0 +1,196 @@
+/// Shiv core: game location, addons model, Vault/profiles, CompLock, config & crosshair.
+///
+/// Enforces key invariants by visibility and types:
+/// - New pak numbers come only from `pak_slot.occupied` / `pak_slot.free_slots`.
+/// - Every pak rename or slot allocation takes `InstallPermit`, minted only by `InstallGuard`.
+namespace shiv_core
+
+/// Shiv's settings folder: `shiv` under the user's settings folder
+/// (`$XDG_CONFIG_HOME` or `~/.config`, `%APPDATA%`, `~/Library/Application Support`).
+pub fn settings_dir() -> Option<str> needs { std.sys.Env } {
+    match config_dir() {
+        .Some(d) => .Some(std.path.join(d, "shiv"))
+        .None => .None
+    }
+}
+
+/// Shiv's cache folder: `shiv` under the user's cache folder
+/// (`$XDG_CACHE_HOME` or `~/.cache`, `%LOCALAPPDATA%`, `~/Library/Caches`).
+pub fn cache_dir() -> Option<str> needs { std.sys.Env } {
+    match platform_cache_dir() {
+        .Some(d) => .Some(std.path.join(d, "shiv"))
+        .None => .None
+    }
+}
+
+/// Lowercase hex rendering of `bytes`.
+pub fn hex_lower(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+/// ASCII-lowercased copy of `s`.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// ASCII case-insensitive equality check.
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let ly = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+/// Zero-padded decimal string of width `width` for `n`.
+pub fn pad_u64(n: u64, width: u64) -> str {
+    let s = std.text.show(n)
+    if s.len() >= width { return s }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _ in 0u64..(width - s.len()) {
+        out.push_byte(48u8)
+    }
+    out.push_str(s)
+    out.to_str() ?? s
+}
+
+/// Last path component after `/` or `\`, or `s` itself.
+pub fn path_basename(s: str) -> str {
+    let last: u64 = 0u64
+    let found = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last = i + 1u64
+            found = true
+        }
+    }
+    if found { s[last..s.len()].clone() } else { s.clone() }
+}
+
+/// Extension (without leading dot) of the basename, if any.
+pub fn path_ext(s: str) -> Option<str> {
+    let base = path_basename(s)
+    let dot: u64 = 0u64
+    let found = false
+    for i in 0u64..base.len() {
+        if base.byte(i) == 46u8 {
+            dot = i
+            found = true
+        }
+    }
+    if !found || dot == 0u64 || dot + 1u64 >= base.len() {
+        return .None
+    }
+    .Some(base[(dot + 1u64)..base.len()].clone())
+}
+
+/// Parent directory of `p` (POSIX-aware, handles trailing slashes).
+pub fn path_parent(p: str) -> Option<str> {
+    let t = if p.len() > 1u64 && (p.ends_with("/") || p.ends_with("\\")) {
+        let end = p.len()
+        while end > 1u64 && (p.byte(end - 1u64) == 47u8 || p.byte(end - 1u64) == 92u8) {
+            end -= 1u64
+        }
+        p[0u64..end].clone()
+    } else {
+        p.clone()
+    }
+    if ((try std.path.parent_in(std.path.host_flavor(), t))) is .Ok(par) {
+        return .Some(par)
+    }
+    .None
+}
+
+/// Check if `s` contains only ASCII digits and is non-empty.
+pub fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+/// Replace all backslashes with forward slashes.
+pub fn slash_normalize(s: str) -> str {
+    s.replace("\\", "/")
+}
+
+/// Trim trailing `/` or `\` characters.
+pub fn trim_end_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && (s.byte(end - 1u64) == 47u8 || s.byte(end - 1u64) == 92u8) {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// ASCII-lowercased single byte.
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// True when `s` starts with ASCII `prefix` (case-insensitive, zero-alloc, UTF-8 safe).
+pub fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `s` ends with ASCII `suffix` (case-insensitive, zero-alloc, UTF-8 safe).
+pub fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let start = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if ascii_lower_byte(s.byte(start + i)) != ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `s[start..end]` equals ASCII `target` (case-insensitive, zero-alloc, UTF-8 safe).
+pub fn eq_ascii_ci_at(s: str, start: u64, target: str) -> bool {
+    if start > s.len() || s.len() - start < target.len() { return false }
+    for i in 0u64..target.len() {
+        if ascii_lower_byte(s.byte(start + i)) != ascii_lower_byte(target.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when every byte in `s[start..end]` is an ASCII digit (`0..=9`).
+pub fn is_ascii_digits_range(s: str, start: u64, end: u64) -> bool {
+    if start >= end || end > s.len() { return false }
+    for i in start..end {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+/// Safe UTF-8 substring clone for `s[start..end]`, clamping to empty on invalid boundaries.
+pub fn slice_str_safe(s: str, start: u64, end: u64) -> str {
+    if start >= end || end > s.len() { return "" }
+    if !s.is_char_boundary(start) || !s.is_char_boundary(end) { return "" }
+    s[start..end].clone()
+}

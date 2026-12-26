@@ -1,44 +1,67 @@
-# AGENTS.md — how to work in this repository
+# AGENTS.md — `shiv`
+
+**Shiv — Native Deadlock Mod Manager written in Blood.**
 
 This file is the entry point for any LLM (or human) picking up work here.
-Shiv follows **`docs/engineering-core.md` (Profile: `Exemplar`)** plus the
-project-specific rules and gates below.
+Shiv is migrating to pure **Blood `v0.0.23`** (`.blood`) with the vendored
+`pkg/ui` GPU toolkit (`wgpu-native v29.0.1.1`).
+
+Profile: **`docs/engineering-core.md` (`Exemplar`)**.
+
+> [!WARNING]
+> **Toolchain trap:** the host `PATH` may contain an older `blood` (e.g.
+> `0.0.22`). Run **every** `blood`, `just`, and build command inside
+> `nix develop`, which provides Blood **`v0.0.23`** (`f3fc22cb`) and `blood-ui`
+> (`wgpu-native v29.0.1.1`) via `grisetio/blood-nix`
+> (`40f6e6e652f96ac43daf1692b8e2359e31df7a5c`).
 
 ## Read these first, in order
 
-1. **`docs/engineering-core.md`** — reusable rule core (visibility, comments, naming, trust boundaries, fail-closed enforcers, measurements).
-2. **`docs/proof-plan.md`** — performance gates, proof obligations, and review protocol.
-3. **`docs/code-quality.md`** — bug-to-enforcer registry.
-4. **`docs/design.md`** — UI design system (palette tokens, typography, Settings kit, anchored popovers, motion, radii).
-5. **`docs/rust-best-practices.md`** — Systems-Rust, DST/layout discipline, pointer provenance, and Rune memory/lifecycle patterns.
-6. **On demand (before perf work or releases):** **`docs/perf-results.md`** (and archived baselines in `docs/perf-history.md`).
+1. **`docs/engineering-core.md`** — reusable rule core (`Exemplar` profile, ownership, zero-alloc discipline, C-shim hardening, explicit state machines).
+2. **`docs/code-quality.md`** — Shiv's bug-to-enforcer registry and trust boundaries.
+3. **`docs/blood-ui-gaps.md`** — live Blood `v0.0.23` (`f3fc22cb`) migration ledger, Wave 1 status, `pkg/tls` findings, and remaining Linux `pkg/ui` gaps.
+4. **`docs/proof-plan.md`** — performance gates, proof obligations, and review protocol.
+5. **`docs/design.md`** — UI design system (palette tokens, typography, Settings kit, anchored popovers, motion, radii).
+6. **`docs/blood-best-practices.md`** — Blood `v0.0.23` systems, zero-alloc, layout, `pkg/ui`, and C-shim patterns.
+7. **On demand (before perf work or releases):** **`docs/perf-results.md`** (historical Rust/DMM/Grimoire baseline; Wave 4 `perf-bench` will add Blood numbers) and **`docs/perf-history.md`**.
 
-## Workspace map and crate tiers
+## Workspace map
 
-| Crate | Tier / Standard | Responsibility |
+Active Blood `v0.0.23` workspace (`workspace.blood`):
+
+| Package | Tier | Responsibility |
 |---|---|---|
-| `shiv-rune` | **First-Party** (`#![deny(clippy::unwrap_used, clippy::expect_used, clippy::pedantic)]`) | Primary Rune GPU desktop frontend (`crates/shiv-rune/src/**`) + i18n/theme/virtualized screens |
-| `shiv-app` | **First-Party** (same strict lints + worker guards) | UI-agnostic app logic: CLI, logging, formatting, descriptions, link classification, source filter, `PackStore`, worker runtime, game locator, zero-copy generic `thumbs`, CompLock calc, Omarchy parser, update target detection |
-| `shiv-core` | **First-Party** (same strict lints + trust boundaries) | Game discovery, VPK install (`InstallGuard`/`InstallPermit`), pak slots (`pak_slot`), sidecars, profiles, CompLock, repair overlays, settings, Steam accounts, interchange |
-| `shiv-api` | **First-Party** (same strict lints + TLS/redirect/size bounds) | Deadlock Mods catalog + query filtering, GameBanana, native `dmm-source` registries, `ureq` download helpers |
-| `shiv-repair` | **First-Party wrapper + upstream-synced port** (`#![deny(clippy::unwrap_used, clippy::expect_used)]`, `CacheScope` idle-released caches) | Shiv-owned: `lib.rs`, `api.rs`, `gameinfo.rs`, `repair_backup.rs`; upstream-synced (`docs/upstream.json`): `mod_health.rs`, `vdata_history.rs`, `localization_overlay/` (minimize gratuitous diffs here) |
-| `kv-parser`, `vpk-parser`, `source2-model`, `vpkmanager` | **Ported support crates** | Workspace `clippy`/`test` green; upstream-tracked via `docs/upstream.json` |
+| `shiv_ui` (`blood/shiv_ui`) | First-Party (`strict`, entry `shiv_ui.main`) | Native GPU desktop frontend (`pkg/ui` + `ui.app` + `ui.tokens`): Brass Noir themes, i18n, virtualized screens, headless `ui.Scene` / `--headless-render` screenshots. |
+| `shiv_app` (`blood/shiv_app`) | First-Party (`strict`) | UI-agnostic app logic: CLI, logging, formatting, descriptions, link classification, source filter, `PackStore`, worker runtime, game locator, thumbnails, CompLock calc, update target detection. |
+| `shiv_core` (`blood/shiv_core`) | First-Party (`strict`) | Game discovery, VPK install (`InstallGuard`/`InstallPermit`), pak slots (`pak_slot`), sidecars, Vault-backed profiles, `mp1:` share codes, Interchange v1, CompLock, settings, Steam accounts. |
+| `shiv_repair` (`blood/shiv_repair`) | First-Party wrapper + upstream-synced port | Post-patch mod health checks, `vdata_history`, `localization_overlay`, `repair_backup`, `api.rs` (`analyze`/`apply`/`restore_last`). Upstream commit tracked in `docs/upstream.json`. |
+| `shiv_api` (`blood/shiv_api`) | First-Party (`strict`, pure Blood) | Deadlock Mods catalog + SoA `CatalogIndex` (14k-mod search `0.021–0.032 ms`), GameBanana, native `dmm-source` registries, GitHub Releases, Minisign/Ed25519 verification, bounded `pkg/http` + `pkg/tls` client. |
+| `shiv_platform` (`blood/shiv_platform`) | First-Party (`strict`, C FFI shim) | Bounded `libarchive` extraction (`.zip`/`.7z`/`.rar`/`.rar5`/`.tar`), `zlib` raw-DEFLATE, `xdg-open`/portal pickers, `AF_UNIX` single-instance & Discord IPC, `FICLONE` `reflink_or_copy`, atomic writes, `malloc_trim_zero`, `/proc/self/smaps_rollup` memory stats, Wayland DnD bridge, Omarchy theme reader. |
+| `source2` (`blood/source2`) | First-Party (`strict`, pure Blood) | Shipped subset (`default-features = false`) of `vpkmanager` + `source2-model`: Source 2 `Resource`, binary KV3 v1–v5 (`std.compress.zstd` + `pkg/lz4`), `pack_directory` (`std.hash.crc32`), `material_repair`, `resource_id`, `VpkArchive`. |
+| `vpk_parser` (`blood/vpk_parser`) | First-Party (`strict`, pure Blood) | VPK v1/v2 header & directory tree parser, CRC32/XXH64/SHA-256 verification, entry lookup and extraction. |
+| `kv_parser` (`blood/kv_parser`) | First-Party (`strict`, pure Blood) | KeyValues (VDF) tokenizer (1024 B default limit), AST, parser, serializer preserving formatting/comments, Valve condition evaluator, diff engine, `gameinfo.gi` helpers. |
+| `shiv_tool` *(planned Wave 4)* | First-Party (`strict`) | Repository guardrails CLI (`guards`: boundaries, rev pin, empty lint allowlist, UI event-loop guard, file/folder caps, private-string scan, dep budget). |
+| `pkg/*` | Vendored | `ui`, `ui.app`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`, `abi`, `verify`, `http`, `http.tls`, `tls`, `tls.io`, `lz4`, `zip`, `xz`, `image`, `color`, `motion`, `fuzzy`, `semver`, `time`, `log`, `html`, `schedule`. Synced from Blood `v0.0.23` (`f3fc22cb`) plus local `pkg/ui/linux/wayland_linux.c` DnD patch. |
 
-## Code navigation (`ripwire`)
+> [!NOTE]
+> Legacy Rust crates (`crates/`) remain in the tree as **read-only port
+> references** until Phase 5 completes. Do not add new features in Rust/Cargo.
 
-When `ripwire` is on `PATH`, prefer it over blind `rg`/whole-file reads to locate and navigate code (~0.3 s cold, ~0.1 s warm via `~/.cache/ripwire`; compact legend is the default):
+### Dependency direction
 
-- **Locate code for a task:** `ripwire . --for="<task or symbol>"` — ranked signatures and file ranges; include exact symbol or file names verbatim.
-- **Read one symbol (not the whole file):** `ripwire . --expand=SYM` (body + callee signatures).
-- **Trace callers / blast radius:** `ripwire . --callers=SYM`, `ripwire . --impact=SYM` (transitive), `ripwire . --uses=SYM` (call/import/extends sites).
-- **Exact text or Rust type references:** `ripwire . --grep="<pattern>"` — groups matches by enclosing symbol. Use this for Rust type/struct references (`--uses` leaves Rust read/write/type roles unindexed; `counts_floor="1"` means counts are floors, so `0` means "none found", not "none exists").
-- **Stack trace / compiler error:** `ripwire . --from-trace=-` (pipe error on stdin).
-- **Search `docs/`:** `ripwire . --recall="<topic>"` (markdown bodies; do not pass `--legend`).
-- **Before writing a new helper:** `ripwire . --exemplar="<role>"` to match existing patterns.
+- `shiv_ui` → `shiv_app`, `shiv_core`, `shiv_repair`, `shiv_api`, `shiv_platform`, `ui`, `ui.app`, `ui.tokens`, `color`, `motion`, `fuzzy`, `image`
+- `shiv_app` → `shiv_core`, `shiv_repair`, `shiv_api`, `shiv_platform`, `http`, `http.tls`, `image`, `log`, `semver`, `time`
+- `shiv_repair` → `shiv_core`, `source2`, `vpk_parser`, `kv_parser`, `xz`
+- `shiv_core` → `shiv_platform`, `shiv_api`, `source2`, `vpk_parser`, `kv_parser`, `zip`, `xz`, `semver`, `time`
+- `shiv_api` → `http`, `http.tls`, `tls`, `tls.io`, `image`, `semver`, `time`
+- `shiv_platform` → `zip` (declares `ffi:` for `platform_shim.c`; dependents must declare `allow_ffi: true` on `Dep { name: "shiv_platform" }`)
+- `source2` → `lz4`, `kv_parser`, `vpk_parser` (pure Blood, zero FFI)
+- `vpk_parser`, `kv_parser` → pure Blood stdlib only (`kv_parser` has `caps: []`)
+- Library packages never depend on `shiv_ui`, `ui`, or `shiv_tool`.
 
 ## Where the work is
 
-Check live open issues instead of a static list (always pass `--repo baxter-society/shiv`):
+Check live open issues (always pass `--repo baxter-society/shiv`):
 
 ```sh
 gh issue list --repo baxter-society/shiv --state open
@@ -46,38 +69,55 @@ gh issue list --repo baxter-society/shiv --state open
 
 Pick one issue or one coherent concern per PR, with its own proof.
 
+## Common Mistakes & Anti-Bug Rules
+
+- **Zero lint suppressions.** Keep `blood-lint.json` at `"allow": []` (fix findings at the root instead of adding allowlist entries or widening visibility). Register affine handle types in `"affine"` as needed (`shiv_platform.UnixListener`, `shiv_platform.UnixStream` are `linear struct`s).
+- **Zero-copy & value types on hot paths.** Prefer byte/string views, contiguous SoA slabs (`CatalogIndex`'s 36 B `ModRow`), `Bytes`, and `@derive(Copy)` for small PODs over cloning strings or `Vec`s in loops. Guard tight pure helpers with `@budget(max_heap_allocs: 0)` tests where practical.
+- **Never block the UI event loop.** Keep filesystem, process, HTTP/TLS, archive extraction, `CatalogIndex.build`, C FFI I/O, and `sleep` calls out of UI view/widget/theme modules; route side effects through worker tasks and explicit `Effect`s.
+- **C-shim hardening.** Every C shim (`blood/shiv_platform/platform_shim.c`, vendored `pkg/ui/linux/*.c`) must use `O_CLOEXEC`, retry `EINTR`, verify non-symlink regular files (`lstat` / `S_ISDIR` / `O_NOFOLLOW`), `fsync` parent directories on atomic writes, free D-Bus errors (`sd_bus_error_free`), avoid returning stack pointers across timeouts, and reject shell injection (`posix_spawnp` arg arrays only).
+- **UTF-8 safety.** Never slice strings at raw byte offsets for truncation, redaction, or search snippets; split on valid UTF-8 codepoint boundaries.
+- **File size & shape.** Keep every `.blood` and `.c` file `<= 1500` lines and every package directory `<= 40` `.blood` files. (Known Wave 1 follow-up: `blood/shiv_platform/platform_shim.c` is 1,698 lines and should be split before `shiv_tool guards` enables hard enforcement.)
+- **No Rust, no Cargo (target post-Phase 5).** New code is pure Blood (`.blood`) plus minimal C shims in `shiv_platform` and documented `pkg/ui` backports. `crates/` stays read-only until removed after Phase 5 parity.
+- **Explicit state machines & rest-safe UI.** Model multi-phase flows with explicit `enum` variants rather than parallel `bool`/`Option` flags; screen routing uses the typed `Screen` enum, never raw integers. Avoid unbounded recurring wake timers while focused and idle.
+- **Keep `gh` scoped.** Always pass `--repo baxter-society/shiv` to `gh` commands.
+- **Keep `pkg/ui` edits minimal.** Only edit `pkg/` when backporting an upstream fix or maintaining Shiv's documented `pkg/ui/linux/wayland_linux.c` DnD hook; record changes in `docs/blood-ui-gaps.md`.
+
 ## Key rules and what enforces them
 
 | Rule | Enforcer |
 |---|---|
-| New pak numbers come from `pak_slot::occupied` / `pak_slot::free_slots`, never from files alone | Private `file_pak_numbers` in `pak_slot.rs` + `scripts/check_pak_occupancy.py` (`cargo test -p shiv-core --test pak_occupancy`) |
-| Every pak rename or slot allocation takes `InstallPermit`, minted only by `InstallGuard`; `addons::next_pak` is `pub(crate)` | Type system + `const fn` signature pins & compile-fail check in `crates/shiv-core/tests/install_permit.rs` |
-| No blocking I/O or `Worker body` helper calls on the UI event loop; workers never touch `thread_local!` handles and park on `Condvar` instead of polling; complete locale catalogs and no hardcoded UI strings; zero UI tests in `shiv-rune`; single `anomalyco/rune` rev pin; no private hostnames/IPs/personal home paths; file-size ratchets | `scripts/check_guards.py` |
-| No `unwrap`/`expect` in production code of `shiv-core`, `shiv-api`, `shiv-repair`, `shiv-app`, `shiv-rune` | `#![deny(clippy::unwrap_used, clippy::expect_used)]` at each crate root |
-| First-party crates stay clean under Clippy's pedantic group | `#![deny(clippy::pedantic)]` + `clippy.toml` (`doc-valid-idents`) |
-| CI bench diffs fail closed on empty/missing logs or >25% significant regressions | `.github/workflows/ci.yml` (`perf` job) + `scripts/bench_diff_summary.py` |
-| Release dependency budget forbids heavy codecs (`symphonia`, `intel_tex_2`, `bcdec_rs`, `meshopt`, `zstd-sys`, `texture2ddecoder`, extra `image` features) | `scripts/check_dep_budget.py` in `.github/workflows/ci.yml` |
+| Type safety, ownership, zero warnings, zero `allow` suppressions | `blood check` + `blood lint` + `blood-lint.json` (`"allow": []`) |
+| New pak numbers come from `pak_slot.occupied` / `pak_slot.free_slots`, never from files alone | Private file-only helper in `shiv_core/pak_slot.blood` + `shiv_tool guards` *(Wave 4)* |
+| Every pak rename or slot allocation takes `InstallPermit`, minted only by `InstallGuard` | Type system (`linear`/private-field `InstallPermit`) + `shiv_core` tests |
+| Bounded archives & HTTP/TLS (reject `..`, symlinks, userinfo, HTTPS→HTTP downgrade, oversize bodies, hop cap `<= 5`) | `shiv_platform/archive.blood` + `platform_shim.c`, `shiv_api/http.blood`, hermetic tests |
+| Signed updates & CompLock feeds (Minisign + raw Ed25519 + SHA-256) | `shiv_api/signature.blood` + `shiv_api/github.blood` + vector tests |
+| No blocking I/O, FFI/net calls, or `sleep` on the UI event loop | `shiv_tool guards` *(Wave 4)*; review rule meanwhile |
+| Strict package boundaries, single Blood `v0.0.23` pin, no private paths/hosts/CGNAT IPs, file/folder caps (`<= 1500` / `<= 40`) | `workspace.blood`, `flake.nix`, `shiv_tool guards` *(Wave 4)* |
+| Zero-alloc hot paths & parser/invariant proofs | `blood test` (`@budget(max_heap_allocs: 0)`, `pkg/verify`, hermetic `std.r#test.TempDir` tests) |
+| Visual/UI parity & showcase screenshots | Headless `ui.Scene` + `target/shiv --scene <name> --headless-render <png>` + `docs/screenshots.md` |
 
-Full details and bug provenance are in `docs/code-quality.md`.
+Full provenance and trust-boundary details are in `docs/code-quality.md`.
 
-## Implementation guardrails
+## Verification
 
-- **Design system & UI building blocks:** Follow **`docs/design.md`** for UI changes. Keep colors in `crates/shiv-rune/src/theme.rs` (`Palette` tokens and polarity-aware tints) rather than hardcoding colors in views. Build Settings pages from `crates/shiv-rune/src/settings/kit.rs` (`page`, `section`, `card`, `setting_row`, `popup_button`, `disclosure_row`, `footnote`, `state_chip`, `anchored_popover`) and size modals via `ui_kit::DialogSize` (`Normal`, `Large`, `XLarge`) rather than ad-hoc widths. Restrict `.backdrop_blur()` strictly to transient overlays (never persistent chrome — on macOS Metal it disables AFBC and pins blit slabs), use `.clip_soft(0.0)` instead of zero-radius `.clip_rounded(0.0)`, and avoid redundant nested `.clip_rounded(...)` or container `.opacity(...)` offscreen passes.
-- **Explicit state machines & rest-safe timers:** Any stateful UI flow with phases, timers, or mutually exclusive modes (popovers, pickers, dialogs, installers, updaters) belongs in an explicit `enum` whose variants carry only valid state data plus a pure `step(&mut State, Event) -> Vec<Effect>` transition (e.g. `settings/theme_picker.rs`) rather than parallel `bool`/`Option` flags. Never leave unbounded `< 10 s` `tx.wake_after` timers running while focused and idle — finite decorative animations (such as `EyeBlink`) transition cleanly to a zero-wake resting state so Rune's 10 s idle rest fires. Screen routing uses the typed `Screen` enum (`crates/shiv-rune/src/main.rs`), never raw integers; persist user-entered `TextEdit` state on `State` structs across view switches.
-- **Event-loop discipline & runtime memory:** Keep controllers clean: put blocking `shiv_core`/`fs`/`ureq`/`rfd` calls and `CatalogIndex::build` inside `spawn_worker`, `SerialWriter::spawn_save`, `spawn_open_link`, or a helper documented with `/// Worker body`. Never access `thread_local!` cells from workers; snapshot inputs before spawning and mutate UI state via `AppHandle::update`. Wire all three Rune memory tiers (`App::on_active_trim`, `App::on_rest`, `App::on_memory_warning` + `Tx::request_cold_trim`), keep `.trim_c_heap_at_rest(true)` and `rune::task::on_idle(release_freed_memory)`, offload large retired drops via `crate::drop_off_ui`, keep Windows `<heapType>SegmentHeap</heapType>` + off-UI heap compaction, and track Rust-heap caches with `procwatch::Gauge::heap` (`Gauge::new` is strictly for external/off-heap allocations). Measure OS-native private memory (`RssAnon` + `AnonHugePages` on Linux, `Private WS` on Windows, `phys_footprint` on macOS), not `VmRSS` alone.
-- **Systems-Rust discipline:** Follow **`docs/rust-best-practices.md`** (DST freezing `Box<str>`/`Box<[T]>`/`Arc<[T]>`, inline small values over thousands of tiny heap allocs, `std::mem::take`/`swap`, lock-guard bindings outside `if let`/`while let`/`match` headers, `Drop` outside locks, `#[cold] #[inline(never)]`, `>= 15`-line generic splits, `DirEntry::file_type()`, `clone_from` + `shrink_to` hysteresis, strict pointer provenance, boxed cold error variants).
-- **Fast local profiles:** Use `--profile dev-fast` (`debug = 0`, `codegen-units = 64`) for fast UI iteration and `--profile release-quick` (`lto = false`, `codegen-units = 16`) for quick optimized checks without full fat-LTO cost.
-- **Serialized persistence:** Coalesce rapid disk writes with `SerialWriter` (`shiv_app::runtime::SerialWriter`) and write atomically via `shiv_core::fs_util::write_atomic` (temp sibling + replace + `0o644` permissions).
-- **Platform boundaries:** Keep OS-specific behavior (`cfg(...)`) behind platform helpers rather than scattered across view code; unsupported platform features degrade cleanly or omit controls explicitly instead of failing silently.
-- **External boundaries & serde:** Reject path traversal/symlinks/userinfo/downgrade redirects on untrusted inputs; bound external responses and manifests with explicit byte limits (`take(... + 1)`). Never combine `#[serde(default)]` with `skip_serializing_if` on `bool`.
-- **Hermetic test fixtures & testing policy (hybrid):** Keep automated tests focused on trust boundaries, filesystem/parser/format correctness, and bug regressions in `shiv-core`, `shiv-api`, `shiv-repair`, `shiv-app`, `kv-parser`, `vpkmanager`, `vpk-parser`, and `source2-model`. Tests own the files they create: always use `tempfile::tempdir()` (never fixed shared paths or live user config directories) so cleanup happens even on panic. **No UI tests in `shiv-rune`** (`scripts/check_guards.py` enforces zero `#[test]` / `#[cfg(test)]` / `tests/` in `crates/shiv-rune/`); verify UI changes by building and running the app live (e.g. `cargo run --profile dev-fast -p shiv-rune -- --scene settings-brass`).
-- **Lockfile, Rune pin & honest docs:** `Cargo.lock` is committed — keep `--locked` passing across all workspace commands, keep every `anomalyco/rune` dependency and `[patch]` entry on the same rev, keep personal paths/tailnet hostnames/CGNAT IPs out of code and scripts, and never document unimplemented features or flags in `README.md` or `docs/`.
-- **Keep showcase screenshots in sync:** The 8 canonical Brass Noir showcase screenshots (`docs/assets/shiv-*.webp`) are rendered headlessly from `crates/shiv-rune/src/scenes.rs` via `just screenshots` (`scripts/capture_screenshots.py`), while themed dark/light variants are published on `v*` releases to the rolling `site-screenshots` release asset (`site-screenshots.tar.gz`) by `.github/workflows/screenshots.yml` and unpacked by `.github/workflows/docs.yml`. When adding a new top-level screen or changing visible showcase UI, update its scene loader in `scenes.rs` (and `SCREENSHOT_SCENES` in `scripts/capture_screenshots.py` if adding a new asset; enforced by `scripts/test_capture_screenshots.py`).
-- **GitHub CLI:** pass `--repo baxter-society/shiv` to all `gh` commands.
+Run inside `nix develop` (Blood `v0.0.23` + `blood-ui` `wgpu-native v29.0.1.1` via `grisetio/blood-nix` `40f6e6e`):
+
+```sh
+nix develop -c blood check
+nix develop -c blood lint kv_parser vpk_parser source2 shiv_platform shiv_api shiv_core shiv_repair shiv_app shiv_ui
+nix develop -c blood test kv_parser vpk_parser source2 shiv_platform shiv_api shiv_core shiv_repair shiv_app
+nix develop -c blood build shiv_ui.main -o target/shiv
+nix develop -c ./target/shiv --scene settings-brass --headless-render /tmp/settings-brass.png
+nix build
+```
+
+When running parallel agents against the same worktree, isolate the build store with `BLOOD_DB=/tmp/blood-db-<name>` so packages do not contend on the default store lock.
+
+For the remaining `pkg/ui` gaps and Wave 1/2/3/4 status, see `docs/blood-ui-gaps.md`.
 
 ## The non-negotiables
 
-- Green checks after edits: run `just ci` (which runs `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `python3 scripts/check_dep_budget.py`, `python3 scripts/check_pak_occupancy.py`, `python3 -m unittest discover -s scripts -p 'test_*.py'`, and workspace tests). Locally, use `devenv shell -- just ci` (or `direnv allow` + `just ci`) or `nix develop -c just ci` on Linux, or `export CC=/usr/bin/cc CXX=/usr/bin/cc` on macOS.
-- **lea** (`ssh lea.local`) is the Linux reference machine for hardware measurements recorded in `docs/perf-results.md`.
-- No "what" inline comments; inline comments only for non-obvious **why** (1–2 lines). Doc comments state contracts on public items (and private `/// Worker body` helpers read by `guards.rs`).
-- Keep PR and verification summaries concise and signal-only: state what changed and what checks ran in 1–2 lines. Include speed, memory, or binary-size measurements **only** when the change touches hot paths, dependencies, memory, or build profiles — omit those sections when not relevant.
+- No "what" inline comments; inline comments only for non-obvious **why** (1–2 lines). Doc comments (`///`) state contracts on public items.
+- Keep `blood-lint.json` at `"allow": []` and keep tests hermetic (`std.r#test.TempDir`, never fixed shared paths or live user config directories).
+- Never fabricate benchmark numbers or document unimplemented features or flags in `README.md` or `docs/`.
+- Keep PR and verification summaries concise and signal-only: state what changed and what checks ran in 1–2 lines. Include speed, memory, or binary-size measurements **only** when the change touches hot paths, dependencies, memory, or build profiles.

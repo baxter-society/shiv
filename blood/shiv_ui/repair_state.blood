@@ -1,0 +1,160 @@
+/// Post-patch Repair screen state backed by `shiv_repair` (`ModHealth`, `FileOverlap`,
+/// `OverlayState`, apply/undo workflow).
+namespace shiv_ui
+
+/// Explicit state machine for post-patch mod repair.
+@derive(Eq, Show)
+pub enum RepairPhase {
+    Idle
+    Scanning
+    Ready
+    Previewing
+    Applying
+    Restoring
+    Error { detail: str }
+}
+
+/// Typed messages for the Repair screen.
+pub enum RepairMsg {
+    RunScan
+    SelectMod { mod_id: str }
+    ToggleOptOut { mod_id: str }
+    OpenPreviewDiff
+    ClosePreviewDiff
+    ApplyFixes
+    RestoreLastBackup
+}
+
+/// Complete state of the Repair screen.
+pub struct RepairState {
+    pub phase: RepairPhase = .Idle
+    pub game_build: Option<u32> = .Some(5412u32)
+    pub overlay_state: shiv_repair.OverlayState = .Stale
+    pub mods: Vec<shiv_repair.ModHealth> = []
+    pub overlaps: Vec<shiv_repair.FileOverlap> = []
+    pub opted_out: Set<str> = Set.new()
+    pub selected_mod_id: Option<str> = .None
+    pub preview_diff: Vec<str> = []
+    pub can_undo: bool = true
+    pub backup_count: u64 = 2u64
+    pub notice: Option<str> = .None
+}
+
+/// Create an empty `RepairState`.
+pub fn repair_new() -> RepairState {
+    RepairState {}
+}
+
+/// Count repairable mods (`fixable` or `partlyFixable`) that are not opted out.
+pub fn repair_fixable_count(s: RepairState) -> u64 {
+    let n: u64 = 0u64
+    for m in s.mods {
+        if m.is_repairable() && !s.opted_out.contains(m.mod_id) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Build the preview diff lines for all currently selected repairable mods.
+pub fn repair_build_diff(s: RepairState) -> Vec<str> {
+    let lines: Vec<str> = []
+    for m in s.mods {
+        if m.is_repairable() && !s.opted_out.contains(m.mod_id) {
+            lines.push("=== ${m.name} (${m.mod_id}) ===")
+            for c in m.changes {
+                lines.push("+ $c")
+            }
+            for r in m.remaining {
+                lines.push("! $r")
+            }
+        }
+    }
+    lines
+}
+
+/// Seed realistic post-patch health scan findings and file overlaps.
+pub fn seed_repair_sample(mut s: RepairState) {
+    s.phase = .Ready
+    s.game_build = .Some(5412u32)
+    s.overlay_state = .Stale
+    s.mods = sample_repair_mods()
+    s.overlaps = sample_repair_overlaps()
+    s.opted_out = Set.new()
+    s.selected_mod_id = .Some("seven-storm-fx")
+    s.preview_diff = repair_build_diff(s)
+    s.can_undo = true
+    s.backup_count = 2u64
+    s.notice = .None
+}
+
+/// Handle a `RepairMsg`.
+pub fn update_repair(
+    mut s: RepairState,
+    move msg: RepairMsg,
+    mut cmds: ui.Cmds<RepairMsg>,
+) {
+    let _ = cmds.len()
+    match msg {
+        .RunScan => {
+            if s.mods.is_empty() {
+                s.mods = sample_repair_mods()
+                s.overlaps = sample_repair_overlaps()
+            }
+            s.phase = .Ready
+            s.preview_diff = repair_build_diff(s)
+            s.notice = .Some("Scanned ${count_noun(s.mods.len(), "mod", "mods")}: ${repair_fixable_count(s)} repairable, ${count_noun(s.overlaps.len(), "overlap", "overlaps")}.")
+        }
+        .SelectMod { mod_id } => {
+            s.selected_mod_id = .Some(mod_id)
+        }
+        .ToggleOptOut { mod_id } => {
+            if s.opted_out.contains(mod_id) {
+                s.opted_out.remove(mod_id)
+            } else {
+                s.opted_out.insert(mod_id)
+            }
+            s.preview_diff = repair_build_diff(s)
+        }
+        .OpenPreviewDiff => {
+            s.preview_diff = repair_build_diff(s)
+            s.phase = .Previewing
+        }
+        .ClosePreviewDiff => {
+            s.phase = .Ready
+        }
+        .ApplyFixes => {
+            let fixed: u64 = 0u64
+            for i in 0u64..s.mods.len() {
+                if s.mods[i].is_repairable() && !s.opted_out.contains(s.mods[i].mod_id) {
+                    s.mods[i].status = "fixed"
+                    s.mods[i].summary = "${count_noun(s.mods[i].changes.len(), "repair", "repairs")} applied"
+                    fixed += 1u64
+                }
+            }
+            s.overlay_state = .Current
+            s.can_undo = true
+            s.backup_count += 1u64
+            s.phase = .Ready
+            s.preview_diff = []
+            s.notice = .Some("Applied repairs for ${count_noun(fixed, "mod", "mods")}. Backup saved for undo.")
+        }
+        .RestoreLastBackup => {
+            if !s.can_undo {
+                s.notice = .Some("No backup available to restore.")
+                return
+            }
+            for i in 0u64..s.mods.len() {
+                if s.mods[i].status == "fixed" {
+                    s.mods[i].status = if s.mods[i].remaining.is_empty() { "fixable" } else { "partlyFixable" }
+                    s.mods[i].summary = "${count_noun(s.mods[i].changes.len(), "repair", "repairs")} available"
+                }
+            }
+            s.overlay_state = .Stale
+            if s.backup_count > 0u64 { s.backup_count -= 1u64 }
+            s.can_undo = s.backup_count > 0u64
+            s.preview_diff = repair_build_diff(s)
+            s.notice = .Some("Restored previous repair backup.")
+        }
+    }
+}

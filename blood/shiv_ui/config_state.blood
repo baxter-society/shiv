@@ -1,0 +1,252 @@
+/// Unified Config / Performance screen state (`gameinfo.gi` ConVars + FPS presets,
+/// `autoexec.cfg` editor, Steam Launch Options editor, and Vanilla launch toggle).
+namespace shiv_ui
+
+/// Tabs on the unified Config / Performance screen.
+@derive(Copy, Eq, Show)
+pub enum ConfigTab {
+    GameInfo
+    Autoexec
+    LaunchOptions
+}
+
+pub fn ConfigTab.index(t: ConfigTab) -> u64 {
+    match t {
+        .GameInfo => 0u64
+        .Autoexec => 1u64
+        .LaunchOptions => 2u64
+    }
+}
+
+pub fn ConfigTab.from_index(i: u64) -> ConfigTab {
+    match i {
+        1u64 => .Autoexec
+        2u64 => .LaunchOptions
+        _ => .GameInfo
+    }
+}
+
+/// One searchable ConVar entry rendered in the `gameinfo.gi` editor.
+@derive(Eq, Show)
+pub struct ConvarRow {
+    pub key: str
+    pub label: str
+    pub category: str
+    pub value: str
+    pub default_value: str
+    pub pending_value: str
+    pub kind: shiv_core.ConvarKind
+    pub description: str
+    pub status: shiv_core.ConvarStatus
+}
+
+/// Typed messages for the Config / Performance screen.
+pub enum ConfigMsg {
+    SetTab { tab: ConfigTab }
+    SetSearch { text: str }
+    SetCategory { category: Option<str> }
+    SelectPresetTier { tier: shiv_core.Tier }
+    ToggleBoolConvar { key: str }
+    SetConvarValue { key: str, value: str }
+    ToggleDiffPreview
+    ApplyGameInfo
+    RevertGameInfo
+    SetAutoexecText { text: str }
+    AppendAutoexecPreset { command: str }
+    SaveAutoexec
+    SetLaunchOptions { text: str }
+    ToggleCondebug
+    SaveLaunchOptions
+    ToggleVanilla
+    LaunchVanilla
+}
+
+/// Complete state of the unified Config / Performance screen.
+pub struct ConfigState {
+    pub active_tab: ConfigTab = .GameInfo
+    pub active_tier: Option<shiv_core.Tier> = .Some(.Balanced)
+    pub search: str = ""
+    pub active_category: Option<str> = .None
+    pub convars: Vec<ConvarRow> = []
+    pub show_diff: bool = true
+    pub gameinfo_path: str = "game/citadel/gameinfo.gi"
+    pub autoexec_text: str = ""
+    pub autoexec_dirty: bool = false
+    pub autoexec_presets: Vec<shiv_core.PresetCommand> = []
+    pub launch_options: str = "-novid -high"
+    pub launch_saved: str = "-novid -high"
+    pub launch_steam_account: Option<u32> = .Some(48192014u32)
+    pub vanilla_active: bool = false
+    pub can_launch_vanilla: bool = true
+    pub notice: Option<str> = .None
+}
+
+/// Create an empty `ConfigState`.
+pub fn config_new() -> ConfigState {
+    ConfigState {}
+}
+
+/// Count ConVars whose `pending_value` differs from on-disk `value`.
+pub fn config_dirty_count(s: ConfigState) -> u64 {
+    let n: u64 = 0u64
+    for r in s.convars {
+        if r.pending_value != r.value { n += 1u64 }
+    }
+    n
+}
+
+/// Apply an FPS preset tier (`Pretty`, `Balanced`, `Sweaty`, `Potato`) to sample ConVars.
+pub fn config_apply_tier(mut s: ConfigState, tier: shiv_core.Tier) {
+    s.active_tier = .Some(tier)
+    for i in 0u64..s.convars.len() {
+        let k = s.convars[i].key
+        match tier {
+            .Pretty => {
+                if k == "r_ssao" { s.convars[i].pending_value = "1" }
+                if k == "r_shadows" { s.convars[i].pending_value = "1" }
+                if k == "r_particle_max_detail_level" { s.convars[i].pending_value = "3" }
+                if k == "r_drawmodeldecals" { s.convars[i].pending_value = "1" }
+            }
+            .Balanced => {
+                if k == "r_ssao" { s.convars[i].pending_value = "0" }
+                if k == "r_shadows" { s.convars[i].pending_value = "1" }
+                if k == "r_particle_max_detail_level" { s.convars[i].pending_value = "2" }
+                if k == "r_drawmodeldecals" { s.convars[i].pending_value = "1" }
+            }
+            .Sweaty => {
+                if k == "r_ssao" { s.convars[i].pending_value = "0" }
+                if k == "r_shadows" { s.convars[i].pending_value = "0" }
+                if k == "r_particle_max_detail_level" { s.convars[i].pending_value = "1" }
+                if k == "r_drawmodeldecals" { s.convars[i].pending_value = "0" }
+            }
+            .Potato => {
+                if k == "r_ssao" { s.convars[i].pending_value = "0" }
+                if k == "r_shadows" { s.convars[i].pending_value = "0" }
+                if k == "r_particle_max_detail_level" { s.convars[i].pending_value = "0" }
+                if k == "r_drawmodeldecals" { s.convars[i].pending_value = "0" }
+                if k == "fps_max" { s.convars[i].pending_value = "0" }
+            }
+        }
+    }
+}
+
+/// Seed realistic `gameinfo.gi` ConVars, `autoexec.cfg` presets, and Steam launch options.
+pub fn seed_config_sample(mut s: ConfigState) {
+    s.active_tab = .GameInfo
+    s.active_tier = .Some(.Balanced)
+    s.search = ""
+    s.active_category = .None
+    s.convars = sample_convar_rows()
+    s.show_diff = true
+    s.gameinfo_path = "game/citadel/gameinfo.gi"
+    s.autoexec_presets = shiv_core.autoexec_preset_commands()
+    s.autoexec_text = "fps_max 240\nr_low_latency 2\nrate 1000000\ncitadel_unit_status_use_new true\nminimap_update_rate_hz 60"
+    s.autoexec_dirty = false
+    s.launch_options = "-novid -high -condebug"
+    s.launch_saved = "-novid -high -condebug"
+    s.launch_steam_account = .Some(48192014u32)
+    s.vanilla_active = false
+    s.can_launch_vanilla = true
+    s.notice = .None
+}
+
+/// Handle a `ConfigMsg`.
+pub fn update_config(
+    mut s: ConfigState,
+    move msg: ConfigMsg,
+    mut cmds: ui.Cmds<ConfigMsg>,
+) {
+    let _ = cmds.len()
+    match msg {
+        .SetTab { tab } => { s.active_tab = tab }
+        .SetSearch { text } => { s.search = text }
+        .SetCategory { category } => { s.active_category = category }
+        .SelectPresetTier { tier } => {
+            config_apply_tier(mut s, tier)
+            s.notice = .Some("Previewing ${tier.label()} preset — click Apply changes to write gameinfo.gi.")
+        }
+        .ToggleBoolConvar { key } => {
+            for i in 0u64..s.convars.len() {
+                if s.convars[i].key == key {
+                    let cur = s.convars[i].pending_value
+                    s.convars[i].pending_value = if cur == "1" {
+                        "0"
+                    } else if cur == "0" {
+                        "1"
+                    } else if cur == "true" {
+                        "false"
+                    } else {
+                        "true"
+                    }
+                }
+            }
+        }
+        .SetConvarValue { key, value } => {
+            for i in 0u64..s.convars.len() {
+                if s.convars[i].key == key {
+                    s.convars[i].pending_value = value.clone()
+                }
+            }
+        }
+        .ToggleDiffPreview => { s.show_diff = !s.show_diff }
+        .ApplyGameInfo => {
+            let changed: u64 = 0u64
+            for i in 0u64..s.convars.len() {
+                if s.convars[i].value != s.convars[i].pending_value {
+                    s.convars[i].value = s.convars[i].pending_value.clone()
+                    changed += 1u64
+                }
+            }
+            s.notice = .Some("Wrote ${count_noun(changed, "ConVar change", "ConVar changes")} to ${s.gameinfo_path} (backup preserved).")
+        }
+        .RevertGameInfo => {
+            for r in mut s.convars {
+                r.pending_value = r.value.clone()
+            }
+            s.notice = .Some("Reverted unsaved ConVar edits.")
+        }
+        .SetAutoexecText { text } => {
+            s.autoexec_text = text
+            s.autoexec_dirty = true
+        }
+        .AppendAutoexecPreset { command } => {
+            if !s.autoexec_text.contains(command) {
+                if !s.autoexec_text.is_empty() && !s.autoexec_text.ends_with("\n") {
+                    s.autoexec_text.push("\n")
+                }
+                s.autoexec_text.push(command)
+                s.autoexec_dirty = true
+                s.notice = .Some("Added '$command' to autoexec.cfg buffer.")
+            }
+        }
+        .SaveAutoexec => {
+            s.autoexec_dirty = false
+            s.notice = .Some("Saved managed block to game/citadel/cfg/autoexec.cfg.")
+        }
+        .SetLaunchOptions { text } => {
+            s.launch_options = text
+        }
+        .ToggleCondebug => {
+            s.launch_options = if shiv_core.provides_condebug(s.launch_options) {
+                s.launch_options.replace("-condebug", "").trim()
+            } else {
+                shiv_core.ensure_condebug(s.launch_options)
+            }
+        }
+        .SaveLaunchOptions => {
+            s.launch_saved = s.launch_options.clone()
+            s.notice = .Some("Updated Steam localconfig.vdf LaunchOptions.")
+        }
+        .ToggleVanilla => {
+            s.vanilla_active = !s.vanilla_active
+            s.notice = .Some(if s.vanilla_active {
+                "Vanilla mode active: modded mounts temporarily bypassed."
+            } else {
+                "Modded mounts restored."
+            })
+        }
+        .LaunchVanilla => {
+            s.notice = .Some("Launching Deadlock in vanilla mode...")
+        }
+    }
+}

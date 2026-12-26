@@ -1,7 +1,7 @@
 ---
 version: 0.21.0
 name: Shiv — Brass Noir
-description: Unified design system for the native Rune GPU desktop client (shiv-rune) and the static Astro + @ui-sdk/svelte website (site/).
+description: Unified design system for the native Blood pkg/ui desktop client (shiv_ui) and the static Astro + @ui-sdk/svelte website (site/).
 ---
 
 # Shiv Design System
@@ -12,24 +12,24 @@ Shiv takes its visual language from Deadlock's **Baxter Society** (founded after
 
 Two targets share one visual grammar while respecting their distinct runtimes:
 
-1. **Part I — Native Desktop Client (`shiv-rune`)**: A GPU-accelerated Rust application rendered via `rune` (`wgpu`) and `rune-kit` across Linux (Wayland/X11) and Windows. Supports six theme presets (`Brass Noir`, `CompLock`, `Cursed Jade`, `Statlocker`, `Deadchaps`, and `System / OS / Omarchy`) in both dark and light modes, applied in a single frame without crossfade timers.
+1. **Part I — Native Desktop Client (`shiv_ui`)**: A GPU-accelerated Blood `v0.0.23` application rendered via vendored `pkg/ui` (`wgpu-native v29.0.1.1`) and `ui.kit` across Linux (Wayland/X11) and Windows. Supports six curated theme presets (`Brass Noir`, `CompLock`, `Cursed Jade`, `Statlocker`, `Deadchaps`, and `System / OS / Omarchy`) plus 47 community palettes in both dark and light modes, applied in a single frame without crossfade timers.
 2. **Part II — Website & Documentation Portal (`site/`)**: A static Astro + Svelte 5 site built with `@ui-sdk/svelte` primitives and `@ui-sdk/core` CSS layers. Mirrors the desktop palette, lets visitors switch between the five static themes and dark/light/system modes live, and opens documentation directly as readable prose rather than behind marketing banners.
 
 ---
 
-## Part I — Native Desktop App (`shiv-rune`)
+## Part I — Native Desktop App (`blood/shiv_ui`)
 
 ### Principles
 
 - **Quiet when healthy.** Installed mods, active profiles, and healthy `gameinfo.gi` mounts stay calm and unbadged. Brass (`warn`), patina (`ok`), and blood coral (`danger`) appear only for actionable states: pak collisions, truncated post-patch VPKs, active downloads, or pending `BuilderBridge` uploads.
-- **Zero blocking on the event loop.** Catalog indexing, archive extraction, VPK parsing, and `ureq` transfers run off the UI thread (`spawn_worker` / `SerialWriter`), communicating back via `AppHandle::update` so 60/120 Hz scrolling hits `0` frames over `16 ms`.
-- **Instant single-frame theme swaps.** `resolve_cached` caches the active `Palette` and `rune_kit::Kit` keyed on `(ThemeId, ColorMode, system_dark, os_accent)` and swaps palettes atomically on change.
+- **Zero blocking on the event loop.** Catalog indexing, archive extraction, VPK parsing, and HTTP/TLS transfers run off the UI thread, communicating back cleanly so 60/120 Hz scrolling stays jank-free.
+- **Instant single-frame theme swaps.** `resolve_cached` caches the active `Palette` and `ui.kit` theme keyed on `(ThemeId, ColorMode, system_dark, os_accent)` and swaps palettes atomically on change.
 - **Confirm before mutating game files.** Destructive or external triggers (post-patch VPK repair, pak conflict resolution, custom registry additions, and local `BuilderBridge` archive installs) stop in a dedicated modal preview before touching `addons` or `gameinfo.gi`.
-- **Exit before match start.** *Launch & Close* hands Deadlock off to Steam and shuts down the Rune compositor so `0 MB` remains resident during gameplay.
+- **Exit before match start.** *Launch & Close* hands Deadlock off to Steam and shuts down the `pkg/ui` window cleanly so `0 MB` remains resident during gameplay.
 
 ### Color System
 
-Every screen reads from the resolved linear-sRGB `Palette` struct in `crates/shiv-rune/src/theme.rs`:
+Every screen reads from the resolved linear-sRGB `Palette` struct in `blood/shiv_ui/theme/` (ported from `crates/shiv-rune/src/theme.rs`):
 
 | Token | Role |
 |---|---|
@@ -45,9 +45,9 @@ Every screen reads from the resolved linear-sRGB `Palette` struct in `crates/shi
 | `ok` / `ok_soft` | Verified checksums, clean repair passes, active healthy profile |
 | `warn` / `warn_soft` | Post-patch warnings, pak overflow attention |
 | `danger` / `danger_soft` | VPK conflicts, invalid inputs, uninstall/destructive prompts |
-| `logo_blade` / `logo_bevel` / `logo_handle` | Dynamic three-part SVG/vector rendering of the Shiv blade mark |
+| `logo_blade` / `logo_bevel` / `logo_handle` | Dynamic three-part vector rendering of the Shiv blade mark |
 
-#### Built-in Desktop Palettes (Verified `crates/shiv-rune/src/theme.rs`)
+#### Built-in Desktop Palettes
 
 | Token | Brass Noir (Dark / Light) | CompLock (Dark / Light) | Cursed Jade (Dark / Light) | Statlocker (Dark / Light) | Deadchaps (Dark / Light) |
 |---|---|---|---|---|---|
@@ -64,16 +64,16 @@ Every screen reads from the resolved linear-sRGB `Palette` struct in `crates/shi
 | `warn` | `#C9A44C` / `#7A6128` | `#E5B969` / `#A85200` | `#F59E0B` / `#B45309` | `#D4A853` / `#A66F14` | `#FBBF24` / `#B45309` |
 | `danger` | `#E5636B` / `#B3303A` | `#F87171` / `#B82424` | `#FB7185` / `#BE123C` | `#E0574F` / `#C23933` | `#EF4444` / `#DC2626` |
 
-- **System (`ThemeId::System`)**: Reads live OS dark/light polarity (`cx.system_dark()`), desktop accent (`cx.accent()`), and live Omarchy theme state (`OmarchyTheme`), deriving `sidebar` (`28%` black mix dark / `22%` separator mix light), `sunken` (`36%` / `30%`), `surface_raised`, and `accent_fg` via Rec. 709 `luminance` (`> 0.34` switches ink to `#0D0E12`, else `#FCFCFE`).
+- **System (`ThemeId.System`)**: Reads live OS dark/light polarity, desktop accent, and live Omarchy theme state (`shiv_platform/os_theme.blood`), deriving `sidebar` (`28%` black mix dark / `22%` separator mix light), `sunken` (`36%` / `30%`), `surface_raised`, and `accent_fg` via Rec. 709 `luminance` (`> 0.34` switches ink to `#0D0E12`, else `#FCFCFE`).
 
-### Typography & Scale (`ui_kit.rs` / `shell.rs`)
+### Typography & Scale (`ui_kit.blood` / `shell.blood`)
 
 | Style Constant | Size / Weight | Family & Tracking | Role |
 |---|---|---|---|
 | `BRAND_TITLE` | `19.0 px` / `800` | Display, `+1.6` tracking | `"SHIV"` shell wordmark |
 | `PAGE_TITLE` | `22.0 px` / `700` | UI sans | Screen header (`page_header`) |
 | `CARD_TITLE` | `14.5 px` / `650` | UI sans | Mod titles, section cards |
-| `type_::BODY` / `type_::LABEL` | `rune::tok` defaults | UI sans | Body prose, active nav labels, inputs |
+| `type_::BODY` / `type_::LABEL` | `ui.tokens` defaults | UI sans | Body prose, active nav labels, inputs |
 | `KICKER` | `10.5 px` / `700` | Mono, `+0.8` tracking | Section micro-labels |
 | `MICRO_MONO` | `10.5 px` / `600` | Mono | Version tags, pak numbers (`pak01`), pills |
 | `BADGE_FONT` | `10.0 px` / `700` | Mono | Sidebar counts (repairable mods, active downloads) |
@@ -84,24 +84,24 @@ Every screen reads from the resolved linear-sRGB `Palette` struct in `crates/shi
   - `Sidebar` (default): `224 px` expanded / `64 px` collapsed (`SIDEBAR_EXPANDED_W` / `SIDEBAR_COLLAPSED_W`), `36 px` logo mark, `34 px` nav rows on a `37 px` vertical pitch (`NAV_ROW_H` / `NAV_PITCH`), `3×16 px` `accent` rail bar on the active item (`press_scale(0.985)`).
   - `TopBar`: `52 px` single-row strip (`12 px` horizontal padding, `32 px` tabs with a `2 px` bottom `accent` border on active screen, `28 px` logo mark, profile picker, tracker links, launch controls, and `32×32 px` settings button).
 - **Typed `Screen` routes**: `Browse`, `Installed`, `Crosshair`, `CompLock`, `Performance`, `Repair`, `Profiles`, `Activity`, `Settings`. Users can hide unused toolkit sections (`crosshair`, `complock`, `performance`, `repair`, `profiles`, `activity`) in Settings.
-- **Controls & Inputs (`ui_kit.rs`)**: `InputSpec` renders `36 px` (`h = 38 px` container) `radius::SM` (`4 px`) fields on `sunken` (dark) or `surface_raised` (light) with `1 px` `border_strong` shifting to `accent` on focus or `danger` when invalid. Notification banners use `radius::MD` (`8 px`), `14×10 px` padding, and tone-matched `0.45–0.50` alpha borders.
+- **Controls & Inputs (`ui_kit.blood`)**: `InputSpec` renders `36 px` (`h = 38 px` container) `radius.SM` (`4 px`) fields on `sunken` (dark) or `surface_raised` (light) with `1 px` `border_strong` shifting to `accent` on focus or `danger` when invalid. Notification banners use `radius.MD` (`8 px`), `14×10 px` padding, and tone-matched `0.45–0.50` alpha borders.
 - **Overlay Stack (`active_overlay`)**: Strictly prioritized single-overlay slot above `main-stage`:
-  1. `complock::builder_confirm_dialog` (`pending_builder_upload`)
-  2. `installed::overlay_view`
-  3. `profiles::modal_view`
-  4. `profiles::topbar_picker_overlay` (`NavLayout::TopBar` only)
-  5. `conflict::modal_view`
-  6. `launch::dialog_view`
-  7. `repair::dialog_view`
-  8. `browse::registries_modal`
-  9. `browse::download_picker_modal`
-- **Floating Toast (`updater::toast_card`)**: Anchored at `top: 14 px` in Sidebar mode or `top: 62 px` in TopBar mode so it never collides with `TopBar` actions.
-- **Window Drop Zone**: `window-root` accepts dropped `.zip`, `.rar`, `.7z`, and `.vpk` files across the entire viewport and routes immediately to `Screen::Installed`.
+  1. `complock.builder_confirm_dialog` (`pending_builder_upload`)
+  2. `installed.overlay_view`
+  3. `profiles.modal_view`
+  4. `profiles.topbar_picker_overlay` (`NavLayout.TopBar` only)
+  5. `conflict.modal_view`
+  6. `launch.dialog_view`
+  7. `repair.dialog_view`
+  8. `browse.registries_modal`
+  9. `browse.download_picker_modal`
+- **Floating Toast (`updater.toast_card`)**: Anchored at `top: 14 px` in Sidebar mode or `top: 62 px` in TopBar mode so it never collides with `TopBar` actions.
+- **Window Drop Zone**: `window-root` accepts dropped `.zip`, `.rar`, `.7z`, and `.vpk` files via the Linux Wayland `wl_data_device` hook (`pkg/ui/linux/wayland_linux.c` → `shiv_platform.drain_dropped_files`) and routes immediately to `Screen.Installed`.
 
 ### Motion & Performance Budgets
 
-- Scroll-settled preview streaming (`MAX_COMPLETED = 24` decoded thumbnails per frame) and `GpuMemoryPolicy::Manual { block_size: 4..8 MiB }`.
-- Hardware ceilings enforced on `lea`: `<= 16 ms` frame budget (`0` frames over budget across 60 s full-catalog scroll), `< 1 ms` `CatalogIndex` query rebuilds, and `< 22 MB` AppImage release target.
+- Scroll-settled preview streaming (`MAX_COMPLETED = 24` decoded thumbnails per frame) and bounded memoized virtualized lists (`v.col_rev` / `v.list`).
+- Hardware ceilings enforced on `lea`: `<= 16 ms` frame budget (`0` frames over budget across 60 s full-catalog scroll), `< 0.2 ms` `CatalogIndex` query rebuilds (`0.021–0.032 ms` measured in `blood/shiv_api`), and lean release binary size. (Full Blood desktop numbers pending Wave 4 measurement in `docs/perf-results.md`.)
 
 ---
 

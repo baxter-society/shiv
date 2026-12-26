@@ -1,0 +1,232 @@
+/// Steam user discovery and Deadlock player profile tracker links.
+namespace shiv_core
+
+/// Offset between a 32-bit Steam account id (`SteamID3`) and 64-bit `SteamID64`.
+pub const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728u64
+priv const MAX_LOGINUSERS_BYTES: u64 = 1_048_576u64
+
+@derive(Eq, Show)
+pub struct SteamAccount {
+    pub account_id: u32
+    pub persona_name: str
+    pub account_name: str
+    pub most_recent: bool
+    pub auto_login: bool
+    pub timestamp: u64
+}
+
+pub fn SteamAccount.display_label(a: SteamAccount) -> str {
+    let pn = a.persona_name.trim()
+    if !pn.is_empty() {
+        return "$pn (${a.account_id})"
+    }
+    let an = a.account_name.trim()
+    if !an.is_empty() {
+        return "$an (${a.account_id})"
+    }
+    std.text.show(a.account_id)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TrackerSite {
+    @std.Json(rename: "deadlocklabs")
+    DeadlockLabs
+    @std.Json(rename: "deadchaps")
+    Deadchaps
+    @std.Json(rename: "statlocker")
+    Statlocker
+    @std.Json(rename: "deadlock-api")
+    DeadlockApi
+}
+
+pub fn TrackerSite.all() -> Vec<TrackerSite> {
+    [.DeadlockLabs, .Deadchaps, .Statlocker, .DeadlockApi]
+}
+
+pub fn TrackerSite.id(site: TrackerSite) -> str {
+    match site {
+        .DeadlockLabs => "deadlocklabs"
+        .Deadchaps => "deadchaps"
+        .Statlocker => "statlocker"
+        .DeadlockApi => "deadlock-api"
+    }
+}
+
+pub fn TrackerSite.label(site: TrackerSite) -> str {
+    match site {
+        .DeadlockLabs => "Deadlock Labs"
+        .Deadchaps => "Deadchaps"
+        .Statlocker => "Statlocker"
+        .DeadlockApi => "Deadlock API"
+    }
+}
+
+pub fn TrackerSite.host(site: TrackerSite) -> str {
+    match site {
+        .DeadlockLabs => "deadlocklabs.gg"
+        .Deadchaps => "deadchaps.gg"
+        .Statlocker => "statlocker.gg"
+        .DeadlockApi => "deadlock-api.com"
+    }
+}
+
+pub fn TrackerSite.rpc_button_label(site: TrackerSite) -> str {
+    match site {
+        .DeadlockLabs => "View on Deadlock Labs"
+        .Deadchaps => "View on Deadchaps"
+        .Statlocker => "View on Statlocker"
+        .DeadlockApi => "View on Deadlock API"
+    }
+}
+
+pub fn TrackerSite.from_id(id: str) -> Option<TrackerSite> {
+    match id {
+        "deadlocklabs" => .Some(.DeadlockLabs)
+        "deadchaps" => .Some(.Deadchaps)
+        "statlocker" => .Some(.Statlocker)
+        "deadlock-api" => .Some(.DeadlockApi)
+        _ => .None
+    }
+}
+
+pub fn TrackerSite.profile_url(site: TrackerSite, account_id: u32) -> Option<str> {
+    if account_id == 0u32 { return .None }
+    let url = match site {
+        .DeadlockLabs => "https://deadlocklabs.gg/player/$account_id/"
+        .Deadchaps => "https://www.deadchaps.gg/player/$account_id"
+        .Statlocker => "https://statlocker.gg/profile/$account_id"
+        .DeadlockApi => "https://deadlock-api.com/tracker/players/$account_id"
+    }
+    .Some(url)
+}
+
+priv fn parse_nonzero_u32(raw: str) -> Option<u32> {
+    if !is_all_ascii_digits(raw) { return .None }
+    let v = std.num.parse_u64(raw) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if v == 0u64 || v > std.u32.MAX.to_u64() { return .None }
+    .Some(v.to_u32())
+}
+
+/// Parse a SteamID3 integer, `[U:1:<id>]`, `U:1:<id>`, or SteamID64 into non-zero 32-bit account id.
+pub fn parse_steam_account_id(raw: str) -> Option<u32> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let body = if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2u64 {
+        slice_str_safe(trimmed, 1u64, trimmed.len() - 1u64)
+    } else {
+        trimmed.clone()
+    }
+    if body.len() > 4u64 && starts_with_ascii_ci(body, "U:1:") {
+        return parse_nonzero_u32(slice_str_safe(body, 4u64, body.len()))
+    }
+    if (parse_nonzero_u32(trimmed)) is .Some(id32) {
+        return .Some(id32)
+    }
+    if !is_all_ascii_digits(trimmed) { return .None }
+    let id64 = std.num.parse_u64(trimmed) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if id64 <= STEAM_ID64_BASE { return .None }
+    let delta = id64 - STEAM_ID64_BASE
+    if delta == 0u64 || delta > std.u32.MAX.to_u64() { return .None }
+    .Some(delta.to_u32())
+}
+
+priv fn kv_extract_quoted_pair(line: str) -> Option<(str, str)> {
+    let t = line.trim()
+    if !t.starts_with("\"") || t.len() < 2u64 { return .None }
+    let r1 = slice_str_safe(t, 1u64, t.len())
+    let end1_opt: Option<u64> = try r1.find("\"")
+    let .Some(end1) = end1_opt else { return .None }
+    let key = slice_str_safe(r1, 0u64, end1)
+    let rest = slice_str_safe(r1, end1 + 1u64, r1.len()).trim()
+    if !rest.starts_with("\"") || rest.len() < 2u64 { return .None }
+    let r2 = slice_str_safe(rest, 1u64, rest.len())
+    let end2_opt: Option<u64> = try r2.find("\"")
+    let .Some(end2) = end2_opt else { return .None }
+    let val = slice_str_safe(r2, 0u64, end2)
+    .Some((key, val))
+}
+
+/// Parse Steam `loginusers.vdf` text into accounts ordered by most recent/active first.
+pub fn parse_loginusers_vdf(text: str) -> Vec<SteamAccount> {
+    let accounts: Vec<SteamAccount> = []
+    let lines = text.lines()
+    let cur_id: Option<u32> = .None
+    let cur_persona = ""
+    let cur_account = ""
+    let cur_recent = false
+    let cur_auto = false
+    let cur_ts: u64 = 0u64
+    let depth: i64 = 0i64
+
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t == "{" {
+            depth += 1i64
+            continue
+        }
+        if t == "}" {
+            if depth == 2i64 {
+                if cur_id is .Some(aid) {
+                    accounts.push(SteamAccount {
+                        account_id: aid
+                        persona_name: cur_persona.clone()
+                        account_name: cur_account.clone()
+                        most_recent: cur_recent
+                        auto_login: cur_auto
+                        timestamp: cur_ts
+                    })
+                }
+                cur_id = .None
+                cur_persona = ""
+                cur_account = ""
+                cur_recent = false
+                cur_auto = false
+                cur_ts = 0u64
+            }
+            if depth > 0i64 { depth -= 1i64 }
+            continue
+        }
+        if depth == 1i64 && t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2u64 {
+            let key = slice_str_safe(t, 1u64, t.len() - 1u64)
+            cur_id = parse_steam_account_id(key)
+        } else if depth == 2i64 {
+            if (kv_extract_quoted_pair(t)) is .Some(pair) {
+                let lk = ascii_lower(pair.0)
+                if lk == "personaname" {
+                    cur_persona = pair.1.clone()
+                } else if lk == "accountname" {
+                    cur_account = pair.1.clone()
+                } else if lk == "mostrecent" {
+                    cur_recent = pair.1 == "1"
+                } else if lk == "allowautologin" {
+                    cur_auto = pair.1 == "1"
+                } else if lk == "timestamp" {
+                    cur_ts = std.num.parse_u64(pair.1) ?? 0u64
+                }
+            }
+        }
+    }
+    accounts.sort_by { a, b =>
+        if a.most_recent != b.most_recent {
+            return if a.most_recent { .Less } else { .Greater }
+        }
+        if a.auto_login != b.auto_login {
+            return if a.auto_login { .Less } else { .Greater }
+        }
+        b.timestamp.cmp(a.timestamp)
+    }
+    accounts
+}
+
+/// Discover local Steam accounts from default Steam directories.
+pub fn discover_steam_accounts() -> Vec<SteamAccount> needs { std.sys.Env, std.sys.Fs } {
+    let dirs = default_steam_dirs()
+    for i in 0u64..dirs.len() {
+        let p = std.path.join(std.path.join(dirs[i], "config"), "loginusers.vdf")
+        if (try read_regular_string_limited(p, MAX_LOGINUSERS_BYTES)) is .Ok(text) {
+            let accts = parse_loginusers_vdf(text)
+            if !accts.is_empty() { return accts }
+        }
+    }
+    []
+}

@@ -1,0 +1,181 @@
+/// Filesystem primitives, Linux memory release/telemetry, and Wayland file-drop URI decoding.
+namespace shiv_platform
+
+@derive(Copy, Eq, Show)
+pub enum CopyMode {
+    Copied,
+    Reflinked,
+    Hardlinked,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PathStat {
+    pub size: u64
+    pub mtime_sec: i64
+    pub inode: u64
+    pub mode: u32
+    pub is_dir: bool
+    pub is_symlink: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct MemoryStats {
+    pub rss_kb: u64
+    pub pss_kb: u64
+    pub anon_kb: u64
+    pub vm_hwm_kb: u64
+}
+
+/// Atomically writes `data` to `path` via temp sibling + `0o644` chmod + rename.
+pub fn write_atomic(path: str, data: [u8]) -> () needs { PlatformSys } fails { Error } {
+    let rc = PlatformSys.write_atomic(std.bytes.of_str(path), data)
+    check_code(rc)?
+}
+
+/// Clones `src` to `dst` using Linux `FICLONE` reflink, falling back to hardlink then streaming copy.
+pub fn reflink_or_copy(src: str, dst: str) -> CopyMode needs { PlatformSys } fails { Error } {
+    let rc = PlatformSys.reflink_or_copy(std.bytes.of_str(src), std.bytes.of_str(dst))
+    if rc == 1i32 { return .Reflinked }
+    if rc == 2i32 { return .Hardlinked }
+    if rc == 0i32 { return .Copied }
+    check_code(rc)?
+    .Copied
+}
+
+pub fn stat_path(path: str, follow_links: bool) -> PathStat needs { PlatformSys } fails { Error } {
+    let size: u64 = 0u64
+    let mtime_sec: i64 = 0i64
+    let inode: u64 = 0u64
+    let mode: u32 = 0u32
+    let is_dir: u32 = 0u32
+    let is_symlink: u32 = 0u32
+    let rc = PlatformSys.stat_path(
+        std.bytes.of_str(path),
+        if follow_links { 1u32 } else { 0u32 },
+        mut size,
+        mut mtime_sec,
+        mut inode,
+        mut mode,
+        mut is_dir,
+        mut is_symlink,
+    )
+    check_code(rc)?
+    PathStat {
+        size
+        mtime_sec
+        inode
+        mode
+        is_dir: is_dir != 0u32
+        is_symlink: is_symlink != 0u32
+    }
+}
+
+pub fn is_symlink(path: str) -> bool needs { PlatformSys } {
+    match (try stat_path(path, false)) {
+        .Ok(st) => st.is_symlink
+        .Err(_) => false
+    }
+}
+
+pub fn ensure_dir(path: str) -> () needs { PlatformSys } fails { Error } {
+    let rc = PlatformSys.ensure_dir(std.bytes.of_str(path))
+    check_code(rc)?
+}
+
+/// Calls glibc `malloc_trim(0)` on Linux to return freed heap arenas to the OS.
+pub fn malloc_trim_zero() -> bool needs { PlatformSys } {
+    PlatformSys.malloc_trim_zero() != 0i32
+}
+
+/// Reads `/proc/self/smaps_rollup` and `/proc/self/status` on Linux.
+pub fn self_memory_stats() -> MemoryStats needs { PlatformSys } fails { Error } {
+    let rss_kb: u64 = 0u64
+    let pss_kb: u64 = 0u64
+    let anon_kb: u64 = 0u64
+    let vm_hwm_kb: u64 = 0u64
+    let rc = PlatformSys.self_mem_stats(mut rss_kb, mut pss_kb, mut anon_kb, mut vm_hwm_kb)
+    check_code(rc)?
+    MemoryStats { rss_kb, pss_kb, anon_kb, vm_hwm_kb }
+}
+
+// ============================================================================
+// Wayland `text/uri-list` decoding & file-drop queue
+// ============================================================================
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+/// Decodes a single local `file://` URI, rejecting remote hosts, percent-encoded NUL,
+/// control chars, non-absolute paths, and `..` traversal segments.
+pub fn decode_file_uri(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.is_empty() || s.starts_with("#") { return .None }
+    if !s.starts_with("file://") { return .None }
+    let after = s[7..s.len()]
+    let path_part = if after.starts_with("/") {
+        after
+    } else if after.starts_with("localhost/") {
+        after[9..after.len()]
+    } else {
+        // Non-local host (e.g. file://evil.example/foo) rejected.
+        return .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(path_part.len())
+    let i: u64 = 0u64
+    while i < path_part.len() {
+        let b = path_part.byte(i)
+        let decoded = if b == 37u8 {
+            if i + 2u64 >= path_part.len() { return .None }
+            let .Some(hi) = hex_val(path_part.byte(i + 1u64)) else { return .None }
+            let .Some(lo) = hex_val(path_part.byte(i + 2u64)) else { return .None }
+            i += 3u64
+            (hi << 4u8) | lo
+        } else {
+            i += 1u64
+            b
+        }
+        // Reject NUL and control characters.
+        if decoded < 0x20u8 || decoded == 0x7Fu8 { return .None }
+        out.push_byte(decoded)
+    }
+
+    let path = out.to_str() catch { std.Malformed => return .None }
+    if !path.starts_with("/") { return .None }
+    // Reject any `..` path segment.
+    for seg in path.split("/") {
+        if seg == ".." { return .None }
+    }
+    .Some(path)
+}
+
+/// Parses a `text/uri-list` payload into validated local absolute file paths.
+pub fn parse_uri_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        if decode_file_uri(line) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Enqueues raw `text/uri-list` bytes into the drop queue (used by tests & platform hooks).
+pub fn enqueue_dropped_uri_list(raw: str) -> () needs { PlatformSys } fails { Error } {
+    let rc = PlatformSys.drop_push_uri_list(std.bytes.of_str(raw))
+    check_code(rc)?
+}
+
+/// Drains queued Wayland / local dropped files, decoding and validating `file://` URIs.
+pub fn drain_dropped_files() -> Vec<str> needs { PlatformSys } {
+    let tok: u64 = 0u64
+    let len: u64 = 0u64
+    let rc = PlatformSys.drop_drain_uri_list(mut tok, mut len)
+    if rc < 0i32 || tok == 0u64 || len == 0u64 { return [] }
+    let .Ok(text) = (try take_buf_str(tok, len)) else { return [] }
+    parse_uri_list(text)
+}

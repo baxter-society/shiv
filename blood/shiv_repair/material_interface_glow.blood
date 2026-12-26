@@ -1,0 +1,195 @@
+/// Material interface comparison and legacy minion candle-wax static-glow migration recipe.
+namespace shiv_repair
+
+/// Recipe identifier for the candle-wax static-glow migration.
+pub const MINION_GLOW_RECIPE: str = "minion-static-glow-v1"
+
+/// Legacy trooper model path replaced by Amber/Sapphire variants.
+pub const MINION_GLOW_OLD_MODEL: str = "models/npc/trooper/trooper_humanoid.vmdl_c"
+
+/// Prefix for legacy candle-wax trooper material paths.
+pub const MINION_GLOW_SOURCE_PREFIX: str = "models/npc/trooper/materials/candle_trooper_wax_"
+
+/// Head health bodygroup names used by trooper models.
+pub const MINION_GLOW_HEAD_GROUP_HIGH: str = "head_health_@0_#&high"
+pub const MINION_GLOW_HEAD_GROUP_MID: str = "head_health_@1_#&mid"
+pub const MINION_GLOW_HEAD_GROUP_LOW: str = "head_health_@2_#&low"
+
+/// Default white mask texture path used when isolating static glow.
+pub const MINION_GLOW_WHITE_MASK: str = "materials/default/default_mask_tga_344101f8.vtex"
+
+/// Map a legacy candle-wax trooper material path to its material-group role name, if recognized.
+pub fn minion_glow_source_role(path: str) -> Option<str> {
+    let norm = normalize_rel_path(path)
+    if norm == "${MINION_GLOW_SOURCE_PREFIX}friendly.vmat_c" { return .Some("friendly") }
+    if norm == "${MINION_GLOW_SOURCE_PREFIX}enemy.vmat_c" { return .Some("enemy") }
+    if norm == "${MINION_GLOW_SOURCE_PREFIX}amber.vmat_c" { return .Some("amber") }
+    if norm == "${MINION_GLOW_SOURCE_PREFIX}sapphire.vmat_c" { return .Some("sapphire") }
+    .None
+}
+
+/// Target Amber/Sapphire trooper material mapping descriptor.
+pub struct MinionGlowTarget {
+    pub key: str
+    pub material: str
+    pub model_field: str
+    pub isolate: bool
+}
+
+/// Canonical v1 migration targets for legacy candle-wax trooper materials.
+pub fn minion_glow_targets() -> Vec<MinionGlowTarget> {
+    [
+        MinionGlowTarget {
+            key: "amber"
+            material: "models/npc_units/troopers/amber_trooper_01/materials/amber_trooper_01_wax.vmat"
+            model_field: "m_sAmberModelName"
+            isolate: false
+        },
+        MinionGlowTarget {
+            key: "sapphire"
+            material: "models/npc_units/troopers/sapphire_trooper_01/materials/sapphire_trooper_01.vmat"
+            model_field: "m_sSapphireModelName"
+            isolate: true
+        },
+        MinionGlowTarget {
+            key: "sapphire_melee"
+            material: "models/npc_units/troopers/sapphire_trooper_01_melee/materials/sapphire_trooper_melee_head.vmat"
+            model_field: "m_sSapphireModelName"
+            isolate: false
+        },
+    ]
+}
+
+/// True when `material` drives emission dynamically via `g_flSelfIllumScale1`
+/// (meaning the static-glow recipe must not be applied).
+pub fn material_drives_dynamic_emission(material: source2.Kv3Value) -> bool {
+    let .Some(dyn_v) = material.get_cloned("m_dynamicParams") else { return false }
+    if dyn_v is .Array(items) {
+        for i in 0u64..items.len() {
+            if items[i].get_cloned("m_name") is .Some(nv) {
+                if nv.as_str() == .Some("g_flSelfIllumScale1") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_named_material_params(
+    material: source2.Kv3Value,
+    table: str,
+    value_key: str,
+    features_only: bool,
+) -> Map<str, source2.Kv3Value> fails { RepairError } {
+    let .Some(tbl_v) = material.get_cloned(table) else {
+        fail .InvalidInput("missing or invalid parameter table: $table")
+    }
+    let .Array(entries) = tbl_v else {
+        fail .InvalidInput("missing or invalid parameter table: $table")
+    }
+    let out: Map<str, source2.Kv3Value> = Map.new()
+    let seen: Set<str> = Set.new()
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        let .Some(nv) = entry.get_cloned("m_name") else {
+            fail .InvalidInput("invalid parameter name in $table")
+        }
+        let .Some(name) = nv.as_str() else {
+            fail .InvalidInput("invalid parameter name in $table")
+        }
+        if name.is_empty() {
+            fail .InvalidInput("invalid parameter name in $table")
+        }
+        if !seen.insert(name.clone()) {
+            fail .InvalidInput("duplicate material parameter: $table.$name")
+        }
+        let .Some(val) = entry.get_cloned(value_key) else {
+            fail .InvalidInput("missing parameter value: $table.$name.$value_key")
+        }
+        if features_only {
+            if val.as_int().is_none() {
+                fail .InvalidInput("invalid parameter value: $table.$name.$value_key")
+            }
+        } else {
+            match val.as_str() {
+                .Some(s) if !s.is_empty() => {}
+                _ => fail .InvalidInput("invalid parameter value: $table.$name.$value_key")
+            }
+        }
+        if !features_only || name.starts_with("F_") {
+            out.insert(name, val)
+        }
+    }
+    out
+}
+
+/// Compare authored `source` material against `current` reference material interface.
+/// Returns explanatory difference lines; never rewrites authored parameters.
+pub fn material_interface_diff_strict(
+    source: source2.Kv3Value,
+    current: source2.Kv3Value,
+) -> Vec<str> fails { RepairError } {
+    let .Some(src_sh_v) = source.get_cloned("m_shaderName") else {
+        fail .InvalidInput("missing or invalid material shader name")
+    }
+    let .Some(src_sh) = src_sh_v.as_str() else {
+        fail .InvalidInput("missing or invalid material shader name")
+    }
+    let .Some(cur_sh_v) = current.get_cloned("m_shaderName") else {
+        fail .InvalidInput("missing or invalid material shader name")
+    }
+    let .Some(cur_sh) = cur_sh_v.as_str() else {
+        fail .InvalidInput("missing or invalid material shader name")
+    }
+    if src_sh.is_empty() || cur_sh.is_empty() {
+        fail .InvalidInput("missing or invalid material shader name")
+    }
+    if src_sh != cur_sh {
+        return ["Authored shader $src_sh differs from current reference $cur_sh; parameter correspondence is unverified"]
+    }
+    let src_tex = collect_named_material_params(source, "m_textureParams", "m_pValue", false)?
+    let cur_tex = collect_named_material_params(current, "m_textureParams", "m_pValue", false)?
+    let src_feat = collect_named_material_params(source, "m_intParams", "m_nValue", true)?
+    let cur_feat = collect_named_material_params(current, "m_intParams", "m_nValue", true)?
+
+    let same_features = true
+    let sk = src_feat.keys_view()
+    for i in 0u64..sk.len() {
+        let sv = match src_feat.lookup(sk[i]) { .Some(v) => v.as_int() ?? 0i64, .None => 0i64 }
+        let cv = match cur_feat.lookup(sk[i]) { .Some(v) => v.as_int() ?? 0i64, .None => 0i64 }
+        if sv != cv {
+            same_features = false
+            break
+        }
+    }
+    if same_features {
+        let ck = cur_feat.keys_view()
+        for i in 0u64..ck.len() {
+            let sv = match src_feat.lookup(ck[i]) { .Some(v) => v.as_int() ?? 0i64, .None => 0i64 }
+            let cv = match cur_feat.lookup(ck[i]) { .Some(v) => v.as_int() ?? 0i64, .None => 0i64 }
+            if sv != cv {
+                same_features = false
+                break
+            }
+        }
+    }
+
+    let details: Vec<str> = []
+    if same_features {
+        let ctk = cur_tex.keys_view()
+        for i in 0u64..ctk.len() {
+            if !src_tex.contains(ctk[i]) {
+                details.push("Current reference texture slot is absent: m_textureParams.${ctk[i]}; enabled shader features match, but a replacement requires additional evidence")
+            }
+        }
+    }
+    for i in 0u64..sk.len() {
+        let sv = match src_feat.lookup(sk[i]) { .Some(v) => v.as_int() ?? 0i64, .None => 0i64 }
+        let cv = match cur_feat.lookup(sk[i]) { .Some(v) => v.as_int() ?? 0i64, .None => 0i64 }
+        if sv != 0i64 && cv != sv {
+            details.push("Authored shader feature differs: m_intParams.${sk[i]}; current reference does not enable the same value")
+        }
+    }
+    details
+}

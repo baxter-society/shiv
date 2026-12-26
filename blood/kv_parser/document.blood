@@ -1,0 +1,339 @@
+namespace kv_parser
+
+/// Document API for load → modify → save workflows on KeyValues documents.
+pub struct KvDocument {
+    priv data: KeyValuesObject
+    priv ast: Option<DocumentNode>
+    priv options: SerializeOptions
+}
+
+pub fn KvDocument.new() -> KvDocument {
+    KvDocument.with_options(SerializeOptions.default())
+}
+
+pub fn KvDocument.with_options(options: SerializeOptions) -> KvDocument {
+    KvDocument {
+        data: KeyValuesObject.new(),
+        ast: .None,
+        options,
+    }
+}
+
+pub fn KvDocument.load_from_string(mut doc: KvDocument, content: str) fails { KvError } {
+    let result = Parser.parse(content, ParseOptions.default())?
+    doc.data = result.data
+    doc.ast = .Some(result.ast)
+}
+
+/// Borrow a value by dot-separated path (e.g. `"GameInfo.game"`).
+pub fn KvDocument.get_view(doc: KvDocument, path: str) -> Option<view KeyValuesValue> {
+    let parts = path.split(".")
+    if parts.is_empty() { return .None }
+    let cur_obj: view KeyValuesObject = doc.data
+    for i in 0..(parts.len() - 1) {
+        let .Some(next) = cur_obj.get_view(parts[i]) else { return .None }
+        let .Object(obj) = next else { return .None }
+        cur_obj = obj
+    }
+    cur_obj.get_view(parts[parts.len() - 1])
+}
+
+/// Clone a value by dot-separated path.
+pub fn KvDocument.get(doc: KvDocument, path: str) -> Option<KeyValuesValue> {
+    match doc.get_view(path) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+/// Set a value by dot-separated path, creating intermediate objects as needed.
+pub fn KvDocument.set(mut doc: KvDocument, path: str, move value: KeyValuesValue) fails { KvError } {
+    let parts = path.split(".")
+    if parts.is_empty() {
+        fail .InvalidPath { path: path.clone() }
+    }
+    set_path_rec(mut doc.data, parts, 0, move value)?
+    doc.ast = .None
+}
+
+priv fn set_path_rec(
+    mut obj: KeyValuesObject,
+    parts: [str],
+    idx: u64,
+    move value: KeyValuesValue,
+) fails { KvError } {
+    let part = parts[idx]
+    if idx + 1 == parts.len() {
+        obj.insert(part.clone(), move value)
+        return
+    }
+    if !obj.contains(part) {
+        let nested: KeyValuesObject = KeyValuesObject.new()
+        obj.insert(part.clone(), .Object(move nested))
+    }
+    let .Some(existing) = obj.shift_remove(part) else {
+        fail .CannotSetOnNonObject { path: join_parts_to(parts, parts.len() - 1) }
+    }
+    match existing {
+        .Object(inner) => {
+            let res = try set_path_rec(mut inner, parts, idx + 1, move value)
+            obj.insert(part.clone(), .Object(move inner))
+            let _ = res?
+        }
+        other => {
+            obj.insert(part.clone(), move other)
+            fail .CannotSetOnNonObject { path: join_parts_to(parts, parts.len() - 1) }
+        }
+    }
+}
+
+priv fn join_parts_to(parts: [str], count: u64) -> str {
+    let out = ""
+    for i in 0..count {
+        if i > 0 { out.push(".") }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Delete a value by dot-separated path. Returns `true` if the key existed.
+pub fn KvDocument.delete(mut doc: KvDocument, path: str) -> bool fails { KvError } {
+    let parts = path.split(".")
+    if parts.is_empty() {
+        fail .InvalidPath { path: path.clone() }
+    }
+    let removed = delete_path_rec(mut doc.data, parts, 0)
+    if removed {
+        doc.ast = .None
+    }
+    removed
+}
+
+priv fn delete_path_rec(mut obj: KeyValuesObject, parts: [str], idx: u64) -> bool {
+    let part = parts[idx]
+    if idx + 1 == parts.len() {
+        return obj.shift_remove(part) is .Some(_)
+    }
+    let .Some(existing) = obj.shift_remove(part) else { return false }
+    match existing {
+        .Object(inner) => {
+            let removed = delete_path_rec(mut inner, parts, idx + 1)
+            obj.insert(part.clone(), .Object(move inner))
+            removed
+        }
+        other => {
+            obj.insert(part.clone(), move other)
+            false
+        }
+    }
+}
+
+pub fn KvDocument.has(doc: KvDocument, path: str) -> bool {
+    doc.get_view(path) is .Some(_)
+}
+
+pub fn KvDocument.keys(doc: KvDocument, path: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let target: Option<view KeyValuesObject> = match path {
+        .None => .Some(doc.data)
+        .Some(p) => match doc.get_view(p) {
+            .Some(v) => match v {
+                .Object(obj) => .Some(obj)
+                _ => .None
+            }
+            .None => .None
+        }
+    }
+    if target is .Some(obj) {
+        let keys = obj.keys_view()
+        for i in 0..keys.len() {
+            out.push(keys[i].clone())
+        }
+    }
+    out
+}
+
+pub fn KvDocument.values(doc: KvDocument, path: Option<str>) -> Vec<KeyValuesValue> {
+    let out: Vec<KeyValuesValue> = []
+    let target: Option<view KeyValuesObject> = match path {
+        .None => .Some(doc.data)
+        .Some(p) => match doc.get_view(p) {
+            .Some(v) => match v {
+                .Object(obj) => .Some(obj)
+                _ => .None
+            }
+            .None => .None
+        }
+    }
+    if target is .Some(obj) {
+        let vals = obj.values_view()
+        for i in 0..vals.len() {
+            out.push(vals[i].clone())
+        }
+    }
+    out
+}
+
+pub fn KvDocument.get_data(doc: KvDocument) -> view KeyValuesObject {
+    doc.data
+}
+
+pub fn KvDocument.get_ast(doc: KvDocument) -> Option<view DocumentNode> {
+    match doc.ast {
+        .Some(ast) => .Some(ast)
+        .None => .None
+    }
+}
+
+pub fn KvDocument.clone_doc(doc: KvDocument) -> KvDocument {
+    KvDocument {
+        data: doc.data.clone(),
+        ast: doc.ast.clone(),
+        options: doc.options,
+    }
+}
+
+pub fn KvDocument.clear(mut doc: KvDocument) {
+    doc.data.clear()
+    doc.ast = .None
+}
+
+/// Merge another object into the document at `path` (`.None` merges at root).
+pub fn KvDocument.merge(mut doc: KvDocument, path: Option<str>, move obj: KeyValuesObject) fails { KvError } {
+    match path {
+        .None => {
+            obj.for_each { k, v =>
+                doc.data.insert(k.clone(), v.clone())
+            }
+        }
+        .Some(p) => {
+            let parts = p.split(".")
+            if parts.is_empty() {
+                fail .InvalidPath { path: p.clone() }
+            }
+            merge_path_rec(mut doc.data, parts, 0, p, move obj)?
+        }
+    }
+    doc.ast = .None
+}
+
+priv fn merge_path_rec(
+    mut target: KeyValuesObject,
+    parts: [str],
+    idx: u64,
+    full_path: str,
+    move obj: KeyValuesObject,
+) fails { KvError } {
+    let part = parts[idx]
+    if !target.contains(part) {
+        let nested: KeyValuesObject = KeyValuesObject.new()
+        target.insert(part.clone(), .Object(move nested))
+    }
+    let .Some(existing) = target.shift_remove(part) else {
+        fail .CannotSetOnNonObject { path: full_path.clone() }
+    }
+    match existing {
+        .Object(inner) => {
+            if idx + 1 == parts.len() {
+                obj.for_each { k, v =>
+                    inner.insert(k.clone(), v.clone())
+                }
+                target.insert(part.clone(), .Object(move inner))
+            } else {
+                let res = try merge_path_rec(mut inner, parts, idx + 1, full_path, move obj)
+                target.insert(part.clone(), .Object(move inner))
+                let _ = res?
+            }
+        }
+        other => {
+            target.insert(part.clone(), move other)
+            fail .CannotSetOnNonObject { path: full_path.clone() }
+        }
+    }
+}
+
+pub fn KvDocument.diff(doc: KvDocument, other: KvDocument) -> DocumentDiff {
+    DiffGenerator.generate_diff(doc.data, other.data)
+}
+
+pub fn KvDocument.apply_diff(mut doc: KvDocument, diff: DocumentDiff) fails { KvError } {
+    let updated_data = DiffApplicator.apply_to_data(doc.data, diff)?
+    let updated_ast: Option<DocumentNode> = match doc.ast {
+        .Some(ast) => .Some(DiffApplicator.apply_to_ast(ast, diff)?)
+        .None => .None
+    }
+    doc.data = move updated_data
+    doc.ast = move updated_ast
+}
+
+pub fn KvDocument.equals(doc: KvDocument, other: KvDocument) -> bool {
+    doc.diff(other).changes.is_empty()
+}
+
+pub fn KvDocument.diff_stats(doc: KvDocument, other: KvDocument) -> DiffStats {
+    DiffGenerator.get_stats(doc.diff(other))
+}
+
+pub fn KvDocument.diff_summary(doc: KvDocument, other: KvDocument) -> str {
+    DiffGenerator.format_diff(doc.diff(other))
+}
+
+pub fn KvDocument.serialize(doc: KvDocument) -> str fails { KvError } {
+    match doc.ast {
+        .Some(ast) => Serializer.serialize_ast(ast)
+        .None => Serializer.new(doc.options).serialize_data(doc.data)?
+    }
+}
+
+// gameinfo.gi SearchPaths and ConVar editing helpers.
+
+/// Return all `Game` search path entries under `GameInfo.FileSystem.SearchPaths.Game`.
+pub fn KvDocument.search_paths_game(doc: KvDocument) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(val) = doc.get_view("GameInfo.FileSystem.SearchPaths.Game") else { return out }
+    match val {
+        .String(s) => out.push(s.clone())
+        .Array(arr) => {
+            for item in arr {
+                if item is .String(s) {
+                    out.push(s.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Replace `GameInfo.FileSystem.SearchPaths.Game` with the given ordered paths.
+pub fn KvDocument.set_search_paths_game(mut doc: KvDocument, paths: [str]) fails { KvError } {
+    if paths.len() == 1 {
+        doc.set("GameInfo.FileSystem.SearchPaths.Game", .String(paths[0].clone()))?
+    } else {
+        let items: Vec<KeyValuesValue> = []
+        for p in paths {
+            items.push(.String(p.clone()))
+        }
+        doc.set("GameInfo.FileSystem.SearchPaths.Game", .Array(move items))?
+    }
+}
+
+/// Read a ConVar value as string under `GameInfo.ConVars.<name>`.
+pub fn KvDocument.convar(doc: KvDocument, name: str) -> Option<str> {
+    let .Some(val) = doc.get_view("GameInfo.ConVars.$name") else { return .None }
+    match val {
+        .String(s) => .Some(s.clone())
+        .Number(n) => .Some("$n")
+        _ => .None
+    }
+}
+
+/// Set a ConVar under `GameInfo.ConVars.<name>`.
+pub fn KvDocument.set_convar(mut doc: KvDocument, name: str, value: str) fails { KvError } {
+    doc.set("GameInfo.ConVars.$name", .String(value.clone()))?
+}
+
+/// Remove a ConVar under `GameInfo.ConVars.<name>`. Returns `true` if removed.
+pub fn KvDocument.remove_convar(mut doc: KvDocument, name: str) -> bool fails { KvError } {
+    doc.delete("GameInfo.ConVars.$name")?
+}

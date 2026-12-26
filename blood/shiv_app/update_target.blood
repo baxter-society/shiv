@@ -1,0 +1,196 @@
+/// Pure platform/packaging detection and release-asset resolution for self-updates.
+namespace shiv_app
+
+/// Externally managed packaging channel that updates outside Shiv's self-updater.
+@derive(std.Eq, std.Show, Copy)
+pub enum ManagedChannel {
+    Nix,
+    Flatpak,
+    Distro,
+    MacApp,
+}
+
+/// Where the running binary lives and how updates apply.
+@derive(std.Eq, std.Show)
+pub enum UpdateTarget {
+    Swap(str),
+    Installer,
+    Managed(ManagedChannel),
+    Dev,
+}
+
+/// Release artifact kind compatible with `UpdateTarget`.
+@derive(std.Eq, std.Show, Copy)
+pub enum UpdateAsset {
+    AppImage,
+    Portable,
+    Setup,
+}
+
+/// Expected GitHub release asset filename for `version`.
+pub fn UpdateAsset.file_name(a: UpdateAsset, version: str) -> str {
+    match a {
+        .AppImage => "Shiv-$version-x86_64.AppImage",
+        .Portable => "Shiv-$version-x64-portable.exe",
+        .Setup => "Shiv-$version-x64-setup.exe",
+    }
+}
+
+priv fn is_valid_appimage_env(raw: str) -> bool {
+    if raw.is_empty() || raw.contains("\0") { return false }
+    raw.starts_with("/")
+}
+
+priv fn is_macos_app_bundle_exe(exe: str) -> bool {
+    let .Some(macos_dir) = path_parent_str(exe) else { return false }
+    if path_file_name(macos_dir) != "MacOS" { return false }
+    let .Some(contents_dir) = path_parent_str(macos_dir) else { return false }
+    if path_file_name(contents_dir) != "Contents" { return false }
+    let .Some(app_dir) = path_parent_str(contents_dir) else { return false }
+    match path_extension(app_dir) {
+        .Some(ext) => eq_ascii_ci(ext, "app"),
+        .None => false,
+    }
+}
+
+priv fn under_target_cargo(exe: str) -> bool {
+    let .Some(dir) = path_parent_str(exe) else { return false }
+    let dir_name: str = path_file_name(dir)
+    if dir_name != "release" && dir_name != "debug" && dir_name != "dev-fast" && dir_name != "release-quick" {
+        return false
+    }
+    let .Some(grand) = path_parent_str(dir) else { return false }
+    path_file_name(grand) == "target"
+}
+
+/// Pure environment flags passed into `detect_target_from_env`.
+@derive(std.Eq, std.Show, Copy)
+pub struct UpdateEnvFlags {
+    pub flatpak_id: bool = false,
+    pub snap: bool = false,
+    pub has_uninstaller: bool = false,
+}
+
+/// Pure classifier given candidate executable path, `APPIMAGE`, and `FLATPAK_ID` presence.
+pub fn detect_target_from(exe: str, appimage: Option<str>, flatpak_id: bool) -> UpdateTarget {
+    detect_target_from_flags(exe, appimage, UpdateEnvFlags { flatpak_id: flatpak_id })
+}
+
+/// Pure classifier given executable path, `APPIMAGE`, and packaged-channel flags.
+pub fn detect_target_from_flags(
+    exe: str,
+    appimage: Option<str>,
+    flags: UpdateEnvFlags,
+) -> UpdateTarget {
+    if exe.is_empty() || under_target_cargo(exe) {
+        return .Dev
+    }
+    if appimage is .Some(ai) {
+        if is_valid_appimage_env(ai) {
+            return .Swap(ai.clone())
+        }
+    }
+    if flags.flatpak_id { return .Managed(.Flatpak) }
+    if flags.snap { return .Managed(.Distro) }
+    if exe.starts_with("/nix/store") { return .Managed(.Nix) }
+    if path_parent_str(exe) is .Some(parent) {
+        if parent == "/usr/bin" { return .Managed(.Distro) }
+    }
+    if is_macos_app_bundle_exe(exe) { return .Managed(.MacApp) }
+    if flags.has_uninstaller { return .Installer }
+    .Swap(exe.clone())
+}
+
+/// Inspect environment variables and `current_exe` to classify how Shiv updates.
+pub fn detect_update_target() -> UpdateTarget needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let exe_res: Result<str, std.sys.IoError> = try { std.sys.Process.self_path()? }
+    let .Ok(exe) = exe_res else { return .Dev }
+    let appimage: Option<str> = match std.sys.Env.var("APPIMAGE") {
+        .Some(v) => {
+            let exists: bool = std.sys.Fs.exists(v) catch { std.sys.IoError { .. } => false }
+            if is_valid_appimage_env(v) && exists { .Some(v) } else { .None }
+        },
+        .None => .None,
+    }
+    let flatpak_file: bool = std.sys.Fs.exists("/.flatpak-info") catch { std.sys.IoError { .. } => false }
+    let flatpak: bool = std.sys.Env.var("FLATPAK_ID").is_some() || flatpak_file
+    let snap: bool = match std.sys.Env.var("SNAP") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    let has_unins: bool = match path_parent_str(exe) {
+        .Some(p) => std.sys.Fs.exists(std.path.join(p, "unins000.exe")) catch { std.sys.IoError { .. } => false },
+        .None => false,
+    }
+    detect_target_from_flags(exe, appimage, UpdateEnvFlags {
+        flatpak_id: flatpak,
+        snap: snap,
+        has_uninstaller: has_unins,
+    })
+}
+
+/// Release asset downloadable for `target`, or `.None` when managed externally.
+pub fn asset_for_target(target: UpdateTarget) -> Option<UpdateAsset> {
+    match target {
+        .Swap(path) => match path_extension(path) {
+            .Some(ext) => {
+                if eq_ascii_ci(ext, "AppImage") {
+                    .Some(.AppImage)
+                } else if eq_ascii_ci(ext, "exe") {
+                    .Some(.Portable)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        .Installer => .Some(.Setup),
+        .Managed(_) | .Dev => .None,
+    }
+}
+
+/// Sibling `(new_path, old_path)` used during atomic self-update binary swap.
+pub fn update_swap_siblings(exe_path: str) -> (str, str) {
+    let parent: str = path_parent_str(exe_path) ?? "."
+    let stem: str = path_file_name(exe_path)
+    let base: str = if stem.is_empty() { "shiv" } else { stem }
+    (std.path.join(parent, "$base.new"), std.path.join(parent, "$base.old"))
+}
+
+priv fn remove_artifact_if_present(path: str) needs { std.sys.Fs } {
+    let exists: bool = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if exists {
+        let r: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(path)? }
+        if r is .Err(_) { () }
+    }
+}
+
+/// Sweep leftover `.old` and `.new` artifacts beside `exe_path`.
+pub fn sweep_stale_artifacts(exe_path: str) needs { std.sys.Fs } {
+    let (new_path, old_path) = update_swap_siblings(exe_path)
+    remove_artifact_if_present(old_path)
+    remove_artifact_if_present(new_path)
+}
+
+/// Replace `exe_path` with `staged`, staging `.new`/`.old` atomically with rollback on failure.
+pub fn swap_binary(staged: str, exe_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (new_path, old_path) = update_swap_siblings(exe_path)
+    let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(staged, 512u64 * 1024u64 * 1024u64)?
+    std.sys.Fs.write_atomic(new_path, data.view_of())?
+    remove_artifact_if_present(old_path)
+    let had_old: bool = std.sys.Fs.exists(exe_path) catch { std.sys.IoError { .. } => false }
+    if had_old {
+        std.sys.Fs.rename(exe_path, old_path) catch { e => {
+            remove_artifact_if_present(new_path)
+            fail e
+        } }
+    }
+    std.sys.Fs.rename(new_path, exe_path) catch { e => {
+        if had_old {
+            let rb: Result<(), std.sys.IoError> = try { std.sys.Fs.rename(old_path, exe_path)? }
+            if rb is .Err(_) { () }
+        }
+        remove_artifact_if_present(new_path)
+        fail e
+    } }
+}

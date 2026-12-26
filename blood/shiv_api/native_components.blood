@@ -1,0 +1,286 @@
+/// Native `dmm-source` component installation plan model and strict validator.
+namespace shiv_api
+
+priv const MAX_COMPONENTS: u64 = 500u64
+priv const MAX_COMPONENT_FILES: u64 = 500u64
+priv const MAX_CHOICE_GROUPS: u64 = 100u64
+priv const MAX_VPK_PATH_LEN: u64 = 4096u64
+priv const MAX_LABEL_LEN: u64 = 1024u64
+
+/// One VPK file mapped from a release artifact.
+@derive(std.Eq, std.Show)
+pub struct ComponentFile {
+    pub artifact_id: str,
+    pub path: str,
+}
+
+/// One selectable or required install component.
+pub struct InstallComponent {
+    pub id: str,
+    pub label: str,
+    pub files: Vec<ComponentFile> = [],
+}
+
+/// Mutually bounded choice group of components.
+pub struct ChoiceGroup {
+    pub id: str,
+    pub label: str,
+    pub min_selections: u64 = 0u64,
+    pub max_selections: u64 = 0u64,
+    pub component_ids: Vec<str> = [],
+    pub default_component_ids: Vec<str> = [],
+}
+
+/// Full validated component picker plan for a native release.
+pub struct ComponentPlan {
+    pub components: Vec<InstallComponent> = [],
+    pub required_components: Vec<str> = [],
+    pub choice_groups: Vec<ChoiceGroup> = [],
+}
+
+/// Validate a relative forward-slash `.vpk` path inside a component declaration.
+pub fn is_valid_component_vpk_path(path: str) -> bool {
+    if path.is_empty() || path.len() > MAX_VPK_PATH_LEN {
+        return false
+    }
+    if path.starts_with("/") || path.ends_with("/") || path.contains("\\") || path.contains(":") {
+        return false
+    }
+    if has_control(path) { return false }
+    if !lowercase_ascii(path).ends_with(".vpk") { return false }
+    let segs: Vec<str> = path.split("/")
+    for i in 0u64..segs.len() {
+        let seg: str = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Default component IDs (`required_components` plus each group's `default_component_ids`).
+pub fn ComponentPlan.default_selection(plan: ComponentPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..plan.required_components.len() {
+        out.push(plan.required_components[i].clone())
+    }
+    for i in 0u64..plan.choice_groups.len() {
+        let g: ChoiceGroup = plan.choice_groups[i]
+        for j in 0u64..g.default_component_ids.len() {
+            let id: str = g.default_component_ids[j]
+            if !out.contains(id) {
+                out.push(id.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Re-validate saved component IDs against this plan. Returns `None` if any ID was removed
+/// or any choice group's selection bounds are violated.
+pub fn ComponentPlan.validate_saved_selection(
+    plan: ComponentPlan,
+    saved: [str],
+) -> Option<Vec<str>> {
+    let valid_ids: Set<str> = Set.new<str>()
+    for i in 0u64..plan.components.len() {
+        valid_ids.insert(plan.components[i].id.clone())
+    }
+    for i in 0u64..saved.len() {
+        if !valid_ids.contains(saved[i]) { return .None }
+    }
+    let saved_set: Set<str> = Set.new<str>()
+    for i in 0u64..saved.len() {
+        saved_set.insert(saved[i].clone())
+    }
+    let out: Vec<str> = []
+    for i in 0u64..plan.required_components.len() {
+        out.push(plan.required_components[i].clone())
+    }
+    for i in 0u64..plan.choice_groups.len() {
+        let g: ChoiceGroup = plan.choice_groups[i]
+        let count: u64 = 0u64
+        for j in 0u64..g.component_ids.len() {
+            let cid: str = g.component_ids[j]
+            if saved_set.contains(cid) {
+                count += 1u64
+                if !out.contains(cid) {
+                    out.push(cid.clone())
+                }
+            }
+        }
+        if count < g.min_selections || count > g.max_selections {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// All `ComponentFile`s belonging to `required_components` plus `chosen_ids`.
+pub fn ComponentPlan.selected_files(plan: ComponentPlan, chosen_ids: [str]) -> Vec<ComponentFile> {
+    let chosen: Set<str> = Set.new<str>()
+    for i in 0u64..plan.required_components.len() {
+        chosen.insert(plan.required_components[i].clone())
+    }
+    for i in 0u64..chosen_ids.len() {
+        chosen.insert(chosen_ids[i].clone())
+    }
+    let files: Vec<ComponentFile> = []
+    for i in 0u64..plan.components.len() {
+        let c: InstallComponent = plan.components[i]
+        if chosen.contains(c.id) {
+            for j in 0u64..c.files.len() {
+                files.push(c.files[j].clone())
+            }
+        }
+    }
+    files
+}
+
+/// Parse and strictly validate a release's `installation` JSON object.
+pub fn parse_installation_plan(
+    inst: view std.json.Value,
+    release_id: str,
+    artifact_ids: Set<str>,
+) -> Option<ComponentPlan> fails { ApiError } {
+    let mode: str = inst.get_view("mode").and_then { move v => v.as_str() } ?? "manual"
+    if mode == "manual" { return .None }
+    if mode != "components" {
+        fail .Parse { detail: "release $release_id uses unsupported installation mode $mode" }
+    }
+    let .Some(comp_arr) = inst.get_view("components") else {
+        fail .Parse { detail: "release $release_id must declare 1..=$MAX_COMPONENTS components" }
+    }
+    if !comp_arr.is_array() || comp_arr.len() == 0u64 || comp_arr.len() > MAX_COMPONENTS {
+        fail .Parse { detail: "release $release_id must declare 1..=$MAX_COMPONENTS components" }
+    }
+    let seen_comp_ids: Set<str> = Set.new<str>()
+    let components: Vec<InstallComponent> = []
+    for i in 0u64..comp_arr.len() {
+        let .Some(cv) = comp_arr.at_view(i) else { continue }
+        let .Some(cid) = cv.get_view("id").and_then { move v => v.as_str() } else {
+            fail .Parse { detail: "a component in $release_id has no id" }
+        }
+        if cid.trim().is_empty() {
+            fail .Parse { detail: "a component in $release_id has no id" }
+        }
+        if !seen_comp_ids.insert(cid.clone()) {
+            fail .Parse { detail: "release $release_id declares component $cid twice" }
+        }
+        let .Some(label) = cv.get_view("label").and_then { move v => v.as_str() } else {
+            fail .Parse { detail: "component $cid in $release_id has an invalid label" }
+        }
+        if label.trim().is_empty() || label.len() > MAX_LABEL_LEN {
+            fail .Parse { detail: "component $cid in $release_id has an invalid label" }
+        }
+        let .Some(farr) = cv.get_view("files") else {
+            fail .Parse { detail: "component $cid in $release_id must declare 1..=$MAX_COMPONENT_FILES files" }
+        }
+        if !farr.is_array() || farr.len() == 0u64 || farr.len() > MAX_COMPONENT_FILES {
+            fail .Parse { detail: "component $cid in $release_id must declare 1..=$MAX_COMPONENT_FILES files" }
+        }
+        let files: Vec<ComponentFile> = []
+        for j in 0u64..farr.len() {
+            let .Some(fv) = farr.at_view(j) else { continue }
+            let .Some(aid) = fv.get_view("artifactId").and_then { move v => v.as_str() } else {
+                fail .Parse { detail: "component $cid in $release_id references unknown artifactId" }
+            }
+            if !artifact_ids.contains(aid) {
+                fail .Parse { detail: "component $cid in $release_id references unknown artifactId $aid" }
+            }
+            let .Some(path) = fv.get_view("path").and_then { move v => v.as_str() } else {
+                fail .Parse { detail: "component $cid in $release_id has an invalid VPK path" }
+            }
+            if !is_valid_component_vpk_path(path) {
+                fail .Parse { detail: "component $cid in $release_id has an invalid VPK path: $path" }
+            }
+            files.push(ComponentFile { artifact_id: aid, path })
+        }
+        components.push(InstallComponent { id: cid, label, files })
+    }
+
+    let required_components: Vec<str> = []
+    let assigned: Set<str> = Set.new<str>()
+    if inst.get_view("requiredComponents") is .Some(rarr) && rarr.is_array() {
+        for i in 0u64..rarr.len() {
+            let .Some(req) = rarr.at_view(i).and_then { move v => v.as_str() } else { continue }
+            if !seen_comp_ids.contains(req) {
+                fail .Parse { detail: "required component $req in $release_id does not exist" }
+            }
+            if !assigned.insert(req.clone()) {
+                fail .Parse { detail: "required component $req in $release_id is listed twice" }
+            }
+            required_components.push(req)
+        }
+    }
+
+    let choice_groups: Vec<ChoiceGroup> = []
+    if inst.get_view("choiceGroups") is .Some(garr) && garr.is_array() {
+        if garr.len() > MAX_CHOICE_GROUPS {
+            fail .Parse { detail: "release $release_id has more than $MAX_CHOICE_GROUPS choice groups" }
+        }
+        let seen_gids: Set<str> = Set.new<str>()
+        for i in 0u64..garr.len() {
+            let .Some(gv) = garr.at_view(i) else { continue }
+            let .Some(gid) = gv.get_view("id").and_then { move v => v.as_str() } else {
+                fail .Parse { detail: "a choice group in $release_id has no id" }
+            }
+            if gid.trim().is_empty() || !seen_gids.insert(gid.clone()) {
+                fail .Parse { detail: "choice group $gid in $release_id is invalid or duplicated" }
+            }
+            let .Some(glabel) = gv.get_view("label").and_then { move v => v.as_str() } else {
+                fail .Parse { detail: "choice group $gid in $release_id has an invalid label" }
+            }
+            if glabel.trim().is_empty() || glabel.len() > MAX_LABEL_LEN {
+                fail .Parse { detail: "choice group $gid in $release_id has an invalid label" }
+            }
+            let comp_ids: Vec<str> = []
+            let group_members: Set<str> = Set.new<str>()
+            if gv.get_view("componentIds") is .Some(cids) && cids.is_array() {
+                for j in 0u64..cids.len() {
+                    let .Some(cid) = cids.at_view(j).and_then { move v => v.as_str() } else { continue }
+                    if !seen_comp_ids.contains(cid) {
+                        fail .Parse { detail: "choice group $gid references unknown component $cid" }
+                    }
+                    if !assigned.insert(cid.clone()) {
+                        fail .Parse { detail: "component $cid is assigned more than once" }
+                    }
+                    group_members.insert(cid.clone())
+                    comp_ids.push(cid)
+                }
+            }
+            let min_sel: u64 = gv.get_view("minSelections").and_then { move v => v.as_u64() } ?? 0u64
+            let max_sel: u64 = gv.get_view("maxSelections").and_then { move v => v.as_u64() } ?? comp_ids.len()
+            if min_sel > max_sel || max_sel > comp_ids.len() {
+                fail .Parse { detail: "choice group $gid in $release_id has invalid selection bounds" }
+            }
+            let defs: Vec<str> = []
+            let seen_defs: Set<str> = Set.new<str>()
+            if gv.get_view("defaultComponentIds") is .Some(darr) && darr.is_array() {
+                for j in 0u64..darr.len() {
+                    let .Some(did) = darr.at_view(j).and_then { move v => v.as_str() } else { continue }
+                    if !group_members.contains(did) || !seen_defs.insert(did.clone()) {
+                        fail .Parse { detail: "choice group $gid has invalid default $did" }
+                    }
+                    defs.push(did)
+                }
+            }
+            if defs.len() < min_sel || defs.len() > max_sel {
+                fail .Parse { detail: "choice group $gid defaults outside selection bounds" }
+            }
+            choice_groups.push(ChoiceGroup {
+                id: gid,
+                label: glabel,
+                min_selections: min_sel,
+                max_selections: max_sel,
+                component_ids: comp_ids,
+                default_component_ids: defs,
+            })
+        }
+    }
+
+    if assigned.len() != components.len() {
+        fail .Parse { detail: "every component in $release_id must be required or in one choice group" }
+    }
+    .Some(ComponentPlan { components, required_components, choice_groups })
+}

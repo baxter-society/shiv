@@ -1,0 +1,276 @@
+/// Reset-to-release, Restore-previous backups, and Danger Zone bulk maintenance actions.
+namespace shiv_core
+
+priv const RESET_BACKUP_REL: str = ".shiv/backup/reset"
+priv const RESET_MANIFEST_NAME: str = "manifest.json"
+
+@derive(Eq, Show)
+pub enum ResetError {
+    GameRunning
+    VanillaActive
+    NotFound { mod_id: str }
+    NoBackup { mod_id: str }
+    SlotTaken { name: str }
+    Install { detail: str }
+    Sidecar { err: SidecarError }
+    Io { path: str, detail: str }
+}
+
+pub fn ResetError.message(e: ResetError) -> str {
+    match e {
+        .GameRunning => "Deadlock is running"
+        .VanillaActive => "cannot reset configs while a vanilla launch session is active"
+        .NotFound { mod_id } => "no installed mod $mod_id"
+        .NoBackup { mod_id } => "no earlier version of $mod_id is kept"
+        .SlotTaken { name } => "$name is taken by another mod"
+        .Install { detail } => "the release did not install: $detail"
+        .Sidecar { err } => err.message()
+        .Io { path, detail } => "io error on $path: $detail"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ResetBackupManifest {
+    pub sidecar: Sidecar
+    pub files: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct ResetBackup {
+    pub dir: str
+    pub sidecar: Sidecar
+    pub files: Vec<str>
+}
+
+/// Snapshot of on-disk state shown in Danger Zone confirmation dialogs.
+@derive(Copy, Eq, Show)
+pub struct DangerPreview {
+    pub installed_mods: u64
+    pub has_gameinfo_backup: bool
+    pub has_autoexec: bool
+}
+
+/// Outcome of deleting every installed mod across `addons` and overflow shards.
+@derive(Eq, Show)
+pub struct DeleteAllModsReport {
+    pub removed: u64
+    pub failures: Vec<str>
+}
+
+priv fn safe_backup_segment(mod_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(mod_id.len())
+    for i in 0u64..mod_id.len() {
+        let b = mod_id.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+            || b == 45u8
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    out.to_str() ?? "mod"
+}
+
+/// Move a mod's current files into `<addons>/.shiv/backup/reset/<mod_id>/<stamp>/`.
+/// Requires an `InstallPermit`.
+pub fn backup_mod_aside(
+    addons: str,
+    m: InstalledMod,
+    _permit: InstallPermit,
+) -> ResetBackup needs { std.sys.Clock, std.sys.Fs } fails { ResetError } {
+    let .Some(sc_ref) = m.sidecar else {
+        fail .NotFound { mod_id: "unmanaged" }
+    }
+    let sc = sc_ref.clone()
+    let dir = std.path.join(
+        std.path.join(std.path.join(addons, RESET_BACKUP_REL), safe_backup_segment(sc.mod_id)),
+        compact_utc_now(),
+    )
+    ensure_dir(dir) catch {
+        e => fail .Io { path: dir.clone(), detail: e.message() },
+    }
+    let files: Vec<str> = []
+    for i in 0u64..m.vpks.len() {
+        let v = m.vpks[i].clone()
+        let vname = path_basename(v.file)
+        let dst = std.path.join(dir, vname)
+        std.sys.Fs.rename(v.file, dst) catch {
+            e => fail .Io { path: v.file, detail: e.kind.message() },
+        }
+        files.push(vname)
+        for j in 0u64..v.chunks.len() {
+            let cf = v.chunks[j].clone()
+            let cname = path_basename(cf)
+            let cdst = std.path.join(dir, cname)
+            std.sys.Fs.rename(cf, cdst) catch {
+                e => fail .Io { path: cf, detail: e.kind.message() },
+            }
+            files.push(cname)
+        }
+    }
+    let manifest = ResetBackupManifest { sidecar: sc.clone(), files: files.clone() }
+    let opts = std.json.PrettyOptions { indent: 2u64, max_output: 0u64 }
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<ResetBackupManifest>(manifest, opts, mut buf)
+    let mpath = std.path.join(dir, RESET_MANIFEST_NAME)
+    write_atomic(mpath, buf.view_of()) catch {
+        e => fail .Io { path: mpath, detail: e.message() },
+    }
+    ResetBackup { dir, sidecar: sc, files }
+}
+
+/// Return the newest backup stored for `mod_id`, if any.
+pub fn latest_backup(addons: str, mod_id: str) -> Option<ResetBackup> needs { std.sys.Fs } {
+    let root = std.path.join(std.path.join(addons, RESET_BACKUP_REL), safe_backup_segment(mod_id))
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return .None }
+    let dirs: Vec<str> = []
+    for i in 0u64..entries.len() {
+        if entries[i].kind == .Dir {
+            dirs.push(entries[i].name.clone())
+        }
+    }
+    if dirs.is_empty() { return .None }
+    dirs.sort()
+    let k = dirs.len()
+    while k > 0u64 {
+        k -= 1u64
+        let dir = std.path.join(root, dirs[k])
+        let mpath = std.path.join(dir, RESET_MANIFEST_NAME)
+        let text_opt: Option<str> = try std.sys.Fs.read_text(mpath)
+        if text_opt is .Some(text) {
+            let dec_res = try std.json.decode<ResetBackupManifest>(text)
+            if dec_res is .Ok(mf) {
+                return .Some(ResetBackup { dir, sidecar: mf.sidecar, files: mf.files })
+            }
+        }
+    }
+    .None
+}
+
+priv fn put_backup_back(addons: str, backup: ResetBackup) -> () needs { std.sys.Fs } fails { ResetError } {
+    for i in 0u64..backup.files.len() {
+        let name = backup.files[i].clone()
+        let src = std.path.join(backup.dir, name)
+        let dst = std.path.join(addons, name)
+        std.sys.Fs.rename(src, dst) catch {
+            e => fail .Io { path: src, detail: e.kind.message() },
+        }
+    }
+    sidecar_write(addons, backup.sidecar.clone()) catch {
+        e => fail .Sidecar { err: e },
+    }
+}
+
+/// Restore the newest backup of `mod_id`, swapping current files into a new backup.
+pub fn restore_previous(
+    paths: GamePaths,
+    mod_id: str,
+    game_running: bool,
+    permit: InstallPermit,
+) -> Sidecar needs { std.sys.Clock, std.sys.Fs } fails { ResetError } {
+    if game_running { fail .GameRunning }
+    let addons = paths.addons.clone()
+    let .Some(previous) = latest_backup(addons, mod_id) else {
+        fail .NoBackup { mod_id: mod_id.clone() }
+    }
+    for i in 0u64..previous.files.len() {
+        let name = previous.files[i].clone()
+        if !is_plain_filename(name) {
+            fail .SlotTaken { name }
+        }
+    }
+    let mods = list_mods(addons) catch {
+        e => fail .Sidecar { err: e },
+    }
+    let current: Option<InstalledMod> = .None
+    for i in 0u64..mods.len() {
+        if (mods[i].sidecar) is .Some(sc) {
+            if sc.mod_id == mod_id {
+                current = .Some(mods[i].clone())
+                break
+            }
+        }
+    }
+    let own_files: Set<str> = Set.new()
+    if current is .Some(cur) {
+        for i in 0u64..cur.vpks.len() {
+            let _ = own_files.insert(path_basename(cur.vpks[i].file))
+            for j in 0u64..cur.vpks[i].chunks.len() {
+                let _ = own_files.insert(path_basename(cur.vpks[i].chunks[j]))
+            }
+        }
+    }
+    for i in 0u64..previous.files.len() {
+        let name = previous.files[i].clone()
+        let p = std.path.join(addons, name)
+        if path_exists(p) && !own_files.contains(name) {
+            fail .SlotTaken { name }
+        }
+    }
+    let displaced: Option<ResetBackup> = match current {
+        .Some(cur) => .Some(backup_mod_aside(addons, cur, permit)?)
+        .None => .None
+    }
+    let res = try put_backup_back(addons, previous.clone())
+    if res is .Err(e) {
+        if displaced is .Some(d) {
+            let _ = try put_backup_back(addons, d)
+        }
+        fail e
+    }
+    previous.sidecar
+}
+
+/// Inspect installed mod count and config file presence for Danger Zone prompts.
+pub fn danger_peek(paths: GamePaths) -> DangerPreview needs { std.sys.Fs } {
+    let installed_mods: u64 = match (try list_mods_across_shards(paths.addons)) {
+        .Ok(ms) => ms.len()
+        .Err(_) => 0u64
+    }
+    let orig = "${paths.gameinfo}.shiv-orig"
+    let bak = "${paths.gameinfo}.bak"
+    DangerPreview {
+        installed_mods
+        has_gameinfo_backup: is_file_path(orig) || is_file_path(bak)
+        has_autoexec: is_regular_file(paths.autoexec)
+    }
+}
+
+/// Uninstall every installed mod across `addons` and overflow shards under `permit`.
+pub fn delete_all_mods(
+    paths: GamePaths,
+    game_running: bool,
+    permit: InstallPermit,
+) -> DeleteAllModsReport needs { std.sys.Fs } fails { InstallError } {
+    if game_running {
+        fail .Cancelled
+    }
+    let shards = existing_shards(paths.addons)
+    let removed: u64 = 0u64
+    let failures: Vec<str> = []
+    for s in 0u64..shards.len() {
+        let dir = shards[s].path.clone()
+        let mods = list_mods(dir) catch {
+            e => {
+                failures.push(e.message())
+                continue
+            }
+        }
+        for i in 0u64..mods.len() {
+            let m = mods[i].clone()
+            if (m.sidecar) is .Some(sc) {
+                match (try uninstall_mod(paths.addons, sc.mod_id, permit)) {
+                    .Ok(true) => removed += 1u64
+                    .Ok(false) => ()
+                    .Err(e) => failures.push(e.message())
+                }
+            } else {
+                for j in 0u64..m.vpks.len() {
+                    let _ = try remove_file_if_exists(m.vpks[j].file)
+                }
+                removed += 1u64
+            }
+        }
+    }
+    DeleteAllModsReport { removed, failures }
+}

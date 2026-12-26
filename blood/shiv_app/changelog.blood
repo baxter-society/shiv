@@ -1,0 +1,252 @@
+/// Lightweight parser for Keep-a-Changelog files and GitHub release notes.
+namespace shiv_app
+
+/// Single bullet entry within a `ChangelogGroup`.
+@derive(std.Eq, std.Show)
+pub struct ChangelogItem {
+    pub scope: Option<str> = .None,
+    pub summary: str,
+}
+
+/// One subsection (`Features`, `Fixes`, etc.) within a `ChangelogRelease`.
+@derive(std.Eq, std.Show)
+pub struct ChangelogGroup {
+    pub heading: str,
+    pub items: Vec<ChangelogItem> = [],
+}
+
+/// One release entry rendered in Settings -> Updates.
+@derive(std.Eq, std.Show)
+pub struct ChangelogRelease {
+    pub version: str,
+    pub date: Option<str> = .None,
+    pub sections: Vec<ChangelogGroup> = [],
+}
+
+priv fn release_has_items(rel: ChangelogRelease) -> bool {
+    for i in 0u64..rel.sections.len() {
+        if !rel.sections[i].items.is_empty() { return true }
+    }
+    false
+}
+
+priv fn normalize_version(raw: str) -> str {
+    let t: str = raw.trim()
+    strip_prefix_str(t, "v") ?? t
+}
+
+priv fn strip_inline_markdown(raw: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(raw)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 91u8 {
+            let close_b: Option<u64> = .None
+            for k in (i + 1u64)..b.len() {
+                if b[k] == 93u8 { close_b = .Some(k); break }
+            }
+            if close_b is .Some(cb) {
+                if cb + 1u64 < b.len() && b[cb + 1u64] == 40u8 {
+                    let close_p: Option<u64> = .None
+                    for k in (cb + 2u64)..b.len() {
+                        if b[k] == 41u8 { close_p = .Some(k); break }
+                    }
+                    if close_p is .Some(cp) {
+                        for k in (i + 1u64)..cb {
+                            let c: u8 = b[k]
+                            if c != 96u8 && c != 42u8 {
+                                out.push_byte(c)
+                            }
+                        }
+                        i = cp + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        let ch: u8 = b[i]
+        if ch != 96u8 && ch != 42u8 {
+            out.push_byte(ch)
+        }
+        i += 1u64
+    }
+    let s: str = std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => raw.clone() }
+    s.trim()
+}
+
+priv fn extract_scope(text: str) -> (Option<str>, str) {
+    if strip_prefix_str(text, "*(") is .Some(rest) {
+        if split_once_str(rest, ")*") is .Some((scope_raw, tail)) {
+            let scope: str = scope_raw.trim()
+            if !scope.is_empty() {
+                return (.Some(scope), tail.trim())
+            }
+        }
+    }
+    if strip_prefix_str(text, "**(") is .Some(rest) {
+        if split_once_str(rest, ")**") is .Some((scope_raw, tail)) {
+            let scope: str = scope_raw.trim()
+            if !scope.is_empty() {
+                return (.Some(scope), tail.trim())
+            }
+        }
+    }
+    if strip_prefix_str(text, "**") is .Some(rest) {
+        if split_once_str(rest, ":**") is .Some((scope_raw, tail)) {
+            let scope: str = scope_raw.trim()
+            if !scope.is_empty() {
+                return (.Some(scope), tail.trim())
+            }
+        }
+    }
+    (.None, text.clone())
+}
+
+priv fn parse_bullet_item(raw: str) -> Option<ChangelogItem> {
+    let t: str = raw.trim()
+    if t.is_empty() { return .None }
+    let (scope, rest) = extract_scope(t)
+    let summary: str = strip_inline_markdown(rest)
+    if summary.is_empty() { return .None }
+    .Some(ChangelogItem { scope: scope, summary: summary })
+}
+
+priv fn parse_release_heading(raw: str) -> Option<ChangelogRelease> {
+    let t: str = raw.trim()
+    if t.is_empty() { return .None }
+    let (ver_raw, rest): (str, str) = if strip_prefix_str(t, "[") is .Some(after_open) {
+        let .Some((ver, after_close)) = split_once_byte(after_open, 93u8) else { return .None }
+        let tail: str = after_close.trim()
+        if strip_prefix_str(tail, "(") is .Some(after_paren) {
+            if split_once_byte(after_paren, 41u8) is .Some((_, rest_tail)) {
+                tail = rest_tail.trim()
+            }
+        }
+        (ver, tail)
+    } else {
+        let end: u64 = t.len()
+        let tb: Vec<u8> = std.bytes.of_str(t)
+        for i in 0u64..tb.len() {
+            if is_ascii_ws(tb[i]) { end = i; break }
+        }
+        (t[0u64..end].clone(), t[end..t.len()].trim())
+    }
+    if eq_ascii_ci(ver_raw, "unreleased") { return .None }
+    let version: str = normalize_version(ver_raw)
+    if version.is_empty() { return .None }
+    let date_part: str = (strip_prefix_str(rest, "-") ?? rest).trim()
+    let date: Option<str> = if date_part.is_empty() { .None } else { .Some(date_part) }
+    .Some(ChangelogRelease { version: version, date: date, sections: [] })
+}
+
+priv fn push_changelog_item(mut rel: ChangelogRelease, mut group_idx: Option<u64>, item: ChangelogItem) -> Option<u64> {
+    let idx: u64 = match group_idx {
+        .Some(i) => i,
+        .None => {
+            rel.sections.push(ChangelogGroup { heading: "", items: [] })
+            rel.sections.len() - 1u64
+        },
+    }
+    rel.sections[idx].items.push(item.clone())
+    .Some(idx)
+}
+
+/// Parse a Keep-a-Changelog markdown document into non-empty release entries.
+pub fn parse_keep_a_changelog(markdown: str) -> Vec<ChangelogRelease> {
+    let releases: Vec<ChangelogRelease> = []
+    let current: Option<ChangelogRelease> = .None
+    let group_idx: Option<u64> = .None
+    let lines: Vec<str> = markdown.lines()
+    for i in 0u64..lines.len() {
+        let trimmed: str = lines[i].trim()
+        if strip_prefix_str(trimmed, "## ") is .Some(rest) {
+            if current is .Some(rel) {
+                if release_has_items(rel) {
+                    releases.push(rel)
+                }
+            }
+            group_idx = .None
+            current = parse_release_heading(rest)
+            continue
+        }
+        let .Some(rel) = current else { continue }
+        if strip_prefix_str(trimmed, "### ") is .Some(heading) {
+            let updated: ChangelogRelease = rel.clone()
+            updated.sections.push(ChangelogGroup { heading: strip_inline_markdown(heading), items: [] })
+            group_idx = .Some(updated.sections.len() - 1u64)
+            current = .Some(updated)
+            continue
+        }
+        let bullet_opt: Option<str> = match strip_prefix_str(trimmed, "- ") {
+            .Some(b) => .Some(b),
+            .None => strip_prefix_str(trimmed, "* "),
+        }
+        if bullet_opt is .Some(bullet) {
+            if parse_bullet_item(bullet) is .Some(item) {
+                let updated: ChangelogRelease = rel.clone()
+                group_idx = push_changelog_item(mut updated, mut group_idx, item)
+                current = .Some(updated)
+            }
+        }
+    }
+    match current {
+        .Some(rel) => {
+            if release_has_items(rel) {
+                releases.push(rel.clone())
+            }
+        },
+        .None => (),
+    }
+    releases
+}
+
+/// Parse a single GitHub release notes body into a `ChangelogRelease`.
+pub fn parse_release_notes(tag: str, notes: str) -> Option<ChangelogRelease> {
+    let body: str = notes.trim()
+    if body.is_empty() { return .None }
+    let version: str = normalize_version(tag)
+    if version.is_empty() { return .None }
+
+    let rel: ChangelogRelease = ChangelogRelease { version: version, date: .None, sections: [] }
+    let group_idx: Option<u64> = .None
+    let lines: Vec<str> = body.lines()
+    for i in 0u64..lines.len() {
+        let trimmed: str = lines[i].trim()
+        if trimmed.is_empty() { continue }
+        let heading_opt: Option<str> = match strip_prefix_str(trimmed, "### ") {
+            .Some(h) => .Some(h),
+            .None => strip_prefix_str(trimmed, "## "),
+        }
+        if heading_opt is .Some(heading) {
+            let clean: str = strip_inline_markdown(heading)
+            if !clean.is_empty() {
+                rel.sections.push(ChangelogGroup { heading: clean, items: [] })
+                group_idx = .Some(rel.sections.len() - 1u64)
+            }
+            continue
+        }
+        let bullet_opt: Option<str> = match strip_prefix_str(trimmed, "- ") {
+            .Some(b) => .Some(b),
+            .None => strip_prefix_str(trimmed, "* "),
+        }
+        if bullet_opt is .Some(bullet) {
+            if parse_bullet_item(bullet) is .Some(item) {
+                group_idx = push_changelog_item(mut rel, mut group_idx, item)
+            }
+            continue
+        }
+        let summary: str = strip_inline_markdown(trimmed)
+        if !summary.is_empty() {
+            group_idx = push_changelog_item(mut rel, mut group_idx, ChangelogItem { scope: .None, summary: summary })
+        }
+    }
+
+    let kept: Vec<ChangelogGroup> = []
+    for i in 0u64..rel.sections.len() {
+        if !rel.sections[i].items.is_empty() {
+            kept.push(rel.sections[i].clone())
+        }
+    }
+    rel.sections = kept
+    if release_has_items(rel) { .Some(rel) } else { .None }
+}

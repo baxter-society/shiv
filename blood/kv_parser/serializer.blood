@@ -1,0 +1,177 @@
+namespace kv_parser
+
+/// KeyValues serializer supporting lossless AST serialization and formatted
+/// data serialization.
+@derive(Copy)
+pub struct Serializer {
+    priv options: SerializeOptions
+}
+
+pub fn Serializer.new(options: SerializeOptions) -> Serializer {
+    Serializer { options }
+}
+
+/// Serialize AST to string preserving exact formatting, whitespace, comments,
+/// ordering, and conditionals.
+pub fn Serializer.serialize_ast(ast: DocumentNode) -> str {
+    let out = ""
+    write_children(mut out, ast.children)
+    out
+}
+
+priv fn write_children(mut out: str, children: [AstNode]) {
+    for child in children {
+        match child {
+            .KeyValue(kv_box) => write_keyvalue(mut out, kv_box.view())
+            .Comment(c) => out.push(c.raw)
+            .Whitespace(w) => out.push(w.raw)
+            .Conditional(c) => out.push(c.raw)
+        }
+    }
+}
+
+priv fn write_keyvalue(mut out: str, kv: KeyValueNode) {
+    out.push(kv.key.raw)
+    if kv.separator is .Some(sep) {
+        out.push(sep.raw)
+    }
+    write_value_node(mut out, kv.value)
+    if kv.conditional_separator is .Some(sep) {
+        out.push(sep.raw)
+    }
+    if kv.conditional is .Some(cond) {
+        out.push(cond.raw)
+    }
+}
+
+priv fn write_value_node(mut out: str, value: ValueNode) {
+    match value {
+        .String(s) => out.push(s.raw)
+        .Number(n) => out.push(n.raw)
+        .Object(o_box) => {
+            let o = o_box.view()
+            out.push(o.open_brace.raw)
+            write_children(mut out, o.children)
+            out.push(o.close_brace.raw)
+        }
+    }
+}
+
+/// Serialize a `KeyValuesObject` to formatted KeyValues text.
+pub fn Serializer.serialize_data(s: Serializer, data: KeyValuesObject) -> str fails { KvError } {
+    if data.len() == 1 {
+        let keys = data.keys_view()
+        let root_key = keys[0]
+        if data.get_view(root_key) is .Some(root_val) && root_val is .Object(_) {
+            let out = ser_format_value(s, root_key)
+            out.push("\n")
+            out.push(ser_value(s, root_val, 0)?)
+            out.push("\n")
+            return out
+        }
+    }
+    ser_object_data(s, data, 0)?
+}
+
+pub fn Serializer.serialize_value(s: Serializer, value: KeyValuesValue, indent: u64) -> str fails { KvError } {
+    ser_value(s, value, indent)?
+}
+
+priv fn ser_object_data(s: Serializer, obj: KeyValuesObject, indent: u64) -> str fails { KvError } {
+    let indent_str = ser_get_indent(s, indent)
+    let next_indent_str = ser_get_indent(s, indent + 1)
+    let out = "{\n"
+
+    let keys = obj.keys_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let .Some(value) = obj.get_view(key) else { continue }
+        let formatted_key = ser_format_value(s, key)
+        match value {
+            .Array(arr) => {
+                for item in arr {
+                    if item is .Object(_) {
+                        out.push("$next_indent_str$formatted_key\n$next_indent_str${ser_value(s, item, indent + 1)?}\n")
+                    } else {
+                        out.push("$next_indent_str$formatted_key    ${ser_value(s, item, indent + 1)?}\n")
+                    }
+                }
+            }
+            .Object(_) => {
+                out.push("$next_indent_str$formatted_key\n$next_indent_str${ser_value(s, value, indent + 1)?}\n")
+            }
+            _ => {
+                out.push("$next_indent_str$formatted_key    ${ser_value(s, value, indent + 1)?}\n")
+            }
+        }
+    }
+
+    out.push("$indent_str}")
+    out
+}
+
+priv fn ser_value(s: Serializer, value: KeyValuesValue, indent: u64) -> str fails { KvError } {
+    match value {
+        .String(text) => ser_format_value(s, text)
+        .Number(n) => ser_format_number(n)
+        .Object(o) => ser_object_data(s, o, indent)?
+        .Array(_) => fail .ArraySerializationError
+    }
+}
+
+priv fn ser_get_indent(s: Serializer, level: u64) -> str {
+    if s.options.use_tabs {
+        std.text.repeat("\t", level)
+    } else {
+        std.text.repeat(" ", level * s.options.indent_size)
+    }
+}
+
+priv fn ser_needs_quotes(s: Serializer, value: str) -> bool {
+    if s.options.quote_all_strings { return true }
+    if value.is_empty() { return true }
+    if value.starts_with("#") || value.starts_with("[") { return true }
+    if try_parse_kv_f64(value) is .Some(_) { return true }
+    if s.options.minimize_quotes {
+        if value.contains("://") { return true }
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if is_kv_whitespace_byte(b) || b == '{' || b == '}' || b == '"' {
+                return true
+            }
+        }
+        false
+    } else {
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if is_kv_whitespace_byte(b) || b == '{' || b == '}' || b == '"' || b == '/' || b == '\\' {
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn ser_escape_string(value: str) -> str {
+    value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+}
+
+priv fn ser_format_value(s: Serializer, value: str) -> str {
+    if ser_needs_quotes(s, value) {
+        "\"${ser_escape_string(value)}\""
+    } else {
+        value.clone()
+    }
+}
+
+priv fn ser_format_number(value: f64) -> str {
+    if std.f64.fract(value) == 0.0 && std.f64.abs(value) < 1e15 {
+        "${value.to_i64()}"
+    } else {
+        "$value"
+    }
+}

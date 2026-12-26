@@ -1,0 +1,221 @@
+/// Steam `localconfig.vdf` LaunchOptions helpers and surgical patcher.
+namespace shiv_core
+
+pub const LAUNCH_DEADLOCK_APP_ID: str = "1422450"
+
+@derive(Eq, Show)
+pub struct LaunchOptionsLookup {
+    pub config_path: str
+    pub account_id: u32
+    pub current_value: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum LaunchOptionsError {
+    Io { detail: str }
+    SteamRunning
+    ConfigNotFound
+    Malformed { detail: str }
+}
+
+pub fn LaunchOptionsError.message(e: LaunchOptionsError) -> str {
+    match e {
+        .Io { detail } => detail.clone()
+        .SteamRunning => "Steam is currently running; close Steam before editing LaunchOptions"
+        .ConfigNotFound => "could not locate a Steam userdata folder with localconfig.vdf"
+        .Malformed { detail } => detail.clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LaunchSyncOutcome {
+    pub wrote: bool
+    pub condebug_in_launch_options: bool
+}
+
+pub fn LaunchSyncOutcome.needs_condebug_uri(o: LaunchSyncOutcome, need_condebug: bool) -> bool {
+    need_condebug && !o.condebug_in_launch_options
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && s.byte(start) == 34u8 { start += 1u64 }
+    while end > start && s.byte(end - 1u64) == 34u8 { end -= 1u64 }
+    s[start..end].clone()
+}
+
+/// True when `options` contains `-condebug` as a standalone argument.
+pub fn has_condebug(options: str) -> bool {
+    let parts = options.split(" ")
+    for i in 0u64..parts.len() {
+        let tok = trim_quotes(parts[i].trim())
+        if eq_ascii_ci(tok, "-condebug") { return true }
+    }
+    let tparts = options.split("\t")
+    for i in 0u64..tparts.len() {
+        let tok = trim_quotes(tparts[i].trim())
+        if eq_ascii_ci(tok, "-condebug") { return true }
+    }
+    false
+}
+
+/// True when `options` configures Shiv's `--launch-with-command` wrapper.
+pub fn has_launch_with_command(options: str) -> bool {
+    let parts = options.split(" ")
+    for i in 0u64..parts.len() {
+        let tok = trim_quotes(parts[i].trim())
+        if tok == "--launch-with-command" { return true }
+    }
+    false
+}
+
+/// True when `options` already guarantees Deadlock receives `-condebug`.
+pub fn provides_condebug(options: str) -> bool {
+    has_condebug(options) || has_launch_with_command(options)
+}
+
+/// Append `-condebug` to `options` unless already provided.
+pub fn ensure_condebug(options: str) -> str {
+    if provides_condebug(options) { return options.clone() }
+    let trimmed = options.trim()
+    if trimmed.is_empty() { "-condebug" } else { "$trimmed -condebug" }
+}
+
+/// Whether on-disk `LaunchOptions` matches the saved value (allowing appended `-condebug`).
+pub fn launch_options_matches_saved(saved: str, on_disk: str, need_condebug: bool) -> bool {
+    on_disk == saved || (need_condebug && on_disk == ensure_condebug(saved))
+}
+
+/// Decide what value (if any) should be written into `localconfig.vdf`.
+pub fn resolve_launch_options_write(
+    desired: str,
+    managed: bool,
+    on_disk: Option<str>,
+) -> Option<str> {
+    if desired.is_empty() && !managed { return .None }
+    let cur = on_disk ?? ""
+    if cur == desired { return .None }
+    .Some(desired.clone())
+}
+
+/// Like `resolve_launch_options_write`, ensuring `-condebug` when `need_condebug` is true.
+pub fn resolve_launch_options_write_with_condebug(
+    desired: str,
+    managed: bool,
+    on_disk: Option<str>,
+    need_condebug: bool,
+) -> Option<str> {
+    if !need_condebug {
+        return resolve_launch_options_write(desired, managed, on_disk)
+    }
+    let base = if desired.is_empty() && !managed {
+        on_disk ?? ""
+    } else {
+        desired
+    }
+    let target = ensure_condebug(base)
+    let cur = on_disk ?? ""
+    if cur == target { .None } else { .Some(target) }
+}
+
+priv fn escape_vdf_string(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+/// Read Deadlock's `LaunchOptions` string from `localconfig.vdf` text.
+pub fn read_launch_options_vdf(text: str) -> Option<str> {
+    let lines = text.lines()
+    let in_app = false
+    let app_depth: i64 = 0i64
+    let depth: i64 = 0i64
+    let saw_app_key = false
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t == "{" {
+            depth += 1i64
+            if saw_app_key {
+                in_app = true
+                app_depth = depth
+                saw_app_key = false
+            }
+            continue
+        }
+        if t == "}" {
+            if in_app && depth == app_depth {
+                in_app = false
+            }
+            if depth > 0i64 { depth -= 1i64 }
+            continue
+        }
+        if !in_app {
+            saw_app_key = t == "\"$LAUNCH_DEADLOCK_APP_ID\""
+        } else if depth == app_depth {
+            if (kv_extract_quoted_pair(t)) is .Some(pair) {
+                if eq_ascii_ci(pair.0, "LaunchOptions") {
+                    return .Some(pair.1.replace("\\\"", "\"").replace("\\\\", "\\"))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Surgically patch or insert Deadlock's `LaunchOptions` in `localconfig.vdf` text.
+pub fn patch_launch_options_vdf(text: str, new_value: str) -> str fails { LaunchOptionsError } {
+    let escaped = escape_vdf_string(new_value)
+    let lines = text.lines()
+    let out: Vec<str> = []
+    let in_app = false
+    let app_depth: i64 = 0i64
+    let depth: i64 = 0i64
+    let saw_app_key = false
+    let patched = false
+
+    for i in 0u64..lines.len() {
+        let line = lines[i].clone()
+        let t = line.trim()
+        if t == "{" {
+            depth += 1i64
+            if saw_app_key {
+                in_app = true
+                app_depth = depth
+                saw_app_key = false
+            }
+            out.push(line)
+            continue
+        }
+        if t == "}" {
+            if in_app && depth == app_depth {
+                if !patched {
+                    out.push("\t\t\t\t\t\t\"LaunchOptions\"\t\t\"$escaped\"")
+                    patched = true
+                }
+                in_app = false
+            }
+            if depth > 0i64 { depth -= 1i64 }
+            out.push(line)
+            continue
+        }
+        if !in_app {
+            saw_app_key = t == "\"$LAUNCH_DEADLOCK_APP_ID\""
+            out.push(line)
+        } else if depth == app_depth {
+            if (kv_extract_quoted_pair(t)) is .Some(pair) {
+                if eq_ascii_ci(pair.0, "LaunchOptions") {
+                    out.push("\t\t\t\t\t\t\"LaunchOptions\"\t\t\"$escaped\"")
+                    patched = true
+                    continue
+                }
+            }
+            out.push(line)
+        } else {
+            out.push(line)
+        }
+    }
+    if !patched {
+        fail .Malformed { detail: "Deadlock app entry $LAUNCH_DEADLOCK_APP_ID not found in localconfig.vdf" }
+    }
+    let joined = std.text.join(out, "\n")
+    if text.ends_with("\n") { "$joined\n" } else { joined }
+}

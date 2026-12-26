@@ -1,0 +1,443 @@
+/// Profiles screen: Vault-backed profile cards, create/rename/clone/delete/switch,
+/// and portable share modals (`mp1:` share code, `.modprofile.json` export/import,
+/// DMM share ID, Interchange v1).
+namespace shiv_ui
+
+/// One profile summary card shown on the Profiles screen.
+@derive(Eq, Show)
+pub struct ProfileCard {
+    pub id: str,
+    pub name: str,
+    pub active: bool = false,
+    pub mod_count: u32 = 0u32,
+    pub enabled_count: u32 = 0u32,
+    pub vault_disk_label: str = "0 MB",
+}
+
+/// Active portable share / management modal state machine.
+@derive(Eq, Show)
+pub enum ProfileModalPhase {
+    Closed,
+    CreateNew { name: str },
+    Rename { id: str, name: str },
+    ConfirmDelete { id: str, name: str },
+    ExportCode { id: str, name: str, include_gameinfo: bool, include_crosshair: bool, code: str },
+    ExportFile { id: str, name: str, path: str, include_gameinfo: bool, include_crosshair: bool },
+    ImportCode { input: str, target_name: str },
+    ImportFile { path: str, target_name: str },
+    DmmShareId { id: str, share_id: str },
+    InterchangeV1 { id: str, json_preview: str },
+}
+
+/// Mutable state for the Profiles screen.
+@derive(Eq, Show)
+pub struct ProfilesState {
+    pub profiles: Vec<ProfileCard> = [],
+    pub modal: ProfileModalPhase = .Closed,
+    pub copied_code: bool = false,
+    pub status_banner: str = "",
+}
+
+/// Messages handled by `update_profiles`.
+@derive(Eq, Show)
+pub enum ProfilesMsg {
+    Switch { id: str },
+    Clone { id: str },
+    OpenCreate,
+    OpenRename { id: str, name: str },
+    OpenDelete { id: str, name: str },
+    OpenExportCode { id: str, name: str },
+    OpenExportFile { id: str, name: str },
+    OpenImportCode,
+    OpenImportFile,
+    OpenDmmShare { id: str },
+    OpenInterchange { id: str },
+    CloseModal,
+    ToggleIncludeGameinfo,
+    ToggleIncludeCrosshair,
+    ModalTextChanged { text: str },
+    ConfirmCreate,
+    ConfirmRename,
+    ConfirmDelete,
+    CopyExportCode,
+    SubmitImport,
+}
+
+/// Default initial Profiles state with one active `Default` profile.
+pub fn default_profiles_state() -> ProfilesState {
+    ProfilesState {
+        profiles: [
+            ProfileCard { id: "default", name: "Default", active: true, mod_count: 0u32, enabled_count: 0u32, vault_disk_label: "0 MB" }
+        ]
+        modal: .Closed
+        copied_code: false
+        status_banner: ""
+    }
+}
+
+/// Update `ProfilesState` in response to `msg`.
+pub fn update_profiles(mut s: ProfilesState, msg: ProfilesMsg) {
+    match msg {
+        .Switch { id } => {
+            for card in mut s.profiles {
+                card.active = card.id == id
+            }
+            s.status_banner = "Switched active profile."
+        }
+        .Clone { id } => {
+            for i in 0u64..s.profiles.len() {
+                if s.profiles[i].id == id {
+                    let src = s.profiles[i]
+                    let n = s.profiles.len() + 1u64
+                    s.profiles.push(ProfileCard {
+                        id: "profile-$n"
+                        name: "${src.name} (Copy)"
+                        active: false
+                        mod_count: src.mod_count
+                        enabled_count: src.enabled_count
+                        vault_disk_label: src.vault_disk_label.clone()
+                    })
+                    s.status_banner = "Cloned profile."
+                    break
+                }
+            }
+        }
+        .OpenCreate => {
+            s.modal = .CreateNew { name: "" }
+            s.copied_code = false
+        }
+        .OpenRename { id, name } => {
+            s.modal = .Rename { id: id.clone(), name: name.clone() }
+        }
+        .OpenDelete { id, name } => {
+            s.modal = .ConfirmDelete { id: id.clone(), name: name.clone() }
+        }
+        .OpenExportCode { id, name } => {
+            s.copied_code = false
+            s.modal = .ExportCode {
+                id: id.clone()
+                name: name.clone()
+                include_gameinfo: true
+                include_crosshair: false
+                code: "mp1:ready-to-export"
+            }
+        }
+        .OpenExportFile { id, name } => {
+            s.modal = .ExportFile {
+                id: id.clone()
+                name: name.clone()
+                path: "profile.modprofile.json"
+                include_gameinfo: true
+                include_crosshair: false
+            }
+        }
+        .OpenImportCode => {
+            s.modal = .ImportCode { input: "", target_name: "" }
+        }
+        .OpenImportFile => {
+            s.modal = .ImportFile { path: "", target_name: "" }
+        }
+        .OpenDmmShare { id } => {
+            s.modal = .DmmShareId { id: id.clone(), share_id: "dmm-pending" }
+        }
+        .OpenInterchange { id } => {
+            s.modal = .InterchangeV1 { id: id.clone(), json_preview: "{\"format\":\"interchange\",\"version\":1}" }
+        }
+        .CloseModal => {
+            s.modal = .Closed
+            s.copied_code = false
+        }
+        .ToggleIncludeGameinfo => {
+            let next_modal: ProfileModalPhase = match s.modal {
+                .ExportCode { id, name, include_gameinfo, include_crosshair, code } => {
+                    ProfileModalPhase.ExportCode { id: id.clone(), name: name.clone(), include_gameinfo: !include_gameinfo, include_crosshair, code: code.clone() }
+                }
+                .ExportFile { id, name, path, include_gameinfo, include_crosshair } => {
+                    ProfileModalPhase.ExportFile { id: id.clone(), name: name.clone(), path: path.clone(), include_gameinfo: !include_gameinfo, include_crosshair }
+                }
+                _ => s.modal.clone()
+            }
+            s.modal = next_modal
+        }
+        .ToggleIncludeCrosshair => {
+            let next_modal: ProfileModalPhase = match s.modal {
+                .ExportCode { id, name, include_gameinfo, include_crosshair, code } => {
+                    ProfileModalPhase.ExportCode { id: id.clone(), name: name.clone(), include_gameinfo, include_crosshair: !include_crosshair, code: code.clone() }
+                }
+                .ExportFile { id, name, path, include_gameinfo, include_crosshair } => {
+                    ProfileModalPhase.ExportFile { id: id.clone(), name: name.clone(), path: path.clone(), include_gameinfo, include_crosshair: !include_crosshair }
+                }
+                _ => s.modal.clone()
+            }
+            s.modal = next_modal
+        }
+        .ModalTextChanged { text } => {
+            let next_modal: ProfileModalPhase = match s.modal {
+                .CreateNew { .. } => ProfileModalPhase.CreateNew { name: text.clone() }
+                .Rename { id, .. } => ProfileModalPhase.Rename { id: id.clone(), name: text.clone() }
+                .ExportFile { id, name, include_gameinfo, include_crosshair, .. } => {
+                    ProfileModalPhase.ExportFile { id: id.clone(), name: name.clone(), path: text.clone(), include_gameinfo, include_crosshair }
+                }
+                .ImportCode { target_name, .. } => ProfileModalPhase.ImportCode { input: text.clone(), target_name: target_name.clone() }
+                .ImportFile { target_name, .. } => ProfileModalPhase.ImportFile { path: text.clone(), target_name: target_name.clone() }
+                _ => s.modal.clone()
+            }
+            s.modal = next_modal
+        }
+        .ConfirmCreate => {
+            if s.modal is .CreateNew { name } {
+                let clean = name.trim()
+                if !clean.is_empty() {
+                    let n = s.profiles.len() + 1u64
+                    s.profiles.push(ProfileCard {
+                        id: "profile-$n"
+                        name: clean.clone()
+                        active: false
+                        mod_count: 0u32
+                        enabled_count: 0u32
+                        vault_disk_label: "0 MB"
+                    })
+                    s.status_banner = "Created profile \"$clean\"."
+                }
+            }
+            s.modal = .Closed
+        }
+        .ConfirmRename => {
+            if s.modal is .Rename { id, name } {
+                let clean = name.trim()
+                if !clean.is_empty() {
+                    for i in 0u64..s.profiles.len() {
+                        if s.profiles[i].id == id {
+                            s.profiles[i].name = clean
+                            break
+                        }
+                    }
+                    s.status_banner = "Renamed profile."
+                }
+            }
+            s.modal = .Closed
+        }
+        .ConfirmDelete => {
+            if s.modal is .ConfirmDelete { id, .. } {
+                let kept: Vec<ProfileCard> = []
+                for i in 0u64..s.profiles.len() {
+                    if s.profiles[i].id != id || s.profiles[i].active {
+                        kept.push(s.profiles[i].clone())
+                    }
+                }
+                s.profiles = kept
+                s.status_banner = "Removed profile."
+            }
+            s.modal = .Closed
+        }
+        .CopyExportCode => {
+            s.copied_code = true
+            s.status_banner = "Share code ready to copy."
+        }
+        .SubmitImport => {
+            s.status_banner = "Profile import queued."
+            s.modal = .Closed
+        }
+    }
+}
+
+priv fn draw_profile_modal(s: ProfilesState, p: Palette, mut v: ui.View<ProfilesMsg>) {
+    match s.modal {
+        .Closed => {}
+        .CreateNew { name } => {
+            modal_shell(mut v, "pm_create", "New profile", .Normal, p, .CloseModal) { mut v =>
+                settings_search_input(mut v, "pm_in", name, "Profile name", p) { move t =>
+                    .ModalTextChanged { text: t }
+                }
+                v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    neutral_button(mut v, "c", "Cancel", p, .CloseModal)
+                    primary_button(mut v, "ok", "Create", p, .ConfirmCreate)
+                }
+            }
+        }
+        .Rename { name, .. } => {
+            modal_shell(mut v, "pm_ren", "Rename profile", .Normal, p, .CloseModal) { mut v =>
+                settings_search_input(mut v, "pm_in", name, "New name", p) { move t =>
+                    .ModalTextChanged { text: t }
+                }
+                v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    neutral_button(mut v, "c", "Cancel", p, .CloseModal)
+                    primary_button(mut v, "ok", "Save", p, .ConfirmRename)
+                }
+            }
+        }
+        .ConfirmDelete { name, .. } => {
+            modal_shell(mut v, "pm_del", "Delete profile", .Normal, p, .CloseModal) { mut v =>
+                let st = text_style(mut v, p.text_muted, 13.0, ui.FACE_REGULAR)
+                v.text("msg", "Delete \"$name\" from the local Vault? Active profiles cannot be deleted.", st)
+                v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    neutral_button(mut v, "c", "Keep", p, .CloseModal)
+                    danger_button(mut v, "ok", "Delete", p, .ConfirmDelete)
+                }
+            }
+        }
+        .ExportCode { name, include_gameinfo, include_crosshair, code, .. } => {
+            modal_shell(mut v, "pm_exp_code", "Export mp1: share code — $name", .Large, p, .CloseModal) { mut v =>
+                let mono = v.style(ui.Style {
+                    bg: .Some(p.sunken)
+                    border: .Some(p.border)
+                    border_w: 1.0
+                    radius: 8.0
+                    pad: ui.Insets.all(10.0)
+                    color: .Some(p.text)
+                    font: ui.Font.sized(11.5, ui.FACE_MONO)
+                })
+                v.text("code", code, mono)
+                v.row("opts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    neutral_button(mut v, "gi", if include_gameinfo { "● gameinfo.gi: On" } else { "○ gameinfo.gi: Off" }, p, .ToggleIncludeGameinfo)
+                    neutral_button(mut v, "xh", if include_crosshair { "● Crosshair: On" } else { "○ Crosshair: Off" }, p, .ToggleIncludeCrosshair)
+                }
+                v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    copy_badge(mut v, "cp", "Copy code", s.copied_code, p, .CopyExportCode)
+                    primary_button(mut v, "done", "Done", p, .CloseModal)
+                }
+            }
+        }
+        .ExportFile { name, path, include_gameinfo, include_crosshair, .. } => {
+            modal_shell(mut v, "pm_exp_file", "Export .modprofile.json — $name", .Large, p, .CloseModal) { mut v =>
+                settings_search_input(mut v, "pm_path", path, "Output path", p) { move t =>
+                    .ModalTextChanged { text: t }
+                }
+                v.row("opts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    neutral_button(mut v, "gi", if include_gameinfo { "● gameinfo.gi: On" } else { "○ gameinfo.gi: Off" }, p, .ToggleIncludeGameinfo)
+                    neutral_button(mut v, "xh", if include_crosshair { "● Crosshair: On" } else { "○ Crosshair: Off" }, p, .ToggleIncludeCrosshair)
+                }
+                v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    neutral_button(mut v, "c", "Cancel", p, .CloseModal)
+                    primary_button(mut v, "ok", "Save file", p, .CloseModal)
+                }
+            }
+        }
+        .ImportCode { input, .. } => {
+            modal_shell(mut v, "pm_imp_code", "Import mp1: share code", .Large, p, .CloseModal) { mut v =>
+                settings_search_input(mut v, "pm_code", input, "Paste mp1:... share code", p) { move t =>
+                    .ModalTextChanged { text: t }
+                }
+                v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    neutral_button(mut v, "c", "Cancel", p, .CloseModal)
+                    primary_button(mut v, "ok", "Import", p, .SubmitImport)
+                }
+            }
+        }
+        .ImportFile { path, .. } => {
+            modal_shell(mut v, "pm_imp_file", "Import .modprofile.json", .Large, p, .CloseModal) { mut v =>
+                settings_search_input(mut v, "pm_path", path, "Path to .modprofile.json", p) { move t =>
+                    .ModalTextChanged { text: t }
+                }
+                v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    neutral_button(mut v, "c", "Cancel", p, .CloseModal)
+                    primary_button(mut v, "ok", "Import", p, .SubmitImport)
+                }
+            }
+        }
+        .DmmShareId { share_id, .. } => {
+            modal_shell(mut v, "pm_dmm", "DMM share ID", .Normal, p, .CloseModal) { mut v =>
+                let st = text_style(mut v, p.text, 13.0, ui.FACE_MONO)
+                v.text("sid", share_id, st)
+                v.row("btns", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                    primary_button(mut v, "done", "Close", p, .CloseModal)
+                }
+            }
+        }
+        .InterchangeV1 { json_preview, .. } => {
+            modal_shell(mut v, "pm_ic", "Interchange v1 export", .Large, p, .CloseModal) { mut v =>
+                let st = v.style(ui.Style {
+                    bg: .Some(p.sunken)
+                    border: .Some(p.border)
+                    border_w: 1.0
+                    radius: 8.0
+                    pad: ui.Insets.all(10.0)
+                    color: .Some(p.text_muted)
+                    font: ui.Font.sized(11.5, ui.FACE_MONO)
+                })
+                v.text("json", json_preview, st)
+                v.row("btns", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                    primary_button(mut v, "done", "Close", p, .CloseModal)
+                }
+            }
+        }
+    }
+}
+
+/// Draw the Vault-backed Profiles screen.
+pub fn draw_profiles(
+    s: ProfilesState,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ProfilesMsg>,
+) {
+    let pad_st = v.style(ui.Style { pad: ui.Insets.all(24.0) })
+    v.stack("profiles_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scroll("profiles_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 16.0, style: pad_st }) { mut v =>
+                v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    section_header(mut v, "sh", tr(lang, "profiles.title"), "Vault-backed profiles with portable mp1:, .modprofile.json, DMM, and Interchange v1 sharing.", p)
+                    v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        neutral_button(mut v, "imp_c", "Import code", p, .OpenImportCode)
+                        neutral_button(mut v, "imp_f", "Import file", p, .OpenImportFile)
+                        primary_button(mut v, "new", "New profile", p, .OpenCreate)
+                    }
+                }
+                if !s.status_banner.is_empty() {
+                    callout_banner(mut v, "p_banner", s.status_banner, "", .Ok, p)
+                }
+                if s.profiles.is_empty() {
+                    empty_state(mut v, "p_empty", .Profiles, "No profiles yet", "Create a profile to isolate mod sets and configs.", p)
+                } else {
+                    for i in 0u64..s.profiles.len() {
+                        let card = s.profiles[i]
+                        let cst = if card.active {
+                            v.style(ui.Style {
+                                bg: .Some(p.surface)
+                                border: .Some(p.accent)
+                                border_w: 1.0
+                                radius: 12.0
+                                squircle: true
+                                pad: ui.Insets.all(16.0)
+                            })
+                        } else {
+                            card_style(mut v, p, 16.0)
+                        }
+                        let nm_st = text_style(mut v, p.text, 14.5, ui.FACE_SEMIBOLD)
+                        let meta_st = text_style(mut v, p.text_muted, 12.0, ui.FACE_REGULAR)
+                        v.col("pc_$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: cst }) { mut v =>
+                            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.row("id_row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("nm", card.name, nm_st)
+                                    if card.active {
+                                        status_chip(mut v, "act", tr(lang, "common.active"), .Ok, p)
+                                    }
+                                }
+                                v.text("meta", "${card.enabled_count}/${card.mod_count} mods enabled • ${card.vault_disk_label}", meta_st)
+                            }
+                            v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.row("left", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    if !card.active {
+                                        neutral_button(mut v, "sw", "Activate", p, .Switch { id: card.id.clone() })
+                                    }
+                                    ghost_button(mut v, "ren", "Rename", p, .OpenRename { id: card.id.clone(), name: card.name.clone() })
+                                    ghost_button(mut v, "cln", "Clone", p, .Clone { id: card.id.clone() })
+                                    if !card.active {
+                                        ghost_button(mut v, "del", "Delete", p, .OpenDelete { id: card.id.clone(), name: card.name.clone() })
+                                    }
+                                }
+                                v.row("share", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    ghost_button(mut v, "mp1", "mp1:", p, .OpenExportCode { id: card.id.clone(), name: card.name.clone() })
+                                    ghost_button(mut v, "json", ".modprofile", p, .OpenExportFile { id: card.id.clone(), name: card.name.clone() })
+                                    ghost_button(mut v, "dmm", "DMM ID", p, .OpenDmmShare { id: card.id.clone() })
+                                    ghost_button(mut v, "ic", "Interchange v1", p, .OpenInterchange { id: card.id.clone() })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        draw_profile_modal(s, p, mut v)
+    }
+}

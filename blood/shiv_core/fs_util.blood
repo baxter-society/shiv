@@ -1,0 +1,257 @@
+/// Filesystem trust-boundary and atomic-write helpers backed by `std.sys.Fs` and `shiv_platform`.
+namespace shiv_core
+
+/// Strategy used by `clone_or_link` to materialize a file.
+@derive(Copy, Eq, Show)
+pub enum LinkStrategy {
+    Reflink,
+    Hardlink,
+    Copy,
+}
+
+/// Lightweight filesystem error for `fs_util` helpers.
+@derive(Eq, Show)
+pub enum FsError {
+    NotFound { path: str }
+    InvalidInput { path: str, detail: str }
+    TooLarge { path: str, limit: u64 }
+    Io { path: str, detail: str }
+}
+
+pub fn FsError.message(e: FsError) -> str {
+    match e {
+        .NotFound { path } => "not found: $path"
+        .InvalidInput { path, detail } => "invalid input for $path: $detail"
+        .TooLarge { path, limit } => "$path exceeds byte limit ($limit)"
+        .Io { path, detail } => "io error on $path: $detail"
+    }
+}
+
+/// Convert `std.sys.IoError` into `FsError`.
+pub fn fs_err_from_io(path: str, err: std.sys.IoError) -> FsError {
+    match err.kind {
+        .NotFound => .NotFound { path: path.clone() }
+        _ => .Io { path: path.clone(), detail: err.kind.message() }
+    }
+}
+
+/// Write `bytes` to `path` atomically (sibling temp file + `0o644` chmod + rename via `std.sys.Fs.write_atomic`).
+pub fn write_atomic(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { FsError } {
+    if (path_parent(path)) is .Some(par) {
+        if !par.is_empty() {
+            std.sys.Fs.make_dir_all(par) catch {
+                e => fail fs_err_from_io(par, e),
+            }
+        }
+    }
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        e => fail fs_err_from_io(path, e),
+    }
+}
+
+/// Write `bytes` to `path` atomically via `shiv_platform.write_atomic` (explicit `0o644` mode).
+pub fn write_atomic_platform(path: str, bytes: [u8]) -> () needs { shiv_platform.PlatformSys } fails { FsError } {
+    shiv_platform.write_atomic(path, bytes) catch {
+        e => fail .Io { path: path.clone(), detail: std.text.show(e) },
+    }
+}
+
+/// Materialize `src` at `dst` using reflink (`FICLONE`), hardlink, or copy via `shiv_platform.reflink_or_copy`.
+pub fn clone_or_link(src: str, dst: str) -> LinkStrategy needs { shiv_platform.PlatformSys, std.sys.Fs } fails { FsError } {
+    if (path_parent(dst)) is .Some(par) {
+        if !par.is_empty() {
+            std.sys.Fs.make_dir_all(par) catch {
+                e => fail fs_err_from_io(par, e),
+            }
+        }
+    }
+    let mode = shiv_platform.reflink_or_copy(src, dst) catch {
+        e => fail .Io { path: dst.clone(), detail: std.text.show(e) },
+    }
+    match mode {
+        .Reflinked => .Reflink
+        .Hardlinked => .Hardlink
+        .Copied => .Copy
+    }
+}
+
+/// Pure-`std.sys.Fs` copy helper (used when `PlatformSys` is not required by callers).
+pub fn copy_file_atomic(src: str, dst: str) -> () needs { std.sys.Fs } fails { FsError } {
+    let data = std.sys.Fs.read(src) catch {
+        e => fail fs_err_from_io(src, e),
+    }
+    write_atomic(dst, data.view_of())?
+}
+
+/// True when `path` is a regular file (following symlinks is avoided via `lstat`).
+pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st.kind == .File
+        .Err(_) => false
+    }
+}
+
+/// True when `path` exists and is a directory (follows symlinks if `resolve` succeeds).
+pub fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind == .Dir { return true }
+            if st.kind == .Symlink {
+                match (try std.sys.Fs.resolve(path)) {
+                    .Ok(real) => match (try std.sys.Fs.lstat(real)) {
+                        .Ok(rst) => rst.kind == .Dir
+                        .Err(_) => false
+                    }
+                    .Err(_) => false
+                }
+            } else {
+                false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+/// True when `path` exists and is a file (following symlinks).
+pub fn is_file_path(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind == .File { return true }
+            if st.kind == .Symlink {
+                match (try std.sys.Fs.resolve(path)) {
+                    .Ok(real) => match (try std.sys.Fs.lstat(real)) {
+                        .Ok(rst) => rst.kind == .File
+                        .Err(_) => false
+                    }
+                    .Err(_) => false
+                }
+            } else {
+                false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+/// True when `path` itself is a symbolic link (`lstat`).
+pub fn is_symlink_path(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st.kind == .Symlink
+        .Err(_) => false
+    }
+}
+
+/// True when anything stands at `path`.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// Ensure directory tree exists (`mkdir -p`).
+pub fn ensure_dir(path: str) -> () needs { std.sys.Fs } fails { FsError } {
+    std.sys.Fs.make_dir_all(path) catch {
+        e => fail fs_err_from_io(path, e),
+    }
+}
+
+/// Remove a file or symlink; missing file is success.
+pub fn remove_file_if_exists(path: str) -> () needs { std.sys.Fs } fails { FsError } {
+    std.sys.Fs.remove(path) catch {
+        e => {
+            if e.kind == .NotFound { return () }
+            fail fs_err_from_io(path, e)
+        }
+    }
+}
+
+/// Remove a directory tree recursively without following symlinks; missing path is success.
+pub fn remove_dir_all_readonly(path: str) -> () needs { std.sys.Fs } fails { FsError } {
+    std.sys.Fs.remove_tree(path) catch {
+        e => {
+            if e.kind == .NotFound { return () }
+            fail fs_err_from_io(path, e)
+        }
+    }
+}
+
+/// Read at most `max_bytes` from a regular non-symlink file at `path`.
+pub fn read_regular_bytes_limited(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { FsError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => fail fs_err_from_io(path, e),
+    }
+    if st.kind == .Symlink {
+        fail .InvalidInput { path: path.clone(), detail: "symlink refused" }
+    }
+    if st.kind != .File {
+        fail .InvalidInput { path: path.clone(), detail: "not a regular file" }
+    }
+    if st.len > max_bytes {
+        fail .TooLarge { path: path.clone(), limit: max_bytes }
+    }
+    let buf = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
+        e => {
+            if e.kind == .Invalid {
+                fail .TooLarge { path: path.clone(), limit: max_bytes }
+            }
+            fail fs_err_from_io(path, e)
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Read at most `max_bytes` of UTF-8 text from a regular non-symlink file at `path`.
+pub fn read_regular_string_limited(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { FsError } {
+    let bytes = read_regular_bytes_limited(path, max_bytes)?
+    std.text.from_utf8(bytes) catch {
+        _ => fail .InvalidInput { path: path.clone(), detail: "invalid UTF-8" },
+    }
+}
+
+/// True when `a` and `b` refer to the same regular file inode (`dev` + `inode` + `inode_hi`).
+pub fn same_file_identity(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let .Ok(sa) = (try std.sys.Fs.lstat(a)) else { return false }
+    let .Ok(sb) = (try std.sys.Fs.lstat(b)) else { return false }
+    if sa.kind != .File || sb.kind != .File { return false }
+    sa.dev == sb.dev && sa.inode == sb.inode && sa.inode_hi == sb.inode_hi && sa.inode != 0u64
+}
+
+/// Resolve symlink target if `path` is a symlink; otherwise return `path`.
+pub fn resolve_file(path: str) -> str needs { std.sys.Fs } fails { FsError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => fail fs_err_from_io(path, e),
+    }
+    if st.kind == .Symlink {
+        std.sys.Fs.resolve(path) catch {
+            e => fail fs_err_from_io(path, e),
+        }
+    } else {
+        path.clone()
+    }
+}
+
+/// True when `name` is a single safe path component (no separators, `.`, `..`, NUL, or control chars).
+pub fn is_plain_filename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b == 92u8 || b == 0u8 || b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Strip Windows verbatim (`\\?\`, `\??\`) prefixes while normalizing UNC paths.
+pub fn strip_windows_verbatim(path: str) -> str {
+    if path.starts_with("\\\\?\\UNC\\") {
+        let rest = path[8u64..path.len()]
+        return "\\\\$rest"
+    }
+    if path.starts_with("\\??\\UNC\\") {
+        let rest = path[8u64..path.len()]
+        return "\\\\$rest"
+    }
+    if path.starts_with("\\\\?\\") || path.starts_with("\\??\\") {
+        return path[4u64..path.len()].clone()
+    }
+    path.clone()
+}

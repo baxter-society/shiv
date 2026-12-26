@@ -1,0 +1,261 @@
+/// Browse screen view powered by `shiv_api.CatalogIndex`, `v.list` virtualization,
+/// and `v.col_rev` / `v.row_rev` memoization.
+namespace shiv_ui
+
+priv fn browse_heroes() -> Vec<str> {
+    ["Haze", "Bebop", "Seven", "Dynamo", "Lash", "Abrams", "Vindicta", "Pocket", "Paradox", "Infernus", "Viscous", "Wraith", "Ivy", "Shiv"]
+}
+
+priv fn browse_categories() -> Vec<str> {
+    ["Skins", "HUD", "Abilities", "Model Replacement", "VOs", "In-Game Music", "Quality of Life/Fixes"]
+}
+priv const BROWSE_GRID_COLS: u64 = 3u64
+priv const BROWSE_LIST_WINDOW: u64 = 24u64
+
+/// Draw the custom `dmm-source` registries manager modal (`browse-registries`).
+priv fn draw_registries_modal(
+    s: BrowseState,
+    p: Palette,
+    mut v: ui.View<BrowseMsg>,
+) {
+    scr_modal(mut v, "registries-modal", .Large, "Custom Mod Registries", p, .CloseRegistries, |mut v| {
+        let muted_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+        let title_st = scr_text_style(mut v, 13.0, ui.FACE_SEMIBOLD, p.text)
+        let mono_st = scr_mono_style(mut v, 11.5, p.text_subtle)
+        v.text("intro", "Add reviewed dmm-source descriptor URLs (HTTPS only). Origins are pinned on first trust.", muted_st)
+        v.row("add-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            scr_field(mut v, "url-input", "https://example.com/dmm-source.json", s.registry_url_input, p, .Fill, { move text => .SetRegistryUrl { url: text } })
+            scr_btn(mut v, "add-btn", "Add source", p, .Primary, false, .AddRegistry)
+        })
+        if s.registry_error is .Some(err) {
+            scr_notice(mut v, "reg-err", err, p, 3u8)
+        }
+        let panel_st = v.style(ui.Style {
+            bg: .Some(p.sunken)
+            radius: 10.0
+            pad: ui.Insets.all(12.0)
+        })
+        v.col("reg-list", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: panel_st }, |mut v| {
+            if s.registries.is_empty() {
+                v.text("empty", "No custom registries configured.", muted_st)
+            } else {
+                for i in 0u64..s.registries.len() {
+                    let r = s.registries[i]
+                    v.row("reg-$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                            v.text("name", r.name, title_st)
+                            v.text("url", r.descriptor_url, mono_st)
+                        })
+                        v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            scr_switch(mut v, "en", if r.enabled { "Enabled" } else { "Off" }, r.enabled, p, .ToggleRegistry { idx: i })
+                            scr_btn(mut v, "rm", "Remove", p, .Danger, false, .RemoveRegistry { idx: i })
+                        })
+                    })
+                    if i + 1u64 < s.registries.len() {
+                        scr_divider_h(mut v, "rdiv-$i", p)
+                    }
+                }
+            }
+        })
+    })
+}
+
+/// Draw the anchored hero filter popover.
+priv fn draw_hero_popover(
+    s: BrowseState,
+    p: Palette,
+    mut v: ui.View<BrowseMsg>,
+) {
+    let pop_st = scr_raised_style(mut v, p, 12.0, 10.0)
+    let hdr_st = scr_text_style(mut v, 10.5, ui.FACE_SEMIBOLD, p.text_subtle)
+    v.col("hero-pop", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: pop_st }, |mut v| {
+        v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("hdr", "FILTER BY HERO", hdr_st)
+            scr_btn(mut v, "all-heroes", "All heroes", p, if s.active_hero is .None { .Selected } else { .Ghost }, false, .SetHero { hero: .None })
+        })
+        let heroes = browse_heroes()
+        v.row("row-a", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            for i in 0u64..7u64 {
+                let h = heroes[i].clone()
+                let selected = s.active_hero is .Some(cur) && cur == h
+                scr_btn(mut v, "h-$i", h.clone(), p, if selected { .Selected } else { .Neutral }, false, .SetHero { hero: .Some(h) })
+            }
+        })
+        v.row("row-b", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            for i in 7u64..heroes.len() {
+                let h = heroes[i].clone()
+                let selected = s.active_hero is .Some(cur) && cur == h
+                scr_btn(mut v, "h-$i", h.clone(), p, if selected { .Selected } else { .Neutral }, false, .SetHero { hero: .Some(h) })
+            }
+        })
+    })
+}
+
+/// Draw the full Browse screen (`v.list` virtualized, `v.col_rev`/`v.row_rev` memoized).
+pub fn draw_browse(
+    s: BrowseState,
+    p: Palette,
+    lang: str,
+    mut v: ui.View<BrowseMsg>,
+) {
+    let _ = lang
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.all(20.0) })
+    let sub = "${s.filtered.len()} of ${count_noun(s.mods.len(), "mod", "mods")} indexed"
+    v.stack("browse-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col_rev("browse-main", s.col_rev, ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: bg_st }, |mut v| {
+            scr_page_header(mut v, "hdr", "Browse Mods", sub, p, |mut v| {
+                scr_btn(mut v, "registries", "Registries (${s.registries.len()})", p, .Neutral, false, .OpenRegistries)
+                let view_lbl = if s.view_mode is .Grid { "List view" } else { "Grid view" }
+                scr_btn(mut v, "view-mode", view_lbl, p, .Primary, false, .ToggleViewMode)
+            })
+            if s.notice is .Some(msg) {
+                scr_notice(mut v, "notice", msg, p, 1u8)
+            }
+            // Search & filter bar
+            v.row("toolbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                scr_field(mut v, "search", "Search mods, heroes, authors...", s.search, p, .Fill, { move text => .SetSearch { text } })
+                if !s.search.is_empty() {
+                    scr_btn(mut v, "clr", "Clear", p, .Ghost, false, .ClearSearch)
+                }
+                let hero_lbl = match s.active_hero {
+                    .Some(h) => "Hero: $h"
+                    .None => "Hero: All"
+                }
+                scr_btn(mut v, "hero-btn", hero_lbl, p, if s.active_hero is .Some(_) { .Selected } else { .Neutral }, false, .ToggleHeroPopover)
+                scr_btn(mut v, "src-btn", browse_source_label(s.active_source), p, .Neutral, false, .CycleSource)
+                let next_sort: shiv_api.SortKey = match s.sort {
+                    .MostDownloaded => .MostLiked
+                    .MostLiked => .Newest
+                    .Newest => .Updated
+                    .Updated => .Name
+                    .Name => .MostDownloaded
+                }
+                scr_btn(mut v, "sort-btn", "Sort: ${browse_sort_label(s.sort)}", p, .Neutral, false, .SetSort { sort: next_sort })
+                scr_switch(mut v, "nsfw-sw", "Hide NSFW", s.hide_nsfw, p, .ToggleHideNsfw)
+            })
+            if s.hero_popover_open {
+                draw_hero_popover(s, p, mut v)
+            }
+            // Category pills row
+            v.row("cats", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                scr_btn(mut v, "cat-all", "All", p, if s.active_category is .None { .Selected } else { .Ghost }, false, .SetCategory { category: .None })
+                let cats = browse_categories()
+                for i in 0u64..cats.len() {
+                    let cat = cats[i].clone()
+                    let active = s.active_category is .Some(c) && c == cat
+                    scr_btn(mut v, "cat-$i", cat.clone(), p, if active { .Selected } else { .Ghost }, false, .SetCategory { category: .Some(cat) })
+                }
+            })
+            // Catalog body
+            match s.status {
+                .Idle => {
+                    scr_empty_state(mut v, "idle", "Catalog not loaded", "Connect to Deadlock Mods or load sample data.", p)
+                }
+                .Loading => {
+                    scr_empty_state(mut v, "loading", "Syncing catalog index...", "Building compact 36-byte SoA search rows.", p)
+                }
+                .Error { detail } => {
+                    scr_notice(mut v, "err", detail, p, 3u8)
+                    scr_btn(mut v, "retry", "Retry", p, .Primary, false, .RetryLoad)
+                }
+                .Ready => {
+                    if s.filtered.is_empty() {
+                        scr_empty_state(mut v, "empty", "No mods match your filters", "Try clearing the search query or selecting All categories.", p)
+                    } else if s.view_mode is .List {
+                        let total = s.filtered.len()
+                        let first = if s.scroll_first >= total { 0u64 } else { s.scroll_first }
+                        let end = std.num.min<u64>(total, first + BROWSE_LIST_WINDOW)
+                        let at = ui.ListAt { first, end, anchor: first, top: s.scroll_top, sticky: .None, count: total }
+                        v.list("mod-list", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, at, |mut v| {
+                            for pos in first..end {
+                                let dto_idx = s.filtered[pos].to_u64()
+                                let dto = s.mods[dto_idx]
+                                let card = mod_card_from_dto(dto, ModStatusFlags {
+                                    installed: s.installed_ids.contains(dto.id)
+                                    has_update: s.update_ids.contains(dto.id)
+                                    nsfw_revealed: s.revealed_nsfw.contains(dto.id)
+                                })
+                                let thumb_id = s.thumb_slots.lookup(dto.thumbnail_url ?? "")
+                                v.row_rev("lrow-$pos", s.row_rev, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                                    draw_mod_list_row(
+                                        mut v,
+                                        "card",
+                                        card,
+                                        thumb_id,
+                                        p,
+                                        .OpenDetail { mod_id: dto.id.clone() },
+                                        .InstallOrUpdateMod { mod_id: dto.id.clone() },
+                                    )
+                                })
+                            }
+                        })
+                    } else {
+                        let total = s.filtered.len()
+                        let row_count = (total + BROWSE_GRID_COLS - 1u64) / BROWSE_GRID_COLS
+                        let first = if s.scroll_first >= row_count { 0u64 } else { s.scroll_first }
+                        let end = std.num.min<u64>(row_count, first + 10u64)
+                        let at = ui.ListAt { first, end, anchor: first, top: s.scroll_top, sticky: .None, count: row_count }
+                        v.list("mod-grid", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, at, |mut v| {
+                            for r in first..end {
+                                v.row_rev("grow-$r", s.row_rev, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
+                                    for c in 0u64..BROWSE_GRID_COLS {
+                                        let pos = r * BROWSE_GRID_COLS + c
+                                        if pos < total {
+                                            let dto_idx = s.filtered[pos].to_u64()
+                                            let dto = s.mods[dto_idx]
+                                            let card = mod_card_from_dto(dto, ModStatusFlags {
+                                                installed: s.installed_ids.contains(dto.id)
+                                                has_update: s.update_ids.contains(dto.id)
+                                                nsfw_revealed: s.revealed_nsfw.contains(dto.id)
+                                            })
+                                            let thumb_id = s.thumb_slots.lookup(dto.thumbnail_url ?? "")
+                                            draw_mod_grid_card(
+                                                mut v,
+                                                "card-$c",
+                                                card,
+                                                thumb_id,
+                                                p,
+                                                .OpenDetail { mod_id: dto.id.clone() },
+                                                .InstallOrUpdateMod { mod_id: dto.id.clone() },
+                                            )
+                                        } else {
+                                            v.spacer("pad-$c", .Fill, .Fixed { pt: 1.0 })
+                                        }
+                                    }
+                                })
+                            }
+                        })
+                    }
+                }
+            }
+        })
+        // Transient modals on overlay layer
+        if s.detail is .Some(d) {
+            let thumb_id = s.thumb_slots.lookup(d.mod_dto.thumbnail_url ?? "")
+            draw_detail_modal(
+                mut v,
+                d,
+                thumb_id,
+                p,
+                .CloseDetail,
+                |tab| .SetDetailTab { tab },
+                .InstallOrUpdateMod { mod_id: d.mod_dto.id.clone() },
+                .ToggleDetailNsfw,
+                .OpenComponentPicker { mod_id: d.mod_dto.id.clone() },
+            )
+        }
+        if s.component_picker is .Some(pk) {
+            draw_component_picker_modal(
+                mut v,
+                pk,
+                p,
+                .CloseComponentPicker,
+                |cid| .ToggleComponent { component_id: cid.clone() },
+                .ConfirmComponents,
+            )
+        }
+        if s.registries_open {
+            draw_registries_modal(s, p, mut v)
+        }
+    })
+}

@@ -1,0 +1,221 @@
+/// Activity screen: live install/download queue, progress bars, retry targets, and log.
+namespace shiv_ui
+
+/// Status of one queued background operation.
+@derive(Copy, Eq, Show)
+pub enum QueueStatus {
+    Queued,
+    Running,
+    Done,
+    Failed,
+}
+
+/// Severity of one activity log entry.
+@derive(Copy, Eq, Show)
+pub enum ActivityLogLevel {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+/// One active or recent item in the queue.
+@derive(Eq, Show)
+pub struct QueueItem {
+    pub id: u64,
+    pub title: str,
+    pub subtitle: str,
+    pub progress: f32 = 0.0,
+    pub status: QueueStatus = .Queued,
+    pub error_detail: str = "",
+}
+
+/// One timestamped event in the activity log.
+@derive(Eq, Show)
+pub struct ActivityLogEntry {
+    pub id: u64,
+    pub time_label: str,
+    pub level: ActivityLogLevel,
+    pub message: str,
+}
+
+/// Mutable state for the Activity screen.
+@derive(Eq, Show)
+pub struct ActivityState {
+    pub queue: Vec<QueueItem> = [],
+    pub log: Vec<ActivityLogEntry> = [],
+    pub show_only_errors: bool = false,
+}
+
+/// Messages handled by `update_activity`.
+@derive(Copy, Eq, Show)
+pub enum ActivityMsg {
+    Retry { id: u64 },
+    Dismiss { id: u64 },
+    ClearFinished,
+    ClearLog,
+    ToggleErrorsOnly,
+}
+
+/// Update `ActivityState` in response to `msg`.
+pub fn update_activity(mut s: ActivityState, msg: ActivityMsg) {
+    match msg {
+        .Retry { id } => {
+            for i in 0u64..s.queue.len() {
+                if s.queue[i].id == id && s.queue[i].status is .Failed {
+                    s.queue[i].status = .Queued
+                    s.queue[i].progress = 0.0
+                    s.queue[i].error_detail = ""
+                    break
+                }
+            }
+        }
+        .Dismiss { id } => {
+            let next: Vec<QueueItem> = []
+            for i in 0u64..s.queue.len() {
+                if s.queue[i].id != id {
+                    next.push(s.queue[i].clone())
+                }
+            }
+            s.queue = next
+        }
+        .ClearFinished => {
+            let next: Vec<QueueItem> = []
+            for i in 0u64..s.queue.len() {
+                let st = s.queue[i].status
+                if !(st is .Done) {
+                    next.push(s.queue[i].clone())
+                }
+            }
+            s.queue = next
+        }
+        .ClearLog => {
+            s.log = []
+        }
+        .ToggleErrorsOnly => {
+            s.show_only_errors = !s.show_only_errors
+        }
+    }
+}
+
+priv fn draw_progress_bar(mut v: ui.View<ActivityMsg>, key: str, progress: f32, tone: Tone, p: Palette) {
+    let clamped = std.num.clamp(progress, 0.0, 1.0)
+    let fill_col = match tone {
+        .Ok => p.ok
+        .Danger => p.danger
+        .Warn => p.warn
+        _ => p.accent
+    }
+    let track_st = v.style(ui.Style { bg: .Some(p.sunken), radius: 3.0 })
+    let fill_st = v.style(ui.Style { bg: .Some(fill_col), radius: 3.0 })
+    let bar_w: f32 = 220.0
+    v.row(key, ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+        if clamped > 0.01 {
+            v.rect("fill", ui.Box { w: .Fixed { pt: bar_w * clamped }, h: .Fixed { pt: 6.0 }, style: fill_st })
+        }
+    }
+}
+
+/// Draw the Activity screen (live queue + recent event log).
+pub fn draw_activity(
+    s: ActivityState,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ActivityMsg>,
+) {
+    let pad_st = v.style(ui.Style { pad: ui.Insets.all(24.0) })
+    v.scroll("activity_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 20.0, style: pad_st }) { mut v =>
+            v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                section_header(mut v, "sh", tr(lang, "activity.title"), "Live download queue, retry targets, and local operation log.", p)
+                v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    neutral_button(mut v, "clr_done", "Clear finished", p, .ClearFinished)
+                    ghost_button(mut v, "flt", if s.show_only_errors { "Show all" } else { "Errors only" }, p, .ToggleErrorsOnly)
+                    ghost_button(mut v, "clr_log", "Clear log", p, .ClearLog)
+                }
+            }
+
+            // Live queue
+            settings_section(mut v, "q_sec", "Queue", p) { mut v =>
+                if s.queue.is_empty() {
+                    empty_state(mut v, "q_empty", .Activity, "Nothing in the queue", "Installs, repairs, and profile switches appear here.", p)
+                } else {
+                    settings_card(mut v, "q_card", p) { mut v =>
+                        for i in 0u64..s.queue.len() {
+                            if i > 0u64 {
+                                settings_card_divider(mut v, "qd_$i", p)
+                            }
+                            let item = s.queue[i]
+                            let (chip_lbl, chip_tone): (str, Tone) = match item.status {
+                                .Queued => ("Queued", .Neutral)
+                                .Running => ("Running", .Accent)
+                                .Done => ("Done", .Ok)
+                                .Failed => ("Failed", .Danger)
+                            }
+                            let r_st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 10.0) })
+                            let t_st = text_style(mut v, p.text, 13.0, ui.FACE_MEDIUM)
+                            let s_st = text_style(mut v, p.text_muted, 11.5, ui.FACE_REGULAR)
+                            v.row("qi_$i", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween, style: r_st }) { mut v =>
+                                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                    v.row("tr", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("t", item.title, t_st)
+                                        status_chip(mut v, "st", chip_lbl, chip_tone, p)
+                                    }
+                                    if !item.subtitle.is_empty() {
+                                        v.text("s", item.subtitle, s_st)
+                                    }
+                                    if !item.error_detail.is_empty() {
+                                        let e_st = text_style(mut v, p.danger, 11.5, ui.FACE_REGULAR)
+                                        v.text("err", item.error_detail, e_st)
+                                    }
+                                    draw_progress_bar(mut v, "pb", item.progress, chip_tone, p)
+                                }
+                                v.row("btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    if item.status is .Failed {
+                                        primary_button(mut v, "rty", "Retry", p, .Retry { id: item.id })
+                                    }
+                                    ghost_button(mut v, "dis", "Dismiss", p, .Dismiss { id: item.id })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Activity log
+            settings_section(mut v, "l_sec", "Activity log", p) { mut v =>
+                if s.log.is_empty() {
+                    empty_state(mut v, "l_empty", .Info, "No events yet", "Recent actions will be recorded here.", p)
+                } else {
+                    settings_card(mut v, "l_card", p) { mut v =>
+                        let shown = 0u64
+                        for i in 0u64..s.log.len() {
+                            let e = s.log[i]
+                            if s.show_only_errors && !(e.level is .Error) && !(e.level is .Warn) {
+                                continue
+                            }
+                            if shown > 0u64 {
+                                settings_card_divider(mut v, "ld_$i", p)
+                            }
+                            shown += 1u64
+                            let (lbl, tone): (str, Tone) = match e.level {
+                                .Info => ("Info", .Neutral)
+                                .Ok => ("OK", .Ok)
+                                .Warn => ("Warn", .Warn)
+                                .Error => ("Error", .Danger)
+                            }
+                            let r_st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0) })
+                            let ts_st = text_style(mut v, p.text_subtle, 11.0, ui.FACE_MONO)
+                            let msg_st = text_style(mut v, p.text, 12.5, ui.FACE_REGULAR)
+                            v.row("le_$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: r_st }) { mut v =>
+                                v.text("ts", e.time_label, ts_st)
+                                status_chip(mut v, "lv", lbl, tone, p)
+                                v.text("m", e.message, msg_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

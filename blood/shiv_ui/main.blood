@@ -1,0 +1,205 @@
+/// Entry point for `shiv_ui.main`.
+/// Handles CLI dispatch via `cli_wire.blood`, single-instance forwarding,
+/// `--scene`, `--headless-render <png> [--frames N]`, `--size WxH`, `--scale S`,
+/// `--bench`, and live native GPU window execution with zero unbounded idle timers.
+namespace shiv_ui
+
+priv const SHIV_VERSION: str = "0.1.0"
+
+/// Build initial `ShellState` configured for any of the 32 named showcase scenes.
+pub fn state_for_scene(scene_name: Option<str>, vw: f32, vh: f32) -> ShellState {
+    state_for_scene_with_env(scene_name, vw, vh, .None, .None)
+}
+
+/// Build initial `ShellState` with explicit `SHIV_SCENE_THEME` / `SHIV_SCENE_MODE` overrides.
+pub fn state_for_scene_with_env(
+    scene_name: Option<str>,
+    vw: f32,
+    vh: f32,
+    env_theme: Option<str>,
+    env_mode: Option<str>,
+) -> ShellState {
+    let s = ShellState { stage_w: vw, stage_h: vh }
+    let .Some(name) = scene_name else { return s }
+    let .Some(spec) = resolve_scene(name, env_theme, env_mode) else {
+        s.boot = .Sample
+        seed_browse_sample(mut s.browse)
+        return s
+    }
+    s.boot = .Sample
+    s.screen = spec.screen
+    s.prefs.theme = spec.theme
+    s.prefs.mode = spec.mode
+    s.prefs.lang = .Fixed { code: spec.lang.clone() }
+    s.prefs.sidebar_collapsed = spec.sidebar_collapsed
+    if spec.compact {
+        s.settings.nav_layout = .TopbarCompact
+    } else if spec.topbar {
+        s.settings.nav_layout = .Topbar
+    }
+    seed_browse_sample(mut s.browse)
+    seed_installed_sample(mut s.installed)
+    seed_complock_sample(mut s.complock)
+    seed_config_sample(mut s.config)
+    seed_crosshair_sample(mut s.crosshair)
+    seed_repair_sample(mut s.repair)
+    s.profiles.profiles.push(ProfileCard {
+        id: "comp"
+        name: "Competitive"
+        active: false
+        mod_count: 14u32
+        enabled_count: 12u32
+        vault_disk_label: "420 MB"
+    })
+    s.profiles.profiles.push(ProfileCard {
+        id: "skins"
+        name: "Skins Showcase"
+        active: false
+        mod_count: 38u32
+        enabled_count: 38u32
+        vault_disk_label: "1.9 GB"
+    })
+    s.activity.queue.push(QueueItem {
+        id: 1u64
+        title: "Brass HUD Pack"
+        subtitle: "Extracting VPK entries..."
+        progress: 0.68
+        status: .Running
+    })
+    s.activity.queue.push(QueueItem {
+        id: 2u64
+        title: "Deadlock Sounds"
+        subtitle: "Network timeout"
+        progress: 0.25
+        status: .Failed
+        error_detail: "TLS handshake failed"
+    })
+    s.activity.log.push(ActivityLogEntry {
+        id: 1u64
+        time_label: "12:04"
+        level: .Ok
+        message: "Switched to Default profile."
+    })
+    if spec.show_update_toast {
+        s.updater.phase = .Available { version: "0.32.0", notes: "Pure Blood rewrite: faster startup and lower RAM." }
+        s.updater.toast_dismissed = false
+    }
+    if spec.show_theme_picker {
+        theme_picker_open(mut s.settings, spec.theme)
+    }
+    if spec.show_profile_share {
+        s.profiles.modal = .ExportCode {
+            id: "comp"
+            name: "Competitive"
+            include_gameinfo: true
+            include_crosshair: true
+            code: "mp1:eJzLSM3JyVcozy/KSVHSUQooyk/LzEktAgBjAAfg"
+        }
+    }
+    if spec.show_registries {
+        browse_open_registries(mut s.browse)
+    }
+    if spec.show_detail {
+        if s.browse.mods.len() > 0u64 {
+            let first_id = s.browse.mods[0].id
+            browse_open_detail(mut s.browse, first_id)
+        }
+    }
+    if spec.complock_compare {
+        s.complock.compare_mode = true
+    }
+    if spec.settings_danger {
+        s.settings.active_section = .DangerZone
+    }
+    s
+}
+
+priv fn run_headless_render(
+    mut s: ShellState,
+    out_path: str,
+    vw: f32,
+    vh: f32,
+    scale: f64,
+    frames: u64,
+) -> u8 needs { std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    let p = s.palette()
+    let mode: ui.SurfaceMode = if scale >= 1.5 { .Headless { scale: .Retina2x } } else { .Headless { scale: .Scale1x } }
+    let sh = ui.Window.open(vw, vh, "Shiv", tokens_theme_for(p), mode)
+    defer sh.close()
+    upload_builtin_textures(mut sh, mut s)
+    let sc = ui.Scene.open<ShellMsg>(512, vw, vh)
+    sc.prefer(.Instant)
+    let n = if frames == 0u64 { 2u64 } else { frames }
+    for _ in 0u64..n {
+        let kind = sc.step_host_with(s, mut sh, draw_shell)
+        let _ = sh.present(mut sc, kind, false)
+    }
+    let ok = sh.screenshot(out_path)
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn try_forward_single_instance(uri: Option<str>) -> bool needs { shiv_platform.PlatformSys, std.sys.Env } {
+    let .Some(link) = uri else { return false }
+    if !shiv_platform.validate_deep_link(link) { return false }
+    let sock = shiv_platform.single_instance_socket_path()
+    let r = try { shiv_platform.forward_deep_link(sock, link, 500u32)?; true }
+    r.is_ok()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, shiv_platform.PlatformSys } {
+        let raw_args = std.os.args()
+        let parsed = shiv_app.parse_cli(raw_args.view_of(), SHIV_VERSION)
+        match parsed {
+            .Print(txt) => {
+                std.sys.Stdio.write_out(std.bytes.of_str("$txt\n")) catch { std.sys.IoError => return 1u8 }
+                0u8
+            }
+            .Fail(err) => {
+                std.sys.Stdio.eprintln(err)
+                2u8
+            }
+            .Command(cmd) => {
+                let out = run_cli_command(cmd)
+                if !out.stdout.is_empty() {
+                    std.sys.Stdio.write_out(std.bytes.of_str(out.stdout)) catch { std.sys.IoError => return 1u8 }
+                }
+                if !out.stderr.is_empty() {
+                    std.sys.Stdio.eprintln(out.stderr)
+                }
+                out.exit_code
+            }
+            .Run { uri, ui: opts } => {
+                if opts.bench {
+                    std.sys.Stdio.write_out(std.bytes.of_str("shiv bench: use Wave 4 perf-bench harness.\n")) catch { std.sys.IoError => return 1u8 }
+                    return 0u8
+                }
+                if !opts.is_headless_or_scene() && try_forward_single_instance(uri) {
+                    return 0u8
+                }
+                let (w_u32, h_u32) = opts.size ?? (1280u32, 800u32)
+                let vw = w_u32.to_f32()
+                let vh = h_u32.to_f32()
+                let scale = opts.scale ?? 1.0
+                let env_theme = std.sys.Env.var("SHIV_SCENE_THEME")
+                let env_mode = std.sys.Env.var("SHIV_SCENE_MODE")
+                let s = if env_theme is .None && env_mode is .None {
+                    state_for_scene(opts.scene, vw, vh)
+                } else {
+                    state_for_scene_with_env(opts.scene, vw, vh, env_theme, env_mode)
+                }
+                if opts.scene is .None {
+                    if shiv_core.settings_default_path() is .Some(sp) {
+                        if load_ui_prefs_from(sp) is .Some(loaded_prefs) {
+                            s.prefs = loaded_prefs
+                        }
+                    }
+                }
+                if opts.headless_render is .Some(png_path) {
+                    return run_headless_render(mut s, png_path, vw, vh, scale, opts.frames)
+                }
+                run_live_window(move s, vw, vh)
+            }
+        }
+    }
+}

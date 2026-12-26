@@ -1,0 +1,213 @@
+/// Crosshair Studio view featuring a crisp 1:1 Panorama-matched `v.canvas` renderer
+/// driven directly by `shiv_core.crosshair_compute_layout`.
+namespace shiv_ui
+
+priv fn xh_fill_rect(
+    mut ctx: ui.canvas.Ctx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ink: ui.Color,
+) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    ctx.tri_solid(p0, p1, p2, ink, 0u32)
+    ctx.tri_solid(p0, p2, p3, ink, 0u32)
+}
+
+/// Crisp 1:1 Panorama-matched crosshair painter driven by `shiv_core.crosshair_compute_layout`.
+priv fn xh_paint_preview(
+    mut ctx: ui.canvas.Ctx,
+    cfg: shiv_core.CrosshairConfig,
+    scale: f32,
+    zoom: f32,
+    backdrop: CrosshairBackdrop,
+) {
+    let bw = ctx.bounds.w
+    let bh = ctx.bounds.h
+    let cx = bw * 0.5
+    let cy = bh * 0.5
+
+    // Subtle reference crosshair hairlines along canvas center
+    let ref_ink = if backdrop is .Bright { ui.Color.srgb(0, 0, 0, 0.08) } else { ui.Color.srgb(255, 255, 255, 0.07) }
+    let ref_st = ui.canvas.StrokeStyle { width: 1.0, ink: ref_ink }
+    ctx.line(ui.canvas.Pt.new(cx, 0.0), ui.canvas.Pt.new(cx, bh), ref_st)
+    ctx.line(ui.canvas.Pt.new(0.0, cy), ui.canvas.Pt.new(bw, cy), ref_st)
+
+    let layout = shiv_core.crosshair_compute_layout(cfg, scale * zoom)
+    let pip_col = ui.Color.srgb(cfg.color.r, cfg.color.g, cfg.color.b, cfg.pip_opacity)
+    let out_col = ui.Color.srgb(cfg.outline_color.r, cfg.outline_color.g, cfg.outline_color.b, cfg.pip_outline_opacity)
+    let dot_col = ui.Color.srgb(cfg.color.r, cfg.color.g, cfg.color.b, cfg.dot_opacity)
+    let dot_out_col = ui.Color.srgb(cfg.outline_color.r, cfg.outline_color.g, cfg.outline_color.b, cfg.dot_outline_opacity)
+
+    // 1. Pip outlines (exact Panorama bounds)
+    if cfg.pip_border_enabled() {
+        for r in layout.pip_outlines {
+            xh_fill_rect(mut ctx, cx + r.x, cy + r.y, r.w, r.h, out_col)
+        }
+    }
+    // 2. Pip fills
+    if cfg.pip_opacity > 0.0 {
+        for r in layout.pips {
+            xh_fill_rect(mut ctx, cx + r.x, cy + r.y, r.w, r.h, pip_col)
+        }
+    }
+    // 3. Center dot outline & fill
+    if cfg.dot_outline_opacity > 0.0 && layout.dot_outline_size > 0.0 && cfg.dot_opacity > 0.0 {
+        let osz = layout.dot_outline_size
+        xh_fill_rect(mut ctx, cx - osz * 0.5, cy - osz * 0.5, osz, osz, dot_out_col)
+    }
+    if cfg.dot_opacity > 0.0 && layout.dot_size > 0.0 {
+        let dsz = layout.dot_size
+        xh_fill_rect(mut ctx, cx - dsz * 0.5, cy - dsz * 0.5, dsz, dsz, dot_col)
+    }
+}
+
+priv fn draw_xh_slider(
+    mut v: ui.View<CrosshairMsg>,
+    key: str,
+    label: str,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    step_v: f32,
+    p: Palette,
+    on_change: |f32| -> CrosshairMsg,
+) {
+    let lbl_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+    let val_st = scr_mono_style(mut v, 11.5, p.text)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.text("lbl", label, lbl_st)
+        v.row("ctrl", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            scr_slider(mut v, "sl", value, min_v, max_v, step_v, 170.0, p, on_change)
+            let iv = value.to_i64()
+            let txt = if step_v < 0.5 { "$value" } else { "$iv" }
+            v.text("val", txt, val_st)
+        })
+    })
+}
+
+/// Draw the Crosshair Studio screen.
+pub fn draw_crosshair(
+    s: CrosshairState,
+    p: Palette,
+    lang: str,
+    mut v: ui.View<CrosshairMsg>,
+    textures: UiTextures = UiTextures {},
+) {
+    let _ = lang
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.all(20.0) })
+    let sub = if s.dirty { "Unsaved geometry edits  ·  1:1 Panorama layout" } else { "Synced with citadel_hero_settings.lst" }
+    v.col("crosshair-root", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: bg_st }, |mut v| {
+        scr_page_header(mut v, "hdr", "Crosshair Studio", sub, p, |mut v| {
+            scr_btn(mut v, "reset", "Reset defaults", p, .Ghost, false, .ResetDefaults)
+            scr_btn(mut v, "export", "Encode code", p, .Neutral, false, .ExportShareCode)
+            scr_btn(mut v, "write", "Write to Deadlock", p, .Primary, false, .WriteToConfig)
+        })
+        if s.notice is .Some(msg) {
+            scr_notice(mut v, "notice", msg, p, 1u8)
+        }
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 14.0, align: .Start }, |mut v| {
+            // Left: Live canvas preview + zoom/backdrop + share code
+            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+                let card_st = scr_card_style(mut v, p, 14.0, 12.0)
+                let h_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.text)
+                let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+                let cfg = s.config
+                let scale = s.scale
+                let zoom = s.zoom
+                let bd = s.backdrop
+                v.col("preview-card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }, |mut v| {
+                    v.row("bar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                        v.text("title", "Live Panorama Preview (${zoom.to_i64()}×)", h_st)
+                        let bd_tabs: [str] = ["Dark", "Bright", "Sky", "Arena"]
+                        scr_tabs(mut v, "bd-tabs", bd_tabs, bd.index(), p, |idx| .SetBackdrop { backdrop: CrosshairBackdrop.from_index(idx) })
+                    })
+                    let cvs_st = v.style(ui.Style { bg: .Some(bd.color()), radius: 10.0, clip_children: true })
+                    let bg_img: Option<ui.ImageId> = match bd {
+                        .Arena => textures.crosshair_street
+                        .Sky => textures.crosshair_sandbox
+                        _ => .None
+                    }
+                    v.stack("xh-stage", ui.Box { w: .Fixed { pt: 520.0 }, h: .Fixed { pt: 280.0 }, align: .Center, justify: .Center, style: cvs_st }, |mut v| {
+                        if bg_img is .Some(img_id) {
+                            v.image("xh-bg", ui.Size { w: 520.0, h: 280.0 }, img_id)
+                        }
+                        v.canvas_static("xh-canvas", ui.Size { w: 520.0, h: 280.0 }, |mut ctx| {
+                            xh_paint_preview(mut ctx, cfg, scale, zoom, bd)
+                        })
+                    })
+                    v.row("zoom-bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        v.text("zlbl", "Zoom:", muted_st)
+                        let zooms: [f32] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+                        for zi in 0u64..zooms.len() {
+                            let z = zooms[zi]
+                            let active = (s.zoom - z) > -0.1 && (s.zoom - z) < 0.1
+                            scr_btn(mut v, "z-$zi", "${z.to_i64()}×", p, if active { .Selected } else { .Ghost }, false, .SetZoom { zoom: z })
+                        }
+                    })
+                })
+                // Share code import/export card
+                v.col("code-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
+                    v.text("ctitle", "Share Code (Local + API Compatible)", h_st)
+                    let mono_st = scr_mono_style(mut v, 11.5, p.accent)
+                    let code_well = v.style(ui.Style { bg: .Some(p.sunken), radius: 8.0, pad: ui.Insets.all(8.0) })
+                    v.row("out-well", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: code_well }, |mut v| {
+                        v.text("out", s.share_code_output, mono_st)
+                        copy_badge(mut v, "cp-code", "Copy code", false, p, .ExportShareCode)
+                    })
+                    v.row("imp-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        scr_field(mut v, "imp-in", "Paste share code to import...", s.share_code_input, p, .Fill, { move text => .SetShareCodeInput { text } })
+                        scr_btn(mut v, "imp-btn", "Import", p, .Neutral, false, .ImportShareCode)
+                    })
+                    if s.share_error is .Some(err) {
+                        scr_notice(mut v, "code-err", err, p, 3u8)
+                    }
+                })
+            })
+            // Right: Controls & Presets
+            v.scroll("right-scroll", ui.Box { w: .Fixed { pt: 400.0 }, h: .Fill }, |mut v| {
+                v.col("controls", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+                    let card_st = scr_card_style(mut v, p, 14.0, 12.0)
+                    let h_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.text)
+                    v.col("geom-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
+                        v.text("gt", "Pip Geometry & Color", h_st)
+                        draw_xh_slider(mut v, "gap", "Gap", s.config.gap, -6.0, 18.0, 1.0, p, |val| .SetGap { value: val })
+                        draw_xh_slider(mut v, "len", "Length", s.config.height, 0.0, 28.0, 1.0, p, |val| .SetHeight { value: val })
+                        draw_xh_slider(mut v, "thk", "Thickness", s.config.width, 0.0, 10.0, 1.0, p, |val| .SetWidth { value: val })
+                        draw_xh_slider(mut v, "pop", "Pip opacity", s.config.pip_opacity, 0.0, 1.0, 0.05, p, |val| .SetPipOpacity { value: val })
+                        draw_xh_slider(mut v, "out", "Outline border", s.config.pip_outline_border, 0.0, 4.0, 1.0, p, |val| .SetOutlineBorder { value: val })
+                        draw_xh_slider(mut v, "dsz", "Dot size", s.config.dot_size, 0.0, 14.0, 1.0, p, |val| .SetDotSize { value: val })
+                        draw_xh_slider(mut v, "dop", "Dot opacity", s.config.dot_opacity, 0.0, 1.0, 0.05, p, |val| .SetDotOpacity { value: val })
+                        scr_divider_h(mut v, "cdiv", p)
+                        draw_xh_slider(mut v, "cr", "Color R", s.config.color.r.to_f32(), 0.0, 255.0, 1.0, p, |val| .SetColorR { value: val })
+                        draw_xh_slider(mut v, "cg", "Color G", s.config.color.g.to_f32(), 0.0, 255.0, 1.0, p, |val| .SetColorG { value: val })
+                        draw_xh_slider(mut v, "cb", "Color B", s.config.color.b.to_f32(), 0.0, 255.0, 1.0, p, |val| .SetColorB { value: val })
+                        scr_divider_h(mut v, "tdiv", p)
+                        scr_switch(mut v, "static-gap", "Static gap (ignore bloom)", s.config.pip_gap_static, p, .ToggleStaticGap)
+                        scr_switch(mut v, "disable-hero", "Disable hero-specific crosshairs", s.config.disable_hero_specific_crosshairs, p, .ToggleDisableHeroCrosshairs)
+                    })
+                    v.col("presets-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
+                        v.text("pt", "Preset Library (${s.presets.presets.len()})", h_st)
+                        for pi in 0u64..s.presets.presets.len() {
+                            let pr = s.presets.presets[pi]
+                            let active = s.active_preset_id is .Some(id) && id == pr.id
+                            v.row("pr-$pi", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                                scr_btn(mut v, "load", pr.name, p, if active { .Selected } else { .Neutral }, false, .LoadPreset { id: pr.id.clone() })
+                                scr_btn(mut v, "del", "Delete", p, .Ghost, false, .DeletePreset { id: pr.id.clone() })
+                            })
+                        }
+                        v.row("save-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            scr_field(mut v, "pname", "New preset name...", s.preset_name_input, p, .Fill, { move text => .SetPresetName { text } })
+                            scr_btn(mut v, "save", "Save", p, .Selected, false, .SavePreset)
+                        })
+                    })
+                })
+            })
+        })
+    })
+}

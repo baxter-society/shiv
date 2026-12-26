@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Advisory Panorama HUD layout comparisons (LaCo AST panel ID diffing + console.log correlation).
+namespace shiv_repair
+
+priv const HUD_LOG_LIMIT: u64 = 256u64 * 1024u64
+priv const MAX_HUD_DEPTH: u64 = 128u64
+priv const MAX_HUD_VISITED: u64 = 100_000u64
+
+@derive(Eq, Show, Copy)
+pub enum HudCheckStatus {
+    Compared
+    NoBaseline
+    Unsupported
+    Unreadable
+}
+
+pub fn HudCheckStatus.as_str(s: HudCheckStatus) -> str {
+    match s {
+        .Compared => "compared"
+        .NoBaseline => "noBaseline"
+        .Unsupported => "unsupported"
+        .Unreadable => "unreadable"
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HudConsoleEvidence {
+    pub modified_at_ms: Option<f64>
+    pub truncated: bool
+    pub error: Option<str>
+    pub lines: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HudCheck {
+    pub mod_id: str
+    pub source_vpk: str
+    pub file_path: str
+    pub status: str
+    pub missing_panels: Vec<str>
+    pub detail: Option<str>
+    pub console: HudConsoleEvidence
+}
+
+priv fn HudConsoleEvidence.clone_ev(ev: HudConsoleEvidence) -> HudConsoleEvidence {
+    let lines: Vec<str> = []
+    for l in ev.lines { lines.push(l.clone()) }
+    HudConsoleEvidence {
+        modified_at_ms: ev.modified_at_ms,
+        truncated: ev.truncated,
+        error: match ev.error { .Some(s) => .Some(s.clone()), .None => .None },
+        lines,
+    }
+}
+
+priv fn read_hud_console(path: str) -> HudConsoleEvidence needs { std.sys.Fs } {
+    let ev = HudConsoleEvidence {
+        modified_at_ms: .None,
+        truncated: false,
+        error: .None,
+        lines: [],
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        e => {
+            ev.error = .Some("$e")
+            return ev
+        }
+    }
+    ev.modified_at_ms = .Some(st.modified.ns.to_f64() / 1_000_000.0)
+    ev.truncated = st.len > HUD_LOG_LIMIT
+    let start = if st.len > HUD_LOG_LIMIT { st.len - HUD_LOG_LIMIT } else { 0u64 }
+    let read_len = st.len - start
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => {
+            ev.error = .Some("$e")
+            return ev
+        }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let raw = std.sys.Fs.read_exact_at(fd, start, read_len) catch {
+        e => {
+            ev.error = .Some("$e")
+            return ev
+        }
+    }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let raw_lines = text.lines()
+    let start_idx: u64 = if ev.truncated && !raw_lines.is_empty() { 1u64 } else { 0u64 }
+    let matched: Vec<str> = []
+    let i = raw_lines.len()
+    while i > start_idx && matched.len() < 40u64 {
+        i -= 1u64
+        let line = raw_lines[i]
+        let lower = ascii_lower(line)
+        if lower.contains("unable to find child")
+            || lower.contains("unable to load layout file")
+            || (lower.contains("layout") && (lower.contains("failed") || lower.contains("error")))
+        {
+            let clipped = if line.len() > 500u64 {
+                let end = line.floor_char_boundary(500u64)
+                line[0..end].clone()
+            } else {
+                line.clone()
+            }
+            matched.push(clipped)
+        }
+    }
+    ev.lines = matched
+    ev
+}
+
+/// Extract instantiated Panorama panel IDs from a compiled `.vxml_c` resource's `LaCo` block.
+pub fn hud_panel_ids(bytes: [u8]) -> Vec<str> fails { RepairError } {
+    let res = source2.resource_parse(bytes) catch {
+        e => fail .ModInvalid(source2.DecodeError.message(e))
+    }
+    let laco_tag: [u8; 4] = [76u8, 97u8, 67u8, 111u8]
+    let .Some(payload) = res.find_block(laco_tag) else {
+        fail .ModInvalid("Missing or unreadable LaCo block")
+    }
+    let tree = source2.kv3_decode(payload) catch {
+        e => fail .ModInvalid(source2.DecodeError.message(e))
+    }
+    let .Some(ast) = kv3_value_get_ci(tree, "m_AST") else {
+        fail .ModInvalid("Unsupported layout AST")
+    }
+    let .Some(root) = kv3_value_get_ci(ast, "m_pRoot") else {
+        fail .ModInvalid("Unsupported layout AST")
+    }
+    let ids = collect_hud_panel_ids(root)?
+    sort_strings(mut ids)
+    dedup_sorted_strings(mut ids)
+    ids
+}
+
+priv struct HudWalkItem {
+    node: source2.Kv3Value
+    depth: u64
+}
+
+priv fn collect_hud_panel_ids(root: source2.Kv3Value) -> Vec<str> fails { RepairError } {
+    if kv3_value_get_str_ci(root, "eType").is_none() {
+        fail .ModInvalid("Unsupported layout root")
+    }
+    let ids: Vec<str> = []
+    let pending: Vec<HudWalkItem> = [HudWalkItem { node: source2.kv3_value_clone(root), depth: 0u64 }]
+    let visited: u64 = 0u64
+    while !pending.is_empty() {
+        let item = pending.pop() catch { NotFound { .. } => break }
+        if item.node is .Null { continue }
+        visited += 1u64
+        if item.depth > MAX_HUD_DEPTH || visited > MAX_HUD_VISITED {
+            fail .ModInvalid("Layout AST exceeds scan limits")
+        }
+        let kind = kv3_value_get_str_ci(item.node, "eType") ?? ""
+        if kind.is_empty() && kv3_value_get_str_ci(item.node, "name").is_none() {
+            fail .ModInvalid("Unsupported layout node")
+        }
+        // Snippet IDs are templates, not guaranteed instantiated panels.
+        if kind == "SNIPPET" { continue }
+        if kind == "PANEL_ATTRIBUTE" {
+            if kv3_value_get_str_ci(item.node, "name") is .Some(n) {
+                if n == "id" {
+                    let .Some(child) = kv3_value_get_ci(item.node, "child") else {
+                        fail .ModInvalid("Unsupported panel ID")
+                    }
+                    let .Some(id) = kv3_value_get_str_ci(child, "name") else {
+                        fail .ModInvalid("Unsupported panel ID")
+                    }
+                    if !id.is_empty() {
+                        ids.push(id)
+                    }
+                    continue
+                }
+            }
+        }
+        if kv3_value_get_ci(item.node, "child") is .Some(ch) {
+            pending.push(HudWalkItem { node: ch, depth: item.depth + 1u64 })
+        }
+        if kv3_value_get_ci(item.node, "vecChildren") is .Some(vc) {
+            let .Array(children) = vc else {
+                fail .ModInvalid("Unsupported layout children")
+            }
+            for ch in children {
+                pending.push(HudWalkItem { node: source2.kv3_value_clone(ch), depth: item.depth + 1u64 })
+            }
+        }
+    }
+    ids
+}
+
+priv fn correlate_hud_console(mut check: HudCheck) {
+    let base_path = strip_suffix(check.file_path, "_c") ?? check.file_path.clone()
+    let kept: Vec<str> = []
+    for line in check.console.lines {
+        let hit = false
+        for id in check.missing_panels {
+            if line.contains("'$id'") || line.contains("\"$id\"") {
+                hit = true
+                break
+            }
+        }
+        if !hit && ascii_lower(line.replace("\\", "/")).contains(base_path) {
+            hit = true
+        }
+        if hit {
+            kept.push(line.clone())
+        }
+    }
+    check.console.lines = kept
+}
+
+/// Compare every mod-provided `.vxml_c` layout under `panorama/layout/` against vanilla.
+pub fn analyze_hud_checks(mut resources: ResourceSnapshot) -> Vec<HudCheck> needs { std.sys.Fs } {
+    let console = read_hud_console(resources.console_log_path())
+    let checks: Vec<HudCheck> = []
+    let paths = resources.mod_paths()
+    for path in paths {
+        if !path.starts_with("panorama/layout/") || !path.ends_with(".vxml_c") {
+            continue
+        }
+        let .Some(provider) = resources.provider(path) else { continue }
+        let .Some(mod_id) = provider.mod_id else { continue }
+        let check = HudCheck {
+            mod_id,
+            source_vpk: provider.archive.clone(),
+            file_path: path.clone(),
+            status: HudCheckStatus.Compared.as_str(),
+            missing_panels: [],
+            detail: .None,
+            console: HudConsoleEvidence.clone_ev(console),
+        }
+        let mod_bytes_res = try resources.resolve(path)
+        let mod_bytes: Option<Vec<u8>> = match mod_bytes_res {
+            .Ok(.Some((_, b))) => .Some(b)
+            .Ok(.None) => {
+                check.status = HudCheckStatus.Unreadable.as_str()
+                check.detail = .Some("Winning resource unavailable")
+                .None
+            }
+            .Err(e) => {
+                check.status = HudCheckStatus.Unreadable.as_str()
+                check.detail = .Some(RepairError.message(e))
+                .None
+            }
+        }
+        if mod_bytes is .Some(current_bytes) {
+            let base_res = try resources.game_bytes(path)
+            match base_res {
+                .Err(e) => {
+                    check.status = HudCheckStatus.Unreadable.as_str()
+                    check.detail = .Some(RepairError.message(e))
+                }
+                .Ok(.None) => {
+                    check.status = HudCheckStatus.NoBaseline.as_str()
+                    check.detail = .Some("No installed vanilla layout; custom layout not compared")
+                }
+                .Ok(.Some(base_bytes)) => {
+                    let cur_ids = try hud_panel_ids(current_bytes.view_of())
+                    let van_ids = try hud_panel_ids(base_bytes.view_of())
+                    match (cur_ids, van_ids) {
+                        (.Ok(ci), .Ok(vi)) => {
+                            let cur_set: Set<str> = Set.new()
+                            for id in ci { let _ = cur_set.insert(id.clone()) }
+                            let missing: Vec<str> = []
+                            for id in vi {
+                                if !cur_set.contains(id) {
+                                    missing.push(id.clone())
+                                }
+                            }
+                            check.missing_panels = missing
+                        }
+                        (.Err(e), _) => {
+                            check.status = HudCheckStatus.Unsupported.as_str()
+                            check.detail = .Some(RepairError.message(e))
+                        }
+                        (_, .Err(e)) => {
+                            check.status = HudCheckStatus.Unsupported.as_str()
+                            check.detail = .Some(RepairError.message(e))
+                        }
+                    }
+                }
+            }
+        }
+        correlate_hud_console(mut check)
+        checks.push(check)
+    }
+    checks
+}
+
+/// Re-read `console.log` at `path` and re-correlate lines against existing `checks`.
+pub fn refresh_hud_console(mut checks: Vec<HudCheck>, path: str) needs { std.sys.Fs } {
+    if checks.is_empty() { return }
+    let console = read_hud_console(path)
+    for i in 0..checks.len() {
+        checks[i].console = HudConsoleEvidence.clone_ev(console)
+        correlate_hud_console(mut checks[i])
+    }
+}

@@ -1,0 +1,514 @@
+/// The addons directory model: `pakNN_dir.vpk` files, optionally `.disabled`,
+/// with overflow shard support across `addons` and `addons2..=addons10`.
+namespace shiv_core
+
+/// Extension appended to a pak file's name while it is disabled.
+pub const DISABLED_EXT: str = ".disabled"
+/// The Source 2 engine loads at most 99 paks per search path.
+pub const PAK_CAPACITY: u32 = 99u32
+/// Maximum number of addons shards (`addons`, `addons2..=addons10`).
+pub const MAX_SHARDS: u32 = 10u32
+
+priv fn shard_name_static(shard: u32) -> Option<str> {
+    match shard {
+        1u32 => .Some("addons")
+        2u32 => .Some("addons2")
+        3u32 => .Some("addons3")
+        4u32 => .Some("addons4")
+        5u32 => .Some("addons5")
+        6u32 => .Some("addons6")
+        7u32 => .Some("addons7")
+        8u32 => .Some("addons8")
+        9u32 => .Some("addons9")
+        10u32 => .Some("addons10")
+        _ => .None
+    }
+}
+
+/// Directory name for 1-based shard (`1 => "addons"`, `2..=10 => "addons2"..="addons10"`).
+pub fn shard_name(shard: u32) -> Option<str> {
+    shard_name_static(shard)
+}
+
+/// Search path string in `gameinfo.gi` for 1-based shard.
+pub fn shard_search_path(shard: u32) -> Option<str> {
+    match shard_name_static(shard) {
+        .Some(name) => .Some("citadel/$name")
+        .None => .None
+    }
+}
+
+/// True when `dir` is a live game `addons` directory rather than a profile/staging directory.
+pub fn is_live_addons_dir(dir: str) -> bool {
+    eq_ascii_ci(path_basename(trim_end_slashes(dir)), "addons")
+}
+
+/// Filesystem directory for 1-based shard (`addons` siblings on live `citadel/addons`,
+/// or `.shards/addonsN` inside staged/profile folders).
+pub fn shard_dir(addons: str, shard: u32) -> Option<str> {
+    let .Some(name) = shard_name_static(shard) else { return .None }
+    if shard == 1u32 {
+        return .Some(addons.clone())
+    }
+    if is_live_addons_dir(addons) {
+        match path_parent(addons) {
+            .Some(parent) => .Some(std.path.join(parent, name))
+            .None => .Some(name)
+        }
+    } else {
+        .Some(std.path.join(std.path.join(addons, ".shards"), name))
+    }
+}
+
+/// Pair of `(shard_index, path)` for addons shards.
+@derive(Eq, Show)
+pub struct ShardDir {
+    pub shard: u32
+    pub path: str
+}
+
+priv fn scan_overflow_dir(root: str) -> Vec<ShardDir> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<ShardDir> = []
+    for shard in 2u32..=MAX_SHARDS {
+        let .Some(expected) = shard_name_static(shard) else { continue }
+        for i in 0u64..entries.len() {
+            let name = entries[i].name
+            if name == expected {
+                let full = std.path.join(root, name)
+                if is_dir_path(full) {
+                    out.push(ShardDir { shard, path: full })
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Overflow shards `addons2..=addons10` that currently exist on disk.
+pub fn overflow_shards(addons: str) -> Vec<ShardDir> needs { std.sys.Fs } {
+    if is_live_addons_dir(addons) {
+        match path_parent(addons) {
+            .Some(parent) => scan_overflow_dir(parent)
+            .None => []
+        }
+    } else {
+        scan_overflow_dir(std.path.join(addons, ".shards"))
+    }
+}
+
+/// All existing addons shards in Source 2 load order (shard 1 first).
+pub fn existing_shards(addons: str) -> Vec<ShardDir> needs { std.sys.Fs } {
+    let out: Vec<ShardDir> = [ShardDir { shard: 1u32, path: addons.clone() }]
+    let extra = overflow_shards(addons)
+    for i in 0u64..extra.len() {
+        out.push(extra[i].clone())
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum AddonsError {
+    Io { path: str, detail: str }
+    NotAPak { path: str }
+    TargetExists { target: str }
+    Full { dir: str }
+}
+
+pub fn AddonsError.message(e: AddonsError) -> str {
+    match e {
+        .Io { path, detail } => "io error on $path: $detail"
+        .NotAPak { path } => "$path is not a pakNN_dir.vpk file"
+        .TargetExists { target } => "$target already exists"
+        .Full { dir } => "$dir already holds $PAK_CAPACITY paks; overflow goes to addons2..=addons10"
+    }
+}
+
+/// One installed VPK (`pakNN_dir.vpk[.disabled]` or hand-added VPK) with its chunk files.
+@derive(Eq, Show)
+pub struct InstalledVpk {
+    pub file: str
+    pub pak: Option<u32>
+    pub enabled: bool
+    pub chunks: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum PakKind {
+    Dir
+    Chunk { digits: str }
+}
+
+/// Result of parsing `pakNN_dir.vpk` or `pakNN_<digits>.vpk`.
+@derive(Eq, Show)
+pub struct ParsedPak {
+    pub number: u32
+    pub kind: PakKind
+}
+
+/// Parse an enabled-form file name `pakNN_dir.vpk` / `pakNN_<digits>.vpk` (`01..=99`).
+pub fn parse_pak(stem: str) -> Option<ParsedPak> {
+    if !stem.starts_with("pak") || !stem.ends_with(".vpk") {
+        return .None
+    }
+    if stem.len() < 11u64 { return .None }
+    let inner = stem[3u64..(stem.len() - 4u64)]
+    let us = inner.find("_") catch { std.NotFound { .. } => return .None }
+    if us != 2u64 { return .None }
+    let num_str = inner[0u64..2u64]
+    if !is_all_ascii_digits(num_str) { return .None }
+    let number_u64 = std.num.parse_u64(num_str) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if number_u64 < 1u64 || number_u64 > PAK_CAPACITY.to_u64() {
+        return .None
+    }
+    let tail = inner[3u64..inner.len()]
+    if tail == "dir" {
+        .Some(ParsedPak { number: number_u64.to_u32(), kind: .Dir })
+    } else if is_all_ascii_digits(tail) {
+        .Some(ParsedPak { number: number_u64.to_u32(), kind: .Chunk { digits: tail.clone() } })
+    } else {
+        .None
+    }
+}
+
+/// Split `*.vpk[.disabled]` into `(enabled_stem, enabled)`.
+@derive(Eq, Show)
+pub struct SplitVpkName {
+    pub stem: str
+    pub enabled: bool
+}
+
+pub fn split_vpk_name(name: str) -> Option<SplitVpkName> {
+    let enabled = !name.ends_with(DISABLED_EXT)
+    let stem = if enabled {
+        name.clone()
+    } else {
+        name[0u64..(name.len() - DISABLED_EXT.len())].clone()
+    }
+    match path_ext(stem) {
+        .Some(ext) => {
+            if eq_ascii_ci(ext, "vpk") {
+                .Some(SplitVpkName { stem, enabled })
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Return the enabled-form filename of a path (stripping `.disabled`).
+pub fn vpk_enabled_basename(path: str) -> str {
+    let name = path_basename(path)
+    if name.ends_with(DISABLED_EXT) {
+        name[0u64..(name.len() - DISABLED_EXT.len())].clone()
+    } else {
+        name
+    }
+}
+
+priv struct ChunkEntry {
+    pak: u32
+    vpk: InstalledVpk
+}
+
+/// List VPK files directly in `addons`, folding chunk files into their `pakNN_dir` entry.
+pub fn list_addons(addons: str) -> Vec<InstalledVpk> needs { std.sys.Fs } fails { AddonsError } {
+    let entries = std.sys.Fs.list(addons) catch {
+        e => {
+            if e.kind == .NotFound { return [] }
+            fail .Io { path: addons.clone(), detail: e.kind.message() }
+        }
+    }
+    let out: Vec<InstalledVpk> = []
+    let chunks: Vec<ChunkEntry> = []
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        if entry.kind != .File { continue }
+        let .Some(sp) = split_vpk_name(entry.name) else { continue }
+        let full = std.path.join(addons, entry.name)
+        match parse_pak(sp.stem) {
+            .Some(pp) => {
+                match pp.kind {
+                    .Dir => {
+                        out.push(InstalledVpk {
+                            file: full
+                            pak: .Some(pp.number)
+                            enabled: sp.enabled
+                            chunks: []
+                        })
+                    }
+                    .Chunk { .. } => {
+                        chunks.push(ChunkEntry {
+                            pak: pp.number
+                            vpk: InstalledVpk {
+                                file: full
+                                pak: .None
+                                enabled: sp.enabled
+                                chunks: []
+                            }
+                        })
+                    }
+                }
+            }
+            .None => {
+                out.push(InstalledVpk {
+                    file: full
+                    pak: .None
+                    enabled: sp.enabled
+                    chunks: []
+                })
+            }
+        }
+    }
+    // Fold chunks into their owning dir VPK (preferring enabled dir VPK).
+    chunks.sort_by { a, b => a.vpk.file.cmp(b.vpk.file) }
+    for i in 0u64..chunks.len() {
+        let ch = chunks[i]
+        let owner_idx: Option<u64> = .None
+        for j in 0u64..out.len() {
+            if out[j].pak == .Some(ch.pak) {
+                match owner_idx {
+                    .None => owner_idx = .Some(j)
+                    .Some(prev) => {
+                        if !out[prev].enabled && out[j].enabled {
+                            owner_idx = .Some(j)
+                        }
+                    }
+                }
+            }
+        }
+        match owner_idx {
+            .Some(idx) => out[idx].chunks.push(ch.vpk.file)
+            .None => out.push(ch.vpk)
+        }
+    }
+    out.sort_by { a, b => { }
+        let pa = a.pak ?? 100000u32
+        let pb = b.pak ?? 100000u32
+        if pa != pb { return pa.cmp(pb) }
+        if a.enabled != b.enabled {
+            return if a.enabled { .Less } else { .Greater }
+        }
+        a.file.cmp(b.file)
+    }
+    out
+}
+
+/// Enable or disable a VPK and its chunk files by renaming in place (atomic rollback on error).
+pub fn set_enabled(vpk: InstalledVpk, enabled: bool) -> () needs { std.sys.Fs } fails { AddonsError } {
+    let name = path_basename(vpk.file)
+    if name.is_empty() {
+        fail .NotAPak { path: vpk.file.clone() }
+    }
+    let stem = if name.ends_with(DISABLED_EXT) {
+        name[0u64..(name.len() - DISABLED_EXT.len())].clone()
+    } else {
+        name.clone()
+    }
+    let dir = path_parent(vpk.file) ?? ""
+    let stems: Vec<str> = [stem.clone()]
+    if (parse_pak(stem)) is .Some(pp) {
+        if pp.kind == .Dir {
+            let entries = std.sys.Fs.list(dir) catch {
+                e => fail .Io { path: dir, detail: e.kind.message() },
+            }
+            for i in 0u64..entries.len() {
+                if (split_vpk_name(entries[i].name)) is .Some(sp) {
+                    if (parse_pak(sp.stem)) is .Some(cp) {
+                        match cp.kind {
+                            .Chunk { .. } => {
+                                if cp.number == pp.number && !stems.contains(sp.stem) {
+                                    stems.push(sp.stem)
+                                }
+                            }
+                            .Dir => ()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let renames: Vec<(str, str)> = []
+    for i in 0u64..stems.len() {
+        let on_path = std.path.join(dir, stems[i])
+        let off_path = std.path.join(dir, "${stems[i]}$DISABLED_EXT")
+        let (want, other) = if enabled { (on_path, off_path) } else { (off_path, on_path) }
+        let want_exists = path_exists(want)
+        let other_exists = path_exists(other)
+        if want_exists && other_exists {
+            fail .TargetExists { target: want }
+        }
+        if !want_exists && other_exists {
+            renames.push((other, want))
+        } else if !want_exists && !other_exists && i == 0u64 {
+            fail .Io { path: other, detail: "not found" }
+        }
+    }
+
+    let done: Vec<(str, str)> = []
+    for i in 0u64..renames.len() {
+        let from = renames[i].0.clone()
+        let to = renames[i].1.clone()
+        std.sys.Fs.rename(from, to) catch {
+            e => {
+                // Roll back in reverse order.
+                let k = done.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    let df = done[k].0.clone()
+                    let dt = done[k].1.clone()
+                    let _ = try std.sys.Fs.rename(dt, df)
+                }
+                fail .Io { path: from.clone(), detail: e.kind.message() }
+            }
+        }
+        done.push((from, to))
+    }
+}
+
+/// Move pair `(from, to)`.
+@derive(Eq, Show)
+pub struct FileMove {
+    pub from: str
+    pub to: str
+}
+
+/// Two-phase rename (`from -> .reorder -> to`) supporting swaps and chains with rollback.
+/// Requires an `InstallPermit`.
+pub fn apply_moves(moves: [FileMove], _permit: InstallPermit) -> () needs { std.sys.Fs } fails { AddonsError } {
+    if moves.len() == 0u64 { return () }
+    let sources: Set<str> = Set.new()
+    for i in 0u64..moves.len() {
+        let _ = sources.insert(moves[i].from.clone())
+    }
+    let targets: Set<str> = Set.new()
+    let stagings: Vec<str> = []
+    for i in 0u64..moves.len() {
+        let m = moves[i]
+        if !path_exists(m.from) {
+            fail .Io { path: m.from, detail: "not found" }
+        }
+        if !targets.insert(m.to.clone()) || (path_exists(m.to) && !sources.contains(m.to)) {
+            fail .TargetExists { target: m.to }
+        }
+        let st = "${m.from}.reorder"
+        if path_exists(st) {
+            fail .TargetExists { target: st }
+        }
+        stagings.push(st)
+    }
+
+    let done: Vec<FileMove> = []
+    for i in 0u64..moves.len() {
+        let from = moves[i].from.clone()
+        let st = stagings[i].clone()
+        std.sys.Fs.rename(from, st) catch {
+            e => {
+                rollback_moves(done.view_of())
+                fail .Io { path: from.clone(), detail: e.kind.message() }
+            }
+        }
+        done.push(FileMove { from, to: st })
+    }
+    for i in 0u64..moves.len() {
+        let st = stagings[i].clone()
+        let to = moves[i].to.clone()
+        std.sys.Fs.rename(st, to) catch {
+            e => {
+                rollback_moves(done.view_of())
+                fail .Io { path: st.clone(), detail: e.kind.message() }
+            }
+        }
+        done.push(FileMove { from: st, to })
+    }
+}
+
+priv fn rollback_moves(done: [FileMove]) needs { std.sys.Fs } {
+    let k = done.len()
+    while k > 0u64 {
+        k -= 1u64
+        let _ = try std.sys.Fs.rename(done[k].to, done[k].from)
+    }
+}
+
+/// Renumber a pak dir or chunk path to `number`.
+pub fn renumbered_path(file: str, number: u32) -> Option<str> {
+    let name = path_basename(file)
+    let .Some(sp) = split_vpk_name(name) else { return .None }
+    let _ = parse_pak(sp.stem)?
+    if name.len() < 5u64 { return .None }
+    let tail = name[5u64..name.len()]
+    let new_name = "pak${pad_u64(number.to_u64(), 2u64)}$tail"
+    match path_parent(file) {
+        .Some(par) => .Some(std.path.join(par, new_name))
+        .None => .Some(new_name)
+    }
+}
+
+/// Renamed `(old_enabled_name, new_enabled_name)` pair.
+@derive(Eq, Show)
+pub struct NamePair {
+    pub old_name: str
+    pub new_name: str
+}
+
+/// Output of `plan_reorder` / `plan_renumber`.
+@derive(Eq, Show)
+pub struct ReorderPlan {
+    pub moves: Vec<FileMove>
+    pub names: Vec<NamePair>
+}
+
+/// Plan redistributing the pak numbers held by `order` in sequence.
+pub fn plan_reorder(order: [InstalledVpk]) -> ReorderPlan fails { AddonsError } {
+    let ranked: Vec<InstalledVpk> = []
+    let numbers: Vec<u32> = []
+    for i in 0u64..order.len() {
+        if (order[i].pak) is .Some(n) {
+            ranked.push(order[i].clone())
+            numbers.push(n)
+        }
+    }
+    numbers.sort()
+    plan_renumber(ranked.view_of(), numbers.view_of())?
+}
+
+/// Plan giving `ranked[i]` the pak number `numbers[i]`.
+pub fn plan_renumber(ranked: [InstalledVpk], numbers: [u32]) -> ReorderPlan fails { AddonsError } {
+    let moves: Vec<FileMove> = []
+    let names: Vec<NamePair> = []
+    let count = std.num.min<u64>(ranked.len(), numbers.len())
+    for i in 0u64..count {
+        let vpk = ranked[i]
+        let num = numbers[i]
+        if vpk.pak == .Some(num) { continue }
+        let .Some(to_dir) = renumbered_path(vpk.file, num) else {
+            fail .NotAPak { path: vpk.file.clone() }
+        }
+        names.push(NamePair {
+            old_name: vpk_enabled_basename(vpk.file)
+            new_name: vpk_enabled_basename(to_dir)
+        })
+        moves.push(FileMove { from: vpk.file.clone(), to: to_dir })
+        for j in 0u64..vpk.chunks.len() {
+            let cf = vpk.chunks[j].clone()
+            let .Some(to_cf) = renumbered_path(cf, num) else {
+                fail .NotAPak { path: cf.clone() }
+            }
+            moves.push(FileMove { from: cf, to: to_cf })
+        }
+    }
+    ReorderPlan { moves, names }
+}
+
+/// Allocate the lowest free pak slot in `addons` (requires `InstallPermit`).
+pub fn next_pak(addons: str, permit: InstallPermit) -> u32 needs { std.sys.Fs } fails { AddonsError } {
+    let slots = pak_slot_free_slots(addons, 1u64, permit)?
+    if slots.is_empty() {
+        fail .Full { dir: addons.clone() }
+    }
+    slots[0u64]
+}

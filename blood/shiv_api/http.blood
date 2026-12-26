@@ -1,0 +1,682 @@
+/// Bounded, fail-closed HTTP/TLS client helpers over `pkg/http` and `pkg/http/tls`.
+///
+/// Transport note: `pkg/tls` is TLS 1.3 only (no TLS 1.2 fallback, no session resumption,
+/// no 0-RTT, no OCSP/CRL checking). Trust anchors come from `std.sys.TlsRoots`.
+/// `http.Client.Live` does not enforce `ClientRequest.max_response_bytes` during streaming
+/// `open`, so every read loop here enforces explicit byte ceilings and fails closed.
+namespace shiv_api
+
+pub const CONNECT_TIMEOUT_MS: u64 = 10_000u64
+pub const READ_TIMEOUT_MS: u64 = 30_000u64
+pub const STREAM_READ_TIMEOUT_MS: u64 = 60_000u64
+pub const MAX_REDIRECTS: u64 = 5u64
+pub const DEFAULT_USER_AGENT: str = "shiv/0.1.0"
+pub const DEFAULT_ACCEPT_ENCODING: str = "gzip, deflate, zstd"
+pub const READ_CHUNK_BYTES: u64 = 16_384u64
+
+/// Buffered HTTP response returned by `http_get_bounded` / `http_post_json_bounded`.
+pub struct HttpReply {
+    pub status: u16,
+    pub url: str,
+    pub etag: Option<str> = .None,
+    pub last_modified: Option<str> = .None,
+    pub content_range: Option<str> = .None,
+    pub content_length: Option<u64> = .None,
+    pub body: Vec<u8> = [],
+}
+
+/// Conditional GET outcome (`If-None-Match` / HTTP 304).
+pub enum ConditionalFetch {
+    Modified { body: Vec<u8>, etag: Option<str> },
+    NotModified,
+}
+
+/// One HTTP header name/value pair.
+pub struct HeaderPair {
+    pub name: str,
+    pub value: str,
+}
+
+/// ASCII case-insensitive equality check.
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+/// Lowercase one ASCII byte (`A..=Z` -> `a..=z`).
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// True when `b` is an ASCII control character (`0x00..=0x1F` or `0x7F`).
+pub fn is_ascii_control(b: u8) -> bool {
+    b < 32u8 || b == 127u8
+}
+
+/// True when `s` contains any ASCII control byte or whitespace.
+pub fn has_control_or_ws(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+/// True when `s` contains any ASCII control byte.
+pub fn has_control(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if is_ascii_control(s.byte(i)) { return true }
+    }
+    false
+}
+
+/// Strip leading/trailing ASCII whitespace and reject control characters in header values.
+pub fn sanitize_header_token(raw: str) -> Option<str> {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() || has_control(trimmed) { return .None }
+    .Some(trimmed)
+}
+
+/// RFC 3986 unreserved-only percent encoder for a single URL path or query segment.
+pub fn encode_segment(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let unreserved: bool =
+            (b >= 65u8 && b <= 90u8)
+                || (b >= 97u8 && b <= 122u8)
+                || (b >= 48u8 && b <= 57u8)
+                || b == 45u8
+                || b == 46u8
+                || b == 95u8
+                || b == 126u8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        let a: u8 = s.byte(i)
+        let b: u8 = prefix.byte(i)
+        let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let bl: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if al != bl { return false }
+    }
+    true
+}
+
+/// True when `url` starts with `https://` (ASCII case-insensitive).
+pub fn is_https(url: str) -> bool {
+    starts_with_ascii_ci(url, "https://")
+}
+
+/// True when `url` starts with `http://` (ASCII case-insensitive).
+pub fn is_http(url: str) -> bool {
+    starts_with_ascii_ci(url, "http://")
+}
+
+/// True when `url` uses `http://` or `https://`.
+pub fn has_http_scheme(url: str) -> bool {
+    is_https(url) || is_http(url)
+}
+
+/// Extract authority portion (`host[:port]` or `user@host[:port]`) between `scheme://` and first `/`, `?`, or `#`.
+pub fn url_authority(url: str) -> Option<str> {
+    let start: u64 = if is_https(url) {
+        8u64
+    } else if is_http(url) {
+        7u64
+    } else {
+        return .None
+    }
+    let end: u64 = url.len()
+    for i in start..url.len() {
+        let b: u8 = url.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+    }
+    if end == start { return .None }
+    .Some(url[start..end].clone())
+}
+
+/// Reject URLs carrying userinfo (`user@` / `user:pass@`), control chars, backslashes, or non-HTTP(S) schemes.
+pub fn validate_safe_url(url: str) fails { ApiError } {
+    if url.is_empty() || has_control_or_ws(url) {
+        fail .RedirectRefused { detail: "invalid or whitespace URL" }
+    }
+    if !has_http_scheme(url) {
+        fail .RedirectRefused { detail: "unsupported URL scheme: $url" }
+    }
+    let .Some(auth) = url_authority(url) else {
+        fail .RedirectRefused { detail: "URL has no authority: $url" }
+    }
+    if auth.contains("@") {
+        fail .RedirectRefused { detail: "URL userinfo is forbidden: $url" }
+    }
+    if auth.contains("\\") {
+        fail .RedirectRefused { detail: "URL backslash in authority is forbidden: $url" }
+    }
+}
+
+/// True when `host` (without port) is a loopback address (`localhost`, `127.0.0.1`, `[::1]`, `::1`).
+pub fn is_loopback_host(host: str) -> bool {
+    eq_ascii_ci(host, "localhost") || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+}
+
+priv fn split_host_and_port(authority: str) -> (str, str) {
+    if authority.starts_with("[") {
+        let close: u64 = authority.find("]") catch { NotFound { .. } => return (authority.clone(), "") }
+        let host: str = authority[0u64..(close + 1u64)].clone()
+        if close + 1u64 < authority.len() && authority.byte(close + 1u64) == 58u8 {
+            return (host, authority[(close + 2u64)..authority.len()].clone())
+        }
+        return (host, "")
+    }
+    let colon: u64 = authority.find(":") catch { NotFound { .. } => return (authority.clone(), "") }
+    (authority[0u64..colon].clone(), authority[(colon + 1u64)..authority.len()].clone())
+}
+
+/// Canonical lowercase origin (`scheme://host[:non-default-port]`), rejecting userinfo and non-HTTP(S).
+pub fn origin_of(url: str) -> Option<str> {
+    if url.is_empty() || has_control_or_ws(url) { return .None }
+    let scheme: str = if is_https(url) {
+        "https"
+    } else if is_http(url) {
+        "http"
+    } else {
+        return .None
+    }
+    let .Some(auth) = url_authority(url) else { return .None }
+    if auth.contains("@") || auth.contains("\\") { return .None }
+    let (host, port) = split_host_and_port(auth)
+    if host.is_empty() { return .None }
+    let low_host: str = lowercase_ascii(host)
+    if !port.is_empty() {
+        for i in 0u64..port.len() {
+            let b: u8 = port.byte(i)
+            if b < 48u8 || b > 57u8 { return .None }
+        }
+        let is_default: bool =
+            (scheme == "https" && port == "443") || (scheme == "http" && port == "80")
+        if is_default {
+            return .Some("$scheme://$low_host")
+        }
+        return .Some("$scheme://$low_host:$port")
+    }
+    .Some("$scheme://$low_host")
+}
+
+/// True when `url` is `https://`, or `http://` targeting a loopback host.
+pub fn is_https_or_loopback(url: str) -> bool {
+    let .Some(orig) = origin_of(url) else { return false }
+    if is_https(orig) { return true }
+    let .Some(auth) = url_authority(orig) else { return false }
+    let (host, _) = split_host_and_port(auth)
+    is_loopback_host(host)
+}
+
+/// True when `url`'s canonical origin matches any entry in `allowed_origins`.
+pub fn origin_allowed(url: str, allowed_origins: [str]) -> bool {
+    let .Some(target) = origin_of(url) else { return false }
+    for i in 0u64..allowed_origins.len() {
+        let .Some(allowed) = origin_of(allowed_origins[i]) else { continue }
+        if target == allowed { return true }
+    }
+    false
+}
+
+/// True when `name` is a single safe basename with no path separators, traversal, or control bytes.
+pub fn is_safe_basename(name: str) -> bool {
+    if name.is_empty() || name.len() > 255u64 || name == "." || name == ".." {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        if b == 47u8 || b == 92u8 || b == 58u8 || b == 0u8 || is_ascii_control(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `url` is a safe HTTPS download URL (or loopback HTTP for local testing) without userinfo.
+pub fn is_trusted_share_download_url(url: str) -> bool {
+    is_https_or_loopback(url) && !url.contains("..")
+}
+
+/// ASCII lowercase conversion allocating only via `Bytes`.
+pub fn lowercase_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Resolve a relative, protocol-relative, root-relative, or absolute `location` against `base`.
+pub fn resolve_url(base: str, location: str) -> str {
+    let loc: str = location.trim()
+    if loc.is_empty() { return base.clone() }
+    if has_http_scheme(loc) { return loc }
+    if loc.starts_with("//") {
+        if is_https(base) { return "https:$loc" }
+        if is_http(base) { return "http:$loc" }
+        return loc
+    }
+    let .Some(orig) = origin_of(base) else { return loc }
+    if loc.starts_with("/") {
+        return "$orig$loc"
+    }
+    if loc.starts_with("?") || loc.starts_with("#") {
+        let cut: u64 = base.len()
+        for i in 0u64..base.len() {
+            let b: u8 = base.byte(i)
+            if b == 63u8 || b == 35u8 {
+                cut = i
+                break
+            }
+        }
+        return "${base[0u64..cut]}$loc"
+    }
+    let scheme_end: u64 = if is_https(base) { 8u64 } else if is_http(base) { 7u64 } else { 0u64 }
+    let path_start: u64 = base.len()
+    for i in scheme_end..base.len() {
+        if base.byte(i) == 47u8 {
+            path_start = i
+            break
+        }
+    }
+    if path_start == base.len() {
+        return "$orig/$loc"
+    }
+    let path_end: u64 = base.len()
+    for i in path_start..base.len() {
+        let b: u8 = base.byte(i)
+        if b == 63u8 || b == 35u8 {
+            path_end = i
+            break
+        }
+    }
+    let last_slash: u64 = path_start
+    for i in path_start..path_end {
+        if base.byte(i) == 47u8 { last_slash = i }
+    }
+    let prefix: str = base[0u64..(last_slash + 1u64)].clone()
+    "$prefix$loc"
+}
+
+/// Validate a redirect hop: hop count <= `MAX_REDIRECTS`, safe URL (no userinfo),
+/// no HTTPS -> HTTP downgrade, and optional `allowed_origins` pinning.
+pub fn validate_redirect_hop(
+    current: str,
+    location: str,
+    hop: u64,
+    allowed_origins: Option<Vec<str>>,
+) -> str fails { ApiError } {
+    if hop >= MAX_REDIRECTS {
+        fail .Network { detail: "too many redirects for $current" }
+    }
+    let trimmed: str = location.trim()
+    if trimmed.is_empty() {
+        fail .RedirectRefused { detail: "empty redirect location from $current" }
+    }
+    let next: str = resolve_url(current, trimmed)
+    validate_safe_url(next)?
+    if is_https(current) && !is_https(next) {
+        fail .RedirectRefused { detail: "downgrade from HTTPS to $next" }
+    }
+    match allowed_origins {
+        .Some(origins) => {
+            if !origin_allowed(next, origins.view_of()) {
+                fail .RedirectRefused { detail: "redirect target is outside allowed origins: $next" }
+            }
+        },
+        .None => (),
+    }
+    next
+}
+
+/// Enforce an explicit byte ceiling when appending a chunk to a response buffer.
+pub fn append_bounded(mut out: Vec<u8>, chunk: [u8], max_bytes: u64) fails { ApiError } {
+    if out.len() > max_bytes || chunk.len() > max_bytes - out.len() {
+        fail .Network { detail: "response exceeded $max_bytes byte limit" }
+    }
+    out.push_bytes(chunk)
+}
+
+/// Build an `http.ClientRequest` with timeouts, `User-Agent`, and caller headers.
+priv fn build_client_request(
+    method: http.Method,
+    url: str,
+    headers: [HeaderPair],
+    move body_bytes: Option<Vec<u8>>,
+    move body_json: Option<str>,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { ApiError } {
+    let req: http.ClientRequest = http.ClientRequest.new(method, url)
+        .with_max_response_bytes(max_bytes)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: CONNECT_TIMEOUT_MS,
+            headers_ms: READ_TIMEOUT_MS,
+            total_ms: timeout_ms,
+            idle_ms: READ_TIMEOUT_MS,
+        })
+    let has_ua: bool = false
+    for i in 0u64..headers.len() {
+        let pair: HeaderPair = headers[i]
+        if eq_ascii_ci(pair.name, "user-agent") { has_ua = true }
+        req = req.with_header(pair.name, pair.value) catch {
+            e => fail .Network { detail: "invalid header ${pair.name}" },
+        }
+    }
+    if !has_ua {
+        req = req.with_header("User-Agent", DEFAULT_USER_AGENT) catch {
+            e => fail .Network { detail: "invalid default user-agent" },
+        }
+    }
+    match move body_bytes {
+        .Some(b) => { req = req.with_bytes_body(move b) },
+        .None => (),
+    }
+    match move body_json {
+        .Some(j) => { req = req.with_json_body(j) },
+        .None => (),
+    }
+    req
+}
+
+priv fn drain_opened_bounded(
+    move opened: http.OpenedResponse,
+    url: str,
+    max_bytes: u64,
+) -> HttpReply needs { http.Client } fails { ApiError } {
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+    let etag: Option<str> = headers.get("etag").map { move v => v.trim() }
+    let last_modified: Option<str> = headers.get("last-modified").map { move v => v.trim() }
+    let content_range: Option<str> = headers.get("content-range").map { move v => v.trim() }
+    let content_length: Option<u64> = match headers.get("content-length") {
+        .Some(raw) => try { std.num.parse_u64(raw.trim())? },
+        .None => .None,
+    }
+    if content_length is .Some(cl) && cl > max_bytes {
+        let close_res: Result<(), http.ClientError> = try { http.Client.close_body(move handle)? }
+        if close_res is .Err(_) {
+            fail .Network { detail: "response exceeded $max_bytes byte limit (close failed)" }
+        }
+        fail .Network { detail: "response exceeded $max_bytes byte limit" }
+    }
+    let out: Vec<u8> = []
+    let failed: Option<ApiError> = .None
+    loop () {
+        let want: u64 = if max_bytes >= out.len() {
+            let rem: u64 = max_bytes - out.len()
+            if rem < READ_CHUNK_BYTES { rem + 1u64 } else { READ_CHUNK_BYTES }
+        } else {
+            1u64
+        }
+        let chunk_res: Result<http.ClientBodyChunk, http.ClientError> =
+            try { http.Client.read_body(mut handle, want)? }
+        match chunk_res {
+            .Ok(chunk) => {
+                if out.len() > max_bytes || chunk.data.len() > max_bytes - out.len() {
+                    failed = .Some(.Network { detail: "response exceeded $max_bytes byte limit" })
+                    break
+                }
+                out.push_bytes(chunk.data.view_of())
+                if chunk.done { break }
+                continue()
+            },
+            .Err(err) => {
+                failed = .Some(.Network { detail: err.describe() })
+                break
+            },
+        }
+    }
+    let close_err: Option<http.ClientError> = (try { http.Client.close_body(move handle)? }).err()
+    if failed is .Some(err) { fail err }
+    if close_err is .Some(e) { fail .Network { detail: e.describe() } }
+    HttpReply {
+        status,
+        url: url.clone(),
+        etag,
+        last_modified,
+        content_range,
+        content_length,
+        body: out,
+    }
+}
+
+/// Perform a bounded HTTP(S) GET with explicit redirect enforcement (<= 5 hops, no userinfo,
+/// no HTTPS->HTTP downgrade, optional origin pinning) and automatic gzip/deflate/zstd decoding.
+pub fn http_get_bounded(
+    url: str,
+    headers: [HeaderPair],
+    allowed_origins: Option<Vec<str>>,
+    max_bytes: u64,
+    allow_http: bool = false,
+) -> HttpReply needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    validate_safe_url(url)?
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig.default().with_allow_http(allow_http)
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(fetch_cfg),
+        http.Client.Decompress(max_bytes),
+    } {
+        let current: str = url.clone()
+        loop (hop: u64 = 0u64) {
+            validate_safe_url(current)?
+            match allowed_origins {
+                .Some(origins) => {
+                    if !origin_allowed(current, origins.view_of()) {
+                        fail .RedirectRefused { detail: "URL is outside allowed origins: $current" }
+                    }
+                },
+                .None => (),
+            }
+            let req: http.ClientRequest = build_client_request(
+                .Get,
+                current,
+                headers,
+                .None,
+                .None,
+                max_bytes,
+                STREAM_READ_TIMEOUT_MS,
+            )?
+            let opened: http.OpenedResponse = http.Client.open(req) catch {
+                e => fail .Network { detail: e.describe() },
+            }
+            let status: u16 = opened.status
+            let is_redir: bool = status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+            if !is_redir {
+                let reply: HttpReply = drain_opened_bounded(move opened, current, max_bytes)?
+                if status == 304u16 || (status >= 200u16 && status < 300u16) {
+                    break reply
+                }
+                fail .Http { status, url: reply.url }
+            }
+            let (_, rheaders, rhandle) = http.OpenedResponse.into_parts(move opened)
+            let loc_opt: Option<str> = rheaders.get("location")
+            let close_err: Option<http.ClientError> = (try { http.Client.close_body(move rhandle)? }).err()
+            if close_err is .Some(e) { fail .Network { detail: e.describe() } }
+            let .Some(loc) = loc_opt else {
+                fail .Http { status, url: current }
+            }
+            let next: str = validate_redirect_hop(current, loc, hop, allowed_origins)?
+            current = next
+            continue(hop + 1u64)
+        }
+    }
+}
+
+/// Perform a bounded conditional GET sending `If-None-Match` when `etag` is valid.
+pub fn http_get_conditional(
+    url: str,
+    etag: Option<str>,
+    user_agent: str,
+    allowed_origins: Option<Vec<str>>,
+    max_bytes: u64,
+    allow_http: bool = false,
+) -> ConditionalFetch needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let hdrs: Vec<HeaderPair> = [HeaderPair { name: "User-Agent", value: user_agent.clone() }]
+    match etag {
+        .Some(raw) => match sanitize_header_token(raw) {
+            .Some(tok) => hdrs.push(HeaderPair { name: "If-None-Match", value: tok }),
+            .None => (),
+        },
+        .None => (),
+    }
+    let reply: HttpReply = http_get_bounded(url, hdrs.view_of(), allowed_origins, max_bytes, allow_http)?
+    if reply.status == 304u16 {
+        return .NotModified
+    }
+    .Modified { body: reply.body, etag: reply.etag }
+}
+
+/// Stream a response body to a caller callback under a strict `max_bytes` ceiling.
+pub fn http_download_stream(
+    url: str,
+    headers: [HeaderPair],
+    max_bytes: u64,
+    on_chunk: |[u8]| -> Result<(), ApiError>,
+    allow_http: bool = false,
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    validate_safe_url(url)?
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig.default().with_allow_http(allow_http)
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(fetch_cfg),
+    } {
+        let current: str = url.clone()
+        loop (hop: u64 = 0u64) {
+            validate_safe_url(current)?
+            let req: http.ClientRequest = build_client_request(
+                .Get,
+                current,
+                headers,
+                .None,
+                .None,
+                max_bytes,
+                0u64,
+            )?
+            let opened: http.OpenedResponse = http.Client.open(req) catch {
+                e => fail .Network { detail: e.describe() },
+            }
+            let status: u16 = opened.status
+            let is_redir: bool = status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+            if is_redir {
+                let (_, rheaders, rhandle) = http.OpenedResponse.into_parts(move opened)
+                let loc_opt: Option<str> = rheaders.get("location")
+                let close_err: Option<http.ClientError> = (try { http.Client.close_body(move rhandle)? }).err()
+                if close_err is .Some(e) { fail .Network { detail: e.describe() } }
+                let .Some(loc) = loc_opt else { fail .Http { status, url: current } }
+                current = validate_redirect_hop(current, loc, hop, .None)?
+                continue(hop + 1u64)
+            }
+            if status < 200u16 || status >= 300u16 {
+                let (_, _, rhandle) = http.OpenedResponse.into_parts(move opened)
+                let close_err: Option<http.ClientError> = (try { http.Client.close_body(move rhandle)? }).err()
+                if close_err is .Some(e) { fail .Network { detail: e.describe() } }
+                fail .Http { status, url: current }
+            }
+            let (_, _, handle) = http.OpenedResponse.into_parts(move opened)
+            let total: u64 = 0u64
+            let failed: Option<ApiError> = .None
+            loop () {
+                let chunk_res: Result<http.ClientBodyChunk, http.ClientError> =
+                    try { http.Client.read_body(mut handle, READ_CHUNK_BYTES)? }
+                match chunk_res {
+                    .Ok(chunk) => {
+                        let clen: u64 = chunk.data.len()
+                        if total > max_bytes || clen > max_bytes - total {
+                            failed = .Some(.Network { detail: "response exceeded $max_bytes byte limit" })
+                            break
+                        }
+                        if clen > 0u64 {
+                            match on_chunk(chunk.data.view_of()) {
+                                .Ok(_) => (),
+                                .Err(e) => {
+                                    failed = .Some(e)
+                                    break
+                                },
+                            }
+                            total += clen
+                        }
+                        if chunk.done { break }
+                        continue()
+                    },
+                    .Err(err) => {
+                        failed = .Some(.Network { detail: err.describe() })
+                        break
+                    },
+                }
+            }
+            let close_err: Option<http.ClientError> = (try { http.Client.close_body(move handle)? }).err()
+            if failed is .Some(err) { fail err }
+            if close_err is .Some(e) { fail .Network { detail: e.describe() } }
+            break total
+        }
+    }
+}
+
+/// Perform a bounded HTTP(S) POST with a JSON body, following only 307/308 redirects without downgrade.
+pub fn http_post_json_bounded(
+    url: str,
+    json_body: str,
+    headers: [HeaderPair],
+    max_bytes: u64,
+    allow_http: bool = false,
+) -> HttpReply needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    validate_safe_url(url)?
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig.default().with_allow_http(allow_http)
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(fetch_cfg),
+        http.Client.Decompress(max_bytes),
+    } {
+        let current: str = url.clone()
+        loop (hop: u64 = 0u64) {
+            validate_safe_url(current)?
+            let req: http.ClientRequest = build_client_request(
+                .Post,
+                current,
+                headers,
+                .None,
+                .Some(json_body.clone()),
+                max_bytes,
+                STREAM_READ_TIMEOUT_MS,
+            )?
+            let opened: http.OpenedResponse = http.Client.open(req) catch {
+                e => fail .Network { detail: e.describe() },
+            }
+            let status: u16 = opened.status
+            if status == 307u16 || status == 308u16 {
+                let (_, rheaders, rhandle) = http.OpenedResponse.into_parts(move opened)
+                let loc_opt: Option<str> = rheaders.get("location")
+                let close_err: Option<http.ClientError> = (try { http.Client.close_body(move rhandle)? }).err()
+                if close_err is .Some(e) { fail .Network { detail: e.describe() } }
+                let .Some(loc) = loc_opt else { fail .Http { status, url: current } }
+                current = validate_redirect_hop(current, loc, hop, .None)?
+                continue(hop + 1u64)
+            }
+            let reply: HttpReply = drain_opened_bounded(move opened, current, max_bytes)?
+            if status >= 200u16 && status < 300u16 {
+                break reply
+            }
+            fail .Http { status, url: reply.url }
+        }
+    }
+}

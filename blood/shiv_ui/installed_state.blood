@@ -1,0 +1,323 @@
+/// Installed mods screen state, drag-to-reorder load order, local/URL install modal,
+/// and conflict inspector integration.
+namespace shiv_ui
+
+/// One installed mod row displayed in load order.
+@derive(Eq, Show)
+pub struct InstalledEntry {
+    pub mod_id: str
+    pub name: str
+    pub version: str
+    pub latest_version: Option<str> = .None
+    pub pak_slot: u32
+    pub enabled: bool = true
+    pub is_complock: bool = false
+    pub hero: str = ""
+    pub category: str = "Mods"
+    pub size_bytes: u64 = 0u64
+    pub position_locked: bool = false
+    pub file_name: str = ""
+    pub conflict_count: u64 = 0u64
+    pub has_update: bool = false
+    pub description: str = ""
+}
+
+/// Active pointer drag-to-reorder state (rendered with `v.spring` lift/offset).
+@derive(Show)
+pub struct DragReorderState {
+    pub dragging_idx: Option<u64> = .None
+    pub hover_idx: Option<u64> = .None
+    pub drag_y_offset: f32 = 0.0
+    pub pointer_start_y: f32 = 0.0
+    pub active_id: str = ""
+}
+
+/// Local archive or URL install dialog state.
+@derive(Eq, Show)
+pub struct InstallModalState {
+    pub open: bool = false
+    pub input: str = ""
+    pub mode_url: bool = false
+    pub error: Option<str> = .None
+}
+
+/// Typed messages for the Installed screen.
+pub enum InstalledMsg {
+    SetSearch { text: str }
+    ToggleEnabled { mod_id: str }
+    CheckUpdates
+    UpdateAll
+    UpdateOne { mod_id: str }
+    RemoveMod { mod_id: str }
+    ToggleLock { mod_id: str }
+    MoveUp { idx: u64 }
+    MoveDown { idx: u64 }
+    DragStart { idx: u64, y: f32 }
+    DragMove { y: f32 }
+    DragEnd
+    DragCancel
+    OpenInstallModal { mode_url: bool }
+    CloseInstallModal
+    SetInstallInput { text: str }
+    ToggleInstallMode
+    SubmitInstall
+    SetDropBanner { active: bool }
+    OpenConflicts { mod_id: str }
+    CloseConflicts
+    RevealMod { mod_id: str }
+}
+
+/// Complete state of the Installed screen.
+pub struct InstalledState {
+    pub entries: Vec<InstalledEntry> = []
+    pub search: str = ""
+    pub drop_banner_active: bool = false
+    pub checking_updates: bool = false
+    pub drag: DragReorderState = DragReorderState {}
+    pub install_modal: InstallModalState = InstallModalState {}
+    pub conflict_modal: Option<ConflictInspectorState> = .None
+    pub notice: Option<str> = .None
+    pub load_order_rev: u64 = 1u64
+}
+
+/// Create an empty `InstalledState`.
+pub fn installed_new() -> InstalledState {
+    InstalledState {}
+}
+
+/// Count installed mods with available updates.
+pub fn installed_update_count(s: InstalledState) -> u64 {
+    let n: u64 = 0u64
+    for e in s.entries {
+        if e.has_update { n += 1u64 }
+    }
+    n
+}
+
+/// Renumber pak slots sequentially after a reorder (`01..=99`), skipping locked positions.
+pub fn installed_renumber_slots(mut s: InstalledState) {
+    for i in 0u64..s.entries.len() {
+        let slot = (i + 1u64).to_u32()
+        s.entries[i].pak_slot = slot
+        let suffix = if s.entries[i].enabled { "" } else { ".disabled" }
+        let pad = if slot < 10u32 { "0$slot" } else { "$slot" }
+        s.entries[i].file_name = "pak${pad}_dir.vpk$suffix"
+    }
+    s.load_order_rev += 1u64
+}
+
+/// Move entry at `from_idx` to `to_idx` (ignoring out-of-bounds or position-locked rows).
+pub fn installed_reorder_move(mut s: InstalledState, from_idx: u64, to_idx: u64) {
+    let n = s.entries.len()
+    if from_idx >= n || to_idx >= n || from_idx == to_idx { return }
+    if s.entries[from_idx].position_locked { return }
+    if s.entries[to_idx].position_locked { return }
+    let moved = s.entries[from_idx].clone()
+    let next: Vec<InstalledEntry> = []
+    for i in 0u64..n {
+        if i == from_idx { continue }
+        if i == to_idx && to_idx < from_idx {
+            next.push(moved.clone())
+        }
+        next.push(s.entries[i].clone())
+        if i == to_idx && to_idx > from_idx {
+            next.push(moved.clone())
+        }
+    }
+    s.entries = next
+    installed_renumber_slots(mut s)
+}
+
+/// Seed realistic installed mods with updates, CompLock badge, and conflicts.
+pub fn seed_installed_sample(mut s: InstalledState) {
+    s.entries = sample_installed_entries()
+    s.search = ""
+    s.drop_banner_active = false
+    s.checking_updates = false
+    s.drag = DragReorderState {}
+    s.install_modal = InstallModalState {}
+    s.conflict_modal = .None
+    s.notice = .None
+    s.load_order_rev = 1u64
+}
+
+/// Handle an `InstalledMsg`.
+pub fn update_installed(
+    mut s: InstalledState,
+    move msg: InstalledMsg,
+    mut cmds: ui.Cmds<InstalledMsg>,
+) {
+    let _ = cmds.len()
+    match msg {
+        .SetSearch { text } => {
+            s.search = text
+        }
+        .ToggleEnabled { mod_id } => {
+            for i in 0u64..s.entries.len() {
+                if s.entries[i].mod_id == mod_id {
+                    s.entries[i].enabled = !s.entries[i].enabled
+                }
+            }
+            installed_renumber_slots(mut s)
+        }
+        .CheckUpdates => {
+            s.checking_updates = false
+            let n = installed_update_count(s)
+            s.notice = .Some("Checked ${count_noun(s.entries.len(), "mod", "mods")}: ${count_noun(n, "update", "updates")} available.")
+        }
+        .UpdateAll => {
+            let updated: u64 = 0u64
+            for i in 0u64..s.entries.len() {
+                if s.entries[i].has_update {
+                    if s.entries[i].latest_version is .Some(lv) {
+                        s.entries[i].version = lv.clone()
+                    }
+                    s.entries[i].has_update = false
+                    updated += 1u64
+                }
+            }
+            s.notice = .Some("Updated ${count_noun(updated, "mod", "mods")} in place.")
+            s.load_order_rev += 1u64
+        }
+        .UpdateOne { mod_id } => {
+            for i in 0u64..s.entries.len() {
+                if s.entries[i].mod_id == mod_id && s.entries[i].has_update {
+                    if s.entries[i].latest_version is .Some(lv) {
+                        s.entries[i].version = lv.clone()
+                    }
+                    s.entries[i].has_update = false
+                    s.notice = .Some("Updated ${s.entries[i].name}.")
+                }
+            }
+            s.load_order_rev += 1u64
+        }
+        .RemoveMod { mod_id } => {
+            let next: Vec<InstalledEntry> = []
+            for e in s.entries {
+                if e.mod_id != mod_id { next.push(e.clone()) }
+            }
+            s.entries = next
+            installed_renumber_slots(mut s)
+            s.notice = .Some("Removed $mod_id.")
+        }
+        .ToggleLock { mod_id } => {
+            for i in 0u64..s.entries.len() {
+                if s.entries[i].mod_id == mod_id {
+                    s.entries[i].position_locked = !s.entries[i].position_locked
+                }
+            }
+            s.load_order_rev += 1u64
+        }
+        .MoveUp { idx } => {
+            if idx > 0u64 {
+                installed_reorder_move(mut s, idx, idx - 1u64)
+            }
+        }
+        .MoveDown { idx } => {
+            if idx + 1u64 < s.entries.len() {
+                installed_reorder_move(mut s, idx, idx + 1u64)
+            }
+        }
+        .DragStart { idx, y } => {
+            if idx < s.entries.len() && !s.entries[idx].position_locked {
+                s.drag = DragReorderState {
+                    dragging_idx: .Some(idx)
+                    hover_idx: .Some(idx)
+                    drag_y_offset: 0.0
+                    pointer_start_y: y
+                    active_id: s.entries[idx].mod_id.clone()
+                }
+            }
+        }
+        .DragMove { y } => {
+            if s.drag.dragging_idx is .Some(from_idx) {
+                let dy = y - s.drag.pointer_start_y
+                s.drag.drag_y_offset = dy
+                let step = (dy / 64.0).to_i64()
+                let raw_target = from_idx.to_i64() + step
+                let clamped = if raw_target < 0i64 {
+                    0u64
+                } else if raw_target.to_u64() >= s.entries.len() {
+                    s.entries.len() - 1u64
+                } else {
+                    raw_target.to_u64()
+                }
+                s.drag.hover_idx = .Some(clamped)
+            }
+        }
+        .DragEnd => {
+            if s.drag.dragging_idx is .Some(from_idx) {
+                if s.drag.hover_idx is .Some(to_idx) {
+                    installed_reorder_move(mut s, from_idx, to_idx)
+                }
+            }
+            s.drag = DragReorderState {}
+        }
+        .DragCancel => {
+            s.drag = DragReorderState {}
+        }
+        .OpenInstallModal { mode_url } => {
+            s.install_modal = InstallModalState { open: true, input: "", mode_url, error: .None }
+        }
+        .CloseInstallModal => {
+            s.install_modal.open = false
+            s.install_modal.error = .None
+        }
+        .SetInstallInput { text } => {
+            s.install_modal.input = text
+            s.install_modal.error = .None
+        }
+        .ToggleInstallMode => {
+            s.install_modal.mode_url = !s.install_modal.mode_url
+            s.install_modal.error = .None
+        }
+        .SubmitInstall => {
+            let trimmed = s.install_modal.input.trim()
+            if trimmed.is_empty() {
+                s.install_modal.error = .Some(if s.install_modal.mode_url {
+                    "Enter an HTTPS mod archive or GameBanana URL."
+                } else {
+                    "Enter a local .vpk, .zip, .7z, or .rar archive path."
+                })
+                return
+            }
+            if s.install_modal.mode_url && !trimmed.starts_with("https://") {
+                s.install_modal.error = .Some("URL installs must use https://")
+                return
+            }
+            let slot = (s.entries.len() + 1u64).to_u32()
+            let new_id = "local-install-$slot"
+            s.entries.push(InstalledEntry {
+                mod_id: new_id
+                name: trimmed.clone()
+                version: "1.0.0"
+                pak_slot: slot
+                enabled: true
+                category: "Local"
+                file_name: "pak${slot}_dir.vpk"
+                size_bytes: 4_194_304u64
+                description: "Installed from local modal."
+            })
+            installed_renumber_slots(mut s)
+            s.install_modal.open = false
+            s.notice = .Some("Installed $trimmed into slot $slot.")
+        }
+        .SetDropBanner { active } => {
+            s.drop_banner_active = active
+        }
+        .OpenConflicts { mod_id } => {
+            for e in s.entries {
+                if e.mod_id == mod_id {
+                    s.conflict_modal = .Some(conflict_sample_for(e.mod_id, e.name))
+                }
+            }
+        }
+        .CloseConflicts => {
+            s.conflict_modal = .None
+        }
+        .RevealMod { mod_id } => {
+            s.conflict_modal = .None
+            s.notice = .Some("Focused $mod_id in load order.")
+        }
+    }
+}

@@ -1,0 +1,403 @@
+/// Span-preserving reader and editor for Steam's `citadel_hero_settings.lst` (KV3 text).
+///
+/// Only the values being changed are touched: every other byte (comments,
+/// other settings, `heroes` overrides, line endings) is preserved verbatim.
+namespace shiv_core
+
+/// A settings file with empty `base` and `heroes`, used when there is none.
+pub const EMPTY_HERO_SETTINGS: str = "<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->\n{\n\tbase = {}\n\theroes = {}\n}\n"
+
+/// The text is not a KV3 settings file this parser understands.
+@derive(Copy, Eq, Show)
+pub struct HeroSettingsInvalid {}
+
+@derive(Eq, Show)
+priv struct HsField {
+    name: str
+    val_start: u64
+    val_end: u64
+    has_children: bool
+}
+
+/// Parsed `base` object of a `citadel_hero_settings.lst` file.
+@derive(Eq, Show)
+pub struct HeroSettings {
+    source: str
+    fields: Vec<HsField>
+    base_end: u64
+}
+
+priv fn hs_is_punct(b: u8) -> bool {
+    b == 123u8 || b == 125u8 || b == 91u8 || b == 93u8 || b == 61u8 || b == 44u8
+}
+
+priv fn hs_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn hs_is_ident_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+priv fn hs_is_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0u64..key.len() {
+        if !hs_is_ident_char(key.byte(i)) { return false }
+    }
+    true
+}
+
+priv struct HsParser {
+    source: str
+    pos: u64
+}
+
+priv struct HsSpan {
+    start: u64
+    end: u64
+}
+
+priv fn hs_skip_ws_comments(mut p: HsParser) fails { HeroSettingsInvalid } {
+    loop () {
+        while p.pos < p.source.len() && hs_is_ws(p.source.byte(p.pos)) {
+            p.pos += 1u64
+        }
+        // Also handle UTF-8 whitespace by checking remaining prefix trim.
+        if p.pos < p.source.len() {
+            let rest = p.source[p.pos..p.source.len()]
+            if rest.starts_with("//") {
+                let nl = try rest.find("\n")
+                match nl {
+                    .Ok(idx) => p.pos += idx
+                    .Err(_) => p.pos = p.source.len()
+                }
+                continue()
+            }
+            if rest.starts_with("/*") {
+                let after = p.source[(p.pos + 2u64)..p.source.len()]
+                let close = after.find("*/") catch { _ => fail HeroSettingsInvalid {}, }
+                p.pos += close + 4u64
+                continue()
+            }
+        }
+        break
+    }
+}
+
+priv fn hs_next_token(mut p: HsParser) -> HsSpan fails { HeroSettingsInvalid } {
+    hs_skip_ws_comments(mut p)?
+    if p.pos >= p.source.len() {
+        fail HeroSettingsInvalid {}
+    }
+    let start = p.pos
+    let first = p.source.byte(start)
+    p.pos += 1u64
+    if first == 34u8 {
+        // Quoted string token.
+        loop () {
+            if p.pos >= p.source.len() {
+                fail HeroSettingsInvalid {}
+            }
+            let b = p.source.byte(p.pos)
+            if b == 34u8 {
+                p.pos += 1u64
+                break
+            } else if b == 92u8 && p.pos + 1u64 < p.source.len() {
+                p.pos += 2u64
+                continue()
+            } else {
+                p.pos += 1u64
+                continue()
+            }
+        }
+    } else if !hs_is_punct(first) {
+        while p.pos < p.source.len() {
+            let b = p.source.byte(p.pos)
+            if hs_is_ws(b) || hs_is_punct(b) || b == 34u8 || b == 47u8 {
+                break
+            }
+            p.pos += 1u64
+        }
+    }
+    if !p.source.is_char_boundary(p.pos) {
+        fail HeroSettingsInvalid {}
+    }
+    HsSpan { start, end: p.pos }
+}
+
+priv fn hs_expect(mut p: HsParser, expected: str) -> HsSpan fails { HeroSettingsInvalid } {
+    let tok = hs_next_token(mut p)?
+    if p.source[tok.start..tok.end] != expected {
+        fail HeroSettingsInvalid {}
+    }
+    tok
+}
+
+priv fn hs_skip_array(mut p: HsParser, depth: u64) fails { HeroSettingsInvalid } {
+    if depth > 32u64 { fail HeroSettingsInvalid {} }
+    loop () {
+        let tok = hs_next_token(mut p)?
+        let raw = p.source[tok.start..tok.end]
+        if raw == "]" {
+            return ()
+        } else if raw == "," {
+            continue()
+        } else if raw == "{" {
+            let _ = hs_parse_object(mut p, depth + 1u64)?
+            continue()
+        } else if raw == "[" {
+            hs_skip_array(mut p, depth + 1u64)?
+            continue()
+        } else if raw == "}" || raw == "=" {
+            fail HeroSettingsInvalid {}
+        } else if raw.ends_with(":") {
+            let next = hs_next_token(mut p)?
+            if !p.source[next.start..next.end].starts_with("\"") {
+                fail HeroSettingsInvalid {}
+            }
+            continue()
+        } else {
+            continue()
+        }
+    }
+}
+
+priv fn hs_parse_object(mut p: HsParser, depth: u64) -> Vec<HsField> fails { HeroSettingsInvalid } {
+    if depth > 32u64 { fail HeroSettingsInvalid {} }
+    let fields: Vec<HsField> = []
+    loop () {
+        let key_tok = hs_next_token(mut p)?
+        let raw_key = p.source[key_tok.start..key_tok.end]
+        if raw_key == "}" {
+            return fields
+        }
+        if raw_key == "," {
+            continue()
+        }
+        let name = if raw_key.starts_with("\"") {
+            std.json.decode<str>(raw_key) catch { _ => fail HeroSettingsInvalid {}, }
+        } else if hs_is_key(raw_key) {
+            raw_key.clone()
+        } else {
+            fail HeroSettingsInvalid {}
+        }
+        for i in 0u64..fields.len() {
+            if fields[i].name == name {
+                fail HeroSettingsInvalid {}
+            }
+        }
+        let _ = hs_expect(mut p, "=")?
+        let val_tok = hs_next_token(mut p)?
+        let val_raw = p.source[val_tok.start..val_tok.end]
+        let val_end = val_tok.end
+        let has_children = false
+        if val_raw == "{" {
+            let _ = hs_parse_object(mut p, depth + 1u64)?
+            val_end = p.pos
+            has_children = true
+        } else if val_raw == "[" {
+            hs_skip_array(mut p, depth + 1u64)?
+            val_end = p.pos
+            has_children = true
+        } else if val_raw == "}" || val_raw == "=" || val_raw == "]" || val_raw == "," {
+            fail HeroSettingsInvalid {}
+        } else if val_raw.ends_with(":") {
+            let next = hs_next_token(mut p)?
+            if !p.source[next.start..next.end].starts_with("\"") {
+                fail HeroSettingsInvalid {}
+            }
+            val_end = next.end
+        }
+        fields.push(HsField {
+            name
+            val_start: val_tok.start
+            val_end
+            has_children
+        })
+        continue()
+    }
+}
+
+priv fn hs_parse_base_fields(mut p: HsParser) -> (Vec<HsField>, u64) fails { HeroSettingsInvalid } {
+    let _ = hs_expect(mut p, "{")?
+    let fields: Vec<HsField> = []
+    let found_base = false
+    let base_fields: Vec<HsField> = []
+    let base_end: u64 = 0u64
+    loop () {
+        let key_tok = hs_next_token(mut p)?
+        let raw_key = p.source[key_tok.start..key_tok.end]
+        if raw_key == "}" {
+            break
+        }
+        if raw_key == "," {
+            continue()
+        }
+        let name = if raw_key.starts_with("\"") {
+            std.json.decode<str>(raw_key) catch { _ => fail HeroSettingsInvalid {}, }
+        } else if hs_is_key(raw_key) {
+            raw_key.clone()
+        } else {
+            fail HeroSettingsInvalid {}
+        }
+        for i in 0u64..fields.len() {
+            if fields[i].name == name {
+                fail HeroSettingsInvalid {}
+            }
+        }
+        let _ = hs_expect(mut p, "=")?
+        let val_tok = hs_next_token(mut p)?
+        let val_raw = p.source[val_tok.start..val_tok.end]
+        let val_end = val_tok.end
+        if val_raw == "{" {
+            let children = hs_parse_object(mut p, 1u64)?
+            val_end = p.pos
+            if name == "base" {
+                found_base = true
+                base_fields = children
+                base_end = val_end - 1u64
+            }
+        } else if val_raw == "[" {
+            hs_skip_array(mut p, 1u64)?
+            val_end = p.pos
+            if name == "base" {
+                fail HeroSettingsInvalid {}
+            }
+        } else if val_raw == "}" || val_raw == "=" || val_raw == "]" || val_raw == "," {
+            fail HeroSettingsInvalid {}
+        } else if val_raw.ends_with(":") {
+            let next = hs_next_token(mut p)?
+            if !p.source[next.start..next.end].starts_with("\"") {
+                fail HeroSettingsInvalid {}
+            }
+            val_end = next.end
+            if name == "base" {
+                fail HeroSettingsInvalid {}
+            }
+        } else if name == "base" {
+            fail HeroSettingsInvalid {}
+        }
+        fields.push(HsField {
+            name
+            val_start: val_tok.start
+            val_end
+            has_children: false
+        })
+        continue()
+    }
+    if !found_base { fail HeroSettingsInvalid {} }
+    if !p.source[p.pos..p.source.len()].trim().is_empty() {
+        fail HeroSettingsInvalid {}
+    }
+    (base_fields, base_end)
+}
+
+/// Strip leading UTF-8 BOM if present, returning slice view.
+priv fn strip_bom(s: str) -> str {
+    if s.len() >= 3u64 && s.byte(0u64) == 0xEFu8 && s.byte(1u64) == 0xBBu8 && s.byte(2u64) == 0xBFu8 {
+        s[3u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Parse a `citadel_hero_settings.lst` KV3 document.
+pub fn HeroSettings.parse(source: str) -> HeroSettings fails { HeroSettingsInvalid } {
+    let header = strip_bom(source).trim()
+    if !header.starts_with("<!-- kv3 encoding:text:") {
+        fail HeroSettingsInvalid {}
+    }
+    let end_hdr = source.find("-->") catch { _ => fail HeroSettingsInvalid {}, }
+    let p = HsParser { source: source.clone(), pos: end_hdr + 3u64 }
+    let (base_fields, base_end) = hs_parse_base_fields(mut p)?
+    HeroSettings { source: source.clone(), fields: base_fields, base_end }
+}
+
+/// Raw value token of `key` in `base` (quotes included). Fails if `key` maps to an object/array.
+pub fn HeroSettings.get(hs: HeroSettings, key: str) -> Option<str> fails { HeroSettingsInvalid } {
+    for i in 0u64..hs.fields.len() {
+        let f = hs.fields[i]
+        if f.name == key {
+            if f.has_children { fail HeroSettingsInvalid {} }
+            return .Some(hs.source[f.val_start..f.val_end].clone())
+        }
+    }
+    .None
+}
+
+priv struct HsEdit {
+    start: u64
+    end: u64
+    replacement: str
+}
+
+/// Return the text with each `(key, raw_value)` in `changes` applied: existing
+/// values are replaced in place, missing keys are appended inside `base` using
+/// the file's line ending.
+pub fn HeroSettings.update(
+    hs: HeroSettings,
+    changes: std.OrderedMap<str, str>,
+) -> str fails { HeroSettingsInvalid } {
+    let newline = if hs.source.contains("\r\n") { "\r\n" } else { "\n" }
+    let edits: Vec<HsEdit> = []
+    let additions = ""
+    changes.for_each { key, value =>
+        if !hs_is_key(key) { fail HeroSettingsInvalid {} }
+        if value.is_empty() { fail HeroSettingsInvalid {} }
+        let vp = HsParser { source: value.clone(), pos: 0u64 }
+        let tok = hs_next_token(mut vp)?
+        if tok.start != 0u64 || tok.end != value.len() || hs_is_punct(value.byte(0u64)) {
+            fail HeroSettingsInvalid {}
+        }
+        let matched = false
+        for i in 0u64..hs.fields.len() {
+            let f = hs.fields[i]
+            if f.name == key {
+                if f.has_children { fail HeroSettingsInvalid {} }
+                if hs.source[f.val_start..f.val_end] != value {
+                    edits.push(HsEdit { start: f.val_start, end: f.val_end, replacement: value.clone() })
+                }
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            additions.push("$newline\t\t$key = $value")
+        }
+    }
+    if !additions.is_empty() {
+        let before = hs.source[0u64..hs.base_end]
+        let trim_end = before.len()
+        while trim_end > 0u64 && hs_is_ws(before.byte(trim_end - 1u64)) {
+            trim_end -= 1u64
+        }
+        let trailing = before[trim_end..before.len()]
+        let at = if trailing.contains("\n") {
+            trim_end
+        } else {
+            additions.push("$newline\t")
+            hs.base_end
+        }
+        edits.push(HsEdit { start: at, end: at, replacement: additions })
+    }
+    edits.sort_by { a, b => a.start.cmp(b.start) }
+    // Rebuild string applying edits in reverse order.
+    let result = hs.source.clone()
+    let k = edits.len()
+    while k > 0u64 {
+        k -= 1u64
+        let e = edits[k]
+        let prefix = result[0u64..e.start].clone()
+        let suffix = result[e.end..result.len()].clone()
+        let next = std.bytes.Bytes.with_capacity(prefix.len() + e.replacement.len() + suffix.len())
+        next.push_str(prefix)
+        next.push_str(e.replacement)
+        next.push_str(suffix)
+        result = next.to_str() catch { _ => fail HeroSettingsInvalid {}, }
+    }
+    let _ = HeroSettings.parse(result)?
+    result
+}

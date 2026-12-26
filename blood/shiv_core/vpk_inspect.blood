@@ -1,0 +1,262 @@
+/// Read-only directory inspection and cross-mod inner-path conflict scanning for VPKs.
+namespace shiv_core
+
+/// One file inside a VPK pak directory tree.
+@derive(Eq, Show)
+pub struct VpkFileEntry {
+    pub dir: str
+    pub name: str
+    pub full_path: str
+    pub size: u64
+}
+
+/// Directory listing of a single dir VPK file on disk.
+@derive(Eq, Show)
+pub struct VpkPakContents {
+    pub pak_name: str
+    pub enabled: bool
+    pub entries: Vec<VpkFileEntry>
+    pub total_size: u64
+    pub error: Option<str>
+}
+
+priv fn is_root_metadata_file(lower_name: str) -> bool {
+    lower_name == "addoninfo.txt"
+        || lower_name == "modinfo.json"
+        || lower_name == "manifest.json"
+        || lower_name == "readme"
+        || lower_name == "readme.txt"
+        || lower_name == "readme.md"
+        || lower_name == "license"
+        || lower_name == "license.txt"
+        || lower_name == "license.md"
+        || lower_name == "changelog.txt"
+        || lower_name == "changelog.md"
+        || lower_name == "credits.txt"
+        || lower_name == "credits.md"
+}
+
+priv fn is_ignored_os_junk(lower_name: str) -> bool {
+    lower_name == ".ds_store" || lower_name == "thumbs.db" || lower_name == "desktop.ini"
+}
+
+/// True when `path` inside a VPK is non-conflicting mod metadata or OS junk.
+pub fn is_non_conflicting_metadata(path: str) -> bool {
+    let norm = slash_normalize(path)
+    let start: u64 = 0u64
+    while start < norm.len() && norm.byte(start) == 47u8 {
+        start += 1u64
+    }
+    let trimmed = norm[start..norm.len()].clone()
+    if trimmed.is_empty() { return true }
+    let segs = trimmed.split("/")
+    for i in 0u64..segs.len() {
+        if eq_ascii_ci(segs[i], "__macosx") { return true }
+    }
+    let lower_leaf = ascii_lower(path_basename(trimmed))
+    if is_ignored_os_junk(lower_leaf) { return true }
+    if segs.len() == 1u64 && is_root_metadata_file(lower_leaf) {
+        return true
+    }
+    false
+}
+
+/// Inspect a single dir VPK's directory without reading file payloads.
+pub fn inspect_vpk(path: str, enabled: bool) -> VpkPakContents needs { std.sys.Fs } {
+    let pak_name = vpk_enabled_basename(path)
+    let parsed = vpk_parser.VpkParser.parse_directory_from_file(path) catch {
+        e => {
+            return VpkPakContents {
+                pak_name
+                enabled
+                entries: []
+                total_size: 0u64
+                error: .Some(e.message())
+            }
+        }
+    }
+    let entries: Vec<VpkFileEntry> = []
+    let total_size: u64 = 0u64
+    for i in 0u64..parsed.len() {
+        let ep = parsed[i]
+        let norm = slash_normalize(ep.full_path)
+        let start: u64 = 0u64
+        while start < norm.len() && norm.byte(start) == 47u8 {
+            start += 1u64
+        }
+        let trimmed = norm[start..norm.len()].clone()
+        if trimmed.is_empty() { continue }
+        let last_slash: Option<u64> = .None
+        for j in 0u64..trimmed.len() {
+            if trimmed.byte(j) == 47u8 {
+                last_slash = .Some(j)
+            }
+        }
+        let (dir, name) = match last_slash {
+            .Some(idx) => (trimmed[0u64..idx].clone(), trimmed[(idx + 1u64)..trimmed.len()].clone())
+            .None => ("", trimmed.clone())
+        }
+        let sz = ep.preload_bytes.to_u64() + ep.entry_length.to_u64()
+        total_size += sz
+        entries.push(VpkFileEntry { dir, name, full_path: trimmed, size: sz })
+    }
+    entries.sort_by { a, b =>
+        let ld = ascii_lower(a.dir).cmp(ascii_lower(b.dir))
+        if ld != .Equal { return ld }
+        let ln = ascii_lower(a.name).cmp(ascii_lower(b.name))
+        if ln != .Equal { return ln }
+        a.full_path.cmp(b.full_path)
+    }
+    VpkPakContents { pak_name, enabled, entries, total_size, error: .None }
+}
+
+/// Summary of one mod participating in a VPK file conflict.
+@derive(Eq, Show)
+pub struct ModFileOwner {
+    pub mod_id: str
+    pub mod_name: str
+    pub pak_number: Option<u32>
+    pub pak_name: str
+}
+
+/// One inner VPK path claimed by two or more distinct enabled mods.
+@derive(Eq, Show)
+pub struct FileConflict {
+    pub path: str
+    pub winner: ModFileOwner
+    pub overridden: Vec<ModFileOwner>
+}
+
+/// Pairwise conflict aggregate between a winning mod and an overridden mod.
+@derive(Eq, Show)
+pub struct ConflictPairSummary {
+    pub winner_id: str
+    pub winner_name: str
+    pub winner_pak: Option<u32>
+    pub loser_id: str
+    pub loser_name: str
+    pub loser_pak: Option<u32>
+    pub file_count: u64
+    pub sample_paths: Vec<str>
+}
+
+/// Cross-mod file conflict report across enabled VPKs.
+@derive(Eq, Show)
+pub struct ConflictReport {
+    pub scanned_mods: u64
+    pub conflicts: Vec<FileConflict>
+    pub pairs: Vec<ConflictPairSummary>
+}
+
+priv struct OwnerRank {
+    rank: u64
+    owner: ModFileOwner
+}
+
+/// Scan all enabled VPKs across `addons` and overflow shards for inner-path overlaps.
+/// Higher shard index or lower pak number wins Source 2 load order.
+pub fn scan_conflicts(addons: str) -> ConflictReport needs { std.sys.Fs } {
+    let shards = existing_shards(addons)
+    let claims: Map<str, Vec<OwnerRank>> = Map.new()
+    let seen_mods: Set<str> = Set.new()
+
+    for s_idx in 0u64..shards.len() {
+        let dir = shards[s_idx].path.clone()
+        let mods = list_mods(dir) catch { err => { let _ = err; continue } }
+        for m_idx in 0u64..mods.len() {
+            let m = mods[m_idx].clone()
+            let (mod_id, mod_name) = match m.sidecar {
+                .Some(sc) => (sc.mod_id.clone(), sc.name.clone())
+                .None => {
+                    if m.vpks.is_empty() { continue }
+                    let base = vpk_enabled_basename(m.vpks[0u64].file)
+                    ("file:$base", base)
+                }
+            }
+            let any_enabled = false
+            for v_idx in 0u64..m.vpks.len() {
+                let v = m.vpks[v_idx].clone()
+                if !v.enabled { continue }
+                any_enabled = true
+                let pak_name = vpk_enabled_basename(v.file)
+                let pak_sort = (v.pak ?? 1000u32).to_u64()
+                // Lower rank wins: shard 1 beats shard 2; pak01 beats pak02.
+                let rank = s_idx * 10000u64 + pak_sort
+                let contents = inspect_vpk(v.file, true)
+                if contents.error.is_some() { continue }
+                let owner = ModFileOwner {
+                    mod_id: mod_id.clone()
+                    mod_name: mod_name.clone()
+                    pak_number: v.pak
+                    pak_name
+                }
+                for e_idx in 0u64..contents.entries.len() {
+                    let fp = contents.entries[e_idx].full_path.clone()
+                    if is_non_conflicting_metadata(fp) { continue }
+                    let key = ascii_lower(fp)
+                    let list = claims.lookup(key) ?? []
+                    let dup = false
+                    for k in 0u64..list.len() {
+                        if list[k].owner.mod_id == mod_id {
+                            dup = true
+                            break
+                        }
+                    }
+                    if !dup {
+                        list.push(OwnerRank { rank, owner: owner.clone() })
+                        claims.insert(key, list)
+                    }
+                }
+            }
+            if any_enabled {
+                let _ = seen_mods.insert(mod_id)
+            }
+        }
+    }
+
+    let conflicts: Vec<FileConflict> = []
+    let pair_map: Map<str, ConflictPairSummary> = Map.new()
+    let keys = claims.keys_view()
+    for i in 0u64..keys.len() {
+        let key = keys[i].clone()
+        let list = claims.lookup(key) ?? []
+        if list.len() < 2u64 { continue }
+        list.sort_by { a, b => a.rank.cmp(b.rank) }
+        let winner = list[0u64].owner.clone()
+        let overridden: Vec<ModFileOwner> = []
+        for j in 1u64..list.len() {
+            let loser = list[j].owner.clone()
+            let pk = "${winner.mod_id}\t${loser.mod_id}"
+            let summary = match pair_map.lookup(pk) {
+                .Some(s) => s
+                .None => ConflictPairSummary {
+                    winner_id: winner.mod_id.clone()
+                    winner_name: winner.mod_name.clone()
+                    winner_pak: winner.pak_number
+                    loser_id: loser.mod_id.clone()
+                    loser_name: loser.mod_name.clone()
+                    loser_pak: loser.pak_number
+                    file_count: 0u64
+                    sample_paths: []
+                }
+            }
+            summary.file_count += 1u64
+            if summary.sample_paths.len() < 5u64 {
+                summary.sample_paths.push(key.clone())
+            }
+            pair_map.insert(pk, summary)
+            overridden.push(loser)
+        }
+        conflicts.push(FileConflict { path: key, winner, overridden })
+    }
+    conflicts.sort_by { a, b => a.path.cmp(b.path) }
+    let pairs: Vec<ConflictPairSummary> = []
+    let pkeys = pair_map.keys_view()
+    for i in 0u64..pkeys.len() {
+        if (pair_map.lookup(pkeys[i])) is .Some(ps) {
+            pairs.push(ps)
+        }
+    }
+    pairs.sort_by { a, b => b.file_count.cmp(a.file_count) }
+    ConflictReport { scanned_mods: seen_mods.len(), conflicts, pairs }
+}

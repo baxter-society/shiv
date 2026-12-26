@@ -1,0 +1,511 @@
+/// Hermetic offline unit, security, and 14,000-mod benchmark tests for `shiv_api`.
+namespace shiv_api
+
+priv const TEST_MS_KEY: str = "RWRBQkNERUZHSL9hQtXfqSYdTeuw5hXwYYvMh0GtXBWFhRLo0PBRN4OL"
+priv const TEST_MS_OTHER_KEY: str = "RWRaWlpaWlpaWk2y/CkUcMoQo6K5xELF6m17dPo0aeo3s4g9qRQmY7xZ"
+priv const TEST_MS_SIG: str = "untrusted comment: test\nRURBQkNERUZHSPQOgjjbRCdPkePQAvojOk1EKgNe5UBBm2FI/zevFI89r9rVpTcLiWjctqCv7CZ01wVLFI9i6Mv+ZZmL4MTYjAA=\ntrusted comment: timestamp:1\tfile:test\nZkTa++MmhOBcrttp1QetndcVoJSEe9a4AK3lyrnjqRnMZtd1ic4dF0MJ3mZbfZEKws4rkhGtZ9gfat+hX8tRCg==\n"
+priv const TEST_MS_SIG_BAD_COMMENT: str = "untrusted comment: test\nRURBQkNERUZHSPQOgjjbRCdPkePQAvojOk1EKgNe5UBBm2FI/zevFI89r9rVpTcLiWjctqCv7CZ01wVLFI9i6Mv+ZZmL4MTYjAA=\ntrusted comment: timestamp:2\tfile:test\nZkTa++MmhOBcrttp1QetndcVoJSEe9a4AK3lyrnjqRnMZtd1ic4dF0MJ3mZbfZEKws4rkhGtZ9gfat+hX8tRCg==\n"
+
+// ---------------------------------------------------------------------------
+// 1. Minisign, Ed25519, and SHA-256 verification
+// ---------------------------------------------------------------------------
+
+test "minisign accepts valid bytes and file vector from shiv-api" {
+    let data: Vec<u8> = std.bytes.of_str("shiv release bytes")
+    verify_release_signature_bytes(TEST_MS_KEY, TEST_MS_SIG, data.view_of())?
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("shiv-sig-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path: str = std.path.join(dir.path(), "asset")
+        std.sys.Fs.write(path, data)?
+        verify_release_signature(TEST_MS_KEY, TEST_MS_SIG, path)?
+    }
+}
+
+test "minisign rejects tampered bytes, wrong key, bad trusted comment, malformed inputs" {
+    let tampered: Vec<u8> = std.bytes.of_str("shiv release bytez")
+    let r1: Result<(), ApiError> = try { verify_release_signature_bytes(TEST_MS_KEY, TEST_MS_SIG, tampered.view_of())? }
+    assert(r1.is_err())
+
+    let valid: Vec<u8> = std.bytes.of_str("shiv release bytes")
+    let r2: Result<(), ApiError> = try { verify_release_signature_bytes(TEST_MS_OTHER_KEY, TEST_MS_SIG, valid.view_of())? }
+    assert(r2.is_err())
+
+    let r3: Result<(), ApiError> = try { verify_release_signature_bytes(TEST_MS_KEY, TEST_MS_SIG_BAD_COMMENT, valid.view_of())? }
+    assert(r3.is_err())
+
+    let r4: Result<(), ApiError> = try { verify_release_signature_bytes(TEST_MS_KEY, "not a signature", valid.view_of())? }
+    assert(r4.is_err())
+
+    let r5: Result<(), ApiError> = try { verify_release_signature_bytes("", TEST_MS_SIG, valid.view_of())? }
+    assert(r5.is_err())
+}
+
+test "raw ed25519 verification roundtrip and rejections" {
+    let seed: [u8; 32] = [0x42u8; 32]
+    let pubkey: [u8; 32] = std.crypto.ed25519_public(seed)
+    let msg: Vec<u8> = std.bytes.of_str("complock pack-data v1")
+    let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, msg.view_of())
+
+    let pk_vec: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for i in 0u64..32u64 { pk_vec.push(pubkey[i]) }
+    let sig_vec: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for i in 0u64..64u64 { sig_vec.push(sig[i]) }
+
+    verify_ed25519_raw(pk_vec.view_of(), msg.view_of(), sig_vec.view_of())?
+
+    let pk_b64: str = std.enc.base64_str(pk_vec.view_of(), .Standard)
+    let sig_b64: str = std.enc.base64_str(sig_vec.view_of(), .Standard)
+    verify_ed25519_base64(pk_b64, msg.view_of(), sig_b64)?
+
+    let pk_hex: str = std.enc.hex_str(pk_vec.view_of())
+    let sig_hex: str = std.enc.hex_str(sig_vec.view_of())
+    verify_ed25519_hex(pk_hex, msg.view_of(), sig_hex)?
+
+    let bad_msg: Vec<u8> = std.bytes.of_str("complock pack-data v2")
+    let bad_res: Result<(), ApiError> = try { verify_ed25519_raw(pk_vec.view_of(), bad_msg.view_of(), sig_vec.view_of())? }
+    assert(bad_res.is_err())
+
+    let short_pk: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    let short_res: Result<(), ApiError> = try { verify_ed25519_raw(short_pk.view_of(), msg.view_of(), sig_vec.view_of())? }
+    assert(short_res.is_err())
+}
+
+test "sha256 NIST abc vector and checksum line verification" {
+    let data: Vec<u8> = std.bytes.of_str("abc")
+    let digest: str = sha256_hex(data.view_of())
+    assert (digest) == ("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    verify_sha256("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  abc.bin", data.view_of())?
+    let bad: Result<(), ApiError> = try {
+        verify_sha256("0000000000000000000000000000000000000000000000000000000000000000", data.view_of())?
+    }
+    assert(bad.is_err())
+}
+
+// ---------------------------------------------------------------------------
+// 2. HTTP URL, redirect, origin, and size-bound security tests
+// ---------------------------------------------------------------------------
+
+test "url validation rejects userinfo, schemes, whitespace, backslashes" {
+    validate_safe_url("https://api.deadlockmods.app/v2/mods")?
+    validate_safe_url("http://127.0.0.1:8080/health")?
+
+    let bad_urls: Vec<str> = [
+        "https://user:pass@example.com/file",
+        "https://admin@example.com/",
+        "ftp://example.com/mod.vpk",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "https://example.com/a b",
+        "https://evil.com\\@good.com/",
+        "",
+    ]
+    for i in 0u64..bad_urls.len() {
+        let r: Result<(), ApiError> = try { validate_safe_url(bad_urls[i])? }
+        assert(r.is_err())
+    }
+}
+
+test "redirect policy rejects HTTPS->HTTP downgrade, hop overflow, origin escape" {
+    let next: str = validate_redirect_hop(
+        "https://github.com/baxter-society/shiv/releases/download/v1/a.bin",
+        "https://objects.githubusercontent.com/blob/123",
+        0u64,
+        .Some(["https://github.com", "https://objects.githubusercontent.com"]),
+    )?
+    assert (next) == ("https://objects.githubusercontent.com/blob/123")
+
+    let rel: str = validate_redirect_hop("https://example.com/a/b", "c", 1u64, .None)?
+    assert (rel) == ("https://example.com/a/c")
+
+    // HTTPS -> HTTP downgrade refused
+    let dg: Result<str, ApiError> = try {
+        validate_redirect_hop("https://example.com/a", "http://example.com/b", 0u64, .None)?
+    }
+    assert(dg.is_err())
+
+    // Hop limit (> MAX_REDIRECTS=5) refused
+    let hop_err: Result<str, ApiError> = try {
+        validate_redirect_hop("https://example.com/a", "/b", MAX_REDIRECTS, .None)?
+    }
+    assert(hop_err.is_err())
+
+    // Origin escape refused
+    let orig_err: Result<str, ApiError> = try {
+        validate_redirect_hop("https://good.example/a", "https://evil.example/b", 0u64, .Some(["https://good.example"]))?
+    }
+    assert(orig_err.is_err())
+
+    // Redirect carrying userinfo refused
+    let ui_err: Result<str, ApiError> = try {
+        validate_redirect_hop("https://good.example/a", "https://u:p@good.example/b", 0u64, .None)?
+    }
+    assert(ui_err.is_err())
+}
+
+test "append_bounded enforces exact byte ceiling and fails closed on overflow" {
+    let buf: Vec<u8> = []
+    append_bounded(mut buf, std.bytes.of_str("12345").view_of(), 5u64)?
+    assert (buf.len()) == (5u64)
+
+    let over: Result<(), ApiError> = try {
+        append_bounded(mut buf, std.bytes.of_str("!").view_of(), 5u64)?
+    }
+    assert(over.is_err())
+}
+
+test "origin_of, encode_segment, is_safe_basename, and resolve_url" {
+    assert (origin_of("HTTPS://Example.COM:443/path")) == (.Some("https://example.com"))
+    assert (origin_of("http://127.0.0.1:80/foo")) == (.Some("http://127.0.0.1"))
+    assert (origin_of("https://example.com:8443/x")) == (.Some("https://example.com:8443"))
+    assert (origin_of("https://u@example.com/x")) == (.None)
+    assert(is_https_or_loopback("http://127.0.0.1:9000/a"))
+    assert(!is_https_or_loopback("http://example.com/a"))
+
+    assert (encode_segment("Mo & Krill")) == ("Mo%20%26%20Krill")
+    assert(is_safe_basename("pak01_dir.vpk"))
+    assert(!is_safe_basename("../evil.vpk"))
+    assert(!is_safe_basename("sub/pak.vpk"))
+    assert(!is_safe_basename(".."))
+    assert ((resolve_url("https://a.test/dir/page.json", "../other.json")) == ("https://a.test/dir/../other.json"))
+    assert ((resolve_url("https://a.test/dir/page.json", "/root.json")) == ("https://a.test/root.json"))
+    assert ((resolve_url("https://a.test/dir/page.json", "//cdn.test/f.bin")) == ("https://cdn.test/f.bin"))
+}
+
+// ---------------------------------------------------------------------------
+// 3. DTO and streaming catalog parser tests
+// ---------------------------------------------------------------------------
+
+test "catalog streaming parser skips invalid rows and roundtrips via write_catalog_json" {
+    let json: str = """
+    [
+        {"id":"m1","remoteId":"101","name":"Neon Shiv","author":"Lux","category":"Skins","hero":"Shiv","likes":42,"downloadCount":1000,"downloadable":true,"isNSFW":false,"remoteAddedAt":"2026-01-10T00:00:00Z","remoteUpdatedAt":"2026-02-01T00:00:00Z","metadata":{"donationLinks":[{"url":"https://ko-fi.com/lux","platform":"Ko-fi"}]}},
+        {"id":null,"remoteId":"102","name":"Missing Id"},
+        {"id":"m3","remoteId":"103","name":"Audio Pack","isAudio":true,"remoteUrl":"https://gamebanana.com/wips/999"}
+    ]
+    """
+    let mods: Vec<ModDto> = parse_catalog_json(json)?
+    assert (mods.len()) == (2u64)
+    assert (mods[0u64].name) == ("Neon Shiv")
+    assert (mods[0u64].donation_link()) == (.Some(("Ko-fi", "https://ko-fi.com/lux")))
+    assert (mods[0u64].submission_kind()) == (.Mod)
+    assert(mods[1u64].is_wip_submission())
+    assert (mods[1u64].submission_kind()) == (.Wip)
+
+    let serialized: str = write_catalog_json(mods.view_of())
+    let reparsed: Vec<ModDto> = parse_catalog_json(serialized)?
+    assert (reparsed.len()) == (2u64)
+    assert (reparsed[0u64].id) == ("m1")
+    assert (reparsed[0u64].download_count) == (1000u64)
+}
+
+test "is_donation_url and is_gamebanana_wip_url trust boundaries" {
+    assert(is_donation_url("https://ko-fi.com/abc"))
+    assert(is_donation_url("https://www.patreon.com/abc"))
+    assert(!is_donation_url("http://ko-fi.com/abc"))
+    assert(!is_donation_url("https://evil.com/ko-fi.com"))
+    assert(!is_donation_url("https://user@ko-fi.com/abc"))
+    assert(is_gamebanana_wip_url("https://gamebanana.com/wips/12345"))
+    assert(!is_gamebanana_wip_url("https://gamebanana.com/mods/12345"))
+    assert(!is_gamebanana_wip_url("https://evil.com/wips/12345"))
+}
+
+// ---------------------------------------------------------------------------
+// 4. SoA CatalogIndex correctness & 14,000-mod benchmark
+// ---------------------------------------------------------------------------
+
+test "CatalogIndex handles 14000 synthetic mods with fast zero-churn search" {
+    let heroes: Vec<str> = ["Shiv", "Abrams", "Haze", "Infernus", "Vindicta", "Wraith", "Yamato", "Bebop"]
+    let cats: Vec<str> = ["Skins", "HUD", "Sounds", "Maps", "Models"]
+    let n: u64 = 14_000u64
+    let mods: Vec<ModDto> = Vec.with_capacity<ModDto>(n)
+    for i in 0u64..n {
+        let hero: str = heroes[i % heroes.len()].clone()
+        let cat: str = cats[i % cats.len()].clone()
+        let name: str = if i == 7777u64 {
+            "Brass Noir Phantom Blade"
+        } else {
+            "$hero $cat Mod $i"
+        }
+        let author: str = if i == 7777u64 { "BaxterSociety" } else { "Author_${i % 200u64}" }
+        mods.push(ModDto {
+            id: "id_$i",
+            remote_id: "$i",
+            name,
+            description: .Some("Custom Deadlock mod number $i for $hero in category $cat"),
+            category: .Some(cat),
+            author: .Some(author),
+            hero: .Some(hero),
+            mod_author_id: .Some("a_${i % 200u64}"),
+            likes: (i * 37u64) % 5000u64,
+            download_count: (i * 97u64) % 100_000u64,
+            downloadable: true,
+            remote_added_at: .Some("2026-01-${10u64 + (i % 19u64)}T12:00:00Z"),
+            remote_updated_at: .Some("2026-02-${10u64 + (i % 19u64)}T12:00:00Z"),
+        })
+    }
+
+    provide { std.sys.Host } {
+        let t0: u64 = std.sys.Clock.now()
+        let idx: CatalogIndex = CatalogIndex.build(mods.view_of())
+        let build_ns: u64 = std.sys.Clock.now() - t0
+        assert (idx.len()) == (14_000u64)
+
+        // Reuse a single Vec<u32> across queries (zero per-keystroke heap churn).
+        let buf: Vec<u32> = Vec.with_capacity<u32>(256u64)
+        let q_exact: ModQuery = ModQuery {
+            search: .Some("phantom blade"),
+            sort: .MostDownloaded,
+        }
+        let qt0: u64 = std.sys.Clock.now()
+        for _ in 0u64..20u64 {
+            idx.query_into(q_exact, mut buf)
+        }
+        let search_ns_avg: u64 = (std.sys.Clock.now() - qt0) / 20u64
+        assert (buf.len()) == (1u64)
+        assert (buf[0u64]) == (7777u32)
+
+        // Category + Hero + Sort verification
+        let q_filter: ModQuery = ModQuery {
+            category: .Some("Skins"),
+            heroes: ["Shiv"],
+            sort: .MostLiked,
+        }
+        idx.query_into(q_filter, mut buf)
+        assert(buf.len() > 0u64)
+        if buf.len() >= 2u64 {
+            assert(idx.rows[buf[0u64].to_u64()].likes >= idx.rows[buf[1u64].to_u64()].likes)
+        }
+
+        // Author filter verification
+        let q_auth: ModQuery = ModQuery { author_id: .Some("a_42"), sort: .Name }
+        idx.query_into(q_auth, mut buf)
+        assert (buf.len()) == (70u64)
+
+        // Multi-query latency breakdown (50 iterations each, zero-churn buffer reuse)
+        let qs_t0: u64 = std.sys.Clock.now()
+        for _ in 0u64..50u64 {
+            idx.query_into(q_exact, mut buf)
+        }
+        let search_50_us: u64 = (std.sys.Clock.now() - qs_t0) / 50_000u64
+
+        let q_name: ModQuery = ModQuery { sort: .Name }
+        let qn_t0: u64 = std.sys.Clock.now()
+        for _ in 0u64..50u64 {
+            idx.query_into(q_name, mut buf)
+        }
+        let sort_name_50_ns: u64 = (std.sys.Clock.now() - qn_t0) / 50u64
+
+        let qf_t0: u64 = std.sys.Clock.now()
+        for _ in 0u64..50u64 {
+            idx.query_into(q_filter, mut buf)
+        }
+        let cat_hero_50_us: u64 = (std.sys.Clock.now() - qf_t0) / 50_000u64
+
+        std.sys.Stdio.eprintln("BENCH 14k mods: build_us=${build_ns / 1000u64} search_avg_us=${search_ns_avg / 1000u64} search50_us=$search_50_us sort_name50_ns=$sort_name_50_ns cat_hero50_us=$cat_hero_50_us")
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_http_helpers() -> bool {
+    eq_ascii_ci("Content-Type", "content-type")
+        && ascii_lower(65u8) == 97u8
+        && is_ascii_control(10u8)
+        && has_control_or_ws("bad url")
+        && has_control("ok\n")
+        && is_https("https://gamebanana.com/mods/1")
+        && is_http("http://127.0.0.1:8080/")
+        && has_http_scheme("https://example.com")
+        && is_loopback_host("localhost")
+        && is_safe_basename("pak01_dir.vpk")
+        && !is_safe_basename("../evil.vpk")
+}
+
+test "http hot-path validators satisfy zero heap allocation budget" {
+    assert zero_alloc_http_helpers()
+}
+
+// ---------------------------------------------------------------------------
+// 5. GameBanana & 1-click URI tests
+// ---------------------------------------------------------------------------
+
+test "GameBanana JSON parsing, comments hidden, WIP merge, and 1-click URI" {
+    let uri: OneClickUri = parse_one_click_uri("deadlock-mod-manager://https://gamebanana.com/dl/12345,Sound,67890,99") ?? OneClickUri { download_url: "", kind: .Mod, submission_id: "" }
+    assert (uri.kind) == (.Sound)
+    assert (uri.submission_id) == ("67890")
+    assert (uri.file_id) == (.Some("99"))
+    assert(parse_one_click_uri("shiv://http://evil.com/dl/1,Mod,2") is .None)
+
+    let files_json: str = """
+    {"_aFiles":[{"_sFile":"mod.zip","_nFilesize":4096,"_nDownloadCount":12,"_sDownloadUrl":"https://gamebanana.com/dl/1"},{"_sFile":"bad.zip","_sDownloadUrl":"http://insecure.example/x"}]}
+    """
+    let files: Vec<ModFile> = parse_gb_files_bytes(std.bytes.of_str(files_json).view_of())?
+    assert (files.len()) == (2u64)
+    let dls: Vec<DownloadFile> = gb_files_to_downloads(files.view_of())
+    assert (dls.len()) == (1u64)
+    assert (dls[0u64].url) == ("https://gamebanana.com/dl/1")
+
+    let hidden_json: str = """
+    {"_sErrorCode":"POSTS_DISABLED"}
+    """
+    let comments: Comments = parse_gb_comments_bytes(std.bytes.of_str(hidden_json).view_of())?
+    assert(comments is .Hidden)
+
+    let col_json: str = """
+    {"_sName":"Cool Mods","_aCollectionItems":[{"_idRow":55,"_sName":"MyMod","_sModelName":"Mod","_sProfileUrl":"https://gamebanana.com/mods/55"}]}
+    """
+    let col: GameBananaCollection = parse_gb_collection_bytes("10", std.bytes.of_str(col_json).view_of())?
+    assert (col.items.len()) == (1u64)
+    assert (col.items[0u64].id) == ("55")
+
+    let base: Vec<ModDto> = [ModDto { id: "1", remote_id: "100", name: "Existing" }]
+    let wips: Vec<ModDto> = [
+        ModDto { id: "gb-wip-100", remote_id: "100", name: "Dup", is_wip: true },
+        ModDto { id: "gb-wip-200", remote_id: "200", name: "New WIP", is_wip: true },
+    ]
+    merge_gamebanana_wips(mut base, wips.view_of())
+    assert (base.len()) == (2u64)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Native dmm-source descriptor & component validation tests
+// ---------------------------------------------------------------------------
+
+test "native descriptor validation and component selection bounds" {
+    let desc_json: str = """
+    {
+        "id": "demo-src",
+        "name": "Demo Registry",
+        "catalog": {"kind": "static", "indexUrl": "https://mods.example/index.json"},
+        "origins": {
+            "api": ["https://mods.example"],
+            "downloads": ["https://dl.example"],
+            "media": ["https://media.example"]
+        }
+    }
+    """
+    let src: SourceDescriptor = parse_source_descriptor_bytes("https://mods.example/dmm-source.json", std.bytes.of_str(desc_json).view_of())?
+    assert (src.source_id) == ("demo-src")
+
+    let bad_desc: str = """
+    {
+        "id": "evil",
+        "name": "Evil",
+        "catalog": {"kind": "static", "indexUrl": "https://other.example/index.json"},
+        "origins": {"api": ["https://mods.example"]}
+    }
+    """
+    let bad_res: Result<SourceDescriptor, ApiError> = try {
+        parse_source_descriptor_bytes("https://mods.example/dmm-source.json", std.bytes.of_str(bad_desc).view_of())?
+    }
+    assert(bad_res.is_err())
+
+    assert(is_valid_component_vpk_path("models/heroes/shiv/pak01.vpk"))
+    assert(!is_valid_component_vpk_path("../escape.vpk"))
+    assert(!is_valid_component_vpk_path("/abs.vpk"))
+    assert(!is_valid_component_vpk_path("readme.txt"))
+
+    let plan: ComponentPlan = ComponentPlan {
+        components: [
+            InstallComponent { id: "base", label: "Base", files: [ComponentFile { artifact_id: "a1", path: "base.vpk" }] },
+            InstallComponent { id: "red", label: "Red", files: [ComponentFile { artifact_id: "a1", path: "red.vpk" }] },
+            InstallComponent { id: "blue", label: "Blue", files: [ComponentFile { artifact_id: "a1", path: "blue.vpk" }] },
+        ],
+        required_components: ["base"],
+        choice_groups: [
+            ChoiceGroup {
+                id: "color",
+                label: "Color",
+                min_selections: 1u64,
+                max_selections: 1u64,
+                component_ids: ["red", "blue"],
+                default_component_ids: ["red"],
+            },
+        ],
+    }
+    let defs: Vec<str> = plan.default_selection()
+    assert (defs.len()) == (2u64)
+    assert(plan.validate_saved_selection(["blue"]) is .Some(_))
+    assert(plan.validate_saved_selection(["red", "blue"]) is .None)
+    assert(plan.validate_saved_selection(["removed"]) is .None)
+    let sel_files: Vec<ComponentFile> = plan.selected_files(["blue"])
+    assert (sel_files.len()) == (2u64)
+}
+
+// ---------------------------------------------------------------------------
+// 7. GitHub releases, version compare, and asset selector tests
+// ---------------------------------------------------------------------------
+
+test "github release parsing, version checks, and OS/arch selection" {
+    let json: str = """
+    {
+        "tag_name": "v0.6.1",
+        "body": "Notes",
+        "assets": [
+            {"name": "Shiv-0.6.1-x86_64.AppImage.sha256", "browser_download_url": "https://github.com/baxter-society/shiv/releases/download/v0.6.1/a.sha256"},
+            {"name": "Shiv-0.6.1-x86_64.AppImage", "browser_download_url": "https://github.com/baxter-society/shiv/releases/download/v0.6.1/Shiv-0.6.1-x86_64.AppImage"},
+            {"name": "Shiv-0.6.1-aarch64.dmg", "browser_download_url": "https://github.com/baxter-society/shiv/releases/download/v0.6.1/Shiv-0.6.1-aarch64.dmg"}
+        ]
+    }
+    """
+    let rel: Release = parse_release_json(json)?
+    assert (rel.tag) == ("v0.6.1")
+    let linux_opt: Option<ReleaseAsset> = rel.select_asset_for_target("linux", "x86_64")
+    assert(linux_opt is .Some(a) && a.name == "Shiv-0.6.1-x86_64.AppImage")
+    let mac_opt: Option<ReleaseAsset> = rel.select_asset_for_target("macos", "arm64")
+    assert(mac_opt is .Some(a) && a.name == "Shiv-0.6.1-aarch64.dmg")
+
+    assert(tag_is_newer("v0.6.2", "0.6.1"))
+    assert(!tag_is_newer("v0.6.1", "0.6.1"))
+    assert(!tag_is_newer("nightly", "0.6.1"))
+    assert(tag_is_at_least("v0.6.1", "0.6.1"))
+    assert (repair_data_asset_url("meta.json")) == ("https://github.com/baxter-society/shiv/releases/download/repair-data/meta.json")
+}
+
+// ---------------------------------------------------------------------------
+// 8. Deadlock assets, Deadlocker, and crosshair share-code roundtrip tests
+// ---------------------------------------------------------------------------
+
+test "deadlock assets, deadlocker slug validation, and crosshair roundtrip" {
+    assert (HeroAsset.fallback("hero_digger").name) == ("Mo & Krill")
+    assert (HeroAsset.fallback("hero_new_mystery").name) == ("New Mystery")
+    assert(sanitize_https_url(.Some("http://insecure.example/x")) is .None)
+    assert(sanitize_https_url(.Some("https://user@ok.example/x")) is .None)
+
+    let icons_json: str = """
+    [
+        {"name":"Infernus","class_name":"hero_inferno","images":{"icon_image_small_webp":"https://assets.deadlock-api.com/i.webp"}},
+        {"name":"Shiv","class_name":"hero_shiv","images":{"icon_image_small_webp":"http://bad/s.webp","minimap_image_webp":"https://assets.deadlock-api.com/s.webp"}}
+    ]
+    """
+    let icons: Vec<HeroIconEntry> = parse_hero_icons_bytes(std.bytes.of_str(icons_json).view_of())?
+    assert (icons.len()) == (2u64)
+    assert (icons[1u64].icon_url) == ("https://assets.deadlock-api.com/s.webp")
+
+    assert(valid_deadlocker_slug("mod_1770149787580"))
+    assert(!valid_deadlocker_slug("../x"))
+    assert(!valid_deadlocker_slug("a/b"))
+    let dl_json: str = """
+    {"mod":{"mod_link":"https://gamebanana.com/mods/42"}}
+    """
+    let dl_link: str = parse_deadlocker_mod_link(std.bytes.of_str(dl_json).view_of())?
+    assert (dl_link) == ("https://gamebanana.com/mods/42")
+
+    let params: Vec<CrosshairParam> = [
+        CrosshairParam { key: "gap", value: "-2" },
+        CrosshairParam { key: "color", value: "0 255 128" },
+    ]
+    let local_code: str = encode_crosshair_local(params.view_of())
+    let decoded: Vec<CrosshairParam> = decode_crosshair_local(local_code)?
+    assert (decoded.len()) == (2u64)
+    assert (decoded[0u64].key) == ("gap")
+    assert (decoded[0u64].value) == ("-2")
+    assert (decoded[1u64].value) == ("0 255 128")
+
+    let enc_url: str = build_crosshair_encode_url(DEADLOCK_API_ORIGIN, params.view_of())
+    assert(enc_url.contains("/v1/crosshair/settings/code?gap=-2&color=0%20255%20128"))
+    let dec_url: str = build_crosshair_decode_url(DEADLOCK_API_ORIGIN, "DL.ABC")
+    assert (dec_url) == ("https://api.deadlock-api.com/v1/crosshair/code/settings?code=DL.ABC")
+}

@@ -1,0 +1,73 @@
+namespace vpk_parser
+
+/// Computes the IEEE CRC32 checksum of `data` formatted as 8 lowercase hex digits.
+pub fn crc32_hex(data: [u8]) -> str {
+    fmt_hex_u32(std.hash.crc32(data))
+}
+
+/// Returns `true` when `data`'s IEEE CRC32 matches `expected_crc32_hex` (case-insensitive).
+pub fn verify_crc32(data: [u8], expected_crc32_hex: str) -> bool {
+    crc32_hex(data) == ascii_lower_str(expected_crc32_hex)
+}
+
+/// Finds an entry by normalized case-insensitive full path (treating `\` as `/`).
+pub fn find_entry(entries: [VpkEntry], full_path: str) -> Option<VpkEntry> {
+    let target: str = normalize_slash_lower(full_path)
+    for i in 0..entries.len {
+        let e: VpkEntry = entries[i]
+        if normalize_slash_lower(e.full_path) == target {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// Extracts an inline entry's preload + body bytes from an in-memory VPK buffer.
+/// Returns `.None` when `entry` references an external chunk archive.
+pub fn extract_entry_bytes(
+    buffer: [u8],
+    header: VpkHeader,
+    entry: VpkEntry,
+    preload_offset: u64,
+) -> Option<Vec<u8>> fails { VpkError } {
+    if entry.entry_length > 0 && entry.archive_index != IN_DIR_FILE {
+        return .None
+    }
+    let preload_len: u64 = entry.preload_bytes.to_u64()
+    let body_len: u64 = entry.entry_length.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(preload_len + body_len)
+    if preload_len > 0 {
+        if preload_offset > buffer.len || preload_len > buffer.len - preload_offset {
+            fail .CursorOverrun { cursor: preload_offset, requested: preload_len, buffer_size: buffer.len }
+        }
+        out.push_bytes(buffer[preload_offset..(preload_offset + preload_len)])
+    }
+    if body_len > 0 {
+        let start: u64 = VpkParser.header_size(header.version) + header.tree_length.to_u64() + entry.entry_offset.to_u64()
+        if start > buffer.len || body_len > buffer.len - start {
+            fail .CursorOverrun { cursor: start, requested: body_len, buffer_size: buffer.len }
+        }
+        out.push_bytes(buffer[start..(start + body_len)])
+    }
+    .Some(out)
+}
+
+/// Opens a VPK `_dir.vpk` file and extracts an inline entry matching `full_path`.
+/// Returns `.None` when the entry is missing, external, or exceeds `max_entry_len`.
+pub fn extract_entry_from_file(
+    path: str,
+    full_path: str,
+    max_entry_len: Option<u32>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { VpkError } {
+    let target: str = normalize_slash_lower(full_path)
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let (header, entries) = VpkParser.parse_header_and_preload_offsets_from_open_file(fd)?
+    for i in 0..entries.len() {
+        let (entry, preload_offset) = entries[i]
+        if normalize_slash_lower(entry.full_path) == target {
+            return VpkParser.read_entry_from_open_file(fd, header, entry, preload_offset, max_entry_len)?
+        }
+    }
+    .None
+}

@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Per-mod repair opt-in/opt-out scope tracking shared and protected resources.
+namespace shiv_repair
+
+pub struct RepairScope {
+    enabled_mod_ids: Set<str>
+    protected: Map<str, Vec<str>>
+}
+
+pub fn RepairScope.new(
+    mods: [LocalizationModInput],
+    enabled_mod_ids: Set<str>,
+    resources: ResourceSnapshot,
+) -> RepairScope needs { std.sys.Fs } {
+    let protected: Map<str, Vec<str>> = Map.new()
+    for input in mods {
+        if enabled_mod_ids.contains(input.mod_id) { continue }
+        for vpk in input.vpks {
+            let entries = resources.list_mod_entries(vpk)
+            for raw in entries {
+                if source2.normalize_resource_path(raw).is_none() { continue }
+                let path = normalize_rel_path(raw)
+                // Merged tables combine providers; binary assets follow the winning provider.
+                if !is_localization_path(path) && !is_mergeable_compiled_data_path(path) {
+                    if resources.provider(path) is .Some(prov) {
+                        if prov.mod_id is .Some(mid) {
+                            if mid != input.mod_id { continue }
+                        }
+                    }
+                }
+                let list = protected.get_cloned(path) ?? []
+                if !vec_contains_str(list.view_of(), input.mod_id) {
+                    list.push(input.mod_id.clone())
+                }
+                protected.insert(path, list)
+            }
+        }
+    }
+    RepairScope { enabled_mod_ids: enabled_mod_ids.clone(), protected }
+}
+
+pub fn RepairScope.includes_mod(scope: RepairScope, mod_id: str) -> bool {
+    scope.enabled_mod_ids.contains(mod_id)
+}
+
+pub fn RepairScope.protects(scope: RepairScope, path: str) -> bool {
+    scope.protected.contains(normalize_rel_path(path))
+}
+
+pub fn RepairScope.shared_resources(
+    scope: RepairScope,
+    mods: [LocalizationModInput],
+    resources: ResourceSnapshot,
+) -> Vec<ProtectedResource> {
+    let shared: Set<str> = Set.new()
+    for input in mods {
+        if !scope.includes_mod(input.mod_id) { continue }
+        for vpk in input.vpks {
+            let entries = resources.list_mod_entries(vpk)
+            for raw in entries {
+                if source2.normalize_resource_path(raw).is_none() { continue }
+                let path = normalize_rel_path(raw)
+                if scope.protects(path)
+                    && (reads_compiled_baseline(path)
+                        || is_localization_path(path)
+                        || path.ends_with(".vmesh_c"))
+                {
+                    let _ = shared.insert(path)
+                }
+            }
+        }
+    }
+    let out: Vec<ProtectedResource> = []
+    let keys: Vec<str> = []
+    for k in shared.items_view() { keys.push(k.clone()) }
+    sort_strings(mut keys)
+    for k in keys {
+        let mod_ids = scope.protected.get_cloned(k) ?? []
+        sort_strings(mut mod_ids)
+        out.push(ProtectedResource { file_path: k.clone(), mod_ids })
+    }
+    out
+}
+
+/// True when `path` is a compiled resource format read for baseline analysis.
+pub fn reads_compiled_baseline(path: str) -> bool {
+    let p = ascii_lower(path)
+    p.ends_with(".vdata_c")
+        || p.ends_with(".vnmskel_c")
+        || p.ends_with(".vmdl_c")
+        || p.ends_with(".vnmclip_c")
+        || p.ends_with(".vnmgraph_c")
+        || p.ends_with(".vmat_c")
+        || p.ends_with(".vtex_c")
+        || p.ends_with(".vxml_c")
+}

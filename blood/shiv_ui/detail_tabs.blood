@@ -1,0 +1,396 @@
+/// Mod detail modal (`DialogSize.XLarge`: Description / Changelog / Files tabs)
+/// and `dmm-source` Component Picker modal (`shiv_api.ComponentPlan`).
+namespace shiv_ui
+
+/// Tabs inside the mod detail modal.
+@derive(Copy, Eq, Show)
+pub enum DetailTab {
+    Description
+    Changelog
+    Files
+}
+
+pub fn DetailTab.index(t: DetailTab) -> u64 {
+    match t {
+        .Description => 0u64
+        .Changelog => 1u64
+        .Files => 2u64
+    }
+}
+
+pub fn DetailTab.from_index(i: u64) -> DetailTab {
+    match i {
+        1u64 => .Changelog
+        2u64 => .Files
+        _ => .Description
+    }
+}
+
+/// Downloadable file summary displayed inside the Files tab.
+@derive(Eq, Show)
+pub struct DetailFileRow {
+    pub name: str
+    pub size_bytes: Option<u64> = .None
+    pub checksum: Option<str> = .None
+}
+
+/// State of an open mod detail modal.
+pub struct ModDetailState {
+    pub mod_dto: shiv_api.ModDto
+    pub active_tab: DetailTab = .Description
+    pub changelog_text: str = "No changelog published for this release."
+    pub files: Vec<DetailFileRow> = []
+    pub installed: bool = false
+    pub has_update: bool = false
+    pub nsfw_revealed: bool = false
+    pub busy: bool = false
+    pub has_component_plan: bool = false
+}
+
+/// Build a `ModDetailState` populated with sanitized plain-text description and sample file info.
+pub fn mod_detail_open(
+    dto: shiv_api.ModDto,
+    flags: ModStatusFlags,
+) -> ModDetailState {
+    let files: Vec<DetailFileRow> = [
+        DetailFileRow {
+            name: "${dto.id}.vpk"
+            size_bytes: .Some(18_432_000u64)
+            checksum: .Some("sha256:9f86d081884c")
+        }
+    ]
+    ModDetailState {
+        mod_dto: dto.clone()
+        active_tab: .Description
+        changelog_text: "v1.4.0 — Updated Source 2 material hashes for latest Deadlock patch.\nv1.3.2 — Reduced VPK chunk overhead and cleaned alpha borders.\nv1.2.0 — Added optional high-contrast silhouette trim."
+        files
+        installed: flags.installed
+        has_update: flags.has_update
+        nsfw_revealed: flags.nsfw_revealed
+        busy: false
+        has_component_plan: false
+    }
+}
+
+/// State of the `dmm-source` Component Picker modal backed by `shiv_api.ComponentPlan`.
+pub struct ComponentPickerState {
+    pub mod_id: str
+    pub mod_name: str
+    pub plan: shiv_api.ComponentPlan
+    pub selected_ids: Vec<str> = []
+    pub error: Option<str> = .None
+}
+
+/// Open a component picker initialized to `plan.default_selection()`.
+pub fn component_picker_open(
+    mod_id: str,
+    mod_name: str,
+    plan: shiv_api.ComponentPlan,
+) -> ComponentPickerState {
+    let selected = plan.default_selection()
+    ComponentPickerState {
+        mod_id: mod_id.clone()
+        mod_name: mod_name.clone()
+        plan: plan.clone()
+        selected_ids: selected
+        error: .None
+    }
+}
+
+/// Toggle a component inside `picker`, respecting required components and choice-group bounds.
+pub fn component_picker_toggle(mut picker: ComponentPickerState, component_id: str) {
+    if picker.plan.required_components.contains(component_id) {
+        picker.error = .Some("Required component cannot be deselected.")
+        return
+    }
+    let next: Vec<str> = []
+    let was_selected = false
+    for id in picker.selected_ids {
+        if id == component_id {
+            was_selected = true
+        } else {
+            next.push(id.clone())
+        }
+    }
+    if !was_selected {
+        // Respect max_selections == 1 radio groups automatically.
+        for g in picker.plan.choice_groups {
+            if g.component_ids.contains(component_id) && g.max_selections == 1u64 {
+                let filtered: Vec<str> = []
+                for cid in next {
+                    if !g.component_ids.contains(cid) {
+                        filtered.push(cid.clone())
+                    }
+                }
+                next = filtered
+            }
+        }
+        next.push(component_id.clone())
+    }
+    if picker.plan.validate_saved_selection(next.view_of()) is .Some(valid) {
+        picker.selected_ids = valid
+        picker.error = .None
+    } else {
+        picker.error = .Some("Selection violates choice group minimum/maximum bounds.")
+    }
+}
+
+/// Draw the `DialogSize.XLarge` mod detail modal with Description / Changelog / Files tabs.
+pub fn draw_detail_modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    detail: ModDetailState,
+    thumb_id: Option<ui.ImageId>,
+    p: Palette,
+    move on_close: Msg,
+    on_tab: |DetailTab| -> Msg,
+    move on_install: Msg,
+    move on_toggle_nsfw: Msg,
+    move on_open_components: Msg,
+) {
+    let dto = detail.mod_dto
+    let card = mod_card_from_dto(dto, ModStatusFlags {
+        installed: detail.installed
+        has_update: detail.has_update
+        nsfw_revealed: detail.nsfw_revealed
+    })
+    let close_msg = on_close.clone()
+    let scrim = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(if p.is_dark { ui.Color.srgb(0, 0, 0, 0.58) } else { ui.Color.with_alpha(p.text, 0.32) })
+        pad: ui.Insets.all(24.0)
+    })
+    let sheet_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.surface_raised)
+        border: .Some(p.border_strong)
+        border_w: 1.0
+        radius: 12.0
+        squircle: true
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: if p.is_dark { 0.45 } else { 0.16 }
+        pad: ui.Insets { left: 20.0, top: 18.0, right: 20.0, bottom: 18.0 }
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let title_st = scr_text_style(mut v, 16.0, ui.FACE_SEMIBOLD, p.text)
+    v.stack("mod-detail-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }, |mut v| {
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(close_msg.clone())
+        v.decorative()
+        v.col("sheet", ui.Box {
+            w: .Fixed { pt: DialogSize.XLarge.width() }
+            max_h: 720.0
+            gap: 14.0
+            style: sheet_st
+        }, |mut v| {
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, close_msg.clone())
+            v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                v.text("title", dto.name, title_st)
+                scr_btn(mut v, "close", "Close", p, .Ghost, false, close_msg.clone())
+            })
+            scr_divider_h(mut v, "hdr-div", p)
+            v.row("hero-strip", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }, |mut v| {
+                card_draw_thumb(mut v, "thumb", card, thumb_id, .Fixed { pt: 260.0 }, 146.0, p)
+                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+                    let author_st = scr_text_style(mut v, 13.0, ui.FACE_MEDIUM, p.text_muted)
+                    let stat_st = scr_mono_style(mut v, 11.5, p.text_subtle)
+                    v.text("author", "Author: ${card.author}", author_st)
+                    v.row("badges", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        if !card.hero.is_empty() {
+                            scr_pill_accent(mut v, "hero", card.hero, p)
+                        }
+                        scr_pill_neutral(mut v, "cat", card.category, p)
+                        if card.is_audio {
+                            scr_pill_neutral(mut v, "audio", "Audio", p)
+                        }
+                        if card.is_wip {
+                            scr_pill_warn(mut v, "wip", "WIP", p)
+                        }
+                        if card.is_nsfw {
+                            scr_pill_danger(mut v, "nsfw", "NSFW", p)
+                        }
+                        if detail.has_update {
+                            scr_pill_warn(mut v, "upd", "Update available", p)
+                        } else if detail.installed {
+                            scr_pill_ok(mut v, "inst", "Installed", p)
+                        }
+                    })
+                    let updated = dto.last_updated() ?? "2026-12-01"
+                    let ver = dto.version() ?? "1.0.0"
+                    v.text("stats", "v$ver  ·  ${shiv_app.fmt_count(dto.download_count)} downloads  ·  ${shiv_app.fmt_count(dto.likes)} likes  ·  updated $updated", stat_st)
+                    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        let act_lbl = if detail.busy {
+                            "Working..."
+                        } else if detail.has_update {
+                            "Update mod"
+                        } else if detail.installed {
+                            "Installed"
+                        } else {
+                            "Install mod"
+                        }
+                        scr_btn(mut v, "install", act_lbl, p, .Primary, detail.busy, on_install.clone())
+                        if detail.has_component_plan {
+                            scr_btn(mut v, "components", "Pick components", p, .Neutral, false, on_open_components.clone())
+                        }
+                        if dto.is_nsfw {
+                            let nsfw_lbl = if detail.nsfw_revealed { "Blur preview" } else { "Reveal preview" }
+                            scr_btn(mut v, "nsfw-toggle", nsfw_lbl, p, .Ghost, false, on_toggle_nsfw.clone())
+                        }
+                    })
+                })
+            })
+            let tab_labels: [str] = ["Description", "Changelog", "Files"]
+            scr_tabs(mut v, "detail-tabs", tab_labels, detail.active_tab.index(), p, |idx| on_tab(DetailTab.from_index(idx)))
+            let body_st = scr_text_style(mut v, 13.0, ui.FACE_REGULAR, p.text)
+            let muted_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+            let mono_st = scr_mono_style(mut v, 11.5, p.text_muted)
+            let panel_st = v.style(ui.Style {
+                bg: .Some(p.sunken)
+                radius: 10.0
+                pad: ui.Insets.all(14.0)
+            })
+            v.scroll("detail-body", ui.Box { w: .Fill, h: .Fixed { pt: 220.0 }, style: panel_st }, |mut v| {
+                match detail.active_tab {
+                    .Description => {
+                        let raw = dto.description ?? "No description provided by the mod author."
+                        let plain = shiv_app.to_plain_text_limited(raw, 2000u64)
+                        v.text("desc", plain, body_st)
+                    }
+                    .Changelog => {
+                        v.text("cl", detail.changelog_text, body_st)
+                    }
+                    .Files => {
+                        v.col("files-list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                            for i in 0u64..detail.files.len() {
+                                let f = detail.files[i]
+                                v.row("file-$i", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                                    v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                                        v.text("fname", f.name, mono_st)
+                                        if f.checksum is .Some(cs) {
+                                            v.text("hash", cs, muted_st)
+                                        }
+                                    })
+                                    v.text("sz", shiv_app.fmt_size(f.size_bytes), muted_st)
+                                })
+                                if i + 1u64 < detail.files.len() {
+                                    scr_divider_h(mut v, "fdiv-$i", p)
+                                }
+                            }
+                        })
+                    }
+                }
+            })
+        })
+    })
+}
+
+/// Draw the `dmm-source` Component Picker modal (`DialogSize.Large`).
+pub fn draw_component_picker_modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    picker: ComponentPickerState,
+    p: Palette,
+    move on_close: Msg,
+    on_toggle: |str| -> Msg,
+    move on_confirm: Msg,
+) {
+    let close_msg = on_close.clone()
+    let scrim = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(if p.is_dark { ui.Color.srgb(0, 0, 0, 0.58) } else { ui.Color.with_alpha(p.text, 0.32) })
+        pad: ui.Insets.all(24.0)
+    })
+    let sheet_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.surface_raised)
+        border: .Some(p.border_strong)
+        border_w: 1.0
+        radius: 12.0
+        squircle: true
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: if p.is_dark { 0.45 } else { 0.16 }
+        pad: ui.Insets { left: 20.0, top: 18.0, right: 20.0, bottom: 18.0 }
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let title_st = scr_text_style(mut v, 16.0, ui.FACE_SEMIBOLD, p.text)
+    v.stack("component-picker", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }, |mut v| {
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(close_msg.clone())
+        v.decorative()
+        v.col("sheet", ui.Box {
+            w: .Fixed { pt: DialogSize.Large.width() }
+            max_h: 720.0
+            gap: 14.0
+            style: sheet_st
+        }, |mut v| {
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, close_msg.clone())
+            v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                v.text("title", "Components — ${picker.mod_name}", title_st)
+                scr_btn(mut v, "close", "Close", p, .Ghost, false, close_msg.clone())
+            })
+            scr_divider_h(mut v, "hdr-div", p)
+            if picker.error is .Some(err) {
+                scr_notice(mut v, "err", err, p, 3u8)
+            }
+            let muted_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+            let grp_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.text)
+            let panel_st = v.style(ui.Style {
+                bg: .Some(p.sunken)
+                radius: 10.0
+                pad: ui.Insets.all(12.0)
+            })
+            v.scroll("groups", ui.Box { w: .Fill, h: .Fixed { pt: 280.0 }, style: panel_st }, |mut v| {
+                v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+                    for gi in 0u64..picker.plan.choice_groups.len() {
+                        let g = picker.plan.choice_groups[gi]
+                        v.col("grp-$gi", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                            v.row("ghdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                v.text("gtitle", g.label, grp_st)
+                                v.text("bounds", "(${g.min_selections}–${g.max_selections})", muted_st)
+                            })
+                            for ci in 0u64..g.component_ids.len() {
+                                let cid = g.component_ids[ci]
+                                let label = cid.clone()
+                                let file_count: u64 = 0u64
+                                for comp in picker.plan.components {
+                                    if comp.id == cid {
+                                        label = comp.label.clone()
+                                        file_count = comp.files.len()
+                                    }
+                                }
+                                let selected = picker.selected_ids.contains(cid)
+                                let req = picker.plan.required_components.contains(cid)
+                                v.row("comp-$gi-$ci", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                                    scr_switch(mut v, "sw", label, selected, p, on_toggle(cid.clone()))
+                                    v.row("meta", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                        if req {
+                                            scr_pill_accent(mut v, "req", "Required", p)
+                                        }
+                                        v.text("fc", "$file_count vpk", muted_st)
+                                    })
+                                })
+                            }
+                        })
+                        if gi + 1u64 < picker.plan.choice_groups.len() {
+                            scr_divider_h(mut v, "gdiv-$gi", p)
+                        }
+                    }
+                })
+            })
+            let chosen = picker.plan.selected_files(picker.selected_ids.view_of())
+            v.row("footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                v.text("summary", "${count_noun(picker.selected_ids.len(), "component", "components")}, ${count_noun(chosen.len(), "file", "files")}", muted_st)
+                v.row("btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }, |mut v| {
+                    scr_btn(mut v, "cancel", "Cancel", p, .Neutral, false, close_msg.clone())
+                    scr_btn(mut v, "install", "Install selected", p, .Primary, chosen.is_empty(), on_confirm.clone())
+                })
+            })
+        })
+    })
+}

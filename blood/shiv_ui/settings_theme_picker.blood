@@ -1,0 +1,398 @@
+/// Anchored `308 pt` Theme Picker popover with explicit state machine:
+/// zero-alloc ASCII search, `Curated`/`Community` groups (flat when filtered),
+/// `32×16 pt` palette swatches, live preview on keyboard nav/hover,
+/// `Enter`/click commit, and `Escape`/outside revert.
+namespace shiv_ui
+
+pub const THEME_PICKER_WIDTH: f32 = 308.0
+pub const THEME_HOVER_SETTLE_MS: u32 = 35u32
+
+/// One filtered row inside the Theme Picker popover.
+@derive(Copy, Eq, Show)
+pub struct ThemePickerEntry {
+    pub theme: ThemeId,
+    pub is_curated: bool,
+}
+
+/// Filter all 53 themes by zero-alloc ASCII substring match against id or display name.
+pub fn filter_theme_entries(query: str) -> Vec<ThemePickerEntry> {
+    let q = query.trim()
+    let all = all_themes()
+    let out: Vec<ThemePickerEntry> = []
+    for i in 0u64..all.len() {
+        let tid = all[i]
+        let is_cur = match tid {
+            .Community { .. } => false
+            _ => true
+        }
+        if q.is_empty()
+            || ascii_contains_ci(theme_name(tid), q)
+            || ascii_contains_ci(theme_id_str(tid), q)
+        {
+            out.push(ThemePickerEntry { theme: tid, is_curated: is_cur })
+        }
+    }
+    out
+}
+
+priv fn find_theme_index(entries: [ThemePickerEntry], target: ThemeId) -> u64 {
+    for i in 0u64..entries.len() {
+        if entries[i].theme == target { return i }
+    }
+    0u64
+}
+
+/// Open the Theme Picker popover anchored to the current committed theme.
+pub fn theme_picker_open(mut s: SettingsState, current: ThemeId) {
+    let entries = filter_theme_entries("")
+    let idx = find_theme_index(entries.view_of(), current)
+    s.theme_picker = .Open {
+        query: ""
+        highlight_idx: idx
+        committed: current
+        previewing: current
+        hover_timer_ms: 0u32
+    }
+}
+
+/// Update search query inside the open Theme Picker and reset preview to top match.
+pub fn theme_picker_search(mut s: SettingsState, mut prefs: UiPrefs, query: str) {
+    let next: Option<ThemePickerPhase> = match s.theme_picker {
+        .Open { committed, .. } => {
+            let entries = filter_theme_entries(query)
+            let preview = if !entries.is_empty() { entries[0u64].theme } else { committed }
+            prefs.theme = preview
+            .Some(ThemePickerPhase.Open {
+                query: query.clone()
+                highlight_idx: 0u64
+                committed: committed
+                previewing: preview
+                hover_timer_ms: 0u32
+            })
+        }
+        .Closed => .None
+    }
+    if next is .Some(tp) { s.theme_picker = tp }
+}
+
+/// Hover row `idx` — live-previews immediately and arms settle timer.
+pub fn theme_picker_hover(mut s: SettingsState, mut prefs: UiPrefs, idx: u64) {
+    let next: Option<ThemePickerPhase> = match s.theme_picker {
+        .Open { query, committed, .. } => {
+            let entries = filter_theme_entries(query)
+            if idx < entries.len() {
+                let preview = entries[idx].theme
+                prefs.theme = preview
+                .Some(ThemePickerPhase.Open {
+                    query: query.clone()
+                    highlight_idx: idx
+                    committed: committed
+                    previewing: preview
+                    hover_timer_ms: THEME_HOVER_SETTLE_MS
+                })
+            } else {
+                .None
+            }
+        }
+        .Closed => .None
+    }
+    if next is .Some(tp) { s.theme_picker = tp }
+}
+
+/// Advance hover settle countdown (called only when hover timer is active — never idle!).
+pub fn theme_picker_tick(mut s: SettingsState, mut prefs: UiPrefs, dt_ms: u32) {
+    let next: Option<ThemePickerPhase> = match s.theme_picker {
+        .Open { query, highlight_idx, committed, previewing, hover_timer_ms } => {
+            if hover_timer_ms > 0u32 {
+                let next_t = if dt_ms >= hover_timer_ms { 0u32 } else { hover_timer_ms - dt_ms }
+                let entries = filter_theme_entries(query)
+                if next_t == 0u32 && highlight_idx < entries.len() {
+                    prefs.theme = entries[highlight_idx].theme
+                }
+                .Some(ThemePickerPhase.Open {
+                    query: query.clone()
+                    highlight_idx: highlight_idx
+                    committed: committed
+                    previewing: previewing
+                    hover_timer_ms: next_t
+                })
+            } else {
+                .None
+            }
+        }
+        .Closed => .None
+    }
+    if next is .Some(tp) { s.theme_picker = tp }
+}
+
+/// Move keyboard selection by `delta` (`Up`/`Down`), live-previewing immediately.
+pub fn theme_picker_move(mut s: SettingsState, mut prefs: UiPrefs, delta: i64) {
+    let next: Option<ThemePickerPhase> = match s.theme_picker {
+        .Open { query, highlight_idx, committed, .. } => {
+            let entries = filter_theme_entries(query)
+            if entries.is_empty() {
+                .None
+            } else {
+                let n = entries.len().to_i64()
+                let cur = highlight_idx.to_i64()
+                let raw = cur + delta
+                let clamped = if raw < 0i64 { 0i64 } else if raw >= n { n - 1i64 } else { raw }
+                let next_idx = clamped.to_u64()
+                let next_theme = entries[next_idx].theme
+                prefs.theme = next_theme
+                .Some(ThemePickerPhase.Open {
+                    query: query.clone()
+                    highlight_idx: next_idx
+                    committed: committed
+                    previewing: next_theme
+                    hover_timer_ms: 0u32
+                })
+            }
+        }
+        .Closed => .None
+    }
+    if next is .Some(tp) { s.theme_picker = tp }
+}
+
+/// Jump keyboard selection to the first filtered theme (`Home`).
+pub fn theme_picker_home(mut s: SettingsState, mut prefs: UiPrefs) {
+    let next: Option<ThemePickerPhase> = match s.theme_picker {
+        .Open { query, committed, .. } => {
+            let entries = filter_theme_entries(query)
+            if entries.is_empty() {
+                .None
+            } else {
+                let next_theme = entries[0u64].theme
+                prefs.theme = next_theme
+                .Some(ThemePickerPhase.Open {
+                    query: query.clone()
+                    highlight_idx: 0u64
+                    committed: committed
+                    previewing: next_theme
+                    hover_timer_ms: 0u32
+                })
+            }
+        }
+        .Closed => .None
+    }
+    if next is .Some(tp) { s.theme_picker = tp }
+}
+
+/// Jump keyboard selection to the last filtered theme (`End`).
+pub fn theme_picker_end(mut s: SettingsState, mut prefs: UiPrefs) {
+    let next: Option<ThemePickerPhase> = match s.theme_picker {
+        .Open { query, committed, .. } => {
+            let entries = filter_theme_entries(query)
+            if entries.is_empty() {
+                .None
+            } else {
+                let last = entries.len() - 1u64
+                let next_theme = entries[last].theme
+                prefs.theme = next_theme
+                .Some(ThemePickerPhase.Open {
+                    query: query.clone()
+                    highlight_idx: last
+                    committed: committed
+                    previewing: next_theme
+                    hover_timer_ms: 0u32
+                })
+            }
+        }
+        .Closed => .None
+    }
+    if next is .Some(tp) { s.theme_picker = tp }
+}
+
+/// Commit `theme` explicitly and close the popover.
+pub fn theme_picker_commit(mut s: SettingsState, mut prefs: UiPrefs, theme: ThemeId) {
+    prefs.theme = theme
+    s.theme_picker = .Closed
+}
+
+/// Commit the currently highlighted/previewed theme (`Enter`) and close the popover.
+pub fn theme_picker_commit_active(mut s: SettingsState, mut prefs: UiPrefs) {
+    if s.theme_picker is .Open { previewing, .. } {
+        prefs.theme = previewing
+    }
+    s.theme_picker = .Closed
+}
+
+/// Cancel the popover (`Escape` / outside click) and revert cleanly to `committed`.
+pub fn theme_picker_cancel(mut s: SettingsState, mut prefs: UiPrefs) {
+    if s.theme_picker is .Open { committed, .. } {
+        prefs.theme = committed
+    }
+    s.theme_picker = .Closed
+}
+
+/// Render a crisp `32×16 pt` rounded 5-band palette swatch (`4.5 pt` radius + subtle rim).
+pub fn draw_theme_swatch<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    sw: ThemeSwatch,
+    p: Palette,
+) {
+    let outer_st = v.style(ui.Style {
+        bg: .Some(sw.stage)
+        border: .Some(p.border_strong)
+        border_w: 1.0
+        radius: 4.5
+        clip_children: true
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 16.0 }, gap: 0.0, style: outer_st }) { mut v =>
+        v.canvas_static("bands", ui.Size { w: 30.0, h: 14.0 }) { mut c =>
+            let bw: f32 = 6.0
+            let bh: f32 = 14.0
+            let cols: [ui.Color; 5] = [sw.sidebar, sw.stage, sw.surface, sw.primary, sw.accent]
+            for i in 0u64..5u64 {
+                let x0 = i.to_f32() * bw
+                let x1 = x0 + bw
+                let ink = cols[i]
+                c.tri_solid(ui.canvas.Pt.new(x0, 0.0), ui.canvas.Pt.new(x1, 0.0), ui.canvas.Pt.new(x1, bh), ink, 0u32)
+                c.tri_solid(ui.canvas.Pt.new(x0, 0.0), ui.canvas.Pt.new(x1, bh), ui.canvas.Pt.new(x0, bh), ink, 0u32)
+            }
+        }
+    }
+}
+
+priv fn draw_picker_group_header<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Palette) {
+    let st = v.style(ui.Style {
+        color: .Some(p.text_subtle)
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD }
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 2.0 }
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        v.text("lbl", label, st)
+    }
+}
+
+priv fn draw_picker_row<Msg>(
+    mut v: ui.View<Msg>,
+    idx: u64,
+    tid: ThemeId,
+    is_active: bool,
+    is_committed: bool,
+    mode: ColorMode,
+    system_dark: bool,
+    omarchy: Option<shiv_platform.OmarchyTheme>,
+    lang: Locale,
+    p: Palette,
+) -> bool {
+    let _ = is_active
+    let row_st = if is_active {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.with_alpha(p.accent, if p.is_dark { 0.16 } else { 0.14 }))
+            border: .Some(p.accent)
+            border_w: 1.0
+            radius: 8.0
+            squircle: true
+            pad: ui.Insets.xy(8.0, 5.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(tint(p, 0.06))
+            radius: 8.0
+            pad: ui.Insets.xy(8.0, 5.0)
+        })
+    }
+    let name_st = text_style(mut v, p.text, 12.5, if is_active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+    let sw = theme_swatch(tid, mode, system_dark, omarchy)
+    v.row("tp_$idx", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
+        v.row("left", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            draw_theme_swatch(mut v, "sw", sw, p)
+            v.text("nm", tr_theme_name(lang, tid), name_st)
+        }
+        if is_committed {
+            draw_icon(mut v, "chk", .Check, 14.0, p.accent)
+        } else {
+            v.spacer("chk_sp", .Fixed { pt: 14.0 }, .Fixed { pt: 14.0 })
+        }
+    }
+    true
+}
+
+/// Render the anchored `308 pt` Theme Picker popover when `s.theme_picker` is `.Open`.
+pub fn draw_theme_picker_popover(
+    s: SettingsState,
+    prefs: UiPrefs,
+    system_dark: bool,
+    omarchy: Option<shiv_platform.OmarchyTheme>,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<SettingsMsg>,
+) {
+    let .Open { query, highlight_idx, committed, .. } = s.theme_picker else { return }
+    let entries = filter_theme_entries(query)
+    let is_filtered = !query.trim().is_empty()
+
+    anchored_popover(mut v, "theme_picker_pop", THEME_PICKER_WIDTH, p) { mut v =>
+        settings_search_input(mut v, "tp_search", query, "Search themes...", p) { move q =>
+            .ThemePickerSearch { query: q }
+        }
+        v.scroll("tp_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 340.0 } }) { mut v =>
+            v.col("tp_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                scroll_fade_spacer(mut v, "tp_top", 4.0)
+                if entries.is_empty() {
+                    let empty_st = text_style(mut v, p.text_muted, 12.0, ui.FACE_REGULAR)
+                    v.text("tp_none", "No matching themes", empty_st)
+                } else {
+                    let saw_curated = false
+                    let saw_community = false
+                    for i in 0u64..entries.len() {
+                        let e = entries[i]
+                        if !is_filtered {
+                            if e.is_curated && !saw_curated {
+                                saw_curated = true
+                                draw_picker_group_header(mut v, "grp_cur", "CURATED", p)
+                            }
+                            if !e.is_curated && !saw_community {
+                                saw_community = true
+                                draw_picker_group_header(mut v, "grp_com", "COMMUNITY", p)
+                            }
+                        }
+                        let is_active = i == highlight_idx
+                        let is_comm = e.theme == committed
+                        let row_st = if is_active {
+                            v.style(ui.Style {
+                                bg: .Some(ui.Color.with_alpha(p.accent, if p.is_dark { 0.16 } else { 0.14 }))
+                                border: .Some(p.accent)
+                                border_w: 1.0
+                                radius: 8.0
+                                squircle: true
+                                pad: ui.Insets.xy(8.0, 5.0)
+                            })
+                        } else {
+                            v.style(ui.Style {
+                                bg: .Some(ui.Color.clear())
+                                hover_bg: .Some(tint(p, 0.06))
+                                radius: 8.0
+                                pad: ui.Insets.xy(8.0, 5.0)
+                            })
+                        }
+                        let nm_st = text_style(mut v, p.text, 12.5, if is_active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                        let sw = theme_swatch(e.theme, prefs.mode, system_dark, omarchy)
+                        v.row("tp_r_$i", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
+                            v.on_click(.ThemePickerCommit { theme: e.theme })
+                            v.row("l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                draw_theme_swatch(mut v, "sw", sw, p)
+                                v.text("nm", tr_theme_name(lang, e.theme), nm_st)
+                            }
+                            if is_comm {
+                                draw_icon(mut v, "chk", .Check, 14.0, p.accent)
+                            } else {
+                                v.spacer("sp", .Fixed { pt: 14.0 }, .Fixed { pt: 14.0 })
+                            }
+                        }
+                    }
+                }
+                scroll_fade_spacer(mut v, "tp_bot", 10.0)
+            }
+        }
+        v.row("tp_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            let hint_st = text_style(mut v, p.text_subtle, 11.0, ui.FACE_REGULAR)
+            v.text("hint", "${entries.len()} themes • Esc cancels", hint_st)
+            ghost_button(mut v, "tp_cancel", "Cancel", p, .ThemePickerCancel)
+        }
+    }
+}

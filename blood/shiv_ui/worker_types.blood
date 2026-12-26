@@ -1,0 +1,164 @@
+/// Typed background worker protocol, context bundle, and effect queue for `shiv_ui`.
+/// Strictly pure data types: zero filesystem, network, process, or platform I/O.
+namespace shiv_ui
+
+/// Resolved path and endpoint context passed into `execute_worker_cmd` and `run_worker_loop`.
+/// Tests construct a hermetic `TempDir`-backed context instead of touching user config dirs.
+@derive(Eq, Show)
+pub struct WorkerContext {
+    pub game_root: Option<str> = .None
+    pub settings_path: Option<str> = .None
+    pub cache_dir: Option<str> = .None
+    pub user_dir: Option<str> = .None
+    pub api_url: str = "https://api.deadlockmods.app/api"
+    pub allow_http: bool = false
+    pub app_version: str = "0.1.0"
+}
+
+/// Default context used by the live desktop frontend.
+pub fn WorkerContext.default_live() -> WorkerContext {
+    WorkerContext {}
+}
+
+/// Commands dispatched off the UI event loop to the background worker task.
+pub enum WorkerCmd {
+    // Boot & discovery
+    BootLoad { api_url: str }
+    RefreshCatalog { force: bool }
+    LoadGameState
+    RefreshOmarchyTheme
+
+    // Browse
+    SearchFallbackGameBanana { query: str }
+    FetchModDetails { mod_id: str }
+    FetchThumbnail { url: str, nsfw: bool }
+    InstallCatalogMod { mod_id: str, url: str, file_name: str }
+    AddRegistry { url: str }
+    RemoveRegistry { id: str }
+
+    // Installed
+    SetModEnabled { mod_id: str, enabled: bool }
+    UninstallMod { mod_id: str }
+    InstallLocalPath { path: str }
+    PickAndInstallFiles
+    ReorderMods { ordered_ids: Vec<str> }
+    CheckModUpdates
+    UpdateAllMods
+    ScanConflicts { mod_id: str }
+    RevealPath { path: str }
+
+    // CompLock
+    FetchCompLockFeed
+    StageCompLock { fov: str, options: Vec<str> }
+    ApplyCompLock
+    RestoreCompLockBackup
+    UpdateCompLockPack
+    StartBuilderBridge { kind: shiv_app.BuilderKind }
+    StopBuilderBridge
+    AcceptBuilderUpload { staged_path: str }
+
+    // Profiles
+    LoadProfiles
+    CreateProfile { name: str }
+    DuplicateProfile { id: str }
+    RenameProfile { id: str, name: str }
+    DeleteProfile { id: str }
+    SwitchProfile { id: str }
+    ExportProfileCode { id: str, include_gameinfo: bool, include_crosshair: bool }
+    ExportProfileFile { id: str, include_gameinfo: bool, include_crosshair: bool }
+    ImportProfileCode { code: str, name: str }
+    ImportProfileFile { name: str }
+    ExportInterchange { id: str }
+
+    // Config & Crosshair
+    ApplyGameInfo { edits: Vec<(str, str)> }
+    RestoreGameInfo
+    SaveAutoexec { content: str }
+    SaveLaunchOptions { options: str }
+    SetVanillaMode { enabled: bool }
+    ApplyCrosshair { cfg: shiv_core.CrosshairConfig }
+    SaveCrosshairPreset { name: str, cfg: shiv_core.CrosshairConfig }
+
+    // Repair
+    ScanRepair
+    ApplyRepair { opted_out: Vec<str> }
+    RestoreRepairBackup
+
+    // Settings, launch, updater, Discord RPC, danger zone & lifecycle
+    SavePrefs { prefs: UiPrefs }
+    PickGameFolder
+    ToggleUriHandler { register: bool }
+    LaunchDeadlock { vanilla: bool }
+    CheckSelfUpdate
+    ApplySelfUpdate
+    ToggleRpc { enabled: bool }
+    DeleteAllMods
+    RestoreDangerBackup
+    Shutdown
+}
+
+/// Events emitted by background workers back to the UI thread.
+pub enum WorkerEvent {
+    BootCompleted { game_root: Option<str>, catalog_count: u64, installed_count: u64, profile_count: u64 }
+    CatalogLoaded { mods: Vec<shiv_api.ModDto>, etag: Option<str>, from_cache: bool, notice: Option<str> }
+    GameDetected { root: str, running: bool, vanilla: bool, uri_registered: bool, steam_label: str }
+    InstalledLoaded { entries: Vec<InstalledEntry>, notice: Option<str> }
+    ProfilesLoaded { profiles: Vec<ProfileCard>, active_id: str, notice: Option<str> }
+    ProfileExported { id: str, code: Option<str>, path: Option<str>, notice: str }
+    CompLockLoaded { version: str, latest: str, can_restore: bool, diff: Vec<str>, notice: Option<str> }
+    ConfigLoaded { gameinfo_path: str, autoexec: str, launch_options: str, vanilla: bool, convars: Vec<(str, str)> }
+    CrosshairLoaded { cfg: shiv_core.CrosshairConfig, presets: shiv_core.CrosshairPresetStore }
+    RepairScanned { game_build: Option<u32>, overlay_state: shiv_repair.OverlayState, mods: Vec<shiv_repair.ModHealth>, overlaps: Vec<shiv_repair.FileOverlap>, can_undo: bool, backup_count: u64 }
+    RepairDone { fixed_count: u64, restored: bool, notice: str, can_undo: bool }
+    ConflictsFound { mod_id: str, target_name: str, items: Vec<ConflictItem> }
+    ThumbDecoded { url: str, rgba: Vec<u8>, w: u32, h: u32 }
+    QueueProgress { id: u64, title: str, subtitle: str, progress: f32, status: QueueStatus, error_detail: str }
+    ActivityAdded { level: ActivityLogLevel, message: str }
+    UpdateCheckResult { updates: Vec<(str, str)>, notice: str }
+    SelfUpdateReady { version: Option<str>, notes: str, ready_to_restart: bool, up_to_date: bool, error: Option<str> }
+    OmarchyUpdated { system_dark: bool, theme_name: Option<str> }
+    PrefsSaved { ok: bool, path: str, notice: str }
+    Notice { message: str }
+    ErrorToast { context: str, detail: str }
+    RpcStatusChanged { status: shiv_app.RpcStatus, detail: str }
+}
+
+/// Ordered FIFO buffer of pending `WorkerCmd` effects emitted during UI message handling.
+pub struct EffectQueue {
+    pub items: Vec<WorkerCmd> = []
+}
+
+/// Construct an empty `EffectQueue`.
+pub fn EffectQueue.new() -> EffectQueue {
+    EffectQueue { items: [] }
+}
+
+/// Enqueue one `WorkerCmd` to be dispatched to the worker channel.
+pub fn EffectQueue.push(mut q: EffectQueue, move cmd: WorkerCmd) {
+    q.items.push(move cmd)
+}
+
+/// True when no commands are pending.
+pub fn EffectQueue.is_empty(q: EffectQueue) -> bool {
+    q.items.is_empty()
+}
+
+/// Number of queued commands.
+pub fn EffectQueue.len(q: EffectQueue) -> u64 {
+    q.items.len()
+}
+
+/// Drop all queued commands without executing them.
+pub fn EffectQueue.clear(mut q: EffectQueue) {
+    q.items.clear()
+}
+
+/// Remove and return all queued commands in FIFO order.
+pub fn EffectQueue.take_all(mut q: EffectQueue) -> Vec<WorkerCmd> {
+    std.mem.replace(mut q.items, [])
+}
+
+/// True if `cmd` requests worker loop shutdown.
+pub fn is_shutdown_cmd(cmd: WorkerCmd) -> bool {
+    cmd is .Shutdown
+}

@@ -1,0 +1,1498 @@
+/// Spec-conformant `mp1` v1.1 profile codec, validation, and Grimoire compatibility.
+///
+/// Reads and writes camelCase `.modprofile.json` documents and serverless `mp1:`
+/// share codes (`mp1:<base64url(gzip(json))>`) while enforcing size, schema,
+/// game identity, path-stem, and thumbnail-URL trust boundaries.
+namespace shiv_core
+
+pub const MODPROFILE_FORMAT: str = "mod-profile"
+pub const MODPROFILE_SCHEMA_VERSION: str = "1.1"
+pub const MODPROFILE_SHARE_PREFIX: str = "mp1:"
+pub const DEADLOCK_STEAM_APP_ID: u64 = 1_422_450u64
+pub const DEADLOCK_GAMEBANANA_GAME_ID: u64 = 20_948u64
+pub const MAX_SHARE_CODE_INFLATED_BYTES: u64 = 262_144u64
+pub const MAX_SHARE_CODE_COMPRESSED_BYTES: u64 = 262_144u64
+pub const MAX_PROFILE_FILE_BYTES: u64 = 4_194_304u64
+pub const MAX_AUTOEXEC_COMMANDS: u64 = 256u64
+pub const MAX_AUTOEXEC_CMD_LEN: u64 = 512u64
+
+priv const DISCORD_SAFE_SHARE_CODE_LEN: u64 = 1950u64
+priv const ALLOWED_THUMBNAIL_PREFIX: str = "https://images.gamebanana.com/"
+priv const MAX_THUMBNAIL_URL_LEN: u64 = 2048u64
+
+/// Errors returned while parsing, validating, encoding, or reading/writing `mp1` profiles.
+@derive(Eq, Show)
+pub enum ModProfileError {
+    InvalidPrefix
+    TooLarge
+    BadBase64
+    Compress { detail: str }
+    Decompress { detail: str }
+    BadJson { detail: str }
+    UnsupportedFormat { format: str }
+    UnsupportedVersion { version: str }
+    WrongGame { detail: str }
+    InvalidModRef { detail: str }
+    Io { path: str, detail: str }
+}
+
+pub fn ModProfileError.message(e: ModProfileError) -> str {
+    match e {
+        .InvalidPrefix => "invalid share code: expected `mp1:<payload>`"
+        .TooLarge => "mod profile exceeds maximum allowed size"
+        .BadBase64 => "invalid base64 payload in share code"
+        .Compress { detail } => "could not compress share code payload: $detail"
+        .Decompress { detail } => "could not decompress share code payload: $detail"
+        .BadJson { detail } => "invalid mod profile JSON: $detail"
+        .UnsupportedFormat { format } => "unsupported profile format '$format': expected 'mod-profile'"
+        .UnsupportedVersion { version } => "unsupported mod profile schema version '$version': expected major version 1"
+        .WrongGame { detail } => "profile targets a different game ($detail), expected Deadlock"
+        .InvalidModRef { detail } => "invalid mod reference: $detail"
+        .Io { path, detail } => "io error on $path: $detail"
+    }
+}
+
+/// Preset or source classification recorded for a profile's `gameinfo.gi` config.
+@derive(Copy, Eq, Show)
+pub enum GameinfoPresetKind {
+    Stock,
+    CompLock,
+    Pretty,
+    Balanced,
+    Sweaty,
+    Potato,
+    Custom,
+}
+
+pub fn GameinfoPresetKind.as_wire(k: GameinfoPresetKind) -> str {
+    match k {
+        .Stock => "stock"
+        .CompLock => "comp_lock"
+        .Pretty => "pretty"
+        .Balanced => "balanced"
+        .Sweaty => "sweaty"
+        .Potato => "potato"
+        .Custom => "custom"
+    }
+}
+
+pub fn GameinfoPresetKind.from_wire(s: str) -> Option<GameinfoPresetKind> {
+    match s {
+        "stock" => .Some(.Stock)
+        "comp_lock" => .Some(.CompLock)
+        "pretty" => .Some(.Pretty)
+        "balanced" => .Some(.Balanced)
+        "sweaty" => .Some(.Sweaty)
+        "potato" => .Some(.Potato)
+        "custom" => .Some(.Custom)
+        _ => .None
+    }
+}
+
+/// Snapshot of a profile's `gameinfo.gi` overrides (reuses `ConfigEntry` from `complock_types.blood`).
+@derive(Eq, Show)
+pub struct ProfileGameinfo {
+    pub preset: GameinfoPresetKind
+    pub entries: Vec<ConfigEntry>
+}
+
+/// Target game identity in an `mp1` document.
+@derive(Eq, Show)
+pub struct GameIdentity {
+    pub steam_app_id: u64
+    pub game_banana_game_id: Option<u64> = .None
+    pub name: Option<str> = .None
+}
+
+pub fn GameIdentity.deadlock() -> GameIdentity {
+    GameIdentity {
+        steam_app_id: DEADLOCK_STEAM_APP_ID
+        game_banana_game_id: .Some(DEADLOCK_GAMEBANANA_GAME_ID)
+        name: .Some("Deadlock")
+    }
+}
+
+/// Tool provenance recorded in `exportedBy`.
+@derive(Eq, Show)
+pub struct ToolInfo {
+    pub tool: str
+    pub version: Option<str> = .None
+}
+
+pub fn ToolInfo.shiv() -> ToolInfo {
+    ToolInfo {
+        tool: "shiv"
+        version: .Some("0.1.0")
+    }
+}
+
+/// Human-facing metadata for a profile.
+@derive(Eq, Show)
+pub struct ProfileMeta {
+    pub name: str
+    pub description: Option<str> = .None
+    pub author: Option<str> = .None
+}
+
+/// Source-specific mod reference inside `PortableMod`.
+@derive(Eq, Show)
+pub enum ModRef {
+    GameBanana {
+        submission_id: u64
+        file_id: u64
+        section: Option<str>
+        vpk_index: Option<u32>
+        vpk_stem: Option<str>
+    }
+    Raw {
+        json: str
+    }
+}
+
+/// Optional display hints attached to a `PortableMod`.
+@derive(Eq, Show)
+pub struct ModHint {
+    pub name: Option<str> = .None
+    pub author: Option<str> = .None
+    pub category: Option<str> = .None
+    pub hero: Option<str> = .None
+    pub thumbnail_url: Option<str> = .None
+    pub file_label: Option<str> = .None
+}
+
+/// One portable mod entry inside `mods`.
+@derive(Eq, Show)
+pub struct PortableMod {
+    pub source: str
+    pub mod_ref: ModRef
+    pub enabled: bool
+    pub priority: u32
+    pub hint: Option<ModHint> = .None
+}
+
+/// Encoding strategy for `modprofile_encode_share_code`.
+@derive(Copy, Eq, Show)
+pub enum EncodeMode {
+    Full,
+    Compact,
+    PortableShare,
+}
+
+/// Portable reference to a mod from a custom `dmm-source` registry.
+@derive(Eq, Show)
+pub struct CustomSourceRef {
+    pub source_id: str
+    pub listing_id: str
+    pub descriptor_url: Option<str> = .None
+    pub name: Option<str> = .None
+    pub enabled: bool = true
+    pub priority: u32 = 0u32
+}
+
+/// Content-addressed Vault reference for one VPK directory file and its chunks.
+@derive(Eq, Show)
+pub struct LocalBlobRef {
+    pub dir_blob: str
+    pub chunk_blobs: Vec<str> = []
+    pub pak_number: u32
+    pub shard: u32 = 1u32
+    pub size_bytes: u64 = 0u64
+}
+
+/// Local record of one installed mod and its Vault blobs.
+@derive(Eq, Show)
+pub struct LocalModRecord {
+    pub mod_id: str
+    pub name: str
+    pub enabled: bool = true
+    pub version: Option<str> = .None
+    pub version_label: Option<str> = .None
+    pub thumbnail_url: Option<str> = .None
+    pub nsfw: Option<bool> = .None
+    pub hero: Option<str> = .None
+    pub category: Option<str> = .None
+    pub notes: Option<str> = .None
+    pub source: Option<str> = .None
+    pub unverified: Option<bool> = .None
+    pub files: Option<Vec<str>> = .None
+    pub position_locked: Option<bool> = .None
+    pub blobs: Vec<LocalBlobRef> = []
+}
+
+/// Local-only Vault and sidecar state stored under `extensions.shiv.local`.
+@derive(Eq, Show)
+pub struct LocalProfileState {
+    pub id: str
+    pub created_at: Option<str> = .None
+    pub last_used: Option<str> = .None
+    pub mods: Vec<LocalModRecord> = []
+}
+
+/// Shiv's typed `extensions.shiv` payload.
+@derive(Eq, Show)
+pub struct ShivExtension {
+    pub gameinfo: Option<ProfileGameinfo> = .None
+    pub complock_json: Option<str> = .None
+    pub integrity: Map<str, str> = Map.new()
+    pub custom_sources: Vec<CustomSourceRef> = []
+    pub local: Option<LocalProfileState> = .None
+}
+
+pub fn ShivExtension.empty() -> ShivExtension {
+    ShivExtension {}
+}
+
+pub fn ShivExtension.is_empty(ext: ShivExtension) -> bool {
+    ext.gameinfo.is_none()
+        && ext.complock_json.is_none()
+        && ext.integrity.len() == 0u64
+        && ext.custom_sources.is_empty()
+        && ext.local.is_none()
+}
+
+/// RGB triple for Grimoire crosshairs.
+@derive(Copy, Eq, Show)
+pub struct GrimoireRgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Grimoire crosshair definition embedded in `extensions.grimoire.crosshair`.
+@derive(Copy, Eq, Show)
+pub struct GrimoireCrosshair {
+    pub color: GrimoireRgb
+    pub outline_color: GrimoireRgb
+    pub gap: f32
+    pub pip_gap_static: bool
+    pub width: f32
+    pub height: f32
+    pub pip_opacity: f32
+    pub pip_outline_border: f32
+    pub pip_outline_gap: f32
+    pub pip_outline_opacity: f32
+    pub dot_size: f32
+    pub dot_opacity: f32
+    pub dot_outline_border: f32
+    pub dot_outline_gap: f32
+    pub dot_outline_opacity: f32
+    pub disable_hero_specific_crosshairs: bool
+}
+
+pub fn GrimoireCrosshair.default() -> GrimoireCrosshair {
+    GrimoireCrosshair {
+        color: GrimoireRgb { r: 255u8, g: 255u8, b: 255u8 }
+        outline_color: GrimoireRgb { r: 0u8, g: 0u8, b: 0u8 }
+        gap: 0.0
+        pip_gap_static: false
+        width: 4.0
+        height: 4.0
+        pip_opacity: 1.0
+        pip_outline_border: 1.0
+        pip_outline_gap: 0.0
+        pip_outline_opacity: 1.0
+        dot_size: 2.0
+        dot_opacity: 0.0
+        dot_outline_border: 0.0
+        dot_outline_gap: 0.0
+        dot_outline_opacity: 0.0
+        disable_hero_specific_crosshairs: false
+    }
+}
+
+priv fn clamp_f32_finite(v: f32, lo: f32, hi: f32, fb: f32) -> f32 {
+    if v != v || v > 1e30 || v < -1e30 { return fb }
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+/// Clamp all numeric fields of a Grimoire crosshair into valid Deadlock convar ranges.
+pub fn GrimoireCrosshair.clamped(g: GrimoireCrosshair) -> GrimoireCrosshair {
+    let d = GrimoireCrosshair.default()
+    GrimoireCrosshair {
+        color: g.color
+        outline_color: g.outline_color
+        gap: clamp_f32_finite(g.gap, -50.0, 50.0, d.gap)
+        pip_gap_static: g.pip_gap_static
+        width: clamp_f32_finite(g.width, 0.0, 50.0, d.width)
+        height: clamp_f32_finite(g.height, 0.0, 50.0, d.height)
+        pip_opacity: clamp_f32_finite(g.pip_opacity, 0.0, 1.0, d.pip_opacity)
+        pip_outline_border: clamp_f32_finite(g.pip_outline_border, 0.0, 10.0, d.pip_outline_border)
+        pip_outline_gap: clamp_f32_finite(g.pip_outline_gap, -10.0, 10.0, d.pip_outline_gap)
+        pip_outline_opacity: clamp_f32_finite(g.pip_outline_opacity, 0.0, 1.0, d.pip_outline_opacity)
+        dot_size: clamp_f32_finite(g.dot_size, 0.0, 20.0, d.dot_size)
+        dot_opacity: clamp_f32_finite(g.dot_opacity, 0.0, 1.0, d.dot_opacity)
+        dot_outline_border: clamp_f32_finite(g.dot_outline_border, 0.0, 10.0, d.dot_outline_border)
+        dot_outline_gap: clamp_f32_finite(g.dot_outline_gap, -10.0, 10.0, d.dot_outline_gap)
+        dot_outline_opacity: clamp_f32_finite(g.dot_outline_opacity, 0.0, 1.0, d.dot_outline_opacity)
+        disable_hero_specific_crosshairs: g.disable_hero_specific_crosshairs
+    }
+}
+
+/// Grimoire's `extensions.grimoire` payload.
+@derive(Eq, Show)
+pub struct GrimoireExtension {
+    pub crosshair: Option<GrimoireCrosshair> = .None
+    pub autoexec_commands: Vec<str> = []
+}
+
+pub fn GrimoireExtension.empty() -> GrimoireExtension {
+    GrimoireExtension {}
+}
+
+pub fn GrimoireExtension.is_empty(ext: GrimoireExtension) -> bool {
+    ext.crosshair.is_none() && ext.autoexec_commands.is_empty()
+}
+
+/// Root `mp1` v1.1 `.modprofile.json` document.
+///
+/// `extensions_json` holds the full JSON object text (`"{}"` when empty) so
+/// unknown third-party tool extensions roundtrip losslessly.
+@derive(Eq, Show)
+pub struct ModProfileDoc {
+    pub format: str
+    pub schema_version: str
+    pub game: GameIdentity
+    pub exported_at: Option<str> = .None
+    pub exported_by: Option<ToolInfo> = .None
+    pub profile: ProfileMeta
+    pub mods: Vec<PortableMod> = []
+    pub extensions_json: str = "{}"
+}
+
+/// Construct a new Deadlock `mp1` v1.1 document stamped with Shiv metadata.
+pub fn ModProfileDoc.new(profile_name: str) -> ModProfileDoc needs { std.sys.Clock } {
+    ModProfileDoc {
+        format: MODPROFILE_FORMAT
+        schema_version: MODPROFILE_SCHEMA_VERSION
+        game: GameIdentity.deadlock()
+        exported_at: .Some(rfc3339_utc_now())
+        exported_by: .Some(ToolInfo.shiv())
+        profile: ProfileMeta { name: profile_name.clone() }
+        mods: []
+        extensions_json: "{}"
+    }
+}
+
+// ============================================================================
+// Base64 helpers (URL-safe unpadded encode + lenient std/url decode)
+// ============================================================================
+
+/// Encode `bytes` as unpadded URL-safe Base64 (RFC 4648 section 5).
+pub fn base64url_nopad_encode(bytes: [u8]) -> str {
+    let encoded = std.enc.base64_str(bytes, .UrlNoPad)
+    encoded
+}
+
+/// Decode standard or URL-safe Base64 (optional `=` padding, ignoring ASCII whitespace).
+pub fn base64_decode_lenient(input: str) -> Vec<u8> fails { ModProfileError } {
+    let clean: Vec<u8> = Vec.with_capacity<u8>(input.len())
+    for i in 0u64..input.len() {
+        let b = input.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { continue }
+        clean.push(b)
+    }
+    let pad_count: u64 = 0u64
+    while clean.len() > 0u64 && clean[clean.len() - 1u64] == 61u8 {
+        let _ = try clean.pop()
+        pad_count += 1u64
+    }
+    if pad_count > 2u64 || (clean.len() % 4u64) == 1u64 {
+        fail .BadBase64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>((clean.len() * 3u64) / 4u64)
+    let acc: u32 = 0u32
+    let bits: u8 = 0u8
+    for i in 0u64..clean.len() {
+        let b = clean[i]
+        let val: u32 = if b >= 65u8 && b <= 90u8 {
+            (b - 65u8).to_u32()
+        } else if b >= 97u8 && b <= 122u8 {
+            (b - 97u8 + 26u8).to_u32()
+        } else if b >= 48u8 && b <= 57u8 {
+            (b - 48u8 + 52u8).to_u32()
+        } else if b == 43u8 || b == 45u8 {
+            62u32
+        } else if b == 47u8 || b == 95u8 {
+            63u32
+        } else {
+            fail .BadBase64
+        }
+        acc = (acc << 6u8) | val
+        bits += 6u8
+        if bits >= 8u8 {
+            bits -= 8u8
+            out.push(((acc >> bits) & 0xffu32).to_u8())
+        }
+    }
+    out
+}
+
+// ============================================================================
+// JSON writer helpers (exact RFC 8259 + camelCase wire format)
+// ============================================================================
+
+priv fn json_push_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+priv fn json_push_comma(mut out: std.bytes.Bytes, mut first: bool) {
+    if !first {
+        out.push_byte(44u8)
+    } else {
+        first = false
+    }
+}
+
+priv fn json_push_key(mut out: std.bytes.Bytes, mut first: bool, key: str) {
+    json_push_comma(mut out, mut first)
+    json_push_str(mut out, key)
+    out.push_byte(58u8)
+}
+
+priv fn json_push_opt_str(mut out: std.bytes.Bytes, mut first: bool, key: str, val: Option<str>) {
+    if val is .Some(s) {
+        json_push_key(mut out, mut first, key)
+        json_push_str(mut out, s)
+    }
+}
+
+priv fn json_push_opt_bool(mut out: std.bytes.Bytes, mut first: bool, key: str, val: Option<bool>) {
+    if val is .Some(b) {
+        json_push_key(mut out, mut first, key)
+        out.push_str(if b { "true" } else { "false" })
+    }
+}
+
+priv fn json_push_opt_u32(mut out: std.bytes.Bytes, mut first: bool, key: str, val: Option<u32>) {
+    if val is .Some(n) {
+        json_push_key(mut out, mut first, key)
+        out.push_u64(n.to_u64())
+    }
+}
+
+priv fn json_push_opt_u64(mut out: std.bytes.Bytes, mut first: bool, key: str, val: Option<u64>) {
+    if val is .Some(n) {
+        json_push_key(mut out, mut first, key)
+        out.push_u64(n)
+    }
+}
+
+priv fn json_push_str_vec(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte(91u8)
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        json_push_str(mut out, items[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn json_push_f32(mut out: std.bytes.Bytes, v: f32) {
+    out.push_str(std.text.show(v.to_f64()))
+}
+
+priv fn encode_gameinfo(gi: ProfileGameinfo) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    out.push_str("\"preset\":")
+    json_push_str(mut out, gi.preset.as_wire())
+    out.push_str(",\"entries\":[")
+    for i in 0u64..gi.entries.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let e = gi.entries[i]
+        out.push_str("{\"path\":")
+        json_push_str_vec(mut out, e.path.view_of())
+        out.push_str(",\"value\":")
+        match e.value {
+            .Some(v) => json_push_str(mut out, v)
+            .None => out.push_str("null")
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn encode_local_state(local: LocalProfileState) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    json_push_key(mut out, mut first, "id")
+    json_push_str(mut out, local.id)
+    json_push_opt_str(mut out, mut first, "createdAt", local.created_at)
+    json_push_opt_str(mut out, mut first, "lastUsed", local.last_used)
+    json_push_key(mut out, mut first, "mods")
+    out.push_byte(91u8)
+    for i in 0u64..local.mods.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m = local.mods[i]
+        out.push_byte(123u8)
+        let mf = true
+        json_push_key(mut out, mut mf, "modId")
+        json_push_str(mut out, m.mod_id)
+        json_push_key(mut out, mut mf, "name")
+        json_push_str(mut out, m.name)
+        json_push_key(mut out, mut mf, "enabled")
+        out.push_str(if m.enabled { "true" } else { "false" })
+        json_push_opt_str(mut out, mut mf, "version", m.version)
+        json_push_opt_str(mut out, mut mf, "versionLabel", m.version_label)
+        json_push_opt_str(mut out, mut mf, "thumbnailUrl", m.thumbnail_url)
+        json_push_opt_bool(mut out, mut mf, "nsfw", m.nsfw)
+        json_push_opt_str(mut out, mut mf, "hero", m.hero)
+        json_push_opt_str(mut out, mut mf, "category", m.category)
+        json_push_opt_str(mut out, mut mf, "notes", m.notes)
+        json_push_opt_str(mut out, mut mf, "source", m.source)
+        json_push_opt_bool(mut out, mut mf, "unverified", m.unverified)
+        if (m.files) is .Some(fs_list) {
+            json_push_key(mut out, mut mf, "files")
+            json_push_str_vec(mut out, fs_list.view_of())
+        }
+        json_push_opt_bool(mut out, mut mf, "positionLocked", m.position_locked)
+        json_push_key(mut out, mut mf, "blobs")
+        out.push_byte(91u8)
+        for j in 0u64..m.blobs.len() {
+            if j > 0u64 { out.push_byte(44u8) }
+            let b = m.blobs[j]
+            out.push_byte(123u8)
+            let bf = true
+            json_push_key(mut out, mut bf, "dirBlob")
+            json_push_str(mut out, b.dir_blob)
+            if !b.chunk_blobs.is_empty() {
+                json_push_key(mut out, mut bf, "chunkBlobs")
+                json_push_str_vec(mut out, b.chunk_blobs.view_of())
+            }
+            json_push_key(mut out, mut bf, "pakNumber")
+            out.push_u64(b.pak_number.to_u64())
+            json_push_key(mut out, mut bf, "shard")
+            out.push_u64(b.shard.to_u64())
+            json_push_key(mut out, mut bf, "sizeBytes")
+            out.push_u64(b.size_bytes)
+            out.push_byte(125u8)
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn encode_shiv_ext(ext: ShivExtension) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    if (ext.gameinfo) is .Some(gi) {
+        json_push_key(mut out, mut first, "gameinfo")
+        out.push_str(encode_gameinfo(gi))
+    }
+    if (ext.complock_json) is .Some(cl) {
+        json_push_key(mut out, mut first, "complock")
+        out.push_str(cl)
+    }
+    if ext.integrity.len() > 0u64 {
+        json_push_key(mut out, mut first, "integrity")
+        out.push_byte(123u8)
+        let keys = ext.integrity.keys_view()
+        let sorted_keys: Vec<str> = []
+        for i in 0u64..keys.len() { sorted_keys.push(keys[i].clone()) }
+        sorted_keys.sort()
+        for i in 0u64..sorted_keys.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let k = sorted_keys[i]
+            json_push_str(mut out, k)
+            out.push_byte(58u8)
+            json_push_str(mut out, ext.integrity.lookup(k) ?? "")
+        }
+        out.push_byte(125u8)
+    }
+    if !ext.custom_sources.is_empty() {
+        json_push_key(mut out, mut first, "customSources")
+        out.push_byte(91u8)
+        for i in 0u64..ext.custom_sources.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let cs = ext.custom_sources[i]
+            out.push_byte(123u8)
+            let cf = true
+            json_push_key(mut out, mut cf, "sourceId")
+            json_push_str(mut out, cs.source_id)
+            json_push_key(mut out, mut cf, "listingId")
+            json_push_str(mut out, cs.listing_id)
+            json_push_opt_str(mut out, mut cf, "descriptorUrl", cs.descriptor_url)
+            json_push_opt_str(mut out, mut cf, "name", cs.name)
+            json_push_key(mut out, mut cf, "enabled")
+            out.push_str(if cs.enabled { "true" } else { "false" })
+            json_push_key(mut out, mut cf, "priority")
+            out.push_u64(cs.priority.to_u64())
+            out.push_byte(125u8)
+        }
+        out.push_byte(93u8)
+    }
+    if (ext.local) is .Some(loc) {
+        json_push_key(mut out, mut first, "local")
+        out.push_str(encode_local_state(loc))
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+priv fn encode_rgb(c: GrimoireRgb) -> str {
+    "{\"r\":${c.r},\"g\":${c.g},\"b\":${c.b}}"
+}
+
+priv fn encode_grimoire_crosshair(g: GrimoireCrosshair) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"color\":")
+    out.push_str(encode_rgb(g.color))
+    out.push_str(",\"outlineColor\":")
+    out.push_str(encode_rgb(g.outline_color))
+    out.push_str(",\"gap\":")
+    json_push_f32(mut out, g.gap)
+    out.push_str(",\"pipGapStatic\":")
+    out.push_str(if g.pip_gap_static { "true" } else { "false" })
+    out.push_str(",\"width\":")
+    json_push_f32(mut out, g.width)
+    out.push_str(",\"height\":")
+    json_push_f32(mut out, g.height)
+    out.push_str(",\"pipOpacity\":")
+    json_push_f32(mut out, g.pip_opacity)
+    out.push_str(",\"pipOutlineBorder\":")
+    json_push_f32(mut out, g.pip_outline_border)
+    out.push_str(",\"pipOutlineGap\":")
+    json_push_f32(mut out, g.pip_outline_gap)
+    out.push_str(",\"pipOutlineOpacity\":")
+    json_push_f32(mut out, g.pip_outline_opacity)
+    out.push_str(",\"dotSize\":")
+    json_push_f32(mut out, g.dot_size)
+    out.push_str(",\"dotOpacity\":")
+    json_push_f32(mut out, g.dot_opacity)
+    out.push_str(",\"dotOutlineBorder\":")
+    json_push_f32(mut out, g.dot_outline_border)
+    out.push_str(",\"dotOutlineGap\":")
+    json_push_f32(mut out, g.dot_outline_gap)
+    out.push_str(",\"dotOutlineOpacity\":")
+    json_push_f32(mut out, g.dot_outline_opacity)
+    out.push_str(",\"disableHeroSpecificCrosshairs\":")
+    out.push_str(if g.disable_hero_specific_crosshairs { "true" } else { "false" })
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+priv fn encode_grimoire_ext(ext: GrimoireExtension) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    if (ext.crosshair) is .Some(ch) {
+        json_push_key(mut out, mut first, "crosshair")
+        out.push_str(encode_grimoire_crosshair(ch))
+    }
+    if !ext.autoexec_commands.is_empty() {
+        json_push_key(mut out, mut first, "autoexecCommands")
+        json_push_str_vec(mut out, ext.autoexec_commands.view_of())
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+priv fn set_ext_key_json(ext_json: str, ns_key: str, raw_val: Option<str>) -> str fails { ModProfileError } {
+    let trimmed = ext_json.trim()
+    let src = if trimmed.is_empty() || trimmed == "null" { "{}" } else { trimmed }
+    let root = std.json.Value.parse(src) catch {
+        e => fail .BadJson { detail: e.format() },
+    }
+    let .Object { keys, values } = root else {
+        fail .BadJson { detail: "extensions field must be a JSON object" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    for i in 0u64..keys.len() {
+        if keys[i] == ns_key { continue }
+        json_push_key(mut out, mut first, keys[i])
+        out.push_str(values[i].encode())
+    }
+    if raw_val is .Some(rv) {
+        json_push_key(mut out, mut first, ns_key)
+        out.push_str(rv)
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+priv fn strip_ext_nested_key(ext_json: str, ns_key: str, inner_key: str) -> str {
+    let .Ok(root) = (try std.json.Value.parse(ext_json)) else { return ext_json.clone() }
+    let .Object { keys, values } = root else { return ext_json.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    for i in 0u64..keys.len() {
+        if keys[i] != ns_key {
+            json_push_key(mut out, mut first, keys[i])
+            out.push_str(values[i].encode())
+            continue
+        }
+        let .Object { keys: nk, values: nv } = values[i] else {
+            json_push_key(mut out, mut first, keys[i])
+            out.push_str(values[i].encode())
+            continue
+        }
+        let inner = std.bytes.Bytes.new()
+        inner.push_byte(123u8)
+        let inf = true
+        let kept: u64 = 0u64
+        for j in 0u64..nk.len() {
+            if nk[j] == inner_key { continue }
+            json_push_key(mut inner, mut inf, nk[j])
+            inner.push_str(nv[j].encode())
+            kept += 1u64
+        }
+        inner.push_byte(125u8)
+        if kept > 0u64 {
+            json_push_key(mut out, mut first, ns_key)
+            out.push_str(inner.to_str() ?? "{}")
+        }
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+// ============================================================================
+// Extension accessors on `ModProfileDoc`
+// ============================================================================
+
+priv fn parse_config_entries(v: view std.json.Value) -> Vec<ConfigEntry> {
+    let out: Vec<ConfigEntry> = []
+    let .List { items } = v else { return out }
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let path: Vec<str> = []
+        if (item.get_view("path")) is .Some(.List { items: pitems }) {
+            for j in 0u64..pitems.len() {
+                if (pitems[j].as_str()) is .Some(seg) {
+                    path.push(seg)
+                }
+            }
+        }
+        let val: Option<str> = match item.get_view("value") {
+            .Some(vv) => vv.as_str()
+            .None => .None
+        }
+        out.push(ConfigEntry { path, value: val })
+    }
+    out
+}
+
+priv fn parse_gameinfo_val(v: view std.json.Value) -> Option<ProfileGameinfo> {
+    let preset_str = v.get_view("preset")?.as_str()?
+    let preset = GameinfoPresetKind.from_wire(preset_str)?
+    let entries: Vec<ConfigEntry> = match v.get_view("entries") {
+        .Some(ev) => parse_config_entries(ev)
+        .None => []
+    }
+    .Some(ProfileGameinfo { preset, entries })
+}
+
+priv fn parse_str_vec_opt(v: view std.json.Value) -> Option<Vec<str>> {
+    let .List { items } = v else { return .None }
+    let out: Vec<str> = []
+    for i in 0u64..items.len() {
+        if (items[i].as_str()) is .Some(s) {
+            out.push(s)
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_local_state_val(v: view std.json.Value) -> Option<LocalProfileState> {
+    let id = v.get_view("id")?.as_str()?
+    let created_at: Option<str> = match v.get_view("createdAt") { .Some(x) => x.as_str(), .None => Option.None }
+    let last_used: Option<str> = match v.get_view("lastUsed") { .Some(x) => x.as_str(), .None => Option.None }
+    let mods: Vec<LocalModRecord> = []
+    if (v.get_view("mods")) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let mv = items[i]
+            let mid_opt: Option<str> = match mv.get_view("modId") { .Some(x) => x.as_str(), .None => Option.None }
+            let .Some(mid) = mid_opt else { continue }
+            let mname_opt: Option<str> = match mv.get_view("name") { .Some(x) => x.as_str(), .None => Option.None }
+            let .Some(mname) = mname_opt else { continue }
+            let enabled = match mv.get_view("enabled") { .Some(x) => x.as_bool() ?? true, .None => true }
+            let version: Option<str> = match mv.get_view("version") { .Some(x) => x.as_str(), .None => Option.None }
+            let version_label: Option<str> = match mv.get_view("versionLabel") { .Some(x) => x.as_str(), .None => Option.None }
+            let thumbnail_url: Option<str> = match mv.get_view("thumbnailUrl") { .Some(x) => x.as_str(), .None => Option.None }
+            let nsfw: Option<bool> = match mv.get_view("nsfw") { .Some(x) => x.as_bool(), .None => Option.None }
+            let hero: Option<str> = match mv.get_view("hero") { .Some(x) => x.as_str(), .None => Option.None }
+            let category: Option<str> = match mv.get_view("category") { .Some(x) => x.as_str(), .None => Option.None }
+            let notes: Option<str> = match mv.get_view("notes") { .Some(x) => x.as_str(), .None => Option.None }
+            let source: Option<str> = match mv.get_view("source") { .Some(x) => x.as_str(), .None => Option.None }
+            let unverified: Option<bool> = match mv.get_view("unverified") { .Some(x) => x.as_bool(), .None => Option.None }
+            let files: Option<Vec<str>> = match mv.get_view("files") { .Some(x) => parse_str_vec_opt(x), .None => Option.None }
+            let position_locked: Option<bool> = match mv.get_view("positionLocked") { .Some(x) => x.as_bool(), .None => Option.None }
+            let blobs: Vec<LocalBlobRef> = []
+            if (mv.get_view("blobs")) is .Some(.List { items: bitems }) {
+                for j in 0u64..bitems.len() {
+                    let bv = bitems[j]
+                    let db_opt: Option<str> = match bv.get_view("dirBlob") { .Some(x) => x.as_str(), .None => Option.None }
+                    let .Some(dir_blob) = db_opt else { continue }
+                    let chunk_blobs = match bv.get_view("chunkBlobs") {
+                        .Some(x) => parse_str_vec_opt(x) ?? []
+                        .None => []
+                    }
+                    let pak_number = match bv.get_view("pakNumber") {
+                        .Some(x) => (x.as_u64() ?? 0u64).to_u32()
+                        .None => 0u32
+                    }
+                    let shard = match bv.get_view("shard") {
+                        .Some(x) => (x.as_u64() ?? 1u64).to_u32()
+                        .None => 1u32
+                    }
+                    let size_bytes = match bv.get_view("sizeBytes") {
+                        .Some(x) => x.as_u64() ?? 0u64
+                        .None => 0u64
+                    }
+                    blobs.push(LocalBlobRef { dir_blob, chunk_blobs, pak_number, shard, size_bytes })
+                }
+            }
+            mods.push(LocalModRecord {
+                mod_id: mid
+                name: mname
+                enabled
+                version
+                version_label
+                thumbnail_url
+                nsfw
+                hero
+                category
+                notes
+                source
+                unverified
+                files
+                position_locked
+                blobs
+            })
+        }
+    }
+    .Some(LocalProfileState { id, created_at, last_used, mods })
+}
+
+/// Decode `extensions.shiv` if present and valid.
+pub fn ModProfileDoc.shiv_extension(doc: ModProfileDoc) -> Option<ShivExtension> {
+    let .Ok(root) = (try std.json.Value.parse(doc.extensions_json)) else { return .None }
+    let sv = root.get_view("shiv")?
+    let gameinfo: Option<ProfileGameinfo> = match sv.get_view("gameinfo") { .Some(x) => parse_gameinfo_val(x), .None => Option.None }
+    let complock_json: Option<str> = match sv.get_view("complock") {
+        .Some(.Null) => Option.None
+        .Some(x) => Option.Some(x.encode())
+        .None => Option.None
+    }
+    let integrity: Map<str, str> = Map.new()
+    if (sv.get_view("integrity")) is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if (values[i].as_str()) is .Some(val) {
+                integrity.insert(keys[i].clone(), val)
+            }
+        }
+    }
+    let custom_sources: Vec<CustomSourceRef> = []
+    if (sv.get_view("customSources")) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let cv = items[i]
+            let sid_opt: Option<str> = match cv.get_view("sourceId") { .Some(x) => x.as_str(), .None => Option.None }
+            let .Some(source_id) = sid_opt else { continue }
+            let lid_opt: Option<str> = match cv.get_view("listingId") { .Some(x) => x.as_str(), .None => Option.None }
+            let .Some(listing_id) = lid_opt else { continue }
+            let descriptor_url: Option<str> = match cv.get_view("descriptorUrl") { .Some(x) => x.as_str(), .None => Option.None }
+            let name: Option<str> = match cv.get_view("name") { .Some(x) => x.as_str(), .None => Option.None }
+            let enabled = match cv.get_view("enabled") { .Some(x) => x.as_bool() ?? true, .None => true }
+            let priority = match cv.get_view("priority") { .Some(x) => (x.as_u64() ?? 0u64).to_u32(), .None => 0u32 }
+            custom_sources.push(CustomSourceRef { source_id, listing_id, descriptor_url, name, enabled, priority })
+        }
+    }
+    let local: Option<LocalProfileState> = match sv.get_view("local") { .Some(x) => parse_local_state_val(x), .None => Option.None }
+    .Some(ShivExtension { gameinfo, complock_json, integrity, custom_sources, local })
+}
+
+/// Set or clear `extensions.shiv` (omitting the key when `ext` is empty).
+pub fn ModProfileDoc.set_shiv_extension(mut doc: ModProfileDoc, ext: ShivExtension) -> () fails { ModProfileError } {
+    let rv: Option<str> = if ext.is_empty() { .None } else { .Some(encode_shiv_ext(ext)) }
+    doc.extensions_json = set_ext_key_json(doc.extensions_json, "shiv", rv)?
+}
+
+priv fn parse_rgb(v: view std.json.Value, fb: GrimoireRgb) -> GrimoireRgb {
+    let r = match v.get_view("r") { .Some(x) => (x.as_u64() ?? fb.r.to_u64()).to_u8(), .None => fb.r }
+    let g = match v.get_view("g") { .Some(x) => (x.as_u64() ?? fb.g.to_u64()).to_u8(), .None => fb.g }
+    let b = match v.get_view("b") { .Some(x) => (x.as_u64() ?? fb.b.to_u64()).to_u8(), .None => fb.b }
+    GrimoireRgb { r, g, b }
+}
+
+priv fn get_f32_or(v: view std.json.Value, key: str, fb: f32) -> f32 {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(f) => f.to_f32()
+            .None => fb
+        }
+        .None => fb
+    }
+}
+
+priv fn get_bool_or(v: view std.json.Value, key: str, fb: bool) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? fb
+        .None => fb
+    }
+}
+
+/// Decode `extensions.grimoire` if present and valid.
+pub fn ModProfileDoc.grimoire_extension(doc: ModProfileDoc) -> Option<GrimoireExtension> {
+    let .Ok(root) = (try std.json.Value.parse(doc.extensions_json)) else { return .None }
+    let gv = root.get_view("grimoire")?
+    let crosshair: Option<GrimoireCrosshair> = match gv.get_view("crosshair") {
+        .Some(cv) => {
+            let d = GrimoireCrosshair.default()
+            let color = match cv.get_view("color") { .Some(x) => parse_rgb(x, d.color), .None => d.color }
+            let outline_color = match cv.get_view("outlineColor") { .Some(x) => parse_rgb(x, d.outline_color), .None => d.outline_color }
+            .Some(GrimoireCrosshair {
+                color
+                outline_color
+                gap: get_f32_or(cv, "gap", d.gap)
+                pip_gap_static: get_bool_or(cv, "pipGapStatic", d.pip_gap_static)
+                width: get_f32_or(cv, "width", d.width)
+                height: get_f32_or(cv, "height", d.height)
+                pip_opacity: get_f32_or(cv, "pipOpacity", d.pip_opacity)
+                pip_outline_border: get_f32_or(cv, "pipOutlineBorder", d.pip_outline_border)
+                pip_outline_gap: get_f32_or(cv, "pipOutlineGap", d.pip_outline_gap)
+                pip_outline_opacity: get_f32_or(cv, "pipOutlineOpacity", d.pip_outline_opacity)
+                dot_size: get_f32_or(cv, "dotSize", d.dot_size)
+                dot_opacity: get_f32_or(cv, "dotOpacity", d.dot_opacity)
+                dot_outline_border: get_f32_or(cv, "dotOutlineBorder", d.dot_outline_border)
+                dot_outline_gap: get_f32_or(cv, "dotOutlineGap", d.dot_outline_gap)
+                dot_outline_opacity: get_f32_or(cv, "dotOutlineOpacity", d.dot_outline_opacity)
+                disable_hero_specific_crosshairs: get_bool_or(cv, "disableHeroSpecificCrosshairs", d.disable_hero_specific_crosshairs)
+            }.clamped())
+        }
+        .None => .None
+    }
+    let autoexec_commands = match gv.get_view("autoexecCommands") {
+        .Some(av) => parse_str_vec_opt(av) ?? []
+        .None => []
+    }
+    .Some(GrimoireExtension { crosshair, autoexec_commands })
+}
+
+/// Set or clear `extensions.grimoire` (omitting the key when `ext` is empty).
+pub fn ModProfileDoc.set_grimoire_extension(mut doc: ModProfileDoc, ext: GrimoireExtension) -> () fails { ModProfileError } {
+    let rv: Option<str> = if ext.is_empty() { .None } else { .Some(encode_grimoire_ext(ext)) }
+    doc.extensions_json = set_ext_key_json(doc.extensions_json, "grimoire", rv)?
+}
+
+// ============================================================================
+// Document JSON encoding, parsing, validation, and sanitization
+// ============================================================================
+
+priv fn mp_has_control_char(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+    }
+    false
+}
+
+priv fn has_ws_or_control(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 { return true }
+    }
+    false
+}
+
+priv fn is_safe_vpk_stem(stem: str) -> bool {
+    if stem.is_empty() || stem == "." || stem.contains("..") { return false }
+    if stem.contains("/") || stem.contains("\\") || stem.contains("\0") { return false }
+    !mp_has_control_char(stem)
+}
+
+priv fn is_allowed_thumbnail_url(url: str) -> bool {
+    url.len() <= MAX_THUMBNAIL_URL_LEN
+        && url.len() > ALLOWED_THUMBNAIL_PREFIX.len()
+        && url.starts_with(ALLOWED_THUMBNAIL_PREFIX)
+        && !has_ws_or_control(url)
+}
+
+priv fn is_supported_schema_version(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.is_empty() || parts.len() > 2u64 { return false }
+    if parts[0u64] != "1" { return false }
+    if parts.len() == 2u64 {
+        return is_all_ascii_digits(parts[1u64])
+    }
+    true
+}
+
+priv fn sanitize_mod_hint(mut m: PortableMod) {
+    if (m.hint) is .Some(h_ref) {
+        let h = h_ref.clone()
+        if (h.thumbnail_url) is .Some(url) {
+            if !is_allowed_thumbnail_url(url) {
+                h.thumbnail_url = .None
+                m.hint = .Some(h)
+            }
+        }
+    }
+}
+
+priv fn validate_mod_entry(m: PortableMod) -> () fails { ModProfileError } {
+    if m.source.trim().is_empty() || mp_has_control_char(m.source) {
+        fail .InvalidModRef { detail: "mod source must be non-empty without control characters" }
+    }
+    match m.mod_ref {
+        .GameBanana { section, vpk_stem, .. } => {
+            if section is .Some(sec) { if mp_has_control_char(sec) { fail .InvalidModRef { detail: "section contains control characters" } } }
+            if vpk_stem is .Some(stem) { if !is_safe_vpk_stem(stem) { fail .InvalidModRef { detail: "unsafe vpkStem '$stem'" } } }
+        }
+        .Raw { .. } => ()
+    }
+}
+
+priv fn validate_grimoire_autoexec(ext_json: str) -> () fails { ModProfileError } {
+    let root = std.json.Value.parse(ext_json) catch { e => fail .BadJson { detail: e.format() } }
+    if root.is_null() { return () }
+    if !root.is_object() { fail .BadJson { detail: "extensions field must be a JSON object" } }
+    let .Some(grim) = root.get_view("grimoire") else { return () }
+    let .Some(cmds) = grim.get_view("autoexecCommands") else { return () }
+    let .List { items } = cmds else { fail .BadJson { detail: "extensions.grimoire.autoexecCommands must be an array" } }
+    if items.len() > MAX_AUTOEXEC_COMMANDS { fail .TooLarge }
+    for i in 0u64..items.len() {
+        let .Some(cmd) = items[i].as_str() else { fail .BadJson { detail: "autoexecCommands entries must be strings" } }
+        if cmd.len() > MAX_AUTOEXEC_CMD_LEN { fail .TooLarge }
+        if mp_has_control_char(cmd) { fail .BadJson { detail: "autoexecCommands entries must not contain control characters" } }
+    }
+}
+
+priv fn validate_and_sanitize(mut doc: ModProfileDoc) -> () fails { ModProfileError } {
+    if doc.format != MODPROFILE_FORMAT {
+        fail .UnsupportedFormat { format: doc.format.clone() }
+    }
+    if !is_supported_schema_version(doc.schema_version) {
+        fail .UnsupportedVersion { version: doc.schema_version.clone() }
+    }
+    if doc.game.steam_app_id != DEADLOCK_STEAM_APP_ID {
+        fail .WrongGame { detail: "steamAppId ${doc.game.steam_app_id}" }
+    }
+    if (doc.game.game_banana_game_id) is .Some(gb_id) {
+        if gb_id != DEADLOCK_GAMEBANANA_GAME_ID {
+            fail .WrongGame { detail: "gameBananaGameId $gb_id" }
+        }
+    }
+    let trimmed_ext = doc.extensions_json.trim()
+    if trimmed_ext.is_empty() || trimmed_ext == "null" {
+        doc.extensions_json = "{}"
+    }
+    validate_grimoire_autoexec(doc.extensions_json)?
+    for i in 0u64..doc.mods.len() {
+        let m = doc.mods[i].clone()
+        validate_mod_entry(m)?
+        sanitize_mod_hint(mut m)
+        doc.mods[i] = m
+    }
+}
+
+/// Encode a `ModProfileDoc` as compact camelCase RFC 8259 JSON.
+pub fn modprofile_to_json(doc: ModProfileDoc) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    json_push_key(mut out, mut first, "format")
+    json_push_str(mut out, doc.format)
+    json_push_key(mut out, mut first, "schemaVersion")
+    json_push_str(mut out, doc.schema_version)
+
+    json_push_key(mut out, mut first, "game")
+    out.push_byte(123u8)
+    let gf = true
+    json_push_key(mut out, mut gf, "steamAppId")
+    out.push_u64(doc.game.steam_app_id)
+    json_push_opt_u64(mut out, mut gf, "gameBananaGameId", doc.game.game_banana_game_id)
+    json_push_opt_str(mut out, mut gf, "name", doc.game.name)
+    out.push_byte(125u8)
+
+    json_push_opt_str(mut out, mut first, "exportedAt", doc.exported_at)
+    if (doc.exported_by) is .Some(eb) {
+        json_push_key(mut out, mut first, "exportedBy")
+        out.push_byte(123u8)
+        let ef = true
+        json_push_key(mut out, mut ef, "tool")
+        json_push_str(mut out, eb.tool)
+        json_push_opt_str(mut out, mut ef, "version", eb.version)
+        out.push_byte(125u8)
+    }
+
+    json_push_key(mut out, mut first, "profile")
+    out.push_byte(123u8)
+    let pf = true
+    json_push_key(mut out, mut pf, "name")
+    json_push_str(mut out, doc.profile.name)
+    json_push_opt_str(mut out, mut pf, "description", doc.profile.description)
+    json_push_opt_str(mut out, mut pf, "author", doc.profile.author)
+    out.push_byte(125u8)
+
+    json_push_key(mut out, mut first, "mods")
+    out.push_byte(91u8)
+    for i in 0u64..doc.mods.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m = doc.mods[i]
+        out.push_byte(123u8)
+        let mf = true
+        json_push_key(mut out, mut mf, "source")
+        json_push_str(mut out, m.source)
+        json_push_key(mut out, mut mf, "ref")
+        match m.mod_ref {
+            .GameBanana { submission_id, file_id, section, vpk_index, vpk_stem } => {
+                out.push_byte(123u8)
+                let rf = true
+                json_push_key(mut out, mut rf, "submissionId")
+                out.push_u64(submission_id)
+                json_push_key(mut out, mut rf, "fileId")
+                out.push_u64(file_id)
+                json_push_opt_str(mut out, mut rf, "section", section)
+                json_push_opt_u32(mut out, mut rf, "vpkIndex", vpk_index)
+                json_push_opt_str(mut out, mut rf, "vpkStem", vpk_stem)
+                out.push_byte(125u8)
+            }
+            .Raw { json } => out.push_str(json)
+        }
+        json_push_key(mut out, mut mf, "enabled")
+        out.push_str(if m.enabled { "true" } else { "false" })
+        json_push_key(mut out, mut mf, "priority")
+        out.push_u64(m.priority.to_u64())
+        if (m.hint) is .Some(h) {
+            json_push_key(mut out, mut mf, "hint")
+            out.push_byte(123u8)
+            let hf = true
+            json_push_opt_str(mut out, mut hf, "name", h.name)
+            json_push_opt_str(mut out, mut hf, "author", h.author)
+            json_push_opt_str(mut out, mut hf, "category", h.category)
+            json_push_opt_str(mut out, mut hf, "hero", h.hero)
+            json_push_opt_str(mut out, mut hf, "thumbnailUrl", h.thumbnail_url)
+            json_push_opt_str(mut out, mut hf, "fileLabel", h.file_label)
+            out.push_byte(125u8)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+
+    let ext_t = doc.extensions_json.trim()
+    if !ext_t.is_empty() && ext_t != "{}" && ext_t != "null" {
+        json_push_key(mut out, mut first, "extensions")
+        out.push_str(ext_t)
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+/// Parse and validate a raw `mp1` v1.1 JSON document.
+pub fn modprofile_parse_json(bytes: [u8]) -> ModProfileDoc fails { ModProfileError } {
+    if bytes.len() > MAX_PROFILE_FILE_BYTES {
+        fail .TooLarge
+    }
+    let root = std.json.Value.parse_bytes(bytes) catch {
+        e => fail .BadJson { detail: e.format() },
+    }
+    let .Some(fmt_val) = root.get_view("format") else {
+        fail .BadJson { detail: "missing format field" }
+    }
+    let .Some(format) = fmt_val.as_str() else {
+        fail .BadJson { detail: "format must be a string" }
+    }
+    let .Some(ver_val) = root.get_view("schemaVersion") else {
+        fail .BadJson { detail: "missing schemaVersion field" }
+    }
+    let .Some(schema_version) = ver_val.as_str() else {
+        fail .BadJson { detail: "schemaVersion must be a string" }
+    }
+    let .Some(game_val) = root.get_view("game") else {
+        fail .BadJson { detail: "missing game field" }
+    }
+    let .Some(steam_val) = game_val.get_view("steamAppId") else {
+        fail .BadJson { detail: "missing game.steamAppId" }
+    }
+    let .Some(steam_app_id) = steam_val.as_u64() else {
+        fail .BadJson { detail: "game.steamAppId must be an integer" }
+    }
+    let game_banana_game_id: Option<u64> = match game_val.get_view("gameBananaGameId") {
+        .Some(.Null) => .None
+        .Some(x) => match x.as_u64() {
+            .Some(n) => .Some(n)
+            .None => fail .BadJson { detail: "game.gameBananaGameId must be an integer" }
+        }
+        .None => .None
+    }
+    let game_name: Option<str> = match game_val.get_view("name") { .Some(x) => x.as_str(), .None => Option.None }
+    let game = GameIdentity { steam_app_id, game_banana_game_id, name: game_name }
+
+    let exported_at: Option<str> = match root.get_view("exportedAt") { .Some(x) => x.as_str(), .None => Option.None }
+    let exported_by: Option<ToolInfo> = match root.get_view("exportedBy") {
+        .Some(.Null) => Option.None
+        .Some(ebv) => {
+            let t_opt: Option<str> = match ebv.get_view("tool") { .Some(x) => x.as_str(), .None => Option.None }
+            let .Some(t) = t_opt else {
+                fail .BadJson { detail: "exportedBy.tool must be a string" }
+            }
+            let ver: Option<str> = match ebv.get_view("version") { .Some(x) => x.as_str(), .None => Option.None }
+            Option.Some(ToolInfo { tool: t, version: ver })
+        }
+        .None => Option.None
+    }
+
+    let .Some(prof_val) = root.get_view("profile") else {
+        fail .BadJson { detail: "missing profile field" }
+    }
+    let pn_opt: Option<str> = match prof_val.get_view("name") { .Some(x) => x.as_str(), .None => Option.None }
+    let .Some(pname) = pn_opt else {
+        fail .BadJson { detail: "profile.name must be a string" }
+    }
+    let pdesc: Option<str> = match prof_val.get_view("description") { .Some(x) => x.as_str(), .None => Option.None }
+    let pauth: Option<str> = match prof_val.get_view("author") { .Some(x) => x.as_str(), .None => Option.None }
+    let profile = ProfileMeta { name: pname, description: pdesc, author: pauth }
+
+    let mods: Vec<PortableMod> = []
+    if (root.get_view("mods")) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let mv = items[i]
+            let src_opt: Option<str> = match mv.get_view("source") { .Some(x) => x.as_str(), .None => Option.None }
+            let .Some(source) = src_opt else {
+                fail .BadJson { detail: "mod.source must be a string" }
+            }
+            let .Some(ref_val) = mv.get_view("ref") else {
+                fail .BadJson { detail: "missing mod.ref" }
+            }
+            let mod_ref: ModRef = if eq_ascii_ci(source, "gamebanana") {
+                let sub_opt: Option<u64> = match ref_val.get_view("submissionId") { .Some(x) => x.as_u64(), .None => Option.None }
+                let .Some(sub_id) = sub_opt else {
+                    fail .BadJson { detail: "gamebanana ref.submissionId must be an integer" }
+                }
+                let fid_opt: Option<u64> = match ref_val.get_view("fileId") { .Some(x) => x.as_u64(), .None => Option.None }
+                let .Some(file_id) = fid_opt else {
+                    fail .BadJson { detail: "gamebanana ref.fileId must be an integer" }
+                }
+                let section: Option<str> = match ref_val.get_view("section") { .Some(x) => x.as_str(), .None => Option.None }
+                let vpk_index: Option<u32> = match ref_val.get_view("vpkIndex") {
+                    .Some(.Null) => Option.None
+                    .Some(x) => match x.as_u64() { .Some(n) => Option.Some(n.to_u32()), .None => Option.None }
+                    .None => Option.None
+                }
+                let vpk_stem: Option<str> = match ref_val.get_view("vpkStem") { .Some(x) => x.as_str(), .None => Option.None }
+                .GameBanana { submission_id: sub_id, file_id, section, vpk_index, vpk_stem }
+            } else {
+                .Raw { json: ref_val.encode() }
+            }
+            let enabled = match mv.get_view("enabled") { .Some(x) => x.as_bool() ?? true, .None => true }
+            let priority = match mv.get_view("priority") {
+                .Some(x) => (x.as_u64() ?? 0u64).to_u32()
+                .None => 0u32
+            }
+            let hint: Option<ModHint> = match mv.get_view("hint") {
+                .Some(.Null) => .None
+                .Some(hv) => .Some(ModHint {
+                    name: match hv.get_view("name") { .Some(x) => x.as_str(), .None => .None }
+                    author: match hv.get_view("author") { .Some(x) => x.as_str(), .None => .None }
+                    category: match hv.get_view("category") { .Some(x) => x.as_str(), .None => .None }
+                    hero: match hv.get_view("hero") { .Some(x) => x.as_str(), .None => .None }
+                    thumbnail_url: match hv.get_view("thumbnailUrl") { .Some(x) => x.as_str(), .None => .None }
+                    file_label: match hv.get_view("fileLabel") { .Some(x) => x.as_str(), .None => .None }
+                })
+                .None => .None
+            }
+            mods.push(PortableMod { source, mod_ref, enabled, priority, hint })
+        }
+    }
+
+    let extensions_json = match root.get_view("extensions") {
+        .Some(.Null) => "{}"
+        .Some(ev) => ev.encode()
+        .None => "{}"
+    }
+
+    let doc = ModProfileDoc {
+        format
+        schema_version
+        game
+        exported_at
+        exported_by
+        profile
+        mods
+        extensions_json
+    }
+    validate_and_sanitize(mut doc)?
+    doc
+}
+
+/// Decode and validate a serverless `mp1:<base64url(gzip(json))>` share code.
+pub fn modprofile_decode_share_code(code: str) -> ModProfileDoc fails { ModProfileError } {
+    let trimmed = code.trim()
+    if trimmed.len() < MODPROFILE_SHARE_PREFIX.len() {
+        fail .InvalidPrefix
+    }
+    if !eq_ascii_ci(trimmed[0u64..MODPROFILE_SHARE_PREFIX.len()], MODPROFILE_SHARE_PREFIX) {
+        fail .InvalidPrefix
+    }
+    let payload = trimmed[MODPROFILE_SHARE_PREFIX.len()..trimmed.len()].trim()
+    if payload.is_empty() {
+        fail .InvalidPrefix
+    }
+    if payload.len() > MAX_SHARE_CODE_COMPRESSED_BYTES * 2u64 {
+        fail .TooLarge
+    }
+    let compressed = base64_decode_lenient(payload)?
+    if compressed.len() > MAX_SHARE_CODE_COMPRESSED_BYTES {
+        fail .TooLarge
+    }
+    let inflated = std.compress.gzip.decompress(compressed.view_of(), MAX_SHARE_CODE_INFLATED_BYTES) catch {
+        e => {
+            let msg = std.text.show(e)
+            if msg.contains("Limit") || msg.contains("TooLarge") || msg.contains("OutputLimit") {
+                fail .TooLarge
+            }
+            fail .Decompress { detail: msg }
+        }
+    }
+    if inflated.len() > MAX_SHARE_CODE_INFLATED_BYTES {
+        fail .TooLarge
+    }
+    modprofile_parse_json(inflated.view_of())?
+}
+
+priv fn compact_doc(doc: ModProfileDoc) -> ModProfileDoc {
+    let mods: Vec<PortableMod> = []
+    for i in 0u64..doc.mods.len() {
+        let m = doc.mods[i]
+        let hint: Option<ModHint> = match m.hint {
+            .Some(h) => match h.name {
+                .Some(n) => {
+                    let tn = n.trim()
+                    if tn.is_empty() { .None } else { .Some(ModHint { name: .Some(tn) }) }
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        mods.push(PortableMod {
+            source: m.source.clone()
+            mod_ref: m.mod_ref.clone()
+            enabled: m.enabled
+            priority: m.priority
+            hint
+        })
+    }
+    ModProfileDoc {
+        format: doc.format.clone()
+        schema_version: doc.schema_version.clone()
+        game: GameIdentity {
+            steam_app_id: doc.game.steam_app_id
+            game_banana_game_id: doc.game.game_banana_game_id
+            name: .None
+        }
+        exported_at: .None
+        exported_by: .None
+        profile: ProfileMeta { name: doc.profile.name.clone(), description: .None, author: .None }
+        mods
+        extensions_json: strip_ext_nested_key(doc.extensions_json, "shiv", "local")
+    }
+}
+
+priv fn encode_prepared(doc: ModProfileDoc) -> str fails { ModProfileError } {
+    let json_text = modprofile_to_json(doc)
+    let json_bytes = std.bytes.of_str(json_text)
+    if json_bytes.len() > MAX_SHARE_CODE_INFLATED_BYTES {
+        fail .TooLarge
+    }
+    let compressed = std.compress.gzip.compress_level(json_bytes.view_of(), 9u8)
+    if compressed.len() > MAX_SHARE_CODE_COMPRESSED_BYTES {
+        fail .TooLarge
+    }
+    let b64 = base64url_nopad_encode(compressed.view_of())
+    "$MODPROFILE_SHARE_PREFIX$b64"
+}
+
+/// Encode a validated `ModProfileDoc` as an `mp1:` share code.
+pub fn modprofile_encode_share_code(doc: ModProfileDoc, mode: EncodeMode) -> str fails { ModProfileError } {
+    let clean = doc.clone()
+    validate_and_sanitize(mut clean)?
+    match mode {
+        .Full => encode_prepared(clean)?
+        .Compact => encode_prepared(compact_doc(clean))?
+        .PortableShare => {
+            match (try encode_prepared(clean)) {
+                .Ok(code) => {
+                    if code.len() <= DISCORD_SAFE_SHARE_CODE_LEN {
+                        code.clone()
+                    } else {
+                        encode_prepared(compact_doc(clean))?
+                    }
+                }
+                .Err(.TooLarge) => encode_prepared(compact_doc(clean))?
+                .Err(err) => fail err.clone()
+            }
+        }
+    }
+}
+
+/// Read and validate an untrusted `.modprofile.json` file from disk.
+pub fn modprofile_read_file(path: str) -> ModProfileDoc needs { std.sys.Fs } fails { ModProfileError } {
+    let bytes = read_regular_bytes_limited(path, MAX_PROFILE_FILE_BYTES) catch {
+        e => {
+            match e {
+                .TooLarge { .. } => fail .TooLarge
+                _ => fail .Io { path: path.clone(), detail: e.message() }
+            }
+        }
+    }
+    modprofile_parse_json(bytes.view_of())?
+}
+
+/// Validate and atomically write `doc` as pretty-printed JSON to `path`.
+pub fn modprofile_write_file(path: str, doc: ModProfileDoc) -> () needs { std.sys.Fs } fails { ModProfileError } {
+    let clean = doc.clone()
+    validate_and_sanitize(mut clean)?
+    let compact = modprofile_to_json(clean)
+    let opts = std.json.PrettyOptions { indent: 2u64, max_output: MAX_PROFILE_FILE_BYTES }
+    let pretty = std.json.format_pretty_with(compact, opts) catch {
+        std.json.Bad { .. } => compact,
+    }
+    let bytes = std.bytes.of_str(pretty)
+    if bytes.len() > MAX_PROFILE_FILE_BYTES {
+        fail .TooLarge
+    }
+    write_atomic(path, bytes.view_of()) catch {
+        e => fail .Io { path: path.clone(), detail: e.message() },
+    }
+}
+
+/// Return a portable clone of `doc` with `extensions.shiv.local` stripped and
+/// optional `gameinfo` / `crosshair` sections included only when requested.
+pub fn modprofile_strip_local_for_export(
+    doc: ModProfileDoc,
+    include_gameinfo: bool,
+    include_crosshair: bool,
+) -> ModProfileDoc {
+    let ext = strip_ext_nested_key(doc.extensions_json, "shiv", "local")
+    if !include_gameinfo {
+        ext = strip_ext_nested_key(ext, "shiv", "gameinfo")
+    }
+    if !include_crosshair {
+        ext = strip_ext_nested_key(ext, "grimoire", "crosshair")
+    }
+    let mods: Vec<PortableMod> = []
+    for i in 0u64..doc.mods.len() {
+        let m = doc.mods[i].clone()
+        sanitize_mod_hint(mut m)
+        mods.push(m)
+    }
+    ModProfileDoc {
+        format: doc.format.clone()
+        schema_version: doc.schema_version.clone()
+        game: doc.game.clone()
+        exported_at: doc.exported_at.clone()
+        exported_by: doc.exported_by.clone()
+        profile: doc.profile.clone()
+        mods
+        extensions_json: ext
+    }
+}

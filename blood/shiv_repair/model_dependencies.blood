@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Mixed animation dependency provenance checks for overlapping model overrides.
+namespace shiv_repair
+
+@derive(Eq, Show)
+pub struct MixedDependency {
+    pub path: str
+    pub mod_id: str
+}
+
+priv fn is_animation_dep_path(path: str) -> bool {
+    let p = ascii_lower(path)
+    p.ends_with(".vnmskel_c")
+        || p.ends_with(".vnmgraph_c")
+        || p.ends_with(".vnmclip_c")
+        || p.ends_with(".vanmgrph_c")
+        || p.ends_with(".vanim_c")
+        || p.ends_with(".vagrp_c")
+}
+
+/// Human-readable summary of mixed animation dependencies grouped by overriding mod.
+pub fn describe_mixed_dependencies(deps: [MixedDependency]) -> str {
+    let by_mod: Map<str, Vec<str>> = Map.new()
+    for d in deps {
+        let list = by_mod.get_cloned(d.mod_id) ?? []
+        list.push(d.path.clone())
+        by_mod.insert(d.mod_id.clone(), list)
+    }
+    let parts: Vec<str> = []
+    let keys: Vec<str> = []
+    for k in by_mod.keys_view() { keys.push(k.clone()) }
+    sort_strings(mut keys)
+    for mod_id in keys {
+        let paths = by_mod.get_cloned(mod_id) ?? []
+        let shown: Vec<str> = []
+        let limit = std.num.min<u64>(3u64, paths.len())
+        for i in 0..limit { shown.push(paths[i].clone()) }
+        let rem = if paths.len() > 3u64 { paths.len() - 3u64 } else { 0u64 }
+        let more = if rem == 0u64 { "" } else { "; $rem more" }
+        let noun = if paths.len() == 1u64 { "dependency" } else { "dependencies" }
+        parts.push("mod $mod_id: ${paths.len()} $noun (${std.text.join(shown, ", ")}$more)")
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Follow a model's animation dependency graph and report overrides from other mods.
+pub fn mixed_animation_dependencies(
+    mut resources: ResourceSnapshot,
+    owner: LocalizationModInput,
+    model_path: str,
+) -> Vec<MixedDependency> needs { std.sys.Fs } fails { RepairError } {
+    let pending: Vec<str> = [model_path.clone()]
+    let visited: Set<str> = Set.new()
+    let mixed: Vec<MixedDependency> = []
+    while !pending.is_empty() && visited.len() < 4096u64 {
+        let cur = pending.pop() catch { NotFound { .. } => break }
+        if !visited.insert(cur.clone()) { continue }
+        let .Some((prov, bytes)) = resources.resolve(cur)? else { continue }
+        if prov.mod_id is .Some(mid) {
+            if mid != owner.mod_id {
+                mixed.push(MixedDependency { path: cur.clone(), mod_id: mid })
+            }
+        }
+        let dec = (try decode_compiled_resource(bytes.view_of(), cur)).ok()
+        let .Some(d) = dec else { continue }
+        for field in ["m_vecNmSkeletonRefs", "m_resources", "m_refAnimGroups"] {
+            if kv3_value_get_ci(d.root, field) is .Some(.Array(items)) {
+                for item in items {
+                    if item is .String(raw) {
+                        if source2.normalize_resource_path(raw) is .Some(norm) {
+                            let key = normalize_rel_path(norm)
+                            if is_animation_dep_path(key) {
+                                pending.push(key)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if kv3_value_get_ci(d.root, "m_animGraph2Refs") is .Some(.Array(graphs)) {
+            for g in graphs {
+                let raw_opt: Option<str> = match g {
+                    .String(s) => .Some(s.clone())
+                    _ => kv3_value_get_str_ci(g, "m_hGraph")
+                }
+                if raw_opt is .Some(raw) {
+                    if source2.normalize_resource_path(raw) is .Some(norm) {
+                        let key = normalize_rel_path(norm)
+                        if is_animation_dep_path(key) {
+                            pending.push(key)
+                        }
+                    }
+                }
+            }
+        }
+        if kv3_value_get_str_ci(d.root, "m_skeleton") is .Some(sk) {
+            if source2.normalize_resource_path(sk) is .Some(norm) {
+                let key = normalize_rel_path(norm)
+                if is_animation_dep_path(key) {
+                    pending.push(key)
+                }
+            }
+        }
+    }
+    mixed.sort_by { a, b =>
+        if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+    }
+    mixed
+}

@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Tagged sound settings (`TaggedSoundSettings_t` / legacy `CitadelTaggedSoundSettings_t`) checks and repair.
+namespace shiv_repair
+
+priv const TAGGED_SOUND_SETTINGS: str = "TaggedSoundSettings_t"
+priv const LEGACY_TAGGED_SOUND_SETTINGS: str = "CitadelTaggedSoundSettings_t"
+
+fn model_kv_text(model: source2.Kv3Value) -> Option<str> {
+    let .Some(info) = kv3_value_get_ci(model, "m_modelInfo") else { return .None }
+    kv3_value_get_str_ci(info, "m_keyValueText")
+}
+
+/// True when `current` binds `TaggedSoundSettings_t` and `model` lacks it.
+pub fn model_missing_tagged_sounds(model: source2.Kv3Value, current: source2.Kv3Value) -> bool {
+    let .Some(cur_text) = model_kv_text(current) else { return false }
+    let .Some(cur_fields) = model_text_root_fields(cur_text) else { return false }
+    if model_text_field(cur_fields, TAGGED_SOUND_SETTINGS).is_none() {
+        return false
+    }
+    match model_kv_text(model) {
+        .Some(t) if !t.trim().is_empty() => {
+            match model_text_root_fields(t) {
+                .Some(mf) => model_text_field(mf, TAGGED_SOUND_SETTINGS).is_none()
+                .None => false
+            }
+        }
+        _ => true
+    }
+}
+
+/// Repair missing or legacy-named `TaggedSoundSettings_t` blocks in a compiled model.
+pub fn repair_model_tagged_sounds(
+    source_bytes: [u8],
+    base_bytes: [u8],
+    mut resources: ResourceSnapshot,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let src_dec = (try decode_compiled_resource(source_bytes, "mod model sounds")).ok()?
+    let base_dec = (try decode_compiled_resource(base_bytes, "current model sounds")).ok()?
+    let cur_text = model_kv_text(base_dec.root)?
+    let cur_fields = model_text_root_fields(cur_text)?
+    let cur_binding = model_text_field(cur_fields, TAGGED_SOUND_SETTINGS)?
+    let src_text = model_kv_text(src_dec.root)?
+    let src_fields = model_text_root_fields(src_text)?
+    // Preserve any authored binding (even empty).
+    if model_text_field(src_fields, TAGGED_SOUND_SETTINGS).is_some() {
+        return .None
+    }
+    let updated: str = if model_text_field(src_fields, LEGACY_TAGGED_SOUND_SETTINGS) is .Some(leg) {
+        let name_end = leg.start + LEGACY_TAGGED_SOUND_SETTINGS.len()
+        "${src_text[0..leg.start]}$TAGGED_SOUND_SETTINGS${src_text[name_end..src_text.len()]}"
+    } else {
+        let binding = cur_text[cur_binding.start..cur_binding.end]
+        "${src_text[0..src_fields.closing]}\n$binding\n${src_text[src_fields.closing..src_text.len()]}"
+    }
+    let check_fields = model_text_root_fields(updated)?
+    if model_text_field(check_fields, TAGGED_SOUND_SETTINGS).is_none() {
+        return .None
+    }
+    // Validate that updated m_keyValueText still references valid tagged sound tables if present.
+    let updated_refs = extract_tagged_sound_tables(updated)
+    for table in updated_refs {
+        let .Ok(.Some((_, tbytes))) = (try resources.resolve(table)) else { return .None }
+        let tdec = (try decode_compiled_resource(tbytes.view_of(), table)).ok()?
+        let gtype = kv3_value_get_str_ci(tdec.root, "generic_data_type") ?? ""
+        if gtype != "CTaggedSound_t" {
+            return .None
+        }
+    }
+    let updated_root = source2.kv3_value_clone(src_dec.root)
+    if updated_root is .Object(pairs) {
+        let new_pairs = clone_kv3_pairs(pairs.view_of())
+        for i in 0..new_pairs.len() {
+            if eq_ascii_ci(new_pairs[i].key, "m_modelInfo") {
+                if new_pairs[i].value is .Object(info_pairs) {
+                    let new_info = clone_kv3_pairs(info_pairs.view_of())
+                    kv3_obj_set_ci(mut new_info, "m_keyValueText", .String(updated.clone()))
+                    new_pairs[i].value = .Object(new_info)
+                }
+            }
+        }
+        updated_root = .Object(new_pairs)
+    }
+    let encoded_data = (try source2.kv3_encode_preserving(updated_root, src_dec.encoding, src_dec.format)).ok()?
+    let res = (try source2.resource_parse(source_bytes)).ok()?
+    let rebuilt = (try res.rebuild_with_data_preserving(encoded_data.view_of())).ok()?
+    .Some(rebuilt)
+}
+
+priv fn extract_tagged_sound_tables(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        let found = text.find_from("scripts/tagged_sounds/", pos) catch { NotFound => break }
+        let end = found
+        while end < text.len() {
+            let b = text.byte(end)
+            if b == 34u8 || is_ascii_ws_byte(b) || b == 125u8 || b == 93u8 {
+                break
+            }
+            end += 1u64
+        }
+        let path = text[found..end].clone()
+        let full = if ends_with_ascii_ci(path, "_c") { path } else { "${path}_c" }
+        if !vec_contains_str(out.view_of(), full) {
+            out.push(full)
+        }
+        pos = end
+    }
+    out
+}

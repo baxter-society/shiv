@@ -1,0 +1,1428 @@
+/// Declarative mod profiles: store, lifecycle, summary/diff, gameinfo snapshots,
+/// portable `mp1` export, and legacy `citadel/shiv_profiles/` migration.
+/// Mirrors `profiles/{mod,store,summary,gameinfo,portable,migrate_legacy}.rs`.
+namespace shiv_core
+
+pub const DEFAULT_PROFILE_ID: str = "default"
+priv const MAX_PROFILE_NAME: u64 = 40u64
+priv const MAX_PROFILE_DESCRIPTION: u64 = 200u64
+priv const STATE_VERSION: u32 = 1u32
+priv const STATE_FILE_NAME: str = "state.json"
+priv const SWITCHING_SENTINEL: str = ".switching"
+priv const PROFILE_EXT: str = ".modprofile.json"
+priv const MAX_STATE_BYTES: u64 = 262_144u64
+priv const LEGACY_DIR: str = "shiv_profiles"
+priv const LEGACY_INDEX: str = "profiles.json"
+
+@derive(Eq, Show)
+pub enum ProfileError {
+    ForeignLink { path: str }
+    BadName { name: str }
+    BadDescription
+    NameTaken { name: str }
+    Unknown
+    DeleteActive
+    ModNotFound { mod_id: str }
+    Addons { err: AddonsError }
+    Install { err: InstallError }
+    ModProfile { err: ModProfileError }
+    Interchange { err: InterchangeError }
+    Io { path: str, detail: str }
+}
+
+pub fn ProfileError.message(e: ProfileError) -> str {
+    match e {
+        .ForeignLink { path } => "the addons folder is a link Shiv did not create ($path)"
+        .BadName { name } => "the profile name '$name' is not usable: use 1 to 40 visible characters"
+        .BadDescription => "profile description must be at most 200 visible characters"
+        .NameTaken { name } => "a profile named '$name' already exists"
+        .Unknown => "there is no such profile"
+        .DeleteActive => "the active profile cannot be deleted; switch to another first"
+        .ModNotFound { mod_id } => "mod '$mod_id' was not found in this profile"
+        .Addons { err } => err.message()
+        .Install { err } => err.message()
+        .ModProfile { err } => err.message()
+        .Interchange { err } => err.message()
+        .Io { path, detail } => "file error on $path: $detail"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Profile {
+    pub id: str
+    pub name: str
+    pub description: Option<str> = .None
+    pub created_at: Option<str> = .None
+    pub last_used: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Profiles {
+    pub active: str
+    pub profiles: Vec<Profile>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProfilesStateFile {
+    pub version: u32
+    pub active: str
+    pub order: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct ProfileModEntry {
+    pub mod_id: str
+    pub name: str
+    pub version: Option<str> = .None
+    pub enabled: bool
+    pub pak_numbers: Vec<u32> = []
+    pub size_bytes: u64 = 0u64
+    pub source_name: Option<str> = .None
+    pub is_audio: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ProfileSummary {
+    pub total_mods: u64 = 0u64
+    pub enabled_mods: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub mods: Vec<ProfileModEntry> = []
+    pub gameinfo: Option<ProfileGameinfo> = .None
+}
+
+@derive(Eq, Show)
+pub struct ProfileDiff {
+    pub added: Vec<ProfileModEntry> = []
+    pub removed: Vec<ProfileModEntry> = []
+    pub toggled: Vec<(ProfileModEntry, bool)> = []
+    pub gameinfo_differs: bool = false
+}
+
+pub fn ProfileDiff.is_empty(d: ProfileDiff) -> bool {
+    d.added.is_empty() && d.removed.is_empty() && d.toggled.is_empty() && !d.gameinfo_differs
+}
+
+@derive(Eq, Show)
+pub struct PortableOrigin {
+    pub submission_id: u64
+    pub file_id: Option<u64> = .None
+    pub is_audio: bool = false
+    pub file_label: Option<str> = .None
+    pub original_file_name: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct PortableExport {
+    pub doc: ModProfileDoc
+    pub warnings: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum ImportedProfileEntry {
+    Staged { mod_id: str, display_name: str, enabled: bool, expected_sha256: Option<str> }
+    Vault { record: LocalModRecord, enabled: bool }
+}
+
+@derive(Eq, Show)
+pub struct ImportedProfileResult {
+    pub profile: Profile
+    pub warnings: Vec<str>
+}
+
+// ============================================================================
+// Shared internal helpers
+// ============================================================================
+
+priv fn doc_gameinfo(doc: ModProfileDoc) -> Option<ProfileGameinfo> {
+    match doc.shiv_extension() {
+        .Some(ext) => ext.gameinfo
+        .None => .None
+    }
+}
+
+priv fn doc_local_mods(doc: ModProfileDoc) -> Vec<LocalModRecord> {
+    match doc.shiv_extension() {
+        .Some(ext) => match ext.local { .Some(l) => l.mods, .None => [] }
+        .None => []
+    }
+}
+
+priv fn strip_disabled_ext(name: str) -> str {
+    if name.ends_with(DISABLED_EXT) {
+        name[0u64..(name.len() - DISABLED_EXT.len())].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn shard_inputs_for(addons: str) -> Vec<ShardInput> needs { std.sys.Fs } {
+    let shards = existing_shards(addons)
+    let out: Vec<ShardInput> = []
+    for i in 0u64..shards.len() {
+        out.push(ShardInput { shard: shards[i].shard, path: shards[i].path.clone() })
+    }
+    out
+}
+
+priv fn acquire_install_guard(addons: str) -> InstallGuard needs { std.sys.Fs } fails { ProfileError } {
+    InstallGuard.acquire(addons) catch { e => fail .Install { err: e } }
+}
+
+// ============================================================================
+// Store paths and state I/O
+// ============================================================================
+
+pub fn store_profiles_dir(paths: GamePaths) -> str {
+    std.path.join(std.path.join(paths.citadel_dir(), SIDECAR_DIR), "profiles")
+}
+
+pub fn store_switching_sentinel(paths: GamePaths) -> str {
+    std.path.join(store_profiles_dir(paths), SWITCHING_SENTINEL)
+}
+
+priv fn store_state_file(paths: GamePaths) -> str {
+    std.path.join(store_profiles_dir(paths), STATE_FILE_NAME)
+}
+
+pub fn is_safe_profile_id(id: str) -> bool {
+    !id.starts_with(".") && is_plain_filename(id) && !eq_ascii_ci(id, "state") && !eq_ascii_ci(id, "state.json")
+}
+
+pub fn store_profile_file(paths: GamePaths, id: str) -> Option<str> {
+    if !is_safe_profile_id(id) { return .None }
+    .Some(std.path.join(store_profiles_dir(paths), "$id$PROFILE_EXT"))
+}
+
+pub fn store_read_state(paths: GamePaths) -> Option<ProfilesStateFile> needs { std.sys.Fs } fails { ProfileError } {
+    let p = store_state_file(paths)
+    let text = read_regular_string_limited(p, MAX_STATE_BYTES) catch {
+        e => match e {
+            .NotFound { .. } => return .None
+            _ => fail .Io { path: p, detail: e.message() }
+        }
+    }
+    let state = std.json.decode<ProfilesStateFile>(text) catch { e => fail .Io { path: p, detail: std.text.show(e) } }
+    if state.version != STATE_VERSION || !is_safe_profile_id(state.active) {
+        fail .Io { path: p, detail: "invalid profiles state.json" }
+    }
+    let clean_order: Vec<str> = []
+    for i in 0u64..state.order.len() {
+        if is_safe_profile_id(state.order[i]) { clean_order.push(state.order[i].clone()) }
+    }
+    .Some(ProfilesStateFile { version: state.version, active: state.active, order: clean_order })
+}
+
+pub fn store_write_state(paths: GamePaths, state: ProfilesStateFile) -> () needs { std.sys.Fs } fails { ProfileError } {
+    let pdir = store_profiles_dir(paths)
+    ensure_dir(pdir) catch { e => fail .Io { path: pdir, detail: e.message() } }
+    let opts = std.json.PrettyOptions { indent: 2u64, max_output: 0u64 }
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<ProfilesStateFile>(state, opts, mut buf)
+    let p = store_state_file(paths)
+    write_atomic(p, buf.view_of()) catch { e => fail .Io { path: p, detail: e.message() } }
+}
+
+pub fn store_read_profile_doc(paths: GamePaths, id: str) -> ModProfileDoc needs { std.sys.Fs } fails { ProfileError } {
+    let .Some(p) = store_profile_file(paths, id) else { fail .Unknown }
+    modprofile_read_file(p) catch {
+        e => match e {
+            .Io { detail, .. } => {
+                if detail.starts_with("not found") { fail .Unknown }
+                fail .ModProfile { err: e }
+            }
+            _ => fail .ModProfile { err: e }
+        }
+    }
+}
+
+pub fn store_write_profile_doc(paths: GamePaths, id: str, doc: ModProfileDoc) -> () needs { std.sys.Fs } fails { ProfileError } {
+    let .Some(p) = store_profile_file(paths, id) else { fail .Unknown }
+    modprofile_write_file(p, doc) catch { e => fail .ModProfile { err: e } }
+}
+
+pub fn store_list_profile_ids(paths: GamePaths) -> Vec<str> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    let .Ok(entries) = (try std.sys.Fs.list(store_profiles_dir(paths))) else { return ids }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.kind != .File || !e.name.ends_with(PROFILE_EXT) { continue }
+        let id = e.name[0u64..(e.name.len() - PROFILE_EXT.len())].clone()
+        if is_safe_profile_id(id) { ids.push(id) }
+    }
+    ids.sort()
+    ids
+}
+
+/// Union of every `dir_blob` and `chunk_blobs` SHA-256 referenced by all profile docs.
+pub fn store_collect_all_referenced_blobs(paths: GamePaths) -> Set<str> needs { std.sys.Fs } fails { ProfileError } {
+    let out: Set<str> = Set.new()
+    let ids = store_list_profile_ids(paths)
+    for i in 0u64..ids.len() {
+        let local_mods = doc_local_mods(store_read_profile_doc(paths, ids[i])?)
+        for j in 0u64..local_mods.len() {
+            let m = local_mods[j]
+            for b in 0u64..m.blobs.len() {
+                let bl = m.blobs[b]
+                if !bl.dir_blob.is_empty() { let _ = out.insert(bl.dir_blob.clone()) }
+                for c in 0u64..bl.chunk_blobs.len() {
+                    if !bl.chunk_blobs[c].is_empty() { let _ = out.insert(bl.chunk_blobs[c].clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Legacy `citadel/shiv_profiles/` link checks and migration
+// ============================================================================
+
+priv fn legacy_root(paths: GamePaths) -> str { std.path.join(paths.citadel_dir(), LEGACY_DIR) }
+priv fn is_safe_legacy_id(id: str) -> bool { !id.starts_with(".") && is_plain_filename(id) && id != LEGACY_INDEX }
+
+priv fn legacy_active_id(paths: GamePaths) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(target) = (try std.sys.Fs.read_link(paths.addons)) else { return .None }
+    let resolved = if target.starts_with("/") { target } else { std.path.join(paths.citadel_dir(), target) }
+    let .Some(parent) = path_parent(resolved) else { return .None }
+    if trim_end_slashes(parent) != trim_end_slashes(legacy_root(paths)) { return .None }
+    let leaf = path_basename(resolved)
+    if is_safe_legacy_id(leaf) { .Some(leaf) } else { .None }
+}
+
+pub fn legacy_has_link(paths: GamePaths) -> bool needs { std.sys.Fs } {
+    is_symlink_path(paths.addons) && legacy_active_id(paths).is_some()
+}
+
+pub fn legacy_needs_migration(paths: GamePaths) -> bool needs { std.sys.Fs } {
+    if legacy_has_link(paths) { return true }
+    let .Ok(st) = (try std.sys.Fs.lstat(legacy_root(paths))) else { return false }
+    st.kind == .Dir
+}
+
+pub fn legacy_check_no_foreign_links(paths: GamePaths, allow_legacy: bool) -> () needs { std.sys.Fs } fails { ProfileError } {
+    for shard in 1u32..=MAX_SHARDS {
+        let .Some(dir) = shard_dir(paths.addons, shard) else { continue }
+        match (try std.sys.Fs.lstat(dir)) {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    let allowed = allow_legacy && shard == 1u32 && legacy_active_id(paths).is_some()
+                    if !allowed { fail .ForeignLink { path: dir } }
+                } else if st.kind != .Dir {
+                    fail .ForeignLink { path: dir }
+                }
+            }
+            .Err(e) => if e.kind != .NotFound { fail .Io { path: dir, detail: e.kind.message() } }
+        }
+    }
+}
+
+priv fn allocate_unique_id(base_candidate: str, mut used: Set<str>) -> str {
+    let base = if is_safe_profile_id(base_candidate) { base_candidate.clone() } else { "${profile_slug(base_candidate)}-profile" }
+    let candidate = base.clone()
+    let n: u64 = 2u64
+    while !is_safe_profile_id(candidate) || used.contains(candidate) {
+        candidate = "$base-$n"
+        n += 1u64
+    }
+    let _ = used.insert(candidate.clone())
+    candidate
+}
+
+priv fn legacy_migrate_locked(
+    paths: GamePaths,
+    root: str,
+    was_link: bool,
+    linked_id: Option<str>,
+    permit: InstallPermit,
+) -> ProfilesStateFile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let citadel = profile_citadel_dir(paths)?
+    let used_ids: Set<str> = Set.new()
+    let existing_ids = store_list_profile_ids(paths)
+    for i in 0u64..existing_ids.len() { let _ = used_ids.insert(existing_ids[i].clone()) }
+    let order: Vec<str> = []
+    let id_map: Map<str, str> = Map.new()
+
+    if ((try std.sys.Fs.list(root))) is .Ok(entries) {
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if e.kind != .Dir || !is_safe_legacy_id(e.name) { continue }
+            let new_id = allocate_unique_id(e.name, mut used_ids)
+            id_map.insert(e.name.clone(), new_id.clone())
+            let shards: Vec<ShardInput> = [ShardInput { shard: 1u32, path: std.path.join(root, e.name) }]
+            let mods = ingest_shards_into_records(citadel, shards.view_of(), .Move)?
+            let display_name = if e.name == DEFAULT_PROFILE_ID { "Default" } else { e.name.clone() }
+            let doc = ModProfileDoc.new(display_name)
+            doc.set_shiv_extension(ShivExtension {
+                local: .Some(LocalProfileState { id: new_id.clone(), created_at: .Some(rfc3339_utc_now()), mods })
+            }) catch { err => fail .ModProfile { err } }
+            store_write_profile_doc(paths, new_id, doc)?
+            order.push(new_id)
+        }
+    }
+
+    if !was_link || order.is_empty() {
+        let live_mods = list_mods_across_shards(paths.addons) catch { err => { let _ = err; [] } }
+        if order.is_empty() {
+            let def_id = allocate_unique_id(DEFAULT_PROFILE_ID, mut used_ids)
+            let doc = ModProfileDoc.new("Default")
+            let now = rfc3339_utc_now()
+            doc.set_shiv_extension(ShivExtension {
+                local: .Some(LocalProfileState { id: def_id.clone(), created_at: .Some(now.clone()), last_used: .Some(now) })
+            }) catch { err => fail .ModProfile { err } }
+            store_write_profile_doc(paths, def_id, doc)?
+            let _ = capture_live_into_profile(paths, def_id, permit)?
+            order.push(def_id)
+        } else if !live_mods.is_empty() {
+            let rec_id = allocate_unique_id("recovered", mut used_ids)
+            let doc = ModProfileDoc.new("Recovered")
+            doc.set_shiv_extension(ShivExtension {
+                local: .Some(LocalProfileState { id: rec_id.clone(), created_at: .Some(rfc3339_utc_now()) })
+            }) catch { err => fail .ModProfile { err } }
+            store_write_profile_doc(paths, rec_id, doc)?
+            let _ = capture_live_into_profile(paths, rec_id, permit)?
+            order.push(rec_id)
+        }
+    }
+
+    let active_id: str = match linked_id {
+        .Some(old) => id_map.lookup(old) ?? order[0u64].clone()
+        .None => if order.contains(DEFAULT_PROFILE_ID) { DEFAULT_PROFILE_ID } else { order[0u64].clone() }
+    }
+    let state = ProfilesStateFile { version: STATE_VERSION, active: active_id.clone(), order }
+    store_write_state(paths, state.clone())?
+    materialize_profile(paths, active_id, permit)?
+    state
+}
+
+priv fn legacy_migrate_with_permit(
+    paths: GamePaths,
+    permit: Option<InstallPermit>,
+) -> ProfilesStateFile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    legacy_check_no_foreign_links(paths, true)?
+    let root = legacy_root(paths)
+    let was_link = is_symlink_path(paths.addons)
+    let linked_id: Option<str> = if was_link { legacy_active_id(paths) } else { .None }
+    if was_link { let _ = try std.sys.Fs.remove(paths.addons) }
+    ensure_dir(paths.addons) catch { e => fail .Io { path: paths.addons.clone(), detail: e.message() } }
+    let state = match permit {
+        .Some(p) => legacy_migrate_locked(paths, root, was_link, linked_id, p)?
+        .None => {
+            let g = acquire_install_guard(paths.addons)?
+            let r = try legacy_migrate_locked(paths, root, was_link, linked_id, g.permit())
+            g.release()
+            r?
+        }
+    }
+    if path_exists(root) { let _ = try remove_dir_all_readonly(root) }
+    state
+}
+
+// ============================================================================
+// Gameinfo snapshot helpers (KV-backed)
+// ============================================================================
+
+pub fn load_profile_gameinfo(paths: GamePaths, id: str) -> Option<ProfileGameinfo> needs { std.sys.Fs } {
+    let .Ok(doc) = (try store_read_profile_doc(paths, id)) else { return .None }
+    doc_gameinfo(doc)
+}
+
+pub fn save_profile_gameinfo_snapshot(
+    paths: GamePaths,
+    id: str,
+    snapshot: ProfileGameinfo,
+) -> () needs { std.sys.Fs } fails { ProfileError } {
+    let doc = store_read_profile_doc(paths, id)?
+    let ext = doc.shiv_extension() ?? ShivExtension.empty()
+    ext.gameinfo = .Some(snapshot.clone())
+    doc.set_shiv_extension(ext) catch { e => fail .ModProfile { err: e } }
+    store_write_profile_doc(paths, id, doc)?
+}
+
+pub fn save_profile_gameinfo_for(
+    paths: GamePaths,
+    id: str,
+    preset_hint: Option<GameinfoPresetKind>,
+) -> Option<ProfileGameinfo> needs { std.sys.Fs } fails { ProfileError } {
+    let orig_path = "${paths.gameinfo}.shiv-orig"
+    if !is_file_path(paths.gameinfo) || !is_file_path(orig_path) { return .None }
+    let orig_txt_opt: Option<str> = try std.sys.Fs.read_text(orig_path)
+    let .Some(orig_txt) = orig_txt_opt else { return .None }
+    let cur_txt_opt: Option<str> = try std.sys.Fs.read_text(paths.gameinfo)
+    let .Some(cur_txt) = cur_txt_opt else { return .None }
+    let orig_doc = kv_parser.KvDocument.new()
+    let cur_doc = kv_parser.KvDocument.new()
+    if ((try orig_doc.load_from_string(orig_txt))) is .Err(_) { return .None }
+    if ((try cur_doc.load_from_string(cur_txt))) is .Err(_) { return .None }
+
+    let entries: Vec<ConfigEntry> = []
+    let orig_keys = orig_doc.keys(.Some("GameInfo.ConVars"))
+    let cur_keys = cur_doc.keys(.Some("GameInfo.ConVars"))
+    for i in 0u64..cur_keys.len() {
+        let k = cur_keys[i]
+        let cv = cur_doc.convar(k)
+        if cv != orig_doc.convar(k) { entries.push(ConfigEntry { path: ["ConVars", k.clone()], value: cv }) }
+    }
+    for i in 0u64..orig_keys.len() {
+        let k = orig_keys[i]
+        if !cur_keys.contains(k) { entries.push(ConfigEntry { path: ["ConVars", k.clone()], value: .None }) }
+    }
+    let prev_gi = doc_gameinfo(store_read_profile_doc(paths, id)?)
+    let preset: GameinfoPresetKind = if entries.is_empty() {
+        .Stock
+    } else if preset_hint is .Some(h) {
+        h
+    } else {
+        match prev_gi {
+            .Some(prev) => if prev.preset != .Stock { prev.preset } else { .Custom }
+            .None => .Custom
+        }
+    }
+    let snap = ProfileGameinfo { preset, entries }
+    save_profile_gameinfo_snapshot(paths, id, snap.clone())?
+    .Some(snap)
+}
+
+pub fn save_active_gameinfo(
+    paths: GamePaths,
+    preset_hint: Option<GameinfoPresetKind>,
+) -> Option<ProfileGameinfo> needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    if !is_file_path(paths.gameinfo) { return .None }
+    let .Some(state) = store_read_state(paths)? else { return .None }
+    let g = acquire_install_guard(paths.addons)?
+    let res = try save_profile_gameinfo_for(paths, state.active, preset_hint)
+    g.release()
+    res?
+}
+
+priv fn apply_target_gameinfo(paths: GamePaths, target_id: str) -> () needs { std.sys.Fs } fails { ProfileError } {
+    let orig_path = "${paths.gameinfo}.shiv-orig"
+    if !is_file_path(paths.gameinfo) || !is_file_path(orig_path) { return () }
+    let orig_txt_opt: Option<str> = try std.sys.Fs.read_text(orig_path)
+    let .Some(orig_txt) = orig_txt_opt else { return () }
+    let doc = kv_parser.KvDocument.new()
+    if ((try doc.load_from_string(orig_txt))) is .Err(_) { return () }
+    if (load_profile_gameinfo(paths, target_id)) is .Some(gi) {
+        for i in 0u64..gi.entries.len() {
+            let e = gi.entries[i]
+            if e.path.len() == 2u64 && e.path[0u64] == "ConVars" {
+                match e.value {
+                    .Some(v) => { let _ = try doc.set_convar(e.path[1u64], v) }
+                    .None => { let _ = try doc.remove_convar(e.path[1u64]) }
+                }
+            }
+        }
+    }
+    if ((try doc.serialize())) is .Ok(out) { let _ = try write_atomic(paths.gameinfo, std.bytes.of_str(out).view_of()) }
+}
+
+// ============================================================================
+// Public profile lifecycle API
+// ============================================================================
+
+pub fn profiles_supported() -> bool { true }
+
+pub fn profiles_is_set_up(paths: GamePaths) -> bool needs { std.sys.Fs } {
+    match (try store_read_state(paths)) {
+        .Ok(.Some(_)) => true
+        _ => legacy_has_link(paths)
+    }
+}
+
+pub fn profile_manifest_path(paths: GamePaths, id: str) -> Option<str> { store_profile_file(paths, id) }
+
+pub fn profile_folder_of(paths: GamePaths, id: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_safe_profile_id(id) { return .None }
+    match (try store_read_state(paths)) {
+        .Ok(.Some(st)) => .Some(if st.active == id { paths.addons.clone() } else { store_profiles_dir(paths) })
+        _ => .Some(store_profiles_dir(paths))
+    }
+}
+
+pub fn vault_disk_bytes(paths: GamePaths) -> u64 needs { std.sys.Fs } { vault_disk_usage(paths.citadel_dir()) }
+
+pub fn profile_slug(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if alnum {
+            out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+            dash = false
+        } else if !dash && out.len() > 0u64 {
+            out.push_byte(45u8)
+            dash = true
+        }
+    }
+    let s = out.to_str() ?? "profile"
+    while s.ends_with("-") { s = s[0u64..(s.len() - 1u64)].clone() }
+    if s.is_empty() { "profile" } else { s }
+}
+
+priv fn unique_profile_id(paths: GamePaths, name: str) -> str needs { std.sys.Fs } {
+    let base = profile_slug(name)
+    let id = base.clone()
+    let n: u64 = 2u64
+    while true {
+        let exists = match store_profile_file(paths, id) { .Some(p) => path_exists(p), .None => true }
+        if !exists { return id }
+        id = "$base-$n"
+        n += 1u64
+    }
+    id
+}
+
+priv fn clean_profile_name(name: str) -> str fails { ProfileError } {
+    let t = name.trim()
+    if t.is_empty() { fail .BadName { name: t } }
+    let count: u64 = 0u64
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { fail .BadName { name: t } }
+        if (b & 0xC0u8) != 0x80u8 { count += 1u64 }
+    }
+    if count > MAX_PROFILE_NAME { fail .BadName { name: t } }
+    t
+}
+
+priv fn clean_profile_desc(desc: Option<str>) -> Option<str> fails { ProfileError } {
+    let .Some(raw) = desc else { return .None }
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let out = std.bytes.Bytes.new()
+    let chars: u64 = 0u64
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b == 10u8 || b == 13u8 || b == 9u8 {
+            out.push_byte(32u8)
+            chars += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            fail .BadDescription
+        } else {
+            out.push_byte(b)
+            if (b & 0xC0u8) != 0x80u8 { chars += 1u64 }
+        }
+    }
+    if chars > MAX_PROFILE_DESCRIPTION { fail .BadDescription }
+    .Some(out.to_str() ?? t)
+}
+
+priv fn find_profile(profiles: Profiles, id: str) -> Profile fails { ProfileError } {
+    for i in 0u64..profiles.profiles.len() {
+        if profiles.profiles[i].id == id { return profiles.profiles[i].clone() }
+    }
+    fail .Unknown
+}
+
+priv fn check_name_free(profiles: Profiles, name: str, except_id: Option<str>) -> () fails { ProfileError } {
+    for i in 0u64..profiles.profiles.len() {
+        let p = profiles.profiles[i]
+        if except_id != .Some(p.id.clone()) && eq_ascii_ci(p.name, name) { fail .NameTaken { name: name.clone() } }
+    }
+}
+
+priv fn stamp_last_used(paths: GamePaths, id: str, when: str) -> () needs { std.sys.Fs } fails { ProfileError } {
+    let doc = store_read_profile_doc(paths, id)?
+    let ext = doc.shiv_extension() ?? ShivExtension.empty()
+    let local = ext.local ?? LocalProfileState { id: id.clone(), created_at: .Some(when.clone()) }
+    local.last_used = .Some(when.clone())
+    ext.local = .Some(local)
+    doc.set_shiv_extension(ext) catch { e => fail .ModProfile { err: e } }
+    store_write_profile_doc(paths, id, doc)?
+}
+
+priv fn initialize_fresh_locked(
+    paths: GamePaths,
+    permit: InstallPermit,
+) -> ProfilesStateFile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let existing = store_list_profile_ids(paths)
+    let state = if existing.is_empty() {
+        let now = rfc3339_utc_now()
+        let doc = ModProfileDoc.new("Default")
+        doc.set_shiv_extension(ShivExtension {
+            local: .Some(LocalProfileState { id: DEFAULT_PROFILE_ID, created_at: .Some(now.clone()), last_used: .Some(now) })
+        }) catch { e => fail .ModProfile { err: e } }
+        store_write_profile_doc(paths, DEFAULT_PROFILE_ID, doc)?
+        let _ = capture_live_into_profile(paths, DEFAULT_PROFILE_ID, permit)?
+        ProfilesStateFile { version: STATE_VERSION, active: DEFAULT_PROFILE_ID, order: [DEFAULT_PROFILE_ID] }
+    } else {
+        let order: Vec<str> = []
+        if existing.contains(DEFAULT_PROFILE_ID) { order.push(DEFAULT_PROFILE_ID.clone()) }
+        for i in 0u64..existing.len() {
+            if existing[i] != DEFAULT_PROFILE_ID { order.push(existing[i].clone()) }
+        }
+        ProfilesStateFile { version: STATE_VERSION, active: order[0u64].clone(), order }
+    }
+    store_write_state(paths, state.clone())?
+    state
+}
+
+priv fn initialize_fresh(
+    paths: GamePaths,
+    permit: Option<InstallPermit>,
+) -> ProfilesStateFile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    legacy_check_no_foreign_links(paths, false)?
+    ensure_dir(paths.addons) catch { e => fail .Io { path: paths.addons.clone(), detail: e.message() } }
+    ensure_dir(store_profiles_dir(paths)) catch { e => fail .Io { path: store_profiles_dir(paths), detail: e.message() } }
+    match permit {
+        .Some(p) => initialize_fresh_locked(paths, p)?
+        .None => {
+            let g = acquire_install_guard(paths.addons)?
+            let r = try initialize_fresh_locked(paths, g.permit())
+            g.release()
+            r?
+        }
+    }
+}
+
+priv fn recover_interrupted_switch(
+    paths: GamePaths,
+    state: ProfilesStateFile,
+    permit: Option<InstallPermit>,
+) -> ProfilesStateFile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let sentinel = store_switching_sentinel(paths)
+    if !path_exists(sentinel) { return state.clone() }
+    let target_opt: Option<str> = match (try read_regular_string_limited(sentinel, 4096u64)) {
+        .Ok(s) => {
+            let t = s.trim()
+            match store_profile_file(paths, t) {
+                .Some(p) => if is_file_path(p) { .Some(t) } else { .None }
+                .None => .None
+            }
+        }
+        .Err(_) => .None
+    }
+    let resume_id = target_opt ?? state.active.clone()
+    match permit {
+        .Some(p) => materialize_profile(paths, resume_id, p)?
+        .None => {
+            let g = acquire_install_guard(paths.addons)?
+            let r = try materialize_profile(paths, resume_id, g.permit())
+            g.release()
+            r?
+        }
+    }
+    let _ = try stamp_last_used(paths, resume_id, rfc3339_utc_now())
+    if state.active != resume_id {
+        let next_state = state.clone()
+        next_state.active = resume_id
+        store_write_state(paths, next_state.clone())?
+        return next_state
+    }
+    state.clone()
+}
+
+priv fn profile_from_doc(id: str, doc: ModProfileDoc) -> Profile {
+    let created_at: Option<str> = .None
+    let last_used: Option<str> = .None
+    if (doc.shiv_extension()) is .Some(ext) {
+        if (ext.local) is .Some(loc) {
+            created_at = loc.created_at
+            last_used = loc.last_used
+        }
+    }
+    Profile { id: id.clone(), name: doc.profile.name.clone(), description: doc.profile.description.clone(), created_at, last_used }
+}
+
+priv fn load_with_permit(
+    paths: GamePaths,
+    permit: Option<InstallPermit>,
+) -> Profiles needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let state = match store_read_state(paths)? {
+        .Some(existing) => {
+            legacy_check_no_foreign_links(paths, false)?
+            recover_interrupted_switch(paths, existing, permit)?
+        }
+        .None => if legacy_needs_migration(paths) { legacy_migrate_with_permit(paths, permit)? } else { initialize_fresh(paths, permit)? }
+    }
+    let disk_ids = store_list_profile_ids(paths)
+    if disk_ids.is_empty() {
+        state = initialize_fresh(paths, permit)?
+        disk_ids = store_list_profile_ids(paths)
+    }
+    let reconciled: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..state.order.len() {
+        let id = state.order[i]
+        if disk_ids.contains(id) && seen.insert(id.clone()) { reconciled.push(id.clone()) }
+    }
+    if disk_ids.contains(DEFAULT_PROFILE_ID) && seen.insert(DEFAULT_PROFILE_ID.clone()) { reconciled.push(DEFAULT_PROFILE_ID.clone()) }
+    for i in 0u64..disk_ids.len() {
+        let id = disk_ids[i]
+        if seen.insert(id.clone()) { reconciled.push(id.clone()) }
+    }
+    let changed = reconciled != state.order
+    state.order = reconciled
+    if !disk_ids.contains(state.active) {
+        state.active = if state.order.is_empty() { DEFAULT_PROFILE_ID } else { state.order[0u64].clone() }
+        changed = true
+    }
+    if changed { store_write_state(paths, state.clone())? }
+    let profiles: Vec<Profile> = []
+    for i in 0u64..state.order.len() {
+        let id = state.order[i]
+        profiles.push(profile_from_doc(id.clone(), store_read_profile_doc(paths, id)?))
+    }
+    Profiles { active: state.active, profiles }
+}
+
+pub fn profiles_load(paths: GamePaths) -> Profiles needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    load_with_permit(paths, .None)?
+}
+
+pub fn profiles_sync_active(paths: GamePaths) -> () needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let g = acquire_install_guard(paths.addons)?
+    let p = g.permit()
+    let res = try {
+        let profiles = load_with_permit(paths, .Some(p))?
+        let _ = capture_live_into_profile(paths, profiles.active, p)?
+    }
+    g.release()
+    res?
+}
+
+pub fn profiles_check_new_name(paths: GamePaths, name: str) -> str needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let clean = clean_profile_name(name)?
+    check_name_free(profiles_load(paths)?, clean, .None)?
+    clean
+}
+
+priv fn save_new_profile(
+    paths: GamePaths,
+    id: str,
+    name: str,
+    description: Option<str>,
+    mods: Vec<LocalModRecord>,
+    gameinfo: Option<ProfileGameinfo>,
+) -> Profile needs { std.sys.Clock, std.sys.Fs } fails { ProfileError } {
+    let now = rfc3339_utc_now()
+    let doc = ModProfileDoc.new(name)
+    doc.profile.description = description.clone()
+    doc.set_shiv_extension(ShivExtension {
+        gameinfo: gameinfo.clone()
+        local: .Some(LocalProfileState { id: id.clone(), created_at: .Some(now.clone()), mods: mods.clone() })
+    }) catch { e => fail .ModProfile { err: e } }
+    store_write_profile_doc(paths, id, doc)?
+    let .Some(state) = store_read_state(paths)? else { fail .Unknown }
+    if !state.order.contains(id) {
+        state.order.push(id.clone())
+        store_write_state(paths, state)?
+    }
+    Profile { id: id.clone(), name: name.clone(), description: description.clone(), created_at: .Some(now), last_used: .None }
+}
+
+pub fn profiles_create(paths: GamePaths, name: str) -> Profile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    profiles_create_with_description(paths, name, .None)?
+}
+
+pub fn profiles_create_with_description(
+    paths: GamePaths,
+    name: str,
+    description: Option<str>,
+) -> Profile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let clean = clean_profile_name(name)?
+    let clean_desc = clean_profile_desc(description)?
+    let g = acquire_install_guard(paths.addons)?
+    let res = try {
+        check_name_free(load_with_permit(paths, .Some(g.permit()))?, clean, .None)?
+        save_new_profile(paths, unique_profile_id(paths, clean), clean, clean_desc, [], .None)?
+    }
+    g.release()
+    res?
+}
+
+pub fn profiles_duplicate(
+    paths: GamePaths,
+    id: str,
+    name: str,
+) -> Profile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let clean = clean_profile_name(name)?
+    let g = acquire_install_guard(paths.addons)?
+    let p = g.permit()
+    let res = try {
+        let profiles = load_with_permit(paths, .Some(p))?
+        let source = find_profile(profiles, id)?
+        check_name_free(profiles, clean, .None)?
+        if profiles.active == id { let _ = capture_live_into_profile(paths, id, p)? }
+        let doc = store_read_profile_doc(paths, id)?
+        let new_id = unique_profile_id(paths, clean)
+        let now = rfc3339_utc_now()
+        doc.profile.name = clean.clone()
+        doc.exported_at = .Some(now.clone())
+        doc.exported_by = .Some(ToolInfo.shiv())
+        let ext = doc.shiv_extension() ?? ShivExtension.empty()
+        let local = ext.local ?? LocalProfileState { id: new_id.clone() }
+        local.id = new_id.clone()
+        local.created_at = .Some(now.clone())
+        local.last_used = .None
+        ext.local = .Some(local)
+        doc.set_shiv_extension(ext) catch { e => fail .ModProfile { err: e } }
+        store_write_profile_doc(paths, new_id, doc)?
+        let .Some(state) = store_read_state(paths)? else { fail .Unknown }
+        state.order.push(new_id.clone())
+        store_write_state(paths, state)?
+        Profile { id: new_id, name: clean, description: source.description, created_at: .Some(now), last_used: .None }
+    }
+    g.release()
+    res?
+}
+
+pub fn profiles_rename(
+    paths: GamePaths,
+    id: str,
+    name: str,
+) -> () needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let clean = clean_profile_name(name)?
+    let g = acquire_install_guard(paths.addons)?
+    let res = try {
+        let profiles = load_with_permit(paths, .Some(g.permit()))?
+        let _ = find_profile(profiles, id)?
+        check_name_free(profiles, clean, .Some(id.clone()))?
+        let doc = store_read_profile_doc(paths, id)?
+        doc.profile.name = clean
+        store_write_profile_doc(paths, id, doc)?
+    }
+    g.release()
+    res?
+}
+
+pub fn profiles_update(
+    paths: GamePaths,
+    id: str,
+    name: str,
+    description: Option<str>,
+) -> Profile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let clean = clean_profile_name(name)?
+    let clean_desc = clean_profile_desc(description)?
+    let g = acquire_install_guard(paths.addons)?
+    let res = try {
+        let profiles = load_with_permit(paths, .Some(g.permit()))?
+        let current = find_profile(profiles, id)?
+        check_name_free(profiles, clean, .Some(id.clone()))?
+        let doc = store_read_profile_doc(paths, id)?
+        doc.profile.name = clean.clone()
+        doc.profile.description = clean_desc.clone()
+        store_write_profile_doc(paths, id, doc)?
+        Profile { id: id.clone(), name: clean, description: clean_desc, created_at: current.created_at, last_used: current.last_used }
+    }
+    g.release()
+    res?
+}
+
+pub fn profiles_delete(
+    paths: GamePaths,
+    id: str,
+) -> () needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let g = acquire_install_guard(paths.addons)?
+    let res = try {
+        let profiles = load_with_permit(paths, .Some(g.permit()))?
+        let _ = find_profile(profiles, id)?
+        if profiles.active == id { fail .DeleteActive }
+        let .Some(mp) = store_profile_file(paths, id) else { fail .Unknown }
+        if !path_exists(mp) { fail .Unknown }
+        remove_file_if_exists(mp) catch { e => fail .Io { path: mp, detail: e.message() } }
+        let .Some(state) = store_read_state(paths)? else { fail .Unknown }
+        let kept: Vec<str> = []
+        for i in 0u64..state.order.len() {
+            if state.order[i] != id { kept.push(state.order[i].clone()) }
+        }
+        state.order = kept
+        store_write_state(paths, state)?
+        if ((try store_collect_all_referenced_blobs(paths))) is .Ok(refs) { let _ = try vault_gc(paths.citadel_dir(), refs) }
+    }
+    g.release()
+    res?
+}
+
+pub fn profiles_switch(
+    paths: GamePaths,
+    id: str,
+) -> () needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let g = acquire_install_guard(paths.addons)?
+    let res = try profiles_switch_with_permit(paths, id, g.permit())
+    g.release()
+    res?
+}
+
+pub fn profiles_switch_with_permit(
+    paths: GamePaths,
+    id: str,
+    permit: InstallPermit,
+) -> () needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let profiles = load_with_permit(paths, .Some(permit))?
+    let _ = find_profile(profiles, id)?
+    if profiles.active == id { return () }
+    let _ = capture_live_into_profile(paths, profiles.active, permit)?
+    let mres = try materialize_profile(paths, id, permit)
+    if mres is .Err(err) {
+        if path_exists(store_switching_sentinel(paths)) { let _ = try materialize_profile(paths, profiles.active, permit) }
+        fail err
+    }
+    let _ = try stamp_last_used(paths, id, rfc3339_utc_now())
+    let .Some(state) = store_read_state(paths)? else { fail .Unknown }
+    state.active = id.clone()
+    store_write_state(paths, state)?
+}
+
+priv fn live_mod_id(installed: InstalledMod) -> Option<str> {
+    if (installed.sidecar) is .Some(sc) { return .Some(sc.mod_id.clone()) }
+    if installed.vpks.is_empty() { return .None }
+    .Some("file:${strip_disabled_ext(path_basename(installed.vpks[0u64].file))}")
+}
+
+pub fn profiles_set_mod_enabled(
+    paths: GamePaths,
+    profile_id: str,
+    mod_id: str,
+    enabled: bool,
+) -> () needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let g = acquire_install_guard(paths.addons)?
+    let res = try {
+        let profiles = load_with_permit(paths, .Some(g.permit()))?
+        let _ = find_profile(profiles, profile_id)?
+        if profiles.active == profile_id {
+            let found = false
+            let shards = existing_shards(paths.addons)
+            for s in 0u64..shards.len() {
+                let mods = list_mods(shards[s].path) catch { err => { let _ = err; continue } }
+                for i in 0u64..mods.len() {
+                    if live_mod_id(mods[i]) == .Some(mod_id.clone()) {
+                        for v in 0u64..mods[i].vpks.len() {
+                            set_enabled(mods[i].vpks[v], enabled) catch { e => fail .Addons { err: e } }
+                        }
+                        found = true
+                    }
+                }
+            }
+            if !found { fail .ModNotFound { mod_id: mod_id.clone() } }
+            if ((try store_read_profile_doc(paths, profile_id))) is .Ok(doc) {
+                let ext = doc.shiv_extension() ?? ShivExtension.empty()
+                if (ext.local) is .Some(loc_ref) {
+                    let loc = loc_ref.clone()
+                    for i in 0u64..loc.mods.len() {
+                        if loc.mods[i].mod_id == mod_id { loc.mods[i].enabled = enabled }
+                    }
+                    ext.local = .Some(loc)
+                    if ((try doc.set_shiv_extension(ext))) is .Ok(_) { let _ = try store_write_profile_doc(paths, profile_id, doc) }
+                }
+            }
+        } else {
+            let doc = store_read_profile_doc(paths, profile_id)?
+            let ext = doc.shiv_extension() ?? ShivExtension.empty()
+            let .Some(loc) = ext.local else { fail .ModNotFound { mod_id: mod_id.clone() } }
+            let found = false
+            for i in 0u64..loc.mods.len() {
+                if loc.mods[i].mod_id == mod_id {
+                    loc.mods[i].enabled = enabled
+                    found = true
+                }
+            }
+            if !found { fail .ModNotFound { mod_id: mod_id.clone() } }
+            ext.local = .Some(loc)
+            doc.set_shiv_extension(ext) catch { e => fail .ModProfile { err: e } }
+            store_write_profile_doc(paths, profile_id, doc)?
+        }
+    }
+    g.release()
+    res?
+}
+
+// ============================================================================
+// Staging & transactional import commit
+// ============================================================================
+
+pub fn profiles_staging_dir(paths: GamePaths) -> str needs { std.sys.Clock, std.sys.Fs } fails { ProfileError } {
+    let parent = store_profiles_dir(paths)
+    ensure_dir(parent) catch { e => fail .Io { path: parent, detail: e.message() } }
+    let secs = unix_now_secs()
+    for seq in 0u64..256u64 {
+        let candidate = std.path.join(parent, ".import-$secs-$seq")
+        if !path_exists(candidate) {
+            ensure_dir(candidate) catch { e => fail .Io { path: candidate, detail: e.message() } }
+            return candidate
+        }
+    }
+    fail .Io { path: parent, detail: "could not allocate unique staging directory" }
+}
+
+priv fn is_valid_staged_dir(paths: GamePaths, staged: str) -> bool needs { std.sys.Fs } {
+    let leaf = path_basename(staged)
+    let sparent = path_parent(staged) ?? ""
+    trim_end_slashes(sparent) == trim_end_slashes(store_profiles_dir(paths))
+        && leaf.starts_with(".import-")
+        && is_plain_filename(leaf)
+        && is_plain_real_dir(staged)
+}
+
+pub fn profiles_discard_staged(paths: GamePaths, staged: str) -> () needs { std.sys.Fs } fails { ProfileError } {
+    if !is_valid_staged_dir(paths, staged) {
+        if !path_exists(staged) { return () }
+        fail .Io { path: staged.clone(), detail: "refusing to discard non-staging directory" }
+    }
+    remove_dir_all_readonly(staged) catch { e => fail .Io { path: staged.clone(), detail: e.message() } }
+}
+
+pub fn profiles_commit_staged_with_description(
+    paths: GamePaths,
+    staged: str,
+    name: str,
+    description: Option<str>,
+) -> Profile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let clean = clean_profile_name(name)?
+    let clean_desc = clean_profile_desc(description)?
+    let g = acquire_install_guard(paths.addons)?
+    let res = try {
+        check_name_free(load_with_permit(paths, .Some(g.permit()))?, clean, .None)?
+        if !is_valid_staged_dir(paths, staged) { fail .Unknown }
+        let mods = ingest_shards_into_records(profile_citadel_dir(paths)?, shard_inputs_for(staged).view_of(), .Move)?
+        let prof = save_new_profile(paths, unique_profile_id(paths, clean), clean, clean_desc, mods, .None)?
+        remove_dir_all_readonly(staged) catch { e => fail .Io { path: staged.clone(), detail: e.message() } }
+        prof
+    }
+    g.release()
+    res?
+}
+
+pub fn profiles_commit_imported_profile(
+    paths: GamePaths,
+    staged: str,
+    name: str,
+    description: Option<str>,
+    entries: [ImportedProfileEntry],
+    gameinfo: Option<ProfileGameinfo>,
+) -> ImportedProfileResult needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let clean = clean_profile_name(name)?
+    let clean_desc = clean_profile_desc(description)?
+    let g = acquire_install_guard(paths.addons)?
+    let res = try {
+        check_name_free(load_with_permit(paths, .Some(g.permit()))?, clean, .None)?
+        if !is_valid_staged_dir(paths, staged) { fail .Unknown }
+        let citadel = profile_citadel_dir(paths)?
+        let staged_recs = ingest_shards_into_records(citadel, shard_inputs_for(staged).view_of(), .Move)?
+        let by_id: Map<str, LocalModRecord> = Map.new()
+        for i in 0u64..staged_recs.len() { by_id.insert(staged_recs[i].mod_id.clone(), staged_recs[i].clone()) }
+        let final_mods: Vec<LocalModRecord> = []
+        let seen: Set<str> = Set.new()
+        let warnings: Vec<str> = []
+        for i in 0u64..entries.len() {
+            match entries[i] {
+                .Staged { mod_id, display_name, enabled, expected_sha256 } => {
+                    if (by_id.remove(mod_id)) is .Some(rec) {
+                        if seen.insert(rec.mod_id.clone()) {
+                            rec.enabled = enabled
+                            if expected_sha256 is .Some(exp) {
+                                let actual = if rec.blobs.is_empty() { "" } else { rec.blobs[0u64].dir_blob.clone() }
+                                if !eq_ascii_ci(actual, exp) { warnings.push("$display_name: sha256 mismatch") }
+                            }
+                            final_mods.push(rec)
+                        }
+                    }
+                }
+                .Vault { record, enabled } => {
+                    let ok = !record.blobs.is_empty()
+                    for b in 0u64..record.blobs.len() {
+                        match vault_blob_path(citadel, record.blobs[b].dir_blob) {
+                            .Some(p) => if !is_file_path(p) { ok = false }
+                            .None => ok = false
+                        }
+                    }
+                    if !ok {
+                        warnings.push("${record.name}: skipped (Vault blob missing)")
+                        continue
+                    }
+                    if seen.insert(record.mod_id.clone()) {
+                        let rec = record.clone()
+                        rec.enabled = enabled
+                        for b in 0u64..rec.blobs.len() {
+                            rec.blobs[b].pak_number = 0u32
+                            rec.blobs[b].shard = 1u32
+                        }
+                        final_mods.push(rec)
+                    }
+                }
+            }
+        }
+        let prof = save_new_profile(paths, unique_profile_id(paths, clean), clean, clean_desc, final_mods, gameinfo)?
+        remove_dir_all_readonly(staged) catch { e => fail .Io { path: staged.clone(), detail: e.message() } }
+        ImportedProfileResult { profile: prof, warnings }
+    }
+    g.release()
+    res?
+}
+
+// ============================================================================
+// Profile summary, diff, and mod count
+// ============================================================================
+
+priv fn is_audio_category(category: Option<str>) -> bool {
+    let .Some(c) = category else { return false }
+    let lc = ascii_lower(c)
+    lc.contains("audio") || lc.contains("sound") || lc.contains("music") || lc.contains("vo")
+}
+
+priv fn sort_summary_entries(mut mods: Vec<ProfileModEntry>) {
+    mods.sort_by { a, b => { }
+        if a.enabled != b.enabled { return if a.enabled { .Less } else { .Greater } }
+        let pa = if a.pak_numbers.is_empty() { std.u32.MAX } else { a.pak_numbers[0u64] }
+        let pb = if b.pak_numbers.is_empty() { std.u32.MAX } else { b.pak_numbers[0u64] }
+        if pa != pb { return pa.cmp(pb) }
+        ascii_lower(a.name).cmp(ascii_lower(b.name))
+    }
+}
+
+pub fn profile_diff_summaries(base: ProfileSummary, target: ProfileSummary) -> ProfileDiff {
+    let base_by_id: Map<str, ProfileModEntry> = Map.new()
+    for i in 0u64..base.mods.len() { base_by_id.insert(base.mods[i].mod_id.clone(), base.mods[i].clone()) }
+    let target_ids: Set<str> = Set.new()
+    for i in 0u64..target.mods.len() { let _ = target_ids.insert(target.mods[i].mod_id.clone()) }
+    let added: Vec<ProfileModEntry> = []
+    let toggled: Vec<(ProfileModEntry, bool)> = []
+    for i in 0u64..target.mods.len() {
+        let m = target.mods[i]
+        match base_by_id.lookup(m.mod_id) {
+            .None => added.push(m.clone())
+            .Some(bm) => if bm.enabled != m.enabled { toggled.push((m.clone(), bm.enabled)) }
+        }
+    }
+    let removed: Vec<ProfileModEntry> = []
+    for i in 0u64..base.mods.len() {
+        if !target_ids.contains(base.mods[i].mod_id) { removed.push(base.mods[i].clone()) }
+    }
+    ProfileDiff { added, removed, toggled, gameinfo_differs: base.gameinfo != target.gameinfo }
+}
+
+priv fn summary_from_live(paths: GamePaths, gameinfo: Option<ProfileGameinfo>) -> ProfileSummary needs { std.sys.Fs } {
+    let grouped = list_mods_across_shards(paths.addons) catch { err => { let _ = err; [] } }
+    let mods: Vec<ProfileModEntry> = []
+    let enabled_mods: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    for i in 0u64..grouped.len() {
+        let m = grouped[i]
+        let enabled = false
+        let pak_numbers: Vec<u32> = []
+        let mod_bytes: u64 = 0u64
+        for j in 0u64..m.vpks.len() {
+            let v = m.vpks[j]
+            if v.enabled { enabled = true }
+            if (v.pak) is .Some(p) { if !pak_numbers.contains(p) { pak_numbers.push(p) } }
+            if ((try std.sys.Fs.lstat(v.file))) is .Ok(st) { mod_bytes += st.len }
+            for c in 0u64..v.chunks.len() {
+                if ((try std.sys.Fs.lstat(v.chunks[c]))) is .Ok(cst) { mod_bytes += cst.len }
+            }
+        }
+        if enabled { enabled_mods += 1u64 }
+        pak_numbers.sort()
+        total_bytes += mod_bytes
+        match m.sidecar {
+            .Some(sc_ref) => {
+                let sc = sc_ref.clone()
+                let ver: Option<str> = match sc.version_label {
+                    .Some(vl) => if !vl.is_empty() { Option.Some(vl.clone()) } else { sc.version.clone() }
+                    .None => sc.version.clone()
+                }
+                mods.push(ProfileModEntry {
+                    mod_id: sc.mod_id, name: sc.name, version: ver, enabled, pak_numbers,
+                    size_bytes: mod_bytes, source_name: sc.source, is_audio: is_audio_category(sc.category),
+                })
+            }
+            .None => {
+                let stem = strip_disabled_ext(if m.vpks.is_empty() { "" } else { path_basename(m.vpks[0u64].file) })
+                mods.push(ProfileModEntry { mod_id: "file:$stem", name: stem, enabled, pak_numbers, size_bytes: mod_bytes })
+            }
+        }
+    }
+    sort_summary_entries(mut mods)
+    ProfileSummary { total_mods: mods.len(), enabled_mods, total_bytes, mods, gameinfo: gameinfo.clone() }
+}
+
+priv fn summary_from_doc(doc: ModProfileDoc) -> ProfileSummary {
+    let local_mods = doc_local_mods(doc)
+    let mods: Vec<ProfileModEntry> = []
+    let enabled_mods: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    for i in 0u64..local_mods.len() {
+        let rec = local_mods[i]
+        if rec.enabled { enabled_mods += 1u64 }
+        let pak_numbers: Vec<u32> = []
+        let size_bytes: u64 = 0u64
+        for j in 0u64..rec.blobs.len() {
+            let b = rec.blobs[j]
+            if b.pak_number > 0u32 && !pak_numbers.contains(b.pak_number) { pak_numbers.push(b.pak_number) }
+            size_bytes += b.size_bytes
+        }
+        pak_numbers.sort()
+        total_bytes += size_bytes
+        let ver: Option<str> = match rec.version_label {
+            .Some(vl) => if !vl.is_empty() { Option.Some(vl.clone()) } else { rec.version.clone() }
+            .None => rec.version.clone()
+        }
+        mods.push(ProfileModEntry {
+            mod_id: rec.mod_id, name: rec.name, version: ver, enabled: rec.enabled, pak_numbers,
+            size_bytes, source_name: rec.source, is_audio: is_audio_category(rec.category),
+        })
+    }
+    sort_summary_entries(mut mods)
+    ProfileSummary { total_mods: mods.len(), enabled_mods, total_bytes, mods, gameinfo: doc_gameinfo(doc) }
+}
+
+pub fn profile_inspect(
+    paths: GamePaths,
+    id: str,
+) -> ProfileSummary needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    match store_read_state(paths)? {
+        .Some(state) => {
+            let doc = store_read_profile_doc(paths, id)?
+            if state.active == id { summary_from_live(paths, doc_gameinfo(doc)) } else { summary_from_doc(doc) }
+        }
+        .None => {
+            if legacy_needs_migration(paths) {
+                let loaded = profiles_load(paths)?
+                let doc = store_read_profile_doc(paths, id)?
+                if loaded.active == id { summary_from_live(paths, doc_gameinfo(doc)) } else { summary_from_doc(doc) }
+            } else if id == DEFAULT_PROFILE_ID {
+                summary_from_live(paths, .None)
+            } else {
+                fail .Unknown
+            }
+        }
+    }
+}
+
+pub fn profile_mod_count(paths: GamePaths, id: str) -> u64 needs { std.sys.Fs } {
+    match (try store_read_state(paths)) {
+        .Ok(.Some(state)) => {
+            if state.active == id {
+                (list_mods_across_shards(paths.addons) catch { err => { let _ = err; Vec.new<InstalledMod>() } }).len()
+            } else {
+                match (try store_read_profile_doc(paths, id)) {
+                    .Ok(doc) => doc_local_mods(doc).len()
+                    .Err(_) => 0u64
+                }
+            }
+        }
+        .Ok(.None) => if id == DEFAULT_PROFILE_ID { (list_mods_across_shards(paths.addons) catch { err => { let _ = err; Vec.new<InstalledMod>() } }).len() } else { 0u64 }
+        .Err(_) => 0u64
+    }
+}
+
+// ============================================================================
+// Portable `mp1` v1.1 export & Interchange profile export
+// ============================================================================
+
+priv fn safe_vpk_stem_from(candidate: str) -> Option<str> {
+    let t = candidate.trim()
+    let stem = if t.ends_with(".vpk") || t.ends_with(".VPK") { t[0u64..(t.len() - 4u64)] } else { return .None }
+    if stem.is_empty() || stem == "." || stem.contains("..") || stem.contains("/") || stem.contains("\\") { return .None }
+    .Some(stem.clone())
+}
+
+pub fn export_portable(
+    paths: GamePaths,
+    id: str,
+    remote_of: |str| -> Option<PortableOrigin>,
+    include_gameinfo: bool,
+    include_crosshair: bool,
+) -> PortableExport needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    export_portable_selected(paths, id, remote_of, .None, include_gameinfo, include_crosshair)?
+}
+
+pub fn export_portable_selected(
+    paths: GamePaths,
+    id: str,
+    remote_of: |str| -> Option<PortableOrigin>,
+    selected_mod_ids: Option<Set<str>>,
+    include_gameinfo: bool,
+    include_crosshair: bool,
+) -> PortableExport needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let g = acquire_install_guard(paths.addons)?
+    let p = g.permit()
+    let source_res = try {
+        let profiles = load_with_permit(paths, .Some(p))?
+        let _ = find_profile(profiles, id)?
+        if profiles.active == id { let _ = capture_live_into_profile(paths, id, p)? }
+        store_read_profile_doc(paths, id)?
+    }
+    g.release()
+    let source_doc = source_res?
+    let ext = source_doc.shiv_extension() ?? ShivExtension.empty()
+    let raw_local = doc_local_mods(source_doc)
+    let local_mods: Vec<LocalModRecord> = []
+    for i in 0u64..raw_local.len() {
+        let rec = raw_local[i]
+        if selected_mod_ids is .Some(allowed) { if !allowed.contains(rec.mod_id) { continue } }
+        local_mods.push(rec.clone())
+    }
+
+    let portable_mods: Vec<PortableMod> = []
+    let warnings: Vec<str> = []
+    let integrity: Map<str, str> = Map.new()
+    for i in 0u64..local_mods.len() {
+        let rec = local_mods[i]
+        let .Some(origin) = remote_of(rec.mod_id) else {
+            warnings.push("${rec.name}: omitted (local or non-GameBanana mod)")
+            continue
+        }
+        if origin.submission_id == 0u64 {
+            warnings.push("${rec.name}: omitted (local or non-GameBanana mod)")
+            continue
+        }
+        if !rec.blobs.is_empty() { integrity.insert(std.text.show(origin.submission_id), rec.blobs[0u64].dir_blob.clone()) }
+        let vpk_stem: Option<str> = match origin.original_file_name { .Some(on) => safe_vpk_stem_from(on), .None => .None }
+        if vpk_stem.is_none() {
+            if (rec.files) is .Some(fl) {
+                for f in 0u64..fl.len() {
+                    if (safe_vpk_stem_from(fl[f])) is .Some(st) {
+                        vpk_stem = .Some(st)
+                        break
+                    }
+                }
+            }
+        }
+        let vpk_index: Option<u32> = if vpk_stem.is_some() { .Some(0u32) } else { .None }
+        portable_mods.push(PortableMod {
+            source: "gamebanana"
+            mod_ref: .GameBanana {
+                submission_id: origin.submission_id, file_id: origin.file_id ?? 0u64,
+                section: .Some(if origin.is_audio { "Sound" } else { "Mod" }), vpk_index, vpk_stem,
+            }
+            enabled: rec.enabled
+            priority: portable_mods.len().to_u32()
+            hint: .Some(ModHint { name: .Some(rec.name), category: rec.category, hero: rec.hero, thumbnail_url: rec.thumbnail_url, file_label: origin.file_label })
+        })
+    }
+
+    let out = ModProfileDoc {
+        format: MODPROFILE_FORMAT, schema_version: MODPROFILE_SCHEMA_VERSION, game: GameIdentity.deadlock(),
+        exported_at: .Some(rfc3339_utc_now()), exported_by: .Some(ToolInfo.shiv()),
+        profile: source_doc.profile, mods: portable_mods, extensions_json: source_doc.extensions_json,
+    }
+    ext.local = .None
+    ext.integrity = integrity
+    out.set_shiv_extension(ext) catch { e => fail .ModProfile { err: e } }
+    PortableExport { doc: modprofile_strip_local_for_export(out, include_gameinfo, include_crosshair), warnings }
+}
+
+pub fn export_interchange_profile(
+    paths: GamePaths,
+    id: str,
+    dest: str,
+    profile_name: Option<str>,
+    profiles: Vec<InterchangeProfile>,
+    crosshairs: Vec<InterchangeCrosshair>,
+    remote_of: |str| -> Option<RemoteRef>,
+) -> ExportReport needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    if path_exists(std.path.join(dest, INTERCHANGE_MANIFEST)) { fail .Interchange { err: .DestinationExists { path: dest.clone() } } }
+    let .Some(state) = store_read_state(paths)? else {
+        if id == DEFAULT_PROFILE_ID {
+            return interchange_export_into_with_extras(paths.addons, dest, profile_name, profiles, crosshairs, remote_of) catch { e => fail .Interchange { err: e } }
+        }
+        fail .Unknown
+    }
+    if state.active == id {
+        return interchange_export_into_with_extras(paths.addons, dest, profile_name, profiles, crosshairs, remote_of) catch { e => fail .Interchange { err: e } }
+    }
+    let tmp_dir = materialize_doc_into_temp(profile_citadel_dir(paths)?, store_read_profile_doc(paths, id)?)?
+    let res = try interchange_export_into_with_extras(tmp_dir, dest, profile_name, profiles, crosshairs, remote_of)
+    let _ = try remove_dir_all_readonly(tmp_dir)
+    match res { .Ok(report) => report, .Err(e) => fail .Interchange { err: e } }
+}

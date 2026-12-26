@@ -1,0 +1,194 @@
+/// Installed mods screen view with single-primary-CTA header, drag-to-reorder load order
+/// (`on_input` + `v.spring`), local/URL install modal, drop banner, and conflict inspector modal.
+namespace shiv_ui
+
+priv fn inst_spring_token() -> ui.motion.Token {
+    let sp = ui.motion.Spring { duration: 0.12, bounce: 0.0 }
+    ui.motion.Token { enter: sp, exit: sp }
+}
+
+priv fn draw_install_modal(
+    m: InstallModalState,
+    p: Palette,
+    mut v: ui.View<InstalledMsg>,
+) {
+    scr_modal(mut v, "install-modal", .Normal, "Install a Mod", p, .CloseInstallModal, |mut v| {
+        let tabs: [str] = ["Local file", "From URL"]
+        scr_tabs(mut v, "mode-tabs", tabs, if m.mode_url { 1u64 } else { 0u64 }, p, |_| .ToggleInstallMode)
+        let muted_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+        let helper = if m.mode_url {
+            "Paste a direct HTTPS archive link or GameBanana mod URL. Shiv enforces TLS and size caps."
+        } else {
+            "Select a .vpk, .zip, .7z, .rar, or .tar archive. Paths are validated inside InstallGuard."
+        }
+        v.text("helper", helper, muted_st)
+        let hint = if m.mode_url { "https://gamebanana.com/mods/..." } else { "/path/to/mod.vpk" }
+        scr_field(mut v, "inst-input", hint, m.input, p, .Fill, { move text => .SetInstallInput { text } })
+        if m.error is .Some(err) {
+            scr_notice(mut v, "inst-err", err, p, 3u8)
+        }
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+            scr_btn(mut v, "cancel", "Cancel", p, .Neutral, false, .CloseInstallModal)
+            scr_btn(mut v, "submit", "Install", p, .Primary, false, .SubmitInstall)
+        })
+    })
+}
+
+/// Draw the full Installed screen.
+pub fn draw_installed(
+    s: InstalledState,
+    p: Palette,
+    lang: str,
+    mut v: ui.View<InstalledMsg>,
+) {
+    let _ = lang
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.all(20.0) })
+    let upd_count = installed_update_count(s)
+    let sub = "${count_noun(s.entries.len(), "installed mod", "installed mods")}  ·  ${count_noun(upd_count, "update", "updates")} available"
+    v.stack("installed-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("installed-main", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: bg_st }, |mut v| {
+            // Action hierarchy per docs/design.md: at most ONE Primary CTA per header.
+            scr_page_header(mut v, "hdr", "Installed Mods", sub, p, |mut v| {
+                scr_btn(mut v, "check", "Check updates", p, .Ghost, s.checking_updates, .CheckUpdates)
+                if upd_count > 0u64 {
+                    scr_btn(mut v, "install", "Install a mod", p, .Neutral, false, .OpenInstallModal { mode_url: false })
+                    scr_btn(mut v, "upd-all", "Update all ($upd_count)", p, .Primary, false, .UpdateAll)
+                } else {
+                    scr_btn(mut v, "install", "Install a mod", p, .Primary, false, .OpenInstallModal { mode_url: false })
+                }
+            })
+            if s.notice is .Some(msg) {
+                scr_notice(mut v, "notice", msg, p, 1u8)
+            }
+            if s.drop_banner_active {
+                scr_notice(mut v, "drop-banner", "Drop .vpk, .zip, .7z, or .rar archives here to install into the next free pak slot.", p, 0u8)
+            }
+            v.row("toolbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                scr_field(mut v, "search", "Filter installed mods...", s.search, p, .Fill, { move text => .SetSearch { text } })
+                scr_btn(mut v, "url-inst", "Install URL", p, .Neutral, false, .OpenInstallModal { mode_url: true })
+            })
+            let low_q = shiv_core.ascii_lower(s.search.trim())
+            let token = inst_spring_token()
+            let card_st = scr_card_style(mut v, p, 0.0, 4.0)
+            let slot_st = scr_mono_style(mut v, 11.5, p.accent)
+            let title_st = scr_text_style(mut v, 13.5, ui.FACE_SEMIBOLD, p.text)
+            let meta_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+            let mono_st = scr_mono_style(mut v, 11.0, p.text_subtle)
+            v.scroll("order-scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                if s.entries.is_empty() {
+                    scr_empty_state(mut v, "empty", "No mods installed", "Use Browse or Install a mod to populate your Deadlock load order.", p)
+                } else {
+                    v.col("order-card", ui.Box { w: .Fill, h: .Hug, style: card_st }, |mut v| {
+                        let shown: u64 = 0u64
+                        for i in 0u64..s.entries.len() {
+                            let e = s.entries[i]
+                            if !low_q.is_empty() {
+                                let name_low = shiv_core.ascii_lower(e.name)
+                                let hero_low = shiv_core.ascii_lower(e.hero)
+                                if !name_low.contains(low_q) && !hero_low.contains(low_q) {
+                                    continue
+                                }
+                            }
+                            if shown > 0u64 {
+                                scr_divider_h(mut v, "rdiv-$i", p)
+                            }
+                            shown += 1u64
+                            let is_dragged = s.drag.dragging_idx is .Some(di) && di == i
+                            let is_drop_target = s.drag.hover_idx is .Some(hi) && hi == i && s.drag.dragging_idx is .Some(di) && di != i
+                            let lift_target: f32 = if is_dragged { 1.0 } else { 0.0 }
+                            let lift = v.spring("drag-lift-$i", lift_target, token)
+                            let target_y: f32 = if is_dragged { s.drag.drag_y_offset } else { 0.0 }
+                            let _ = v.spring("drag-y-$i", target_y, token)
+                            let row_bg = if is_dragged || is_drop_target { p.accent_soft } else { ui.Color.clear() }
+                            let row_border: Option<ui.Color> = if is_drop_target { .Some(p.accent) } else { .None }
+                            let row_st = v.style(ui.Style {
+                                bg: .Some(row_bg)
+                                hover_bg: .Some(tint(p, 0.05))
+                                border: row_border
+                                border_w: if is_drop_target { 1.0 } else { 0.0 }
+                                scale: 1.0 + lift * 0.015
+                                pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 }
+                            })
+                            let pad_slot = if e.pak_slot < 10u32 { "0${e.pak_slot}" } else { "${e.pak_slot}" }
+                            v.row("row-$i", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }, |mut v| {
+                                v.on_input({ move ev =>
+                                    match ev.kind {
+                                        .Down { button: .Left, .. } => {
+                                            if ev.x < 46.0 {
+                                                .Send(.DragStart { idx: i, y: ev.y + ev.rect.y })
+                                            } else {
+                                                .Pass
+                                            }
+                                        }
+                                        .Move => {
+                                            if is_dragged {
+                                                .Send(.DragMove { y: ev.y + ev.rect.y })
+                                            } else {
+                                                .Pass
+                                            }
+                                        }
+                                        .Up { .. } => {
+                                            if is_dragged { .Send(.DragEnd) } else { .Pass }
+                                        }
+                                        .Cancel => {
+                                            if is_dragged { .Send(.DragCancel) } else { .Pass }
+                                        }
+                                        _ => .Pass
+                                    }
+                                })
+                                // Slot handle
+                                v.col("slot-box", ui.Box { w: .Fixed { pt: 44.0 }, h: .Hug, gap: 2.0, align: .Center }, |mut v| {
+                                    v.text("pak", "#$pad_slot", slot_st)
+                                    v.text("grip", if e.position_locked { "lock" } else { "drag" }, mono_st)
+                                })
+                                // Toggle
+                                scr_switch(mut v, "sw", "", e.enabled, p, .ToggleEnabled { mod_id: e.mod_id.clone() })
+                                // Details
+                                v.col("mid", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                                    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                        v.text("name", e.name, title_st)
+                                        if e.is_complock {
+                                            scr_pill_accent(mut v, "cl", "CompLock", p)
+                                        }
+                                        if !e.hero.is_empty() {
+                                            scr_pill_neutral(mut v, "hero", e.hero, p)
+                                        }
+                                        if e.has_update {
+                                            scr_pill_warn(mut v, "upd", "Update -> ${e.latest_version ?? "new"}", p)
+                                        }
+                                        if e.conflict_count > 0u64 {
+                                            scr_btn(mut v, "conf", count_noun(e.conflict_count, "conflict", "conflicts"), p, .Danger, false, .OpenConflicts { mod_id: e.mod_id.clone() })
+                                        }
+                                    })
+                                    v.text("meta", "v${e.version}  ·  ${e.file_name}  ·  ${shiv_app.fmt_bytes(e.size_bytes)}", meta_st)
+                                })
+                                // Row actions
+                                v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                    if e.has_update {
+                                        scr_btn(mut v, "upd", "Update", p, .Selected, false, .UpdateOne { mod_id: e.mod_id.clone() })
+                                    }
+                                    v.row("up-box", ui.Box { w: .Fixed { pt: 40.0 }, h: .Hug, justify: .Center }, |mut v| {
+                                        scr_btn(mut v, "up", "Up", p, .Ghost, e.position_locked || i == 0u64, .MoveUp { idx: i })
+                                    })
+                                    v.row("dn-box", ui.Box { w: .Fixed { pt: 40.0 }, h: .Hug, justify: .Center }, |mut v| {
+                                        scr_btn(mut v, "dn", "Dn", p, .Ghost, e.position_locked || i + 1u64 >= s.entries.len(), .MoveDown { idx: i })
+                                    })
+                                    v.row("lk-box", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug, justify: .Center }, |mut v| {
+                                        scr_btn(mut v, "lock", if e.position_locked { "Unlock" } else { "Pin" }, p, .Ghost, false, .ToggleLock { mod_id: e.mod_id.clone() })
+                                    })
+                                    scr_btn(mut v, "rm", "Remove", p, .Ghost, false, .RemoveMod { mod_id: e.mod_id.clone() })
+                                })
+                            })
+                        }
+                    })
+                }
+            })
+        })
+        if s.install_modal.open {
+            draw_install_modal(s.install_modal, p, mut v)
+        }
+        if s.conflict_modal is .Some(cm) {
+            draw_conflict_modal(mut v, cm, p, .CloseConflicts, |mid| .RevealMod { mod_id: mid.clone() })
+        }
+    })
+}

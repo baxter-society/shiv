@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// NM animation dependency closure validation (`.vmdl_c` -> `.vnmskel_c`, `.vnmgraph_c`, `.vnmclip_c`).
+namespace shiv_repair
+
+@derive(Eq, Show, Copy)
+pub enum AnimationDependencyStatus {
+    Verified
+    Unresolved
+    NotChecked
+}
+
+pub fn AnimationDependencyStatus.as_str(s: AnimationDependencyStatus) -> str {
+    match s {
+        .Verified => "verified"
+        .Unresolved => "unresolved"
+        .NotChecked => "notChecked"
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum AnimationDependencyIssueKind {
+    MissingResource
+    UnreadableResource
+    InvalidSkeleton
+    AnimationMapping
+    NotChecked
+}
+
+pub fn AnimationDependencyIssueKind.as_str(k: AnimationDependencyIssueKind) -> str {
+    match k {
+        .MissingResource => "missingResource"
+        .UnreadableResource => "unreadableResource"
+        .InvalidSkeleton => "invalidSkeleton"
+        .AnimationMapping => "animationMapping"
+        .NotChecked => "notChecked"
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AnimationDependencyIssue {
+    pub resource: str
+    pub kind: str
+    pub detail: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AnimationDependencySummary {
+    pub status: str
+    pub checked_resources: u64
+    pub issues: Vec<AnimationDependencyIssue>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AnimationDependencyCheck {
+    pub mod_id: str
+    pub file_path: str
+    pub before: AnimationDependencySummary
+    pub after: AnimationDependencySummary
+}
+
+pub fn AnimationDependencySummary.empty() -> AnimationDependencySummary {
+    AnimationDependencySummary {
+        status: AnimationDependencyStatus.NotChecked.as_str(),
+        checked_resources: 0u64,
+        issues: [],
+    }
+}
+
+pub fn AnimationDependencySummary.add_issue(
+    mut summary: AnimationDependencySummary,
+    resource: str,
+    kind: AnimationDependencyIssueKind,
+    detail: str,
+) {
+    summary.issues.push(AnimationDependencyIssue {
+        resource: resource.clone(),
+        kind: kind.as_str(),
+        detail: detail.clone(),
+    })
+    if kind is .NotChecked {
+        if summary.status != AnimationDependencyStatus.Unresolved.as_str() {
+            summary.status = AnimationDependencyStatus.NotChecked.as_str()
+        }
+    } else {
+        summary.status = AnimationDependencyStatus.Unresolved.as_str()
+    }
+}
+
+pub fn AnimationDependencySummary.finalize(mut summary: AnimationDependencySummary) {
+    if summary.issues.is_empty() && summary.checked_resources > 0u64 {
+        summary.status = AnimationDependencyStatus.Verified.as_str()
+    }
+}
+
+/// Extract referenced NM skeleton / graph paths from a compiled model's KV3 root.
+pub fn model_nm_graph_refs(model: source2.Kv3Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if kv3_value_get_ci(model, "m_animGraph2Refs") is .Some(.Array(items)) {
+        for item in items {
+            if item is .String(s) {
+                if !s.is_empty() { out.push(s.clone()) }
+            } else if kv3_value_get_str_ci(item, "m_sGraphName") is .Some(s) {
+                if !s.is_empty() { out.push(s) }
+            }
+        }
+    }
+    if kv3_value_get_ci(model, "m_vecNmSkeletonRefs") is .Some(.Array(skels)) {
+        for s in skels {
+            if s is .String(p) {
+                if !p.is_empty() { out.push(p.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// Check the NM animation dependency closure for a single compiled model resource.
+pub fn check_model_animation_dependencies(
+    mut resources: ResourceSnapshot,
+    repaired: Map<str, Vec<u8>>,
+    model_path: str,
+    bytes: [u8],
+) -> Option<AnimationDependencySummary> needs { std.sys.Fs } {
+    let decoded = try decode_compiled_resource(bytes, model_path)
+    let .Ok(dec) = decoded else {
+        let s = AnimationDependencySummary.empty()
+        s.add_issue(model_path, .UnreadableResource, "Model animation bindings could not be decoded")
+        return .Some(s)
+    }
+    let has_graphs = kv3_value_get_ci(dec.root, "m_animGraph2Refs") is .Some(.Array(g)) && !g.is_empty()
+    let has_skels = kv3_value_get_ci(dec.root, "m_vecNmSkeletonRefs") is .Some(.Array(sk)) && !sk.is_empty()
+    if !has_graphs && !has_skels {
+        return .None
+    }
+    let summary = AnimationDependencySummary.empty()
+    let skeletons: Set<str> = Set.new()
+    if kv3_value_get_ci(dec.root, "m_vecNmSkeletonRefs") is .Some(.Array(sk_arr)) {
+        for item in sk_arr {
+            if item is .String(raw) {
+                if source2.normalize_resource_path(raw) is .Some(norm) {
+                    let key = normalize_rel_path(norm)
+                    if key.ends_with(".vnmskel_c") {
+                        let _ = skeletons.insert(key)
+                    }
+                }
+            }
+        }
+    }
+    if skeletons.len() == 0u64 {
+        summary.add_issue(model_path, .NotChecked, "Model animation bindings are incomplete or use an unsupported layout")
+        return .Some(summary)
+    }
+    let visited: Set<str> = Set.new()
+    let pending: Vec<str> = []
+    for sk in skeletons.items_view() {
+        pending.push(sk.clone())
+    }
+    if kv3_value_get_ci(dec.root, "m_animGraph2Refs") is .Some(.Array(g_arr)) {
+        for item in g_arr {
+            let ref_opt: Option<str> = match item {
+                .String(s) => .Some(s.clone())
+                _ => kv3_value_get_str_ci(item, "m_sGraphName")
+            }
+            if ref_opt is .Some(raw) {
+                if source2.normalize_resource_path(raw) is .Some(norm) {
+                    let key = normalize_rel_path(norm)
+                    if key.ends_with(".vnmgraph_c") {
+                        pending.push(key)
+                    }
+                }
+            }
+        }
+    }
+    while !pending.is_empty() {
+        let cur = pending.pop() catch { NotFound { .. } => break }
+        if visited.contains(cur) { continue }
+        if visited.len() >= 4096u64 {
+            summary.add_issue(cur, .NotChecked, "Animation dependency traversal limit reached")
+            break
+        }
+        let _ = visited.insert(cur.clone())
+        let data_opt: Option<Vec<u8>> = match repaired.get_cloned(cur) {
+            .Some(b) => .Some(b)
+            .None => {
+                match (try resources.resolve(cur)) {
+                    .Ok(.Some((_, b))) => .Some(b)
+                    .Ok(.None) => {
+                        summary.add_issue(cur, .MissingResource, "Referenced animation resource is missing")
+                        .None
+                    }
+                    .Err(_) => {
+                        summary.add_issue(cur, .UnreadableResource, "Animation resource could not be decoded")
+                        .None
+                    }
+                }
+            }
+        }
+        let .Some(node_bytes) = data_opt else { continue }
+        if cur.ends_with(".vnmskel_c") {
+            if validate_skeleton_bytes(node_bytes.view_of(), cur) {
+                summary.checked_resources += 1u64
+            } else {
+                summary.add_issue(cur, .InvalidSkeleton, "Invalid bone names, parent hierarchy, or reference poses")
+            }
+        } else if cur.ends_with(".vnmclip_c") {
+            let dec_res = try decode_compiled_resource(node_bytes.view_of(), cur)
+            match dec_res {
+                .Ok(cdec) => {
+                    summary.checked_resources += 1u64
+                    if kv3_value_get_str_ci(cdec.root, "m_skeleton") is .Some(sk_ref) {
+                        if source2.normalize_resource_path(sk_ref) is .Some(sn) {
+                            let sk_key = normalize_rel_path(sn)
+                            if !skeletons.contains(sk_key) {
+                                summary.add_issue(cur, .AnimationMapping, "Clip targets skeleton $sk_key not listed on model")
+                            }
+                        }
+                    }
+                }
+                .Err(_) => summary.add_issue(cur, .UnreadableResource, "Animation resource could not be decoded")
+            }
+        } else if cur.ends_with(".vnmgraph_c") {
+            let dec_res = try decode_compiled_resource(node_bytes.view_of(), cur)
+            match dec_res {
+                .Ok(gdec) => {
+                    summary.checked_resources += 1u64
+                    if kv3_value_get_str_ci(gdec.root, "m_skeleton") is .Some(sk_ref) {
+                        if source2.normalize_resource_path(sk_ref) is .Some(sn) {
+                            let sk_key = normalize_rel_path(sn)
+                            if !skeletons.contains(sk_key) {
+                                summary.add_issue(cur, .AnimationMapping, "Graph targets skeleton $sk_key not listed on model")
+                            }
+                        }
+                    }
+                    // Follow child clip/graph references found in RERL block if present.
+                    if (try source2.resource_parse(node_bytes.view_of())) is .Ok(res) {
+                        let rerl_refs = extract_rerl_paths(res)
+                        for r in rerl_refs {
+                            let rk = normalize_rel_path(r)
+                            if rk.ends_with(".vnmclip_c") || rk.ends_with(".vnmgraph_c") {
+                                if !visited.contains(rk) {
+                                    pending.push(rk)
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(_) => summary.add_issue(cur, .UnreadableResource, "Animation resource could not be decoded")
+            }
+        }
+    }
+    summary.finalize()
+    .Some(summary)
+}
+
+/// Parse resource path strings from a Source 2 resource's `RERL` block.
+pub fn extract_rerl_paths(res: source2.Resource) -> Vec<str> {
+    let rerl_tag: [u8; 4] = [82u8, 69u8, 82u8, 76u8]
+    let .Some(block) = res.find_block(rerl_tag) else { return [] }
+    if block.len < 8u64 { return [] }
+    let offset = read_u32_le(block, 0u64).to_u64()
+    let count = read_u32_le(block, 4u64).to_u64()
+    let out: Vec<str> = []
+    if offset > block.len { return out }
+    for i in 0u64..count {
+        let entry_at = offset + i * 16u64
+        if entry_at + 16u64 > block.len { break }
+        let str_rel = read_u32_le(block, entry_at + 8u64).to_u64()
+        let str_at = entry_at + 8u64 + str_rel
+        if str_at >= block.len { continue }
+        let end = str_at
+        while end < block.len && block[end] != 0u8 {
+            end += 1u64
+        }
+        if (try std.text.from_utf8_slice(block[str_at..end])) is .Ok(s) {
+            if !s.is_empty() {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+/// Validate basic structural invariants of a compiled `.vnmskel_c` skeleton resource.
+pub fn validate_skeleton_bytes(bytes: [u8], path: str) -> bool {
+    let decoded = try decode_compiled_resource(bytes, path)
+    let .Ok(dec) = decoded else { return false }
+    let .Some(.Array(bones)) = kv3_value_get_ci(dec.root, "m_boneIDs") else { return false }
+    let .Some(.Array(parents)) = kv3_value_get_ci(dec.root, "m_parentIndices") else { return false }
+    if bones.is_empty() || bones.len() != parents.len() {
+        return false
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0u64..bones.len() {
+        let .String(name) = bones[i] else { return false }
+        if name.is_empty() || !seen.insert(name.clone()) {
+            return false
+        }
+        let parent_idx = match parents[i] {
+            .Int(n) => n
+            _ => return false
+        }
+        if parent_idx < -1i64 || parent_idx >= i.to_i64() {
+            return false
+        }
+    }
+    true
+}

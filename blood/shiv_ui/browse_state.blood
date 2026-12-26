@@ -1,0 +1,417 @@
+/// Browse screen state, `CatalogIndex` query integration, thumbnails, and message handling.
+namespace shiv_ui
+
+/// Async catalog loading state machine.
+@derive(Eq, Show)
+pub enum BrowseLoadStatus {
+    Idle
+    Loading
+    Ready
+    Error { detail: str }
+}
+
+/// Grid vs List layout toggle for catalog results.
+@derive(Copy, Eq, Show)
+pub enum BrowseViewMode {
+    Grid
+    List
+}
+
+/// Typed messages for the Browse screen.
+pub enum BrowseMsg {
+    SetSearch { text: str }
+    ClearSearch
+    SetHero { hero: Option<str> }
+    ToggleHeroPopover
+    SetCategory { category: Option<str> }
+    SetSort { sort: shiv_api.SortKey }
+    CycleSource
+    ToggleHideNsfw
+    ToggleViewMode
+    OpenDetail { mod_id: str }
+    CloseDetail
+    SetDetailTab { tab: DetailTab }
+    ToggleDetailNsfw
+    InstallOrUpdateMod { mod_id: str }
+    OpenComponentPicker { mod_id: str }
+    CloseComponentPicker
+    ToggleComponent { component_id: str }
+    ConfirmComponents
+    OpenRegistries
+    CloseRegistries
+    SetRegistryUrl { url: str }
+    AddRegistry
+    ToggleRegistry { idx: u64 }
+    RemoveRegistry { idx: u64 }
+    ScrollWindow { first: u64, end: u64 }
+    RetryLoad
+}
+
+/// Complete state of the Browse catalog screen.
+pub struct BrowseState {
+    pub status: BrowseLoadStatus = .Idle
+    pub mods: Vec<shiv_api.ModDto> = []
+    pub index: shiv_api.CatalogIndex = shiv_api.CatalogIndex {}
+    pub filtered: Vec<u32> = []
+    pub search: str = ""
+    pub active_hero: Option<str> = .None
+    pub active_category: Option<str> = .None
+    pub active_source: shiv_app.SourceKey = .All
+    pub sort: shiv_api.SortKey = .MostDownloaded
+    pub hide_nsfw: bool = true
+    pub gamebanana_enabled: bool = true
+    pub hero_popover_open: bool = false
+    pub view_mode: BrowseViewMode = .Grid
+    pub installed_ids: Set<str> = Set.new()
+    pub update_ids: Set<str> = Set.new()
+    pub revealed_nsfw: Set<str> = Set.new()
+    pub detail: Option<ModDetailState> = .None
+    pub component_picker: Option<ComponentPickerState> = .None
+    pub registries_open: bool = false
+    pub registries: Vec<shiv_core.AddedSource> = []
+    pub registry_url_input: str = ""
+    pub registry_error: Option<str> = .None
+    pub thumb_cache: shiv_app.ThumbCache = default_thumb_cache()
+    pub thumb_slots: Map<str, ui.ImageId> = Map.new()
+    pub scroll_first: u64 = 0u64
+    pub scroll_anchor: u64 = 0u64
+    pub scroll_top: f32 = 0.0
+    pub col_rev: u64 = 1u64
+    pub row_rev: u64 = 1u64
+    pub notice: Option<str> = .None
+}
+
+priv fn default_thumb_cache() -> shiv_app.ThumbCache {
+    shiv_app.ThumbCache.new(16_777_216u64)
+}
+
+/// Create an empty initialized `BrowseState`.
+pub fn browse_new() -> BrowseState {
+    BrowseState { thumb_cache: default_thumb_cache() }
+}
+
+/// Rebuild the compact SoA `CatalogIndex` from `s.mods` and rerun the active query.
+pub fn browse_rebuild_index(mut s: BrowseState) {
+    s.index = shiv_api.CatalogIndex.build(s.mods.view_of())
+    browse_apply_filter(mut s)
+}
+
+/// Query `s.index` into `s.filtered` (reusing allocation) and apply source/NSFW filters.
+pub fn browse_apply_filter(mut s: BrowseState) {
+    let heroes: Vec<str> = match s.active_hero {
+        .Some(h) => [h.clone()]
+        .None => []
+    }
+    let search_opt: Option<str> = if s.search.trim().is_empty() {
+        .None
+    } else {
+        .Some(s.search.trim().clone())
+    }
+    let q = shiv_api.ModQuery {
+        search: search_opt
+        sort: s.sort
+        category: s.active_category.clone()
+        heroes
+        author_id: .None
+        page: 0u64
+        page_size: 20_000u64
+    }
+    s.index.query_into(q, mut s.filtered)
+    // Apply source filter and hide-NSFW filter in-place to avoid allocating a fresh Vec per keystroke.
+    let write_ix = 0u64
+    let n = s.filtered.len()
+    for read_ix in 0u64..n {
+        let raw_idx = s.filtered[read_ix]
+        let i = raw_idx.to_u64()
+        if i >= s.mods.len() { continue }
+        let m = s.mods[i]
+        if s.hide_nsfw && m.is_nsfw { continue }
+        let is_community = m.id.starts_with(shiv_core.REGISTRY_ID_PREFIX)
+        let keep_src = match s.active_source {
+            .All => true
+            .Catalog => !is_community
+            .Added { .. } => is_community
+        }
+        if keep_src {
+            s.filtered[write_ix] = raw_idx
+            write_ix += 1u64
+        }
+    }
+    while s.filtered.len() > write_ix {
+        let _ = try s.filtered.pop()
+    }
+    s.scroll_first = 0u64
+    s.scroll_anchor = 0u64
+    s.scroll_top = 0.0
+    s.col_rev += 1u64
+    s.row_rev += 1u64
+}
+
+/// Find a mod DTO by `mod_id`.
+pub fn browse_find_mod(s: BrowseState, mod_id: str) -> Option<shiv_api.ModDto> {
+    for m in s.mods {
+        if m.id == mod_id { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Open the detail modal for `mod_id` if present in `s.mods`.
+pub fn browse_open_detail(mut s: BrowseState, mod_id: str) {
+    let .Some(dto) = browse_find_mod(s, mod_id) else { return }
+    let installed = s.installed_ids.contains(dto.id)
+    let has_update = s.update_ids.contains(dto.id)
+    let revealed = s.revealed_nsfw.contains(dto.id)
+    let d = mod_detail_open(dto, ModStatusFlags { installed, has_update, nsfw_revealed: revealed })
+    if dto.id.starts_with(shiv_core.REGISTRY_ID_PREFIX) {
+        d.has_component_plan = true
+    }
+    s.detail = .Some(d)
+    s.col_rev += 1u64
+}
+
+/// Open the custom `dmm-source` registries manager modal.
+pub fn browse_open_registries(mut s: BrowseState) {
+    s.registries_open = true
+    s.registry_error = .None
+    s.col_rev += 1u64
+}
+
+/// Return a human-readable label for `shiv_api.SortKey`.
+pub fn browse_sort_label(sort: shiv_api.SortKey) -> str {
+    match sort {
+        .Newest => "Newest"
+        .Updated => "Updated"
+        .MostDownloaded => "Downloads"
+        .MostLiked => "Likes"
+        .Name => "Name"
+    }
+}
+
+/// Return a human-readable label for `shiv_app.SourceKey`.
+pub fn browse_source_label(src: shiv_app.SourceKey) -> str {
+    match src {
+        .All => "All sources"
+        .Catalog => "Deadlock Mods"
+        .Added { origin: _, source_id } => source_id.clone()
+    }
+}
+
+/// Seed rich showcase mods, installed badges, update badges, and registries.
+pub fn seed_browse_sample(mut s: BrowseState) {
+    s.status = .Ready
+    s.mods = sample_catalog_mods()
+    s.registries = sample_registries()
+    s.installed_ids = Set.new()
+    s.installed_ids.insert("haze-crimson-coat")
+    s.installed_ids.insert("seven-storm-fx")
+    s.installed_ids.insert("bebop-brass-overhaul")
+    s.update_ids = Set.new()
+    s.update_ids.insert("seven-storm-fx")
+    s.revealed_nsfw = Set.new()
+    s.active_source = .All
+    s.active_hero = .None
+    s.active_category = .None
+    s.hide_nsfw = false
+    s.notice = .None
+    browse_rebuild_index(mut s)
+}
+
+/// Handle a `BrowseMsg` and update `s`.
+pub fn update_browse(
+    mut s: BrowseState,
+    move msg: BrowseMsg,
+    mut cmds: ui.Cmds<BrowseMsg>,
+) {
+    let _ = cmds.len()
+    match msg {
+        .SetSearch { text } => {
+            s.search = text
+            browse_apply_filter(mut s)
+        }
+        .ClearSearch => {
+            s.search = ""
+            browse_apply_filter(mut s)
+        }
+        .SetHero { hero } => {
+            s.active_hero = hero
+            s.hero_popover_open = false
+            browse_apply_filter(mut s)
+        }
+        .ToggleHeroPopover => {
+            s.hero_popover_open = !s.hero_popover_open
+            s.col_rev += 1u64
+        }
+        .SetCategory { category } => {
+            s.active_category = category
+            browse_apply_filter(mut s)
+        }
+        .SetSort { sort } => {
+            s.sort = sort
+            browse_apply_filter(mut s)
+        }
+        .CycleSource => {
+            s.active_source = match s.active_source {
+                .All => .Catalog
+                .Catalog => {
+                    if !s.registries.is_empty() {
+                        let r = s.registries[0]
+                        .Added { origin: r.origin.clone(), source_id: r.source_id.clone() }
+                    } else {
+                        .All
+                    }
+                }
+                .Added { .. } => .All
+            }
+            browse_apply_filter(mut s)
+        }
+        .ToggleHideNsfw => {
+            s.hide_nsfw = !s.hide_nsfw
+            browse_apply_filter(mut s)
+        }
+        .ToggleViewMode => {
+            s.view_mode = match s.view_mode {
+                .Grid => .List
+                .List => .Grid
+            }
+            s.col_rev += 1u64
+            s.row_rev += 1u64
+        }
+        .OpenDetail { mod_id } => {
+            browse_open_detail(mut s, mod_id)
+        }
+        .CloseDetail => {
+            s.detail = .None
+            s.col_rev += 1u64
+        }
+        .SetDetailTab { tab } => {
+            if s.detail is .Some(d) {
+                let updated = d.clone()
+                updated.active_tab = tab
+                s.detail = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .ToggleDetailNsfw => {
+            if s.detail is .Some(d) {
+                let updated = d.clone()
+                let id = updated.mod_dto.id.clone()
+                if s.revealed_nsfw.contains(id) {
+                    s.revealed_nsfw.remove(id)
+                    updated.nsfw_revealed = false
+                } else {
+                    s.revealed_nsfw.insert(id)
+                    updated.nsfw_revealed = true
+                }
+                s.detail = .Some(updated)
+                s.row_rev += 1u64
+            }
+        }
+        .InstallOrUpdateMod { mod_id } => {
+            if s.update_ids.contains(mod_id) {
+                s.update_ids.remove(mod_id)
+                s.notice = .Some("Updated $mod_id to latest version.")
+            } else if !s.installed_ids.contains(mod_id) {
+                s.installed_ids.insert(mod_id.clone())
+                s.notice = .Some("Queued install for $mod_id.")
+            } else {
+                browse_open_detail(mut s, mod_id)
+                return
+            }
+            if s.detail is .Some(d) {
+                if d.mod_dto.id == mod_id {
+                    let updated = d.clone()
+                    updated.installed = true
+                    updated.has_update = false
+                    s.detail = .Some(updated)
+                }
+            }
+            s.row_rev += 1u64
+            s.col_rev += 1u64
+        }
+        .OpenComponentPicker { mod_id } => {
+            let .Some(dto) = browse_find_mod(s, mod_id) else { return }
+            s.component_picker = .Some(component_picker_open(dto.id, dto.name, sample_component_plan()))
+            s.col_rev += 1u64
+        }
+        .CloseComponentPicker => {
+            s.component_picker = .None
+            s.col_rev += 1u64
+        }
+        .ToggleComponent { component_id } => {
+            if s.component_picker is .Some(pk) {
+                let updated = pk.clone()
+                component_picker_toggle(mut updated, component_id)
+                s.component_picker = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .ConfirmComponents => {
+            if s.component_picker is .Some(pk) {
+                let count = pk.selected_ids.len()
+                s.installed_ids.insert(pk.mod_id.clone())
+                s.notice = .Some("Queued ${pk.mod_name} (${count_noun(count, "component", "components")}).")
+                s.component_picker = .None
+                s.row_rev += 1u64
+                s.col_rev += 1u64
+            }
+        }
+        .OpenRegistries => {
+            browse_open_registries(mut s)
+        }
+        .CloseRegistries => {
+            s.registries_open = false
+            s.col_rev += 1u64
+        }
+        .SetRegistryUrl { url } => {
+            s.registry_url_input = url
+            s.registry_error = .None
+        }
+        .AddRegistry => {
+            let url = s.registry_url_input.trim()
+            if !url.starts_with("https://") {
+                s.registry_error = .Some("Registry descriptor URL must use https://")
+                return
+            }
+            let src = shiv_core.AddedSource {
+                descriptor_url: url.clone()
+                origin: url.clone()
+                source_id: "custom-${s.registries.len() + 1u64}"
+                name: "Custom Source ${s.registries.len() + 1u64}"
+                api_origins: [url.clone()]
+                download_origins: [url.clone()]
+                enabled: true
+            }
+            s.registries.push(src)
+            s.registry_url_input = ""
+            s.registry_error = .None
+            s.col_rev += 1u64
+        }
+        .ToggleRegistry { idx } => {
+            if idx < s.registries.len() {
+                s.registries[idx].enabled = !s.registries[idx].enabled
+                s.col_rev += 1u64
+            }
+        }
+        .RemoveRegistry { idx } => {
+            if idx < s.registries.len() {
+                let next: Vec<shiv_core.AddedSource> = []
+                for i in 0u64..s.registries.len() {
+                    if i != idx { next.push(s.registries[i].clone()) }
+                }
+                s.registries = next
+                s.col_rev += 1u64
+            }
+        }
+        .ScrollWindow { first, end } => {
+            let _ = end
+            s.scroll_first = first
+            s.scroll_anchor = first
+            s.row_rev += 1u64
+        }
+        .RetryLoad => {
+            s.status = .Loading
+            s.notice = .Some("Refreshing catalog index...")
+            s.col_rev += 1u64
+        }
+    }
+}

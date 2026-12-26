@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Mod health status classification, symptom grouping, and persistent health cache.
+namespace shiv_repair
+
+priv const HEALTH_CACHE_FILE: str = "mod-health.json"
+priv const HEALTH_RULES_REVISION: u32 = 11u32
+
+@derive(Eq, Show, Copy)
+pub enum ModHealthStatus {
+    Works
+    Fixable
+    PartlyFixable
+    Fixed
+    OriginalFiles
+    NeedsUpdate
+    NotCovered
+}
+
+pub fn ModHealthStatus.as_str(s: ModHealthStatus) -> str {
+    match s {
+        .Works => "works"
+        .Fixable => "fixable"
+        .PartlyFixable => "partlyFixable"
+        .Fixed => "fixed"
+        .OriginalFiles => "originalFiles"
+        .NeedsUpdate => "needsUpdate"
+        .NotCovered => "notCovered"
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum ModHealthSymptom {
+    CameraAim
+    Animations
+    Appearance
+    Model
+    GameData
+    CrashRisk
+}
+
+pub fn ModHealthSymptom.as_str(s: ModHealthSymptom) -> str {
+    match s {
+        .CameraAim => "cameraAim"
+        .Animations => "animations"
+        .Appearance => "appearance"
+        .Model => "model"
+        .GameData => "gameData"
+        .CrashRisk => "crashRisk"
+    }
+}
+
+pub fn ModHealthSymptom.rank(s: ModHealthSymptom) -> u8 {
+    match s {
+        .CameraAim => 0u8
+        .Animations => 1u8
+        .Appearance => 2u8
+        .Model => 3u8
+        .GameData => 4u8
+        .CrashRisk => 5u8
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum ModHealthSource {
+    Standalone
+    Launch
+}
+
+pub fn ModHealthSource.as_str(s: ModHealthSource) -> str {
+    match s {
+        .Standalone => "standalone"
+        .Launch => "launch"
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum FixModsStatus {
+    Applied
+    ReviewRequired
+}
+
+@derive(Eq, Show, Copy)
+pub enum CompatibilityChoice {
+    Unset
+    Enabled
+    OriginalFiles
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModHealthDetail {
+    pub mod_id: str
+    pub status: str
+    pub symptoms: Vec<str>
+    pub fix_symptoms: Vec<str>
+    pub remaining_symptoms: Vec<str>
+    pub repairs: u32
+    pub warnings: u32
+    pub game_build: Option<u32>
+    pub checked_at: str
+    pub source: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModHealthReport {
+    pub game_build: Option<u32>
+    pub previous_game_build: Option<u32>
+    pub mods: Vec<ModHealthDetail>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModHealthCheck {
+    pub report: ModHealthReport
+    pub history_changed: bool
+}
+
+@derive(Eq, Show, Copy)
+pub struct ModHealthProgress {
+    pub checked: u32
+    pub total: u32
+}
+
+@derive(Eq, Show, Copy)
+pub struct FixModsResult {
+    pub status: FixModsStatus
+}
+
+/// Map an asset repair kind to its player-facing symptom category.
+pub fn symptom_for_asset_repair(kind: AssetRepairKind) -> ModHealthSymptom {
+    match kind {
+        .AnimationSkeleton
+        | .AnimationSkeletonRebased
+        | .AnimationInterface
+        | .AnimationClipTracks
+        | .AnimationRigRebase
+        | .TaggedSounds => .Animations
+        .CameraInterface | .CameraControls | .CameraAttachmentFrame => .CameraAim
+        .MaterialBindings => .Appearance
+        .ModelRelocation => .Model
+    }
+}
+
+/// Map an asset repair kind string (as stored in `AssetRepair.kind`) to its symptom.
+pub fn symptom_for_asset_repair_str(kind: str) -> ModHealthSymptom {
+    if kind == "cameraInterface" || kind == "cameraControls" || kind == "cameraAttachmentFrame" {
+        .CameraAim
+    } else if kind == "materialBindings" {
+        .Appearance
+    } else if kind == "modelRelocation" {
+        .Model
+    } else {
+        .Animations
+    }
+}
+
+priv fn is_missing_texture_warning(w: AssetWarning) -> bool {
+    if w.kind != "missingResource" { return false }
+    let lower = ascii_lower(w.detail)
+    lower.ends_with(".vtex") || lower.ends_with(".vtex_c")
+}
+
+/// Map an asset warning to its player-facing symptom category.
+/// Missing textures affect appearance; structural/reference faults are crash risks.
+pub fn symptom_for_asset_warning(w: AssetWarning) -> ModHealthSymptom {
+    if is_missing_texture_warning(w) { return .Appearance }
+    match AssetWarningKind.from_str(w.kind) {
+        .UnverifiedSkeleton
+        | .MissingAnimationInterface
+        | .AnimationMapping
+        | .MissingSoundBindings => .Animations
+        .OutdatedCameraAttachments | .MissingCameraAttachments => .CameraAim
+        .MaterialMapping | .MaterialInterface => .Appearance
+        .ModelMapping | .OverlappingModel => .Model
+        .InvalidSkeleton
+        | .InvalidBoneRemapping
+        | .InvalidAttachment
+        | .InvalidHitbox
+        | .MissingResource
+        | .UnreadableResource
+        | .MissingCameraInterface => .CrashRisk
+    }
+}
+
+priv fn is_informational_warning(w: AssetWarning) -> bool {
+    let k = AssetWarningKind.from_str(w.kind)
+    match k {
+        .MaterialInterface => true
+        .MissingResource => {
+            is_missing_texture_warning(w) || ends_with_ascii_ci(w.detail, ".vanmgrph")
+        }
+        .InvalidAttachment | .MissingCameraAttachments => w.detail.starts_with("portrait_")
+        _ => false
+    }
+}
+
+priv fn is_inactive_legacy_graph(analysis: LocalizationOverlayAnalysis, w: AssetWarning) -> bool {
+    if w.kind != "missingResource" { return false }
+    let detail = ascii_lower(w.detail)
+    if !detail.ends_with(".vnmgraph") && !detail.ends_with(".vnmgraph_c") {
+        return false
+    }
+    for check in analysis.animation_checks {
+        if check.mod_id == w.mod_id
+            && check.file_path == w.file_path
+            && check.after.status != "unresolved"
+            && check.after.checked_resources > 0u64
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `w` is an actionable finding that affects whether the mod needs updating.
+pub fn warning_affects_mod(analysis: LocalizationOverlayAnalysis, w: AssetWarning) -> bool {
+    if is_informational_warning(w) || is_inactive_legacy_graph(analysis, w) {
+        return false
+    }
+    if analysis.prop_models.contains(w.file_path) {
+        let k = AssetWarningKind.from_str(w.kind)
+        if k is .MissingCameraInterface
+            || k is .MissingCameraAttachments
+            || k is .MissingAnimationInterface
+            || k is .OutdatedCameraAttachments
+            || k is .ModelMapping
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn insert_symptom_sorted(mut list: Vec<str>, sym: ModHealthSymptom) {
+    let s = sym.as_str()
+    if !vec_contains_str(list.view_of(), s) {
+        list.push(s)
+        list.sort_by { a, b =>
+            let ra = symptom_rank_str(a)
+            let rb = symptom_rank_str(b)
+            if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+        }
+    }
+}
+
+priv fn symptom_rank_str(s: str) -> u8 {
+    if s == "cameraAim" { 0u8 }
+    else if s == "animations" { 1u8 }
+    else if s == "appearance" { 2u8 }
+    else if s == "model" { 3u8 }
+    else if s == "gameData" { 4u8 }
+    else { 5u8 }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModFindings {
+    pub repairs: u32
+    pub warnings: u32
+    pub needs_update: bool
+    pub fix_symptoms: Vec<str>
+    pub remaining_symptoms: Vec<str>
+    pub covered: bool
+    pub scope_incomplete: bool
+}
+
+pub fn ModFindings.uncovered() -> ModFindings {
+    ModFindings {
+        repairs: 0u32,
+        warnings: 0u32,
+        needs_update: false,
+        fix_symptoms: [],
+        remaining_symptoms: [],
+        covered: false,
+        scope_incomplete: false,
+    }
+}
+
+/// Derive structured per-mod findings from a `LocalizationOverlayAnalysis`.
+pub fn ModFindings.from_analysis(
+    analysis: LocalizationOverlayAnalysis,
+    mod_id: str,
+    covered: bool,
+) -> ModFindings {
+    let repair_count: u32 = 0u32
+    let fix_symptoms: Vec<str> = []
+    for r in analysis.asset_repairs {
+        if r.mod_id == mod_id {
+            repair_count += 1u32
+            insert_symptom_sorted(mut fix_symptoms, symptom_for_asset_repair_str(r.kind))
+        }
+    }
+    for r in analysis.data_repairs {
+        if r.mod_id == mod_id {
+            repair_count += 1u32
+            insert_symptom_sorted(mut fix_symptoms, .GameData)
+        }
+    }
+    let warning_count: u32 = 0u32
+    let remaining_symptoms: Vec<str> = []
+    for w in analysis.asset_warnings {
+        if w.mod_id == mod_id && !analysis.unloaded_models.contains(w.file_path) {
+            warning_count += 1u32
+            if warning_affects_mod(analysis, w) {
+                insert_symptom_sorted(mut remaining_symptoms, symptom_for_asset_warning(w))
+            }
+        }
+    }
+    for w in analysis.data_warnings {
+        if w.mod_id == mod_id {
+            warning_count += 1u32
+            insert_symptom_sorted(mut remaining_symptoms, .GameData)
+        }
+    }
+    for w in analysis.parse_warnings {
+        if w.mod_id == mod_id {
+            warning_count += 1u32
+            insert_symptom_sorted(mut remaining_symptoms, .GameData)
+        }
+    }
+    ModFindings {
+        repairs: repair_count,
+        warnings: warning_count,
+        needs_update: !remaining_symptoms.is_empty(),
+        fix_symptoms,
+        remaining_symptoms,
+        covered,
+        scope_incomplete: vec_contains_str(analysis.incomplete_mod_ids.view_of(), mod_id),
+    }
+}
+
+/// Player-facing health verdict enum for `findings` under `choice`.
+pub fn ModFindings.status(findings: ModFindings, choice: CompatibilityChoice) -> ModHealthStatus {
+    if findings.repairs > 0u32 {
+        match choice {
+            .Enabled => .Fixed
+            .OriginalFiles => .OriginalFiles
+            .Unset if findings.needs_update => .PartlyFixable
+            .Unset => .Fixable
+        }
+    } else if findings.needs_update {
+        .NeedsUpdate
+    } else if !findings.covered || findings.scope_incomplete {
+        .NotCovered
+    } else {
+        .Works
+    }
+}
+
+/// Convert `findings` into a `ModHealthDetail`.
+pub fn ModFindings.to_detail(
+    findings: ModFindings,
+    mod_id: str,
+    choice: CompatibilityChoice,
+    game_build: Option<u32>,
+    checked_at: str,
+    source: ModHealthSource,
+) -> ModHealthDetail {
+    let symptoms: Vec<str> = []
+    for s in findings.fix_symptoms {
+        if !vec_contains_str(symptoms.view_of(), s) {
+            symptoms.push(s.clone())
+        }
+    }
+    for s in findings.remaining_symptoms {
+        if !vec_contains_str(symptoms.view_of(), s) {
+            symptoms.push(s.clone())
+        }
+    }
+    symptoms.sort_by { a, b =>
+        let ra = symptom_rank_str(a)
+        let rb = symptom_rank_str(b)
+        if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+    }
+    let fix_copy: Vec<str> = []
+    for s in findings.fix_symptoms { fix_copy.push(s.clone()) }
+    let rem_copy: Vec<str> = []
+    for s in findings.remaining_symptoms { rem_copy.push(s.clone()) }
+    ModHealthDetail {
+        mod_id: mod_id.clone(),
+        status: findings.status(choice).as_str(),
+        symptoms,
+        fix_symptoms: fix_copy,
+        remaining_symptoms: rem_copy,
+        repairs: findings.repairs,
+        warnings: findings.warnings,
+        game_build,
+        checked_at: checked_at.clone(),
+        source: source.as_str(),
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FileStamp {
+    pub length: u64
+    pub modified_ns: Option<i64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HealthKey {
+    pub files: Vec<FileStamp>
+    pub game_build: Option<u32>
+    pub revision: u32
+    pub rules: u32
+}
+
+pub fn HealthKey.stamp(
+    vpks: [str],
+    game_build: Option<u32>,
+    revision: u32,
+) -> HealthKey needs { std.sys.Fs } fails { RepairError } {
+    let files: Vec<FileStamp> = []
+    for p in vpks {
+        let st = std.sys.Fs.lstat(p) catch {
+            e => fail .Io("Failed to stat $p: $e")
+        }
+        files.push(FileStamp { length: st.len, modified_ns: .Some(st.modified.ns) })
+    }
+    HealthKey { files, game_build, revision, rules: HEALTH_RULES_REVISION }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CachedModHealth {
+    pub key: HealthKey
+    pub findings: ModFindings
+    pub checked_at: str
+    pub source: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProfileHealthEntry {
+    pub mod_id: str
+    pub entry: CachedModHealth
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProfileHealth {
+    pub checked_build: Option<u32>
+    pub previous_build: Option<u32>
+    pub entries: Vec<ProfileHealthEntry>
+}
+
+pub fn ProfileHealth.empty() -> ProfileHealth {
+    ProfileHealth { checked_build: .None, previous_build: .None, entries: [] }
+}
+
+pub fn ProfileHealth.record(
+    mut ph: ProfileHealth,
+    game_build: Option<u32>,
+    mod_id: str,
+    entry: CachedModHealth,
+) {
+    if ph.checked_build != game_build {
+        ph.previous_build = ph.checked_build
+        ph.checked_build = game_build
+    }
+    for i in 0..ph.entries.len() {
+        if ph.entries[i].mod_id == mod_id {
+            let existing = ph.entries[i].entry
+            let replaces_launch = entry.source == "standalone"
+                && existing.source == "launch"
+                && existing.key == entry.key
+            if !replaces_launch {
+                ph.entries[i].entry = entry.clone()
+            }
+            return
+        }
+    }
+    ph.entries.push(ProfileHealthEntry { mod_id: mod_id.clone(), entry: entry.clone() })
+}
+
+/// Load a cached `ProfileHealth` for `profile` from `app_data/mod-health.json`.
+pub fn load_profile_health(app_data: str, _profile: str) -> ProfileHealth needs { std.sys.Fs } {
+    let path = std.path.join(app_data, HEALTH_CACHE_FILE)
+    let .Ok(raw) = (try read_regular_bytes_limited(path, 8u64 * 1024u64 * 1024u64)) else { return ProfileHealth.empty() }
+    let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => return ProfileHealth.empty() }
+    std.json.decode<ProfileHealth>(text) catch { std.json.Bad { .. } => ProfileHealth.empty() }
+}
+
+/// Persist `ph` atomically to `app_data/mod-health.json`.
+pub fn save_profile_health(app_data: str, ph: ProfileHealth) -> () needs { std.sys.Fs } fails { RepairError } {
+    let path = std.path.join(app_data, HEALTH_CACHE_FILE)
+    let text = std.json.encode(ph)
+    write_atomic_text(path, text)?
+}

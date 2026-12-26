@@ -1,41 +1,50 @@
 <p align="center">
-  <img src="style/png/shiv-banner-dark.png" alt="Shiv: High-performance native Deadlock mod manager built in Rust." width="100%">
+  <img src="style/png/shiv-banner-dark.png" alt="Shiv: High-performance native Deadlock mod manager built in Blood." width="100%">
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-c9a84c?labelColor=121110"></a>
-  <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-c9a84c?labelColor=121110">
-  <img alt="UI: Rune" src="https://img.shields.io/badge/UI-Rune-c9a84c?labelColor=121110">
+  <img alt="Built with Blood v0.0.23" src="https://img.shields.io/badge/built%20with-Blood%20v0.0.23-c9a84c?labelColor=121110">
+  <img alt="UI: pkg/ui (wgpu)" src="https://img.shields.io/badge/UI-pkg%2Fui%20(wgpu)-c9a84c?labelColor=121110">
   <img alt="Platform: Linux, Windows, and macOS (Experimental)" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS%20(Exp.)-c9a84c?labelColor=121110">
 </p>
 
-**Shiv** is a native Rust mod manager for
+**Shiv** is a native GPU mod manager for
 [Deadlock](https://store.steampowered.com/app/1422450/Deadlock/) (Linux, Windows, and experimental macOS; best tested on Linux). No Electron or WebView — just a fast native GPU app focused on installing mods, built-in CompLock integration, and low resource usage.
 
-> **Project maturity:** Shiv started in November 2026 and is much newer than Deadlock Mod Manager and Grimoire, so it can still have occasional bugs — though it ships with a comprehensive automated test suite and bugs get fixed quickly. There is no 3D model viewer or mature skin tooling (use Grimoire for skins), and the new Vault-backed profiles have less real-world field mileage than DMM and Grimoire. See [docs/comparison.md](docs/comparison.md) for an honest breakdown.
+On branch `feat/blood-rewrite`, Shiv is migrating from its shipped Rust + Rune codebase (`crates/`, read-only reference) to pure **Blood `v0.0.23`** (`blood/*`) using the vendored **`pkg/ui`** (`wgpu-native v29.0.1.1`) toolkit via `grisetio/blood-nix` (`40f6e6e`). See [docs/blood-ui-gaps.md](docs/blood-ui-gaps.md) for live Wave 1–4 rewrite status.
+
+> **Project maturity:** Shiv started in November 2026 and is much newer than Deadlock Mod Manager and Grimoire, so it can still have occasional bugs — though it ships with a comprehensive automated test suite and bugs get fixed quickly. There is no 3D model viewer or mature skin tooling (use Grimoire for skins), and the Vault-backed profiles have less real-world field mileage than DMM and Grimoire. See [docs/comparison.md](docs/comparison.md) for an honest breakdown.
 
 ## Main features
 
-- **Install and update mods:** Browse and search 14,000+ Deadlock mods (with local cache, GameBanana fallback, `<2.2 ms` keystroke filtering, and hero head icons in filters & mod cards), drag and drop `.zip`/`.rar`/`.7z`/`.vpk` files, or paste GameBanana / 1-click / direct download links. Update installed mods in place, catch file conflicts, and overflow past Source 2's 99-pak limit.
+- **Install and update mods:** Browse and search 14,000+ Deadlock mods (with local cache, GameBanana fallback, and hero head icons in filters & mod cards), drag and drop `.zip`/`.rar`/`.7z`/`.vpk` files, or paste GameBanana / 1-click / direct download links. Update installed mods in place, catch file conflicts, and overflow past Source 2's 99-pak limit. In the Blood rewrite (`blood/shiv_api`), the 36 B `ModRow` SoA `CatalogIndex` averages **`0.021–0.032 ms`** per 14k-mod search (`--release`).
 - **CompLock built in ([deadlockconfig.com](https://deadlockconfig.com/)):** CompLock is Deadlock's competitive performance pack (~50% higher FPS). Shiv detects CompLock config and mod updates and updates them directly in place without replacing your `gameinfo.gi` or forcing manual pak file swaps, and loads custom HP Bar and Hitsound builds from the web builder straight into Shiv.
 - **Native Discord Rich Presence (opt-in, zero idle overhead):** Reads Deadlock's `-condebug` log to display your live hero portrait (5 art styles), game phase, match mode, party size, optional match timer, and a configurable tracker profile button (`Deadlock Labs`, `Deadchaps`, `Statlocker`, or `Deadlock API`). Runs automatically with zero background threads when off or out of game, or headlessly via Steam Launch Options (`shiv --launch-with-command -- %command%`).
-- **Much faster and lighter than the competition:** Native Rust GPU UI that beats both DMM and Grimoire on startup (`45 ms` vs `203 ms` / `529 ms`), idle RAM (`156 MB` PSS vs `752 MB` / `594 MB`), background CPU (`0.008%` vs `6.04%` / `1.96%`), `0.28–2.15 ms` catalog search rebuilds, and `1.16 ms` median 60 s scroll frame time. See [docs/perf-results.md](docs/perf-results.md). Once your mods are installed, you can launch Deadlock straight from Steam.
+- **Fast and lightweight:** Native GPU UI designed to beat both DMM and Grimoire on startup, idle RAM, background CPU, catalog search, and scroll frame times. Blood `v0.0.23` measurements (`8.91 MB` stripped ELF w/ bundled 5.6 MB repair history & 8 locales, `69.7 MiB` steady-state headless render PSS, `0.021–0.024 ms` 14k-mod search, `0 B` heap live at exit) appear alongside the historical Rust/Rune baseline below. Once your mods are installed, you can launch Deadlock straight from Steam.
 - **Mod profiles & portable sharing:** Content-addressed VPK Vault (`citadel/.shiv/blobs/`) with zero-copy reflink/hardlink deduplication and a plain `citadel/addons/` folder (no symlinks required), crash-recoverable switching, offline `.modprofile.json` and Discord-ready `mp1:` share codes (GUI & CLI, two-way compatible with Grimoire), DMM share IDs, and Interchange v1 bundles.
 - **Extra tools:** Searchable `gameinfo.gi` ConVar editor with built-in FPS presets (`Pretty`, `Balanced`, `Sweaty`, `Potato`), themes (including live OS/Omarchy accent sync) & 8 languages, post-patch mod repair with preview/undo, and crosshair editor.
 
-## Benchmarks (Linux / Wayland, all 3 apps running)
+## Benchmarks (Linux / Wayland, `lea`)
 
-Median of 3 runs on the same machine (`lea`: Ryzen 7 9800X3D, RTX 4090, NixOS/Hyprland; DMM & Grimoire on `2026-12-10`, Shiv `0.28.0` on `2026-12-11`) via [`scripts/bench_compare.py`](scripts/bench_compare.py). Full details in [docs/perf-results.md](docs/perf-results.md).
+Historical DMM (`2.4.0`), Grimoire (`1.35.1`), and Rust/Rune Shiv (`0.28.0–0.31.0`) rows come from [`docs/perf-results.md`](docs/perf-results.md) (3-run medians via [`scripts/bench_compare.py`](scripts/bench_compare.py)). Blood Shiv (`0.1.0`) and Rust Shiv (`0.33.1` binary/CLI) rows were measured locally on `lea` (Ryzen 7 9800X3D, RTX 4090, driver `620.85.02`); full methodology and caveats are in [docs/perf-results-blood.md](docs/perf-results-blood.md).
 
-| Metric | DMM (`2.4.0`) | Grimoire (`1.35.1`) | **Shiv (`0.28.0`)** |
-| --- | --- | --- | --- |
-| Startup to window mapped | `203 ms` | `529 ms` | **`45 ms`** |
-| Background RAM (PSS / RSS, 60 s) | `752 MB` / `1,049 MB` | `594 MB` / `1,099 MB` | **`156 MB` / `251 MB`** |
-| Background CPU (60 s idle) | `3.62 s` (`6.04%`) | `1.17 s` (`1.96%`) | **`0.005 s` (`0.008%`)** |
-| GPU VRAM (FG / BG) | `6 MiB` / `6 MiB` | `103 MiB` / `103 MiB` | **`85 MiB` / `63 MiB`** |
-| Package / Nix runtime closure | `76 MB` / `1.2 GiB` | `163 MB` / `1.6 GiB` | **`48 MB` / `148 MiB`** |
+| Metric | DMM (`2.4.0`)* | Grimoire (`1.35.1`)* | Rust/Rune Shiv (`0.28–0.33.1`) | **Blood Shiv (`0.1.0`, `v0.0.23`)** |
+| --- | --- | --- | --- | --- |
+| Stripped ELF / gzipped | `76 MB` pkg* | `163 MB` pkg* | `53.46 MB` / `23.72 MB` (`0.33.1` local) | **`8.91 MB` / `4.25 MB`** (`6.0×` smaller w/ 5.6 MB assets) |
+| Package / Nix runtime closure | `76 MB` / `1.2 GiB`* | `163 MB` / `1.6 GiB`* | `150.9 MiB` (`0.33.1` local) | **`~122.3 MiB`** (`117.7 MiB` `ldd` + ELF) |
+| Cold CLI `--version` / `--help` | — | — | `1.07 ms` / `0.98 ms` (`0.33.1` local) | `2.04 ms` / `1.86 ms` (dyn-link overhead) |
+| Startup to window mapped | `203 ms`* | `529 ms`* | `45 ms` (`0.28.0`)* | *pending live worker sweep* |
+| Steady-state PSS / Anon (RAM) | `752 MB` / `574 MB` BG* | `594 MB` / `278 MB` BG* | `156 MB` / `83 MB` BG (`0.28.0`)* | **`69.7 MiB` / `35.8 MiB`** (headless 600f)† |
+| Background CPU (60 s idle) | `3.62 s` (`6.04%`)* | `1.17 s` (`1.96%`)* | `0.005 s` (`0.008%`)* | *pending live worker sweep* |
+| GPU VRAM (FG / BG) | `6 MiB` / `6 MiB`* | `103 MiB` / `103 MiB`* | `85 MiB` / `63 MiB` (`0.28.0`)* | *pending live worker sweep* |
+| 14k-mod catalog search (`--release`) | — | — | `0.28–2.15 ms` (`0.31.0` probe)* | **`0.021–0.024 ms`** (`shiv_api` SoA bench) |
+| 14k-mod `"SHVC"` disk load (`--release`) | — | — | — | **`2.35 ms`** (`6.78 MiB` blob) |
+| Peak Blood heap (`--alloc --heap-live`) | — | — | — | **`6.4 MiB`** (`880` allocs, `0 B` live at exit) |
 
-Follow-up `v0.31.0` memory and catalog hot-path passes on the same host brought startup to `44.8 ms`, idle VRAM to `55 MiB`, keystroke catalog search rebuilds to `0.28–2.15 ms` (`0` frames > 16 ms), 60 s scroll median to `1.16 ms` (`0` encode frames > 16 ms), and stripped Linux ELF size to `43.8 MiB` (`45.95 MB`).
+\* Historical numbers from [docs/perf-results.md](docs/perf-results.md). † Headless GPU render (`--scene browse-brass --size 1440x810 --frames 600`, `6` threads; `screenshot()` readback spikes `VmRSS` to `360.6 MiB` / `PSS` `137.9 MiB`).
+
+Follow-up `v0.31.0` Rust/Rune passes on the same host brought startup to `44.8 ms`, idle VRAM to `55 MiB`, keystroke catalog search rebuilds to `0.28–2.15 ms` (`0` frames > 16 ms), 60 s scroll median to `1.16 ms` (`0` encode frames > 16 ms), and stripped Linux ELF size to `43.8 MiB` (`45.95 MB`).
 
 ## Install
 
@@ -62,7 +71,7 @@ Downloads, SHA-256 verifies, and runs the per-user installer silently with 1-cli
 
 ### Windows (manual download)
 
-Download from the [latest release](../../releases/latest):
+Download from the [latest release](https://github.com/baxter-society/shiv/releases/latest):
 
 - `Shiv-<version>-x64-setup.exe` — per-user installer (no admin rights required; adds `shiv` to `PATH`).
 - `Shiv-<version>-x64-portable.exe` — standalone portable binary.
@@ -73,7 +82,7 @@ Windows binaries are not Authenticode-signed yet, so SmartScreen may warn you (*
 
 > **Experimental:** macOS support is early and less tested than Linux/Windows. Release bundles (`Shiv-<version>-macos.zip`) are built for Apple Silicon (`arm64`) and are ad-hoc signed (not Apple notarized).
 
-Use the one-line installer above, or download `Shiv-<version>-macos.zip` from the [latest release](../../releases/latest), unzip `Shiv.app` into `/Applications`, and if Gatekeeper blocks first launch run `xattr -dr com.apple.quarantine /Applications/Shiv.app`.
+Use the one-line installer above, or download `Shiv-<version>-macos.zip` from the [latest release](https://github.com/baxter-society/shiv/releases/latest), unzip `Shiv.app` into `/Applications`, and if Gatekeeper blocks first launch run `xattr -dr com.apple.quarantine /Applications/Shiv.app`.
 
 ### Linux: AppImage (manual download)
 
@@ -130,7 +139,7 @@ For a declarative NixOS or Home Manager setup, add Shiv as a flake input:
 }
 ```
 
-The flake exports `packages.<system>.default` (alias `packages.<system>.shiv`) for `x86_64-linux` and `aarch64-linux`, including the `.desktop` entry, application icon, and patched runtime RPATH (`wayland`, `vulkan-loader`, `libxkbcommon`, `fontconfig`, `dbus`). For Home Manager, add the same package to `home.packages`. Update later with `nix flake update shiv`.
+The flake exports `packages.<system>.default` (alias `packages.<system>.shiv`) for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` (built via `grisetio/blood-nix` `40f6e6e` on `feat/blood-rewrite`). Update later with `nix flake update shiv`.
 
 To follow the latest unreleased commits on `main` instead, pin `github:baxter-society/shiv`. Those commits may not be cached yet, so you may rebuild.
 
@@ -176,20 +185,22 @@ shiv self-update                         # Check for and apply the latest Shiv r
 
 Run `shiv --help` for all commands and flags.
 
-## Development
+## Development (Blood `v0.0.23`)
+
+> **Toolchain trap:** if your host `PATH` has Blood `0.0.22`, always run commands inside `nix develop` (provides Blood `v0.0.23` + `blood-ui` `wgpu-native v29.0.1.1` via `grisetio/blood-nix` `40f6e6e`).
 
 ```sh
 git clone https://github.com/baxter-society/shiv.git
 cd shiv
-direnv allow               # auto-loads devenv (or flake) on cd
-# or manually:
-devenv shell               # fast cached dev shell (pinned toolchain + libs + mold)
-nix develop                # pinned toolchain + Wayland/fontconfig/Vulkan libs
-cargo run --release -p shiv-rune
-cargo test --workspace
+nix develop -c blood check
+nix develop -c blood lint kv_parser vpk_parser source2 shiv_platform shiv_api shiv_core shiv_repair shiv_app shiv_ui
+nix develop -c blood test kv_parser vpk_parser source2 shiv_platform shiv_api shiv_core shiv_repair shiv_app
+nix develop -c blood build shiv_ui.main -o target/shiv
+nix develop -c ./target/shiv --scene settings-brass --headless-render /tmp/settings-brass.png
+nix build
 ```
 
-Contributor rules and engineering docs: [AGENTS.md](AGENTS.md), [docs/code-quality.md](docs/code-quality.md), [docs/proof-plan.md](docs/proof-plan.md).
+Contributor rules and engineering docs: [AGENTS.md](AGENTS.md), [docs/engineering-core.md](docs/engineering-core.md), [docs/code-quality.md](docs/code-quality.md), [docs/blood-ui-gaps.md](docs/blood-ui-gaps.md), [docs/proof-plan.md](docs/proof-plan.md).
 
 ## License & credits
 

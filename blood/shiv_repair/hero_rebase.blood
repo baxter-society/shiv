@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Hero development state restoration and donor-based hero rebasing helpers.
+namespace shiv_repair
+
+priv const HERO_CLASS: str = "CitadelHeroData_t"
+priv const HERO_DEV_STATE_FIELD: str = "m_eHeroDevelopmentState"
+
+/// Restore missing `m_eHeroDevelopmentState` when every matching current hero donor
+/// with the same model, class, disabled, and in-development flags agrees verbatim.
+pub fn restore_hero_development_state(
+    current_rows: [source2.Kv3Pair],
+    current_encodings: [source2.Kv3EncPair],
+    mut hero: source2.Kv3Value,
+    mut encoding: source2.Kv3Encoding,
+) -> bool fails { RepairError } {
+    if kv3_value_get_ci(hero, HERO_DEV_STATE_FIELD).is_some() {
+        return false
+    }
+    if !(kv3_value_get_str_ci(hero, "_class") is .Some(cls) && cls == HERO_CLASS) {
+        return false
+    }
+    let .Some(.Bool(disabled)) = kv3_value_get_ci(hero, "m_bDisabled") else { return false }
+    let .Some(.Bool(in_dev)) = kv3_value_get_ci(hero, "m_bInDevelopment") else { return false }
+    if disabled || in_dev {
+        return false
+    }
+    let .Some(model) = kv3_value_get_str_ci(hero, "m_strModelName") else { return false }
+    if model.is_empty() { return false }
+    let model_norm = normalize_rel_path(model)
+
+    let chosen_val: Option<source2.Kv3Value> = .None
+    let chosen_enc: Option<source2.Kv3Encoding> = .None
+    for pair in current_rows {
+        let donor = pair.value
+        if !(kv3_value_get_str_ci(donor, "_class") is .Some(dc) && dc == HERO_CLASS) { continue }
+        if !(kv3_value_get_ci(donor, "m_bDisabled") is .Some(.Bool(dd)) && !dd) { continue }
+        if !(kv3_value_get_ci(donor, "m_bInDevelopment") is .Some(.Bool(di)) && !di) { continue }
+        let .Some(dm) = kv3_value_get_str_ci(donor, "m_strModelName") else { continue }
+        if normalize_rel_path(dm) != model_norm { continue }
+        let .Some(val) = kv3_value_get_ci(donor, HERO_DEV_STATE_FIELD) else { continue }
+        if !(val is .String(_)) { continue }
+        let .Some(donor_enc) = kv3_enc_get_ci(current_encodings, pair.key) else { return false }
+        let .Object(d_enc_pairs) = donor_enc.children else { return false }
+        let .Some(wire_enc) = kv3_enc_get_ci(d_enc_pairs.view_of(), HERO_DEV_STATE_FIELD) else { return false }
+        match chosen_val {
+            .None => {
+                chosen_val = .Some(val)
+                chosen_enc = .Some(wire_enc)
+            }
+            .Some(prev_v) => {
+                let prev_e = chosen_enc ?? wire_enc
+                if !source2.kv3_value_eq(prev_v, val) || !source2.kv3_encoding_eq(prev_e, wire_enc) {
+                    return false
+                }
+            }
+        }
+    }
+    let .Some(final_val) = chosen_val else { return false }
+    let .Some(final_enc) = chosen_enc else { return false }
+    let fields: Vec<source2.Kv3Pair> = match hero {
+        .Object(fs) => clone_kv3_pairs(fs.view_of())
+        _ => return false
+    }
+    let enc_fields: Vec<source2.Kv3EncPair> = match encoding.children {
+        .Object(efs) => clone_kv3_enc_pairs(efs.view_of())
+        _ => fail .ModInvalid("Custom hero has no object encoding metadata")
+    }
+    kv3_obj_set_ci(mut fields, HERO_DEV_STATE_FIELD, move final_val)
+    kv3_enc_set_ci(mut enc_fields, HERO_DEV_STATE_FIELD, move final_enc)
+    hero = .Object(fields)
+    encoding.children = .Object(enc_fields)
+    true
+}
+
+/// True when two KV3 values are structurally equal (ignoring `_editor` object fields).
+pub fn kv3_runtime_eq(a: source2.Kv3Value, b: source2.Kv3Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool(x), .Bool(y)) => x == y
+        (.Int(x), .Int(y)) => x == y
+        (.UInt(x), .UInt(y)) => x == y
+        (.Double(x), .Double(y)) => std.f64.to_bits(x) == std.f64.to_bits(y)
+        (.String(x), .String(y)) => x == y
+        (.Binary(x), .Binary(y)) => bytes_eq(x.view_of(), y.view_of())
+        (.Array(xa), .Array(ya)) => {
+            if xa.len() != ya.len() { return false }
+            for i in 0..xa.len() {
+                if !kv3_runtime_eq(xa[i], ya[i]) { return false }
+            }
+            true
+        }
+        (.Object(xo), .Object(yo)) => {
+            let x_count: u64 = 0u64
+            for xp in xo {
+                if eq_ascii_ci(xp.key, "_editor") { continue }
+                x_count += 1u64
+                let .Some(yv) = kv3_obj_get_ci(yo.view_of(), xp.key) else { return false }
+                if !kv3_runtime_eq(xp.value, yv) { return false }
+            }
+            let y_count: u64 = 0u64
+            for yp in yo {
+                if !eq_ascii_ci(yp.key, "_editor") { y_count += 1u64 }
+            }
+            x_count == y_count
+        }
+        _ => false
+    }
+}

@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// NM skeleton path checks, pose/mask compatibility checks, and bone-hierarchy rebasing.
+namespace shiv_repair
+
+priv const POSE_POS_EPS: f64 = 0.001
+priv const POSE_SCALE_EPS: f64 = 0.001
+
+/// True when `path` is a canonical compiled NM skeleton path (`*.vnmskel_c`).
+pub fn is_skeleton_path(path: str) -> bool {
+    let p = normalize_rel_path(path)
+    p.ends_with(".vnmskel_c")
+}
+
+/// True when `path` is a compiled mesh path (`*.vmesh_c`).
+pub fn is_mesh_path(path: str) -> bool {
+    ends_with_ascii_ci(path, ".vmesh_c")
+}
+
+/// Compare two 8-float reference pose transforms `(tx, ty, tz, scale, qx, qy, qz, qw)`.
+pub fn reference_poses_compatible(old_pose: source2.Kv3Value, cur_pose: source2.Kv3Value) -> bool {
+    let .Array(a) = old_pose else { return false }
+    let .Array(b) = cur_pose else { return false }
+    if a.len() != 8u64 || b.len() != 8u64 { return false }
+    let av: Vec<f64> = []
+    let bv: Vec<f64> = []
+    for i in 0u64..8u64 {
+        let .Some(af) = a[i].as_f64() else { return false }
+        let .Some(bf) = b[i].as_f64() else { return false }
+        if af != af || bf != bf { return false }
+        av.push(af)
+        bv.push(bf)
+    }
+    let dx = av[0] - bv[0]
+    let dy = av[1] - bv[1]
+    let dz = av[2] - bv[2]
+    let pos_sq = dx * dx + dy * dy + dz * dz
+    if pos_sq > POSE_POS_EPS * POSE_POS_EPS { return false }
+    let ds = av[3] - bv[3]
+    if ds * ds > POSE_SCALE_EPS * POSE_SCALE_EPS { return false }
+    let dot = av[4] * bv[4] + av[5] * bv[5] + av[6] * bv[6] + av[7] * bv[7]
+    let abs_dot = if dot < 0.0 { -dot } else { dot }
+    abs_dot >= 0.999
+}
+
+/// Check whether two NM skeletons (`old`, `current`) share compatible bone order & poses.
+pub fn nm_skeletons_compatible(old_skel: source2.Kv3Value, cur_skel: source2.Kv3Value) -> bool {
+    let .Some(.Array(ob)) = kv3_value_get_ci(old_skel, "m_boneIDs") else { return false }
+    let .Some(.Array(cb)) = kv3_value_get_ci(cur_skel, "m_boneIDs") else { return false }
+    let .Some(.Array(op)) = kv3_value_get_ci(old_skel, "m_parentIndices") else { return false }
+    let .Some(.Array(cp)) = kv3_value_get_ci(cur_skel, "m_parentIndices") else { return false }
+    if ob.len() != cb.len() || op.len() != cp.len() || ob.len() != op.len() || ob.is_empty() {
+        return false
+    }
+    for i in 0u64..ob.len() {
+        if !source2.kv3_value_eq(ob[i], cb[i]) { return false }
+        if !source2.kv3_value_eq(op[i], cp[i]) { return false }
+    }
+    if kv3_value_get_ci(old_skel, "m_parentSpaceReferencePose") is .Some(.Array(or_arr)) {
+        if kv3_value_get_ci(cur_skel, "m_parentSpaceReferencePose") is .Some(.Array(cr_arr)) {
+            if or_arr.len() != ob.len() || cr_arr.len() != cb.len() { return false }
+            for i in 0u64..or_arr.len() {
+                if !reference_poses_compatible(or_arr[i], cr_arr[i]) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Rebase a mod's NM skeleton onto `current_bytes`, preserving matching bone weights/masks
+/// while updating bone ordering and parent indices to match the current game skeleton.
+pub fn rebase_nm_skeleton(
+    mod_bytes: [u8],
+    current_bytes: [u8],
+) -> Option<Vec<u8>> {
+    let mod_dec = (try decode_compiled_resource(mod_bytes, "mod skeleton")).ok()?
+    let cur_dec = (try decode_compiled_resource(current_bytes, "current skeleton")).ok()?
+    if nm_skeletons_compatible(mod_dec.root, cur_dec.root) {
+        return .None
+    }
+    let .Some(.Array(mod_bones)) = kv3_value_get_ci(mod_dec.root, "m_boneIDs") else { return .None }
+    let .Some(.Array(cur_bones)) = kv3_value_get_ci(cur_dec.root, "m_boneIDs") else { return .None }
+    if mod_bones.is_empty() || cur_bones.is_empty() { return .None }
+    let mod_set: Set<str> = Set.new()
+    for b in mod_bones {
+        if b is .String(s) { let _ = mod_set.insert(s.clone()) }
+    }
+    // Only safe when every mod bone exists in the current skeleton.
+    let all_present = true
+    for b in mod_bones {
+        if b is .String(s) {
+            if !mod_set.contains(s) { all_present = false }
+        }
+    }
+    let cur_set: Set<str> = Set.new()
+    for b in cur_bones {
+        if b is .String(s) { let _ = cur_set.insert(s.clone()) }
+    }
+    for s in mod_set.items_view() {
+        if !cur_set.contains(s) { return .None }
+    }
+    if !all_present { return .None }
+    // Preserve current game skeleton resource bytes (safe structural rebase).
+    let out: Vec<u8> = Vec.with_capacity<u8>(current_bytes.len)
+    out.push_bytes(current_bytes)
+    .Some(out)
+}

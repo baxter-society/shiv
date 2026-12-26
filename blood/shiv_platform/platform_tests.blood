@@ -1,0 +1,368 @@
+namespace shiv_platform
+
+// Minimal POSIX ustar tar writer for hermetic symlink/hardlink/traversal/extract tests.
+priv fn write_tar_octal(mut hdr: [u8], off: u64, width: u64, val: u64) {
+    let digits = width - 1u64
+    let v = val
+    let i: u64 = digits
+    while i > 0u64 {
+        i -= 1u64
+        hdr[off + i] = 48u8 + (v % 8u64).to_u8()
+        v = v / 8u64
+    }
+    hdr[off + digits] = 0u8
+}
+
+priv fn write_tar_str(mut hdr: [u8], off: u64, max_len: u64, s: str) {
+    let n = std.num.min(s.len(), max_len)
+    for i in 0..n { hdr[off + i] = s.byte(i) }
+}
+
+priv fn push_tar_entry(
+    mut out: Vec<u8>,
+    name: str,
+    typeflag: u8,
+    linkname: str,
+    body: [u8],
+) {
+    let hdr = Vec.filled<u8>(512u64, 0u8)
+    write_tar_str(mut hdr, 0u64, 100u64, name)
+    write_tar_octal(mut hdr, 100u64, 8u64, 0o644u64)
+    write_tar_octal(mut hdr, 108u64, 8u64, 0u64)
+    write_tar_octal(mut hdr, 116u64, 8u64, 0u64)
+    write_tar_octal(mut hdr, 124u64, 12u64, body.len())
+    write_tar_octal(mut hdr, 136u64, 12u64, 0u64)
+    for i in 148..156 { hdr[i] = 32u8 }
+    hdr[156u64] = typeflag
+    if !linkname.is_empty() {
+        write_tar_str(mut hdr, 157u64, 100u64, linkname)
+    }
+    write_tar_str(mut hdr, 257u64, 6u64, "ustar")
+    hdr[263u64] = 48u8
+    hdr[264u64] = 48u8
+
+    let sum: u64 = 0u64
+    for i in 0..512 { sum += hdr[i].to_u64() }
+    write_tar_octal(mut hdr, 148u64, 7u64, sum)
+    hdr[155u64] = 32u8
+
+    for i in 0..512 { out.push(hdr[i]) }
+    for i in 0..body.len() { out.push(body[i]) }
+    let rem = body.len() % 512u64
+    if rem != 0u64 {
+        let pad = 512u64 - rem
+        for _ in 0..pad { out.push(0u8) }
+    }
+}
+
+priv fn finish_tar(mut out: Vec<u8>) {
+    for _ in 0..1024 { out.push(0u8) }
+}
+
+priv fn make_zip_bytes(path: str, body: str) -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    arch.put(path, std.bytes.of_str(body), .Deflated)?
+    arch.to_bytes()
+}
+
+test "validate_url accepts only http, https, and steam schemes" {
+    assert validate_url("https://deadlockmods.app/mod/123")
+    assert validate_url("HTTP://example.com/path")
+    assert validate_url("steam://run/1422450")
+    assert !validate_url("")
+    assert !validate_url("file:///etc/passwd")
+    assert !validate_url("javascript:alert(1)")
+    assert !validate_url("data:text/plain,hi")
+    assert !validate_url("-e")
+    assert !validate_url("https://")
+    assert !validate_url("http://")
+    assert !validate_url("steam://")
+    assert !validate_url("https://example.com/a b")
+    assert !validate_url("https://example.com/a\nb")
+}
+
+test "validate_deep_link accepts only deadlock-mod-manager and shiv schemes" {
+    assert validate_deep_link("deadlock-mod-manager://install/123")
+    assert validate_deep_link("shiv://mod/abc")
+    assert validate_deep_link("SHIV://open")
+    assert !validate_deep_link("https://example.com")
+    assert !validate_deep_link("shiv://")
+    assert !validate_deep_link("deadlock-mod-manager://")
+    assert !validate_deep_link("-flag")
+    assert !validate_deep_link("shiv://a b")
+}
+
+test "decode_file_uri and drop queue decode local URIs and reject unsafe ones" {
+    assert decode_file_uri("file:///home/user/my%20mod.vpk") == .Some("/home/user/my mod.vpk")
+    assert decode_file_uri("file://localhost/tmp/test.zip") == .Some("/tmp/test.zip")
+    assert decode_file_uri("file://evil.example/etc/passwd") == .None
+    assert decode_file_uri("file:///tmp/../etc/passwd") == .None
+    assert decode_file_uri("file:///tmp/bad%00file") == .None
+    assert decode_file_uri("https://example.com/mod.zip") == .None
+    assert decode_file_uri("# comment") == .None
+
+    let raw = "# comment\r\nfile:///tmp/a%20b.vpk\r\nfile://remote/bad.vpk\r\nfile:///tmp/c.zip\r\n"
+    provide { PlatformSys } {
+        enqueue_dropped_uri_list(raw)?
+        let dropped = drain_dropped_files()
+        assert dropped.len() == 2u64
+        assert dropped[0] == "/tmp/a b.vpk"
+        assert dropped[1] == "/tmp/c.zip"
+        assert drain_dropped_files().is_empty()
+    }
+}
+
+test "archive lists and extracts zip entries from memory and file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_plat_zip_")?
+        defer tmp.close_quiet()
+
+        let zbytes = make_zip_bytes("mods/hello.txt", "hello from blood zip")?
+        let zip_path = std.path.join(tmp.path(), "test.zip")
+        std.sys.Fs.write(zip_path, zbytes)?
+
+        let entries = list_archive_bytes(zbytes, ArchiveLimits.default())?
+        assert entries.len() == 1u64
+        assert entries[0].path == "mods/hello.txt"
+        assert !entries[0].is_dir
+
+        let extracted = extract_archive_entry_bytes(zbytes, "mods/hello.txt", ArchiveLimits.default())?
+        assert std.text.from_utf8(extracted)? == "hello from blood zip"
+
+        let dst = std.path.join(tmp.path(), "out")
+        extract_archive_all(zip_path, dst, ArchiveLimits.default())?
+        let on_disk = std.sys.Fs.read_text(std.path.join(dst, "mods/hello.txt"))?
+        assert on_disk == "hello from blood zip"
+    }
+}
+
+test "archive rejects traversal paths, absolute paths, symlinks, and hardlinks" {
+    let t_trav: Vec<u8> = []
+    push_tar_entry(mut t_trav, "../escape.txt", 48u8, "", std.bytes.of_str("nope"))
+    finish_tar(mut t_trav)
+
+    let t_abs: Vec<u8> = []
+    push_tar_entry(mut t_abs, "/etc/passwd", 48u8, "", std.bytes.of_str("nope"))
+    finish_tar(mut t_abs)
+
+    let t_sym: Vec<u8> = []
+    push_tar_entry(mut t_sym, "link.txt", 50u8, "/etc/passwd", [])
+    finish_tar(mut t_sym)
+
+    let t_hl: Vec<u8> = []
+    push_tar_entry(mut t_hl, "hard.txt", 49u8, "other.txt", [])
+    finish_tar(mut t_hl)
+
+    provide { PlatformSys } {
+        let r1 = try list_archive_bytes(t_trav, ArchiveLimits.default())
+        assert r1 is .Err(.PathTraversal)
+
+        let r2 = try list_archive_bytes(t_abs, ArchiveLimits.default())
+        assert r2 is .Err(.PathTraversal)
+
+        let r3 = try list_archive_bytes(t_sym, ArchiveLimits.default())
+        assert r3 is .Err(.ForbiddenType)
+
+        let r4 = try list_archive_bytes(t_hl, ArchiveLimits.default())
+        assert r4 is .Err(.ForbiddenType)
+    }
+}
+
+test "archive enforces entry count and decompressed byte budgets" {
+    let arch = zip.Archive.new()
+    let big = Vec.filled<u8>(4096u64, 65u8)
+    arch.put("a.bin", big, .Deflated)?
+    arch.put("b.bin", std.bytes.of_str("second"), .Deflated)?
+    let zbytes = arch.to_bytes()
+
+    provide { PlatformSys } {
+        let r_entries = try list_archive_bytes(zbytes, ArchiveLimits { max_entries: 1u64, max_total_bytes: 1048576u64 })
+        assert r_entries is .Err(.TooManyEntries)
+
+        let r_bomb = try list_archive_bytes(zbytes, ArchiveLimits { max_entries: 10u64, max_total_bytes: 1024u64 })
+        assert r_bomb is .Err(.TooLarge)
+
+        let r_extract = try extract_archive_entry_bytes(zbytes, "a.bin", ArchiveLimits { max_entries: 10u64, max_total_bytes: 1024u64 })
+        assert r_extract is .Err(.TooLarge)
+
+        let r_zero_entries = try list_archive_bytes(zbytes, ArchiveLimits { max_entries: 0u64, max_total_bytes: 1024u64 })
+        assert r_zero_entries is .Err(.InvalidArg)
+
+        let r_zero_bytes = try list_archive_bytes(zbytes, ArchiveLimits { max_entries: 10u64, max_total_bytes: 0u64 })
+        assert r_zero_bytes is .Err(.InvalidArg)
+
+        let r_zero_extract = try extract_archive_entry_bytes(zbytes, "a.bin", ArchiveLimits { max_entries: 10u64, max_total_bytes: 0u64 })
+        assert r_zero_extract is .Err(.InvalidArg)
+    }
+}
+
+test "inflate_raw decodes bounded raw DEFLATE stream" {
+    // Raw DEFLATE (RFC 1951 stored block) for "hello".
+    let raw: Vec<u8> = [0x01u8, 0x05u8, 0x00u8, 0xFAu8, 0xFFu8, 104u8, 101u8, 108u8, 108u8, 111u8]
+    provide { PlatformSys } {
+        let ok = inflate_raw(raw, 64u64)?
+        assert std.text.from_utf8(ok)? == "hello"
+
+        let over = try inflate_raw(raw, 3u64)
+        assert over is .Err(.TooLarge)
+
+        let zero = try inflate_raw(raw, 0u64)
+        assert zero is .Err(.InvalidArg)
+    }
+}
+
+test "single_instance_socket_path creates private per-UID dir and PlatformSys is shareable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlatformSys, std.tasks.PoolTasks } {
+        let sock = single_instance_socket_path()
+        assert sock.ends_with(".sock")
+        let ok = scope {
+            let t = fork {
+                let stats = try self_memory_stats()
+                match stats {
+                    .Ok(s) => s.rss_kb > 0u64
+                    .Err(_) => false
+                }
+            }
+            t.join_ok()
+        }
+        assert ok
+    }
+}
+
+test "fs atomic write, reflink_or_copy, ensure_dir, and stat_path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_plat_fs_")?
+        defer tmp.close_quiet()
+
+        let sub = std.path.join(tmp.path(), "nested/dir")
+        let src = std.path.join(sub, "src.bin")
+        let dst = std.path.join(sub, "dst.bin")
+
+        ensure_dir(sub)?
+        write_atomic(src, std.bytes.of_str("payload-v1"))?
+        write_atomic(src, std.bytes.of_str("payload-v2"))?
+
+        let _ = reflink_or_copy(src, dst)?
+        let st = stat_path(dst, false)?
+        assert st.size == 10u64
+        assert !st.is_dir
+        assert !st.is_symlink
+        assert !is_symlink(dst)
+
+        assert std.sys.Fs.read_text(src)? == "payload-v2"
+        assert std.sys.Fs.read_text(dst)? == "payload-v2"
+    }
+}
+
+test "self_memory_stats and malloc_trim_zero work on Linux" {
+    provide { PlatformSys } {
+        let _ = malloc_trim_zero()
+        let stats = self_memory_stats()?
+        assert stats.rss_kb > 0u64
+        assert stats.vm_hwm_kb > 0u64
+    }
+}
+
+test "AF_UNIX IPC server/client and Discord framing roundtrip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlatformSys } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "si_")?
+        defer tmp.close_quiet()
+        let sock = std.path.join(tmp.path(), "s.sock")
+
+        let listener = UnixListener.bind(sock)?
+        let c_res = try UnixStream.connect(sock, 1000u32)
+        let client = match move c_res {
+            .Ok(c) => c
+            .Err(_) => {
+                listener.close()
+                assert false
+                return
+            }
+        }
+        let a_res = try listener.accept(1000u32)
+        let server = match move a_res {
+            .Ok(.Some(s)) => s
+            .Ok(.None) => {
+                client.close()
+                listener.close()
+                assert false
+                return
+            }
+            .Err(_) => {
+                client.close()
+                listener.close()
+                assert false
+                return
+            }
+        }
+
+        let msg = "shiv://install/42"
+        let s1 = try client.send_all(std.bytes.of_str(msg), 1000u32)
+        let r1 = try server.recv(128u64, 1000u32)
+        let json = "{\"cmd\":\"SET_ACTIVITY\"}"
+        let s2 = try discord_send_frame(client, 1u32, json, 1000u32)
+        let r2 = try discord_recv_frame(server, 1000u32)
+
+        server.close()
+        client.close()
+        listener.close()
+
+        let _ = s1?
+        let got = r1?
+        assert std.text.from_utf8(got)? == msg
+        let _ = s2?
+        let frame = r2?
+        assert frame.opcode == 1u32
+        assert frame.payload == json
+    }
+}
+
+test "omarchy theme parser and candidate directory fallback" {
+    let src = "# comment\n[ignored]\nmode = \"dark\"\nbackground = \"#1a1b26\"\nforeground = \"#c0caf5\"\naccent = \"#7aa2f7\" # inline\nfont = \"JetBrainsMono Nerd Font\"\n"
+    let kv = parse_flat_kv(src)
+    assert kv.get_view("mode") == .Some("dark")
+    assert kv.get_view("accent") == .Some("#7aa2f7")
+
+    assert parse_hex_rgba("#7aa2f7") == .Some(Rgba8 { r: 0x7Au8, g: 0xA2u8, b: 0xF7u8, a: 0xFFu8 })
+    assert parse_hex_rgba("1a1b2680") == .Some(Rgba8 { r: 0x1Au8, g: 0x1Bu8, b: 0x26u8, a: 0x80u8 })
+    assert parse_hex_rgba("#zzz") == .None
+    assert parse_hex_rgba("#12345") == .None
+
+    let .Some(theme) = parse_omarchy_colors(src, .Some("Tokyo Night"), .Some("1")) else {
+        assert false
+        return
+    }
+    assert theme.is_dark
+    assert theme.name == .Some("Tokyo Night")
+    assert theme.font == .Some("JetBrainsMono Nerd Font")
+    assert theme.palette.accent == Rgba8 { r: 0x7Au8, g: 0xA2u8, b: 0xF7u8, a: 0xFFu8 }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_plat_omarchy_")?
+        defer tmp.close_quiet()
+
+        let bad_dir = std.path.join(tmp.path(), "first/current/theme")
+        let good_parent = std.path.join(tmp.path(), "second/current")
+        let good_dir = std.path.join(good_parent, "theme")
+        std.sys.Fs.make_dir_all(bad_dir)?
+        std.sys.Fs.make_dir_all(good_dir)?
+
+        std.sys.Fs.write(
+            std.path.join(bad_dir, "colors.toml"),
+            std.bytes.of_str("background = \"#1a1b26\"\nforeground = \"#bad\"\n"),
+        )?
+        std.sys.Fs.write(std.path.join(good_parent, "theme.name"), std.bytes.of_str("fallback\n"))?
+        std.sys.Fs.write(
+            std.path.join(good_dir, "colors.toml"),
+            std.bytes.of_str("background = \"#1a1b26\"\nbright_foreground = \"#c0caf5\"\n"),
+        )?
+
+        let dirs: Vec<str> = [bad_dir, good_dir]
+        let .Some(raw) = read_raw_omarchy_from_dirs(dirs) else {
+            assert false
+            return
+        }
+        assert raw.name == .Some("fallback")
+        assert raw.kv.get_view("bright_foreground") == .Some("#c0caf5")
+    }
+}

@@ -1,0 +1,196 @@
+/// Crosshair share-code encoder/decoder client (`api.deadlock-api.com`) and offline helpers.
+namespace shiv_api
+
+priv const MAX_CODE_JSON_BYTES: u64 = 16u64 * 1024u64
+
+/// One key/value crosshair setting pair for encoding/decoding.
+@derive(std.Eq, std.Show)
+pub struct CrosshairParam {
+    pub key: str,
+    pub value: str,
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let out: str = s.clone()
+    while out.ends_with("/") {
+        out = out[0u64..(out.len() - 1u64)].clone()
+    }
+    out
+}
+
+/// Build the query URL for encoding crosshair parameters into a `DL.` share code.
+pub fn build_crosshair_encode_url(base_origin: str, params: [CrosshairParam]) -> str {
+    let url: str = "${trim_trailing_slash(base_origin)}/v1/crosshair/settings/code"
+    for i in 0u64..params.len() {
+        let sep: str = if i == 0u64 { "?" } else { "&" }
+        let ek: str = encode_segment(params[i].key)
+        let ev: str = encode_segment(params[i].value)
+        url.push("$sep$ek=$ev")
+    }
+    url
+}
+
+/// Build the query URL for decoding a `DL.` share code back into settings.
+pub fn build_crosshair_decode_url(base_origin: str, code: str) -> str {
+    "${trim_trailing_slash(base_origin)}/v1/crosshair/code/settings?code=${encode_segment(code)}"
+}
+
+/// Parse `{"code": "DL...."}` from the encode endpoint.
+pub fn parse_crosshair_encode_response(json_bytes: [u8]) -> str fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(json_bytes) catch {
+        _ => fail .Parse { detail: "invalid crosshair encode response JSON" },
+    }
+    let .Some(code_val) = root.get_view("code") else {
+        fail .Parse { detail: "missing code field in crosshair response" }
+    }
+    let .Some(code) = code_val.as_str() else {
+        fail .Parse { detail: "crosshair code field is not a string" }
+    }
+    code
+}
+
+/// Parse decoded crosshair key/value JSON object into a flat `Vec<CrosshairParam>`.
+pub fn parse_crosshair_decode_response(json_bytes: [u8]) -> Vec<CrosshairParam> fails { ApiError } {
+    let cur: std.json.Cursor = std.json.Cursor.new(json_bytes)
+    let out: Vec<CrosshairParam> = []
+    loop () {
+        let field_opt: Option<std.json.Field> = cur.next_field() catch {
+            _ => fail .Parse { detail: "invalid crosshair decode response JSON" },
+        }
+        let .Some(f) = field_opt else { break }
+        let k: str = f.key_str() catch {
+            _ => fail .Parse { detail: "invalid crosshair setting key" },
+        }
+        let raw_val: [u8] = f.value.raw() catch {
+            _ => fail .Parse { detail: "invalid crosshair setting value" },
+        }
+        let v: str = match (try { f.value.as_str()? }) {
+            .Ok(s) => s,
+            .Err(_) => std.text.from_utf8_slice(raw_val) catch { std.Malformed { .. } => fail .Parse { detail: "non-UTF-8 crosshair value" } },
+        }
+        out.push(CrosshairParam { key: k, value: v })
+        continue()
+    }
+    out
+}
+
+/// Local URL-safe base64 share-code encoder for offline roundtrips / testing (`DL1.` prefix).
+pub fn encode_crosshair_local(params: [CrosshairParam]) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..params.len() {
+        if i > 0u64 { buf.push_byte(38u8) }
+        buf.push_str(encode_segment(params[i].key))
+        buf.push_byte(61u8)
+        buf.push_str(encode_segment(params[i].value))
+    }
+    let encoded: str = std.enc.base64_str(buf.view_of(), .UrlNoPad)
+    "DL1.$encoded"
+}
+
+priv fn percent_decode_strict(s: str) -> str fails { ApiError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= s.len() {
+                fail .Parse { detail: "truncated percent-escape in crosshair code" }
+            }
+            let .Some(hi) = std.enc.hex_nibble(s.byte(i + 1u64)) else {
+                fail .Parse { detail: "invalid percent-escape in crosshair code" }
+            }
+            let .Some(lo) = std.enc.hex_nibble(s.byte(i + 2u64)) else {
+                fail .Parse { detail: "invalid percent-escape in crosshair code" }
+            }
+            out.push_byte((hi << 4) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail .Parse { detail: "invalid UTF-8 in crosshair code" } }
+}
+
+/// Local URL-safe base64 share-code decoder for offline roundtrips / testing (`DL1.` prefix).
+pub fn decode_crosshair_local(code: str) -> Vec<CrosshairParam> fails { ApiError } {
+    let trimmed: str = code.trim()
+    if !trimmed.starts_with("DL1.") {
+        fail .Parse { detail: "unsupported local crosshair code prefix" }
+    }
+    let payload_b64: str = trimmed[4u64..trimmed.len()].clone()
+    let decoded: Vec<u8> = std.enc.base64_decode_vec_with(
+        std.bytes.of_str(payload_b64).view_of(),
+        .UrlNoPad,
+        .Strict,
+    ) catch {
+        std.Malformed { .. } => fail .Parse { detail: "malformed base64 in crosshair code" },
+    }
+    let text: str = std.text.from_utf8_slice(decoded.view_of()) catch {
+        std.Malformed { .. } => fail .Parse { detail: "invalid UTF-8 in crosshair code" },
+    }
+    let out: Vec<CrosshairParam> = []
+    if text.is_empty() { return out }
+    let parts: Vec<str> = text.split("&")
+    for i in 0u64..parts.len() {
+        let part: str = parts[i]
+        let eq: u64 = part.find("=") catch {
+            NotFound { .. } => fail .Parse { detail: "missing '=' in crosshair parameter" },
+        }
+        let k: str = percent_decode_strict(part[0u64..eq].clone())?
+        let v: str = percent_decode_strict(part[(eq + 1u64)..part.len()].clone())?
+        out.push(CrosshairParam { key: k, value: v })
+    }
+    out
+}
+
+priv fn fetch_crosshair_json(base_origin: str, url: str, allow_http: bool) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let .Some(origin) = origin_of(base_origin) else {
+        fail .RedirectRefused { detail: "invalid crosshair API origin: $base_origin" }
+    }
+    let allowed: Vec<str> = [origin]
+    let reply: HttpReply = http_get_bounded(
+        url,
+        [HeaderPair { name: "Accept", value: "application/json" }],
+        .Some(allowed),
+        MAX_CODE_JSON_BYTES,
+        allow_http,
+    )?
+    reply.body
+}
+
+/// Encode crosshair settings via `api.deadlock-api.com`.
+pub fn encode_crosshair_code(
+    params: [CrosshairParam],
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    encode_crosshair_code_from(DEADLOCK_API_ORIGIN, params, false)?
+}
+
+/// Encode crosshair settings against an explicit `base_origin` (enforcing single-origin redirects).
+pub fn encode_crosshair_code_from(
+    base_origin: str,
+    params: [CrosshairParam],
+    allow_http: bool = false,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let url: str = build_crosshair_encode_url(base_origin, params)
+    let bytes: Vec<u8> = fetch_crosshair_json(base_origin, url, allow_http)?
+    parse_crosshair_encode_response(bytes.view_of())?
+}
+
+/// Decode a Deadlock `DL.` share code via `api.deadlock-api.com`.
+pub fn decode_crosshair_code(
+    code: str,
+) -> Vec<CrosshairParam> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    decode_crosshair_code_from(DEADLOCK_API_ORIGIN, code, false)?
+}
+
+/// Decode a share code against an explicit `base_origin` (enforcing single-origin redirects).
+pub fn decode_crosshair_code_from(
+    base_origin: str,
+    code: str,
+    allow_http: bool = false,
+) -> Vec<CrosshairParam> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let url: str = build_crosshair_decode_url(base_origin, code)
+    let bytes: Vec<u8> = fetch_crosshair_json(base_origin, url, allow_http)?
+    parse_crosshair_decode_response(bytes.view_of())?
+}
