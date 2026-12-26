@@ -1,0 +1,334 @@
+/// Deadlock `game/citadel/cfg/autoexec.cfg` parser, writer, and curated command library.
+namespace shiv_core
+
+/// Section markers preserved across managed edits (compatible with DMM/Grimoire files).
+pub const CROSSHAIR_START: str = "// === CROSSHAIR SETTINGS (Mod Manager) ==="
+pub const CROSSHAIR_END: str = "// === END CROSSHAIR ==="
+pub const COMMANDS_START: str = "// === AUTOEXEC COMMANDS (Mod Manager) ==="
+pub const COMMANDS_END: str = "// === END COMMANDS ==="
+
+priv const MAX_AUTOEXEC_BYTES: u64 = 524_288u64
+
+/// Parsed sections of `autoexec.cfg`, preserving user content around managed blocks.
+@derive(Eq, Show)
+pub struct AutoexecData {
+    pub header: str = ""
+    pub crosshair: Option<str> = .None
+    pub commands: Vec<str> = []
+    pub other: str = ""
+}
+
+/// On-disk status of `game/citadel/cfg/autoexec.cfg`.
+@derive(Eq, Show)
+pub struct AutoexecStatus {
+    pub exists: bool
+    pub path: str
+    pub has_crosshair_settings: bool
+}
+
+/// Category of curated autoexec presets.
+@derive(Copy, Eq, Show)
+pub enum PresetCategoryId {
+    Performance
+    Network
+    Hud
+    Minimap
+    Matchmaking
+    Mouse
+}
+
+/// Return all 6 preset categories in display order.
+pub fn preset_categories() -> Vec<PresetCategoryId> {
+    [
+        .Performance,
+        .Network,
+        .Hud,
+        .Minimap,
+        .Matchmaking,
+        .Mouse,
+    ]
+}
+
+/// One curated Deadlock console command preset.
+@derive(Eq, Show)
+pub struct PresetCommand {
+    pub id: str
+    pub category: PresetCategoryId
+    pub command: str
+}
+
+/// All 22 curated Deadlock autoexec presets ported from Grimoire.
+pub fn autoexec_preset_commands() -> Vec<PresetCommand> {
+    [
+        PresetCommand { id: "uncapFps", category: .Performance, command: "fps_max 0" },
+        PresetCommand { id: "capFps144", category: .Performance, command: "fps_max 144" },
+        PresetCommand { id: "capFps240", category: .Performance, command: "fps_max 240" },
+        PresetCommand { id: "lowLatencyNvidia", category: .Performance, command: "r_low_latency 2" },
+        PresetCommand { id: "engineLowLatency", category: .Performance, command: "engine_low_latency_sleep_after_client_tick true" },
+        PresetCommand { id: "maxNetworkRate", category: .Network, command: "rate 1000000" },
+        PresetCommand { id: "newHealthBars", category: .Hud, command: "citadel_unit_status_use_new true" },
+        PresetCommand { id: "hideHud", category: .Hud, command: "citadel_hud_visible false" },
+        PresetCommand { id: "showHud", category: .Hud, command: "citadel_hud_visible true" },
+        PresetCommand { id: "disablePostMatchSurvey", category: .Hud, command: "deadlock_post_match_survey_disabled true" },
+        PresetCommand { id: "offscreenDamageIndicator", category: .Hud, command: "citadel_damage_offscreen_indicator_disabled false" },
+        PresetCommand { id: "fasterMinimap", category: .Minimap, command: "minimap_update_rate_hz 60" },
+        PresetCommand { id: "largerClickRadius", category: .Minimap, command: "citadel_minimap_unit_click_radius 200" },
+        PresetCommand { id: "largerPlayerIcons", category: .Minimap, command: "citadel_minimap_player_width 6.5" },
+        PresetCommand { id: "largerLocalPlayerIcon", category: .Minimap, command: "citadel_minimap_local_player_width 10.0" },
+        PresetCommand { id: "thickerZiplines", category: .Minimap, command: "citadel_minimap_zip_line_thickness 2" },
+        PresetCommand { id: "soloQueueOnly", category: .Matchmaking, command: "mm_prefer_solo_only 1" },
+        PresetCommand { id: "naRegion", category: .Matchmaking, command: "citadel_region_override 0" },
+        PresetCommand { id: "euRegion", category: .Matchmaking, command: "citadel_region_override 1" },
+        PresetCommand { id: "asiaRegion", category: .Matchmaking, command: "citadel_region_override 2" },
+        PresetCommand { id: "autoRegion", category: .Matchmaking, command: "citadel_region_override -1" },
+        PresetCommand { id: "adsSensitivity", category: .Mouse, command: "zoom_sensitivity_ratio 0.818933027098955175" },
+    ]
+}
+
+/// Expected `game/citadel/cfg/autoexec.cfg` path inside a Deadlock install.
+pub fn autoexec_path(paths: GamePaths) -> str {
+    paths.autoexec.clone()
+}
+
+priv fn autoexec_is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// Strip a `//` comment that starts a line or follows ASCII whitespace,
+/// keeping `//` inside tokens (such as URLs in `echo`) intact.
+pub fn executable_line(line: str) -> str {
+    let n = line.len()
+    if n >= 2u64 {
+        for i in 0u64..(n - 1u64) {
+            if line.byte(i) == 47u8 && line.byte(i + 1u64) == 47u8 {
+                if i == 0u64 || autoexec_is_ascii_ws(line.byte(i - 1u64)) {
+                    return line[0u64..i].trim()
+                }
+            }
+        }
+    }
+    line.trim()
+}
+
+@derive(Copy, Eq)
+priv enum AutoexecSection {
+    Header
+    Crosshair
+    Commands
+    Other
+}
+
+/// Parse an `autoexec.cfg` string into header, managed commands, crosshair, and trailing sections.
+pub fn autoexec_parse(content: str) -> AutoexecData {
+    let header: Vec<str> = []
+    let crosshair: Vec<str> = []
+    let commands: Vec<str> = []
+    let other: Vec<str> = []
+    let section: AutoexecSection = .Header
+
+    let lines = content.lines()
+    for i in 0u64..lines.len() {
+        let raw_line = lines[i]
+        let trimmed = raw_line.trim()
+        if trimmed == CROSSHAIR_START {
+            section = .Crosshair
+            continue
+        }
+        if trimmed == CROSSHAIR_END {
+            section = .Other
+            continue
+        }
+        if trimmed == COMMANDS_START {
+            section = .Commands
+            continue
+        }
+        if trimmed == COMMANDS_END {
+            section = .Other
+            continue
+        }
+        match section {
+            .Header => {
+                if trimmed.starts_with("citadel_crosshair_") || trimmed.starts_with("// Preset:") {
+                    crosshair.push(raw_line.clone())
+                } else if !raw_line.contains("Mod Manager") && !raw_line.contains("Managed by Shiv") {
+                    header.push(raw_line.clone())
+                }
+            }
+            .Crosshair => crosshair.push(raw_line.clone())
+            .Commands => {
+                let cmd = executable_line(raw_line)
+                if !cmd.is_empty() {
+                    commands.push(cmd)
+                }
+            }
+            .Other => {
+                if trimmed.starts_with("citadel_crosshair_") {
+                    crosshair.push(raw_line.clone())
+                } else if !raw_line.contains("Crosshair settings from Deadlock Mod Manager") && !raw_line.contains("// Preset:") {
+                    other.push(raw_line.clone())
+                }
+            }
+        }
+    }
+
+    let crosshair_joined = std.text.join(crosshair, "\n").trim()
+    let ch_opt: Option<str> = if crosshair_joined.is_empty() {
+        .None
+    } else {
+        .Some(crosshair_joined)
+    }
+    AutoexecData {
+        header: std.text.join(header, "\n").trim()
+        crosshair: ch_opt
+        commands
+        other: std.text.join(other, "\n").trim()
+    }
+}
+
+/// Format `AutoexecData` back into an `autoexec.cfg` file ending with `\n`.
+pub fn autoexec_build(data: AutoexecData) -> str {
+    let parts: Vec<str> = []
+    if data.header.trim().is_empty() {
+        parts.push("// Deadlock autoexec.cfg")
+        parts.push("// Managed by Shiv")
+        parts.push("// Add +exec autoexec to Steam launch options")
+    } else {
+        parts.push(data.header.trim())
+    }
+
+    if !data.commands.is_empty() {
+        parts.push("")
+        parts.push(COMMANDS_START.clone())
+        for i in 0u64..data.commands.len() {
+            parts.push(data.commands[i].clone())
+        }
+        parts.push(COMMANDS_END.clone())
+    }
+
+    if (data.crosshair) is .Some(ch) {
+        let ch_trim = ch.trim()
+        if !ch_trim.is_empty() {
+            parts.push("")
+            parts.push(CROSSHAIR_START.clone())
+            parts.push(ch_trim)
+            parts.push(CROSSHAIR_END.clone())
+        }
+    }
+
+    let other_trim = data.other.trim()
+    if !other_trim.is_empty() {
+        parts.push("")
+        parts.push(other_trim)
+    }
+
+    let out = std.text.join(parts, "\n")
+    out.push("\n")
+    out
+}
+
+/// Extract non-empty executable lines from user-managed `header` and `other` sections.
+pub fn autoexec_manual_commands(data: AutoexecData) -> Vec<str> {
+    let out: Vec<str> = []
+    let h_lines = data.header.lines()
+    for i in 0u64..h_lines.len() {
+        let cmd = executable_line(h_lines[i])
+        if !cmd.is_empty() { out.push(cmd) }
+    }
+    let o_lines = data.other.lines()
+    for i in 0u64..o_lines.len() {
+        let cmd = executable_line(o_lines[i])
+        if !cmd.is_empty() { out.push(cmd) }
+    }
+    out
+}
+
+/// Read result bundling parsed `AutoexecData` and on-disk `AutoexecStatus`.
+@derive(Eq, Show)
+pub struct AutoexecLoaded {
+    pub data: AutoexecData
+    pub status: AutoexecStatus
+}
+
+/// Read `game/citadel/cfg/autoexec.cfg` and report its parsed sections and status.
+/// Missing files succeed cleanly with empty `AutoexecData` and `exists: false`.
+pub fn autoexec_read(paths: GamePaths) -> AutoexecLoaded needs { std.sys.Fs } fails { FsError } {
+    let path = autoexec_path(paths)
+    let bytes = read_regular_bytes_limited(path, MAX_AUTOEXEC_BYTES) catch {
+        e => {
+            match e {
+                .NotFound { .. } => {
+                    return AutoexecLoaded {
+                        data: AutoexecData {}
+                        status: AutoexecStatus {
+                            exists: false
+                            path
+                            has_crosshair_settings: false
+                        }
+                    }
+                }
+                _ => fail e
+            }
+        }
+    }
+    let content = std.text.from_utf8(bytes) catch {
+        _ => fail .InvalidInput { path: path.clone(), detail: "invalid UTF-8" },
+    }
+    let has_ch = content.contains("citadel_crosshair_")
+    let data = autoexec_parse(content)
+    AutoexecLoaded {
+        data
+        status: AutoexecStatus {
+            exists: true
+            path
+            has_crosshair_settings: has_ch
+        }
+    }
+}
+
+priv fn autoexec_has_control_char(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20u32 || c == 0x7Fu32 || (c >= 0x80u32 && c <= 0x9Fu32) {
+            return true
+        }
+    }
+    false
+}
+
+/// Update managed `commands` in `game/citadel/cfg/autoexec.cfg` atomically while
+/// preserving existing manual sections and crosshair settings.
+pub fn autoexec_save_commands(
+    paths: GamePaths,
+    commands: [str],
+) -> AutoexecLoaded needs { std.sys.Fs } fails { FsError } {
+    let loaded = autoexec_read(paths)?
+    let seen: Set<str> = Set.new()
+    let cleaned: Vec<str> = []
+    for i in 0u64..commands.len() {
+        let raw = commands[i]
+        if autoexec_has_control_char(raw) {
+            fail .InvalidInput {
+                path: autoexec_path(paths)
+                detail: "autoexec command must not contain control characters"
+            }
+        }
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            cleaned.push(trimmed)
+        }
+    }
+    let next_data = AutoexecData {
+        header: loaded.data.header
+        crosshair: loaded.data.crosshair
+        commands: cleaned
+        other: loaded.data.other
+    }
+    let path = autoexec_path(paths)
+    if (path_parent(path)) is .Some(par) {
+        if !par.is_empty() {
+            ensure_dir(par)?
+        }
+    }
+    let content = autoexec_build(next_data)
+    write_atomic(path, std.bytes.of_str(content).view_of())?
+    autoexec_read(paths)?
+}

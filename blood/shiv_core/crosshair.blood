@@ -1,0 +1,987 @@
+/// Crosshair settings, Panorama geometry & software RGBA rasterizer, preset persistence,
+/// `machine_convars.vcfg` import, and local share-code integration (`shiv_api`).
+namespace shiv_core
+
+pub const CROSSHAIR_SETTINGS_FILE: str = "citadel_hero_settings.lst"
+priv const CROSSHAIR_MAX_SETTINGS_BYTES: u64 = 1_048_576u64
+priv const CROSSHAIR_MAX_PRESETS_BYTES: u64 = 524_288u64
+priv const CROSSHAIR_PIP_BASE_OFFSET: f32 = 4.0
+
+// --- Pure-Blood f32 helpers (no platform libm assumptions) ---
+
+priv fn f32_is_finite(v: f32) -> bool {
+    v == v && v > -3.4e38 && v < 3.4e38
+}
+
+priv fn f32_trunc(v: f32) -> f32 {
+    if !f32_is_finite(v) { return 0.0 }
+    v.to_i64().to_f32()
+}
+
+priv fn f32_floor(v: f32) -> f32 {
+    if !f32_is_finite(v) { return 0.0 }
+    let t = v.to_i64()
+    let tf = t.to_f32()
+    if v < tf { (t - 1i64).to_f32() } else { tf }
+}
+
+priv fn f32_ceil(v: f32) -> f32 {
+    if !f32_is_finite(v) { return 0.0 }
+    let t = v.to_i64()
+    let tf = t.to_f32()
+    if v > tf { (t + 1i64).to_f32() } else { tf }
+}
+
+priv fn f32_round(v: f32) -> f32 {
+    if v >= 0.0 { f32_floor(v + 0.5) } else { f32_ceil(v - 0.5) }
+}
+
+priv fn f32_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn f32_abs(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn round_half_up(v: f32) -> f32 {
+    f32_floor(v + 0.5)
+}
+
+priv fn round_2dp(v: f32) -> f32 {
+    f32_round(v * 100.0) / 100.0
+}
+
+priv fn js_number(v: f32) -> str {
+    if v == 0.0 || !f32_is_finite(v) { return "0" }
+    let t = v.to_i64()
+    if v == t.to_f32() { return "$t" }
+    "$v"
+}
+
+priv fn js_number_2dp(v: f32) -> str {
+    js_number(round_2dp(v))
+}
+
+// --- Core crosshair types ---
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rgb {
+    pub r: u8 = 0u8
+    pub g: u8 = 0u8
+    pub b: u8 = 0u8
+}
+
+/// Complete 20-convar `citadel_crosshair_*` configuration.
+@derive(Copy, Show, std.Json)
+pub struct CrosshairConfig {
+    pub color: Rgb = Rgb { r: 0u8, g: 255u8, b: 0u8 }
+    pub outline_color: Rgb = Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    pub gap: f32 = 5.0
+    pub pip_gap_static: bool = true
+    pub width: f32 = 2.0
+    pub height: f32 = 10.0
+    pub pip_opacity: f32 = 1.0
+    pub pip_outline_border: f32 = 1.0
+    pub pip_outline_gap: f32 = 0.0
+    pub pip_outline_opacity: f32 = 1.0
+    pub dot_size: f32 = 8.0
+    pub dot_opacity: f32 = 0.0
+    pub dot_outline_border: f32 = 2.0
+    pub dot_outline_gap: f32 = 0.0
+    pub dot_outline_opacity: f32 = 0.0
+    pub disable_hero_specific_crosshairs: bool = false
+}
+
+/// Grimoire editor starting preset (`CROSSHAIR_DEFAULTS`).
+pub fn crosshair_default_config() -> CrosshairConfig {
+    CrosshairConfig {}
+}
+
+/// Defaults `client.dll` registers in Deadlock (`CROSSHAIR_GAME_DEFAULTS`).
+pub fn crosshair_game_defaults() -> CrosshairConfig {
+    CrosshairConfig {
+        color: Rgb { r: 255u8, g: 255u8, b: 255u8 }
+        outline_color: Rgb { r: 0u8, g: 0u8, b: 0u8 }
+        gap: 4.0
+        pip_gap_static: false
+        width: 2.0
+        height: 16.0
+        pip_opacity: 0.5
+        pip_outline_border: 1.0
+        pip_outline_gap: 1.0
+        pip_outline_opacity: 0.7
+        dot_size: 4.0
+        dot_opacity: 0.7
+        dot_outline_border: 2.0
+        dot_outline_gap: 2.0
+        dot_outline_opacity: 0.7
+        disable_hero_specific_crosshairs: false
+    }
+}
+
+pub fn CrosshairConfig.pip_border_enabled(c: CrosshairConfig) -> bool {
+    c.pip_outline_border > 0.0 && c.pip_outline_opacity > 0.0
+}
+
+pub fn CrosshairConfig.gap_px(c: CrosshairConfig) -> f32 {
+    CROSSHAIR_PIP_BASE_OFFSET + f32_trunc(c.gap)
+}
+
+pub fn crosshair_config_eq(a: CrosshairConfig, b: CrosshairConfig) -> bool {
+    a.color == b.color
+        && a.outline_color == b.outline_color
+        && a.gap == b.gap
+        && a.pip_gap_static == b.pip_gap_static
+        && a.width == b.width
+        && a.height == b.height
+        && a.pip_opacity == b.pip_opacity
+        && a.pip_outline_border == b.pip_outline_border
+        && a.pip_outline_gap == b.pip_outline_gap
+        && a.pip_outline_opacity == b.pip_outline_opacity
+        && a.dot_size == b.dot_size
+        && a.dot_opacity == b.dot_opacity
+        && a.dot_outline_border == b.dot_outline_border
+        && a.dot_outline_gap == b.dot_outline_gap
+        && a.dot_outline_opacity == b.dot_outline_opacity
+        && a.disable_hero_specific_crosshairs == b.disable_hero_specific_crosshairs
+}
+
+/// Errors returned by crosshair file load/apply operations.
+@derive(Eq, Show)
+pub enum CrosshairError {
+    SteamNotFound
+    NoSteamAccount
+    NotText { path: str }
+    InvalidSettings { path: str }
+    Io { action: str, path: str, detail: str }
+}
+
+pub fn CrosshairError.message(e: CrosshairError) -> str {
+    match e {
+        .SteamNotFound => "Steam was not found. Install Steam and sign in once, then try again"
+        .NoSteamAccount => "no Steam account has signed in on this computer"
+        .NotText { path } => "$path is not plain text, so Shiv left it unchanged"
+        .InvalidSettings { path } => "$path is not a crosshair settings file Shiv can read"
+        .Io { action, path, detail } => "could not $action $path: $detail"
+    }
+}
+
+// --- Geometry & software RGBA rasterizer (port of crosshair/geometry.rs) ---
+
+@derive(Copy, Show)
+pub struct CrosshairRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Show)
+pub struct CrosshairLayout {
+    pub pips: Vec<CrosshairRect>
+    pub pip_outlines: Vec<CrosshairRect>
+    pub pip_outline_border: f32
+    pub dot_size: f32
+    pub dot_outline_size: f32
+    pub dot_outline_border: f32
+}
+
+priv fn make_pip_box(cx: f32, cy: f32, w: f32, h: f32, grow: f32, scale: f32) -> CrosshairRect {
+    let dw = round_half_up((w + grow) * scale)
+    let dh = round_half_up((h + grow) * scale)
+    CrosshairRect {
+        x: round_half_up(cx * scale - dw * 0.5)
+        y: round_half_up(cy * scale - dh * 0.5)
+        w: dw
+        h: dh
+    }
+}
+
+/// Compute whole-device-pixel layout matching Deadlock's Panorama gun HUD element.
+pub fn crosshair_compute_layout(c: CrosshairConfig, scale: f32) -> CrosshairLayout {
+    let pip_w = f32_trunc(c.width)
+    let pip_h = f32_trunc(c.height)
+    let pip_gap = f32_trunc(c.gap)
+    let pip_ogap = f32_trunc(c.pip_outline_gap)
+    let pip_oborder = f32_trunc(c.pip_outline_border)
+    let dot_sz = f32_trunc(c.dot_size)
+    let dot_ogap = f32_trunc(c.dot_outline_gap)
+    let dot_oborder = f32_trunc(c.dot_outline_border)
+
+    let d = CROSSHAIR_PIP_BASE_OFFSET + pip_gap
+    let pips: Vec<CrosshairRect> = []
+    let outlines: Vec<CrosshairRect> = []
+    if pip_w > 0.0 && pip_h > 0.0 {
+        let grow = pip_ogap + 2.0 * pip_oborder
+        pips.push(make_pip_box(0.0, -d, pip_w, pip_h, 0.0, scale))
+        pips.push(make_pip_box(0.0, d, pip_w, pip_h, 0.0, scale))
+        pips.push(make_pip_box(-d, 0.0, pip_h, pip_w, 0.0, scale))
+        pips.push(make_pip_box(d, 0.0, pip_h, pip_w, 0.0, scale))
+        outlines.push(make_pip_box(0.0, -d, pip_w, pip_h, grow, scale))
+        outlines.push(make_pip_box(0.0, d, pip_w, pip_h, grow, scale))
+        outlines.push(make_pip_box(-d, 0.0, pip_h, pip_w, grow, scale))
+        outlines.push(make_pip_box(d, 0.0, pip_h, pip_w, grow, scale))
+    }
+    CrosshairLayout {
+        pips
+        pip_outlines: outlines
+        pip_outline_border: round_half_up(pip_oborder * scale)
+        dot_size: round_half_up(dot_sz * scale)
+        dot_outline_size: round_half_up((dot_sz + dot_ogap + 2.0 * dot_oborder) * scale)
+        dot_outline_border: round_half_up(dot_oborder * scale)
+    }
+}
+
+/// Outer reach from screen centre in 1080p layout px (with 4px margin).
+pub fn crosshair_reach(c: CrosshairConfig) -> f32 {
+    let d = f32_abs(CROSSHAIR_PIP_BASE_OFFSET + f32_trunc(c.gap))
+    let pip_extent = f32_max(d + c.height * 0.5, c.width * 0.5)
+    let pip_reach = pip_extent + c.pip_outline_gap * 0.5 + c.pip_outline_border
+    let dot_reach = (c.dot_size + c.dot_outline_gap) * 0.5 + c.dot_outline_border
+    f32_max(pip_reach, dot_reach) + 4.0
+}
+
+priv fn blend_pixel(mut buf: Vec<u8>, idx: u64, rgb: Rgb, src_a: f32) {
+    if src_a <= 0.0 { return }
+    let sa = f32_clamp(src_a, 0.0, 1.0)
+    let sr = rgb.r.to_f32() / 255.0
+    let sg = rgb.g.to_f32() / 255.0
+    let sb = rgb.b.to_f32() / 255.0
+    let dr = buf[idx].to_f32() / 255.0
+    let dg = buf[idx + 1u64].to_f32() / 255.0
+    let db = buf[idx + 2u64].to_f32() / 255.0
+    let da = buf[idx + 3u64].to_f32() / 255.0
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 0.000001 { return }
+    let inv_out = 1.0 / out_a
+    let inv_sa = 1.0 - sa
+    let or_c = (sr * sa + dr * da * inv_sa) * inv_out
+    let og_c = (sg * sa + dg * da * inv_sa) * inv_out
+    let ob_c = (sb * sa + db * da * inv_sa) * inv_out
+    buf[idx] = f32_clamp(f32_round(or_c * 255.0), 0.0, 255.0).to_u8()
+    buf[idx + 1u64] = f32_clamp(f32_round(og_c * 255.0), 0.0, 255.0).to_u8()
+    buf[idx + 2u64] = f32_clamp(f32_round(ob_c * 255.0), 0.0, 255.0).to_u8()
+    buf[idx + 3u64] = f32_clamp(f32_round(out_a * 255.0), 0.0, 255.0).to_u8()
+}
+
+priv fn fill_rect(mut buf: Vec<u8>, px: u32, rx: f32, ry: f32, rw: f32, rh: f32, rgb: Rgb, opacity: f32) {
+    if rw <= 0.0 || rh <= 0.0 || opacity <= 0.0 { return }
+    let x1 = rx + rw
+    let y1 = ry + rh
+    let px_f = px.to_f32()
+    let min_x = f32_clamp(f32_floor(rx), 0.0, px_f).to_u32()
+    let max_x = f32_clamp(f32_ceil(x1), 0.0, px_f).to_u32()
+    let min_y = f32_clamp(f32_floor(ry), 0.0, px_f).to_u32()
+    let max_y = f32_clamp(f32_ceil(y1), 0.0, px_f).to_u32()
+    for py in min_y..max_y {
+        let py_f = py.to_f32()
+        let cy = f32_max(0.0, f32_min(py_f + 1.0, y1) - f32_max(py_f, ry))
+        if cy <= 0.0 { continue }
+        let row_off = py.to_u64() * px.to_u64() * 4u64
+        for pxi in min_x..max_x {
+            let px_i = pxi.to_f32()
+            let cx = f32_max(0.0, f32_min(px_i + 1.0, x1) - f32_max(px_i, rx))
+            let cov = cx * cy
+            if cov > 0.0 {
+                blend_pixel(mut buf, row_off + pxi.to_u64() * 4u64, rgb, opacity * cov)
+            }
+        }
+    }
+}
+
+priv fn fill_rect_frame(
+    mut buf: Vec<u8>,
+    px: u32,
+    ox: f32,
+    oy: f32,
+    ow: f32,
+    oh: f32,
+    border: f32,
+    rgb: Rgb,
+    opacity: f32,
+) {
+    if ow <= 0.0 || oh <= 0.0 || opacity <= 0.0 { return }
+    if ow <= 2.0 * border || oh <= 2.0 * border {
+        fill_rect(mut buf, px, ox, oy, ow, oh, rgb, opacity)
+        return
+    }
+    let ox1 = ox + ow
+    let oy1 = oy + oh
+    let ix0 = ox + border
+    let iy0 = oy + border
+    let ix1 = ox1 - border
+    let iy1 = oy1 - border
+    let px_f = px.to_f32()
+    let min_x = f32_clamp(f32_floor(ox), 0.0, px_f).to_u32()
+    let max_x = f32_clamp(f32_ceil(ox1), 0.0, px_f).to_u32()
+    let min_y = f32_clamp(f32_floor(oy), 0.0, px_f).to_u32()
+    let max_y = f32_clamp(f32_ceil(oy1), 0.0, px_f).to_u32()
+    for py in min_y..max_y {
+        let ry = py.to_f32()
+        let ocy = f32_max(0.0, f32_min(ry + 1.0, oy1) - f32_max(ry, oy))
+        if ocy <= 0.0 { continue }
+        let icy = f32_max(0.0, f32_min(ry + 1.0, iy1) - f32_max(ry, iy0))
+        let row_off = py.to_u64() * px.to_u64() * 4u64
+        for pxi in min_x..max_x {
+            let cx = pxi.to_f32()
+            let ocx = f32_max(0.0, f32_min(cx + 1.0, ox1) - f32_max(cx, ox))
+            let outer_cov = ocx * ocy
+            let inner_cov = if icy > 0.0 {
+                let icx = f32_max(0.0, f32_min(cx + 1.0, ix1) - f32_max(cx, ix0))
+                icx * icy
+            } else {
+                0.0
+            }
+            let cov = f32_max(0.0, outer_cov - inner_cov)
+            if cov > 0.0 {
+                blend_pixel(mut buf, row_off + pxi.to_u64() * 4u64, rgb, opacity * cov)
+            }
+        }
+    }
+}
+
+priv fn fill_annulus(
+    mut buf: Vec<u8>,
+    px: u32,
+    cx: f32,
+    cy: f32,
+    r_out: f32,
+    r_in: f32,
+    rgb: Rgb,
+    opacity: f32,
+) {
+    if r_out <= 0.0 || opacity <= 0.0 { return }
+    let r_out_sq = r_out * r_out
+    let r_in_sq = r_in * r_in
+    let px_f = px.to_f32()
+    let min_x = f32_clamp(f32_floor(cx - r_out - 1.0), 0.0, px_f).to_u32()
+    let max_x = f32_clamp(f32_ceil(cx + r_out + 1.0), 0.0, px_f).to_u32()
+    let min_y = f32_clamp(f32_floor(cy - r_out - 1.0), 0.0, px_f).to_u32()
+    let max_y = f32_clamp(f32_ceil(cy + r_out + 1.0), 0.0, px_f).to_u32()
+    let subs: [f32; 4] = [0.125, 0.375, 0.625, 0.875]
+    for py in min_y..max_y {
+        let row_off = py.to_u64() * px.to_u64() * 4u64
+        for pxi in min_x..max_x {
+            let hits: u32 = 0u32
+            for si in 0u64..4u64 {
+                let dy = (py.to_f32() + subs[si]) - cy
+                let dy2 = dy * dy
+                for sj in 0u64..4u64 {
+                    let dx = (pxi.to_f32() + subs[sj]) - cx
+                    let d2 = dx * dx + dy2
+                    if d2 <= r_out_sq && (r_in <= 0.0 || d2 >= r_in_sq) {
+                        hits += 1u32
+                    }
+                }
+            }
+            if hits > 0u32 {
+                blend_pixel(mut buf, row_off + pxi.to_u64() * 4u64, rgb, opacity * (hits.to_f32() / 16.0))
+            }
+        }
+    }
+}
+
+/// Software rasterizer result: `(width, height, rgba_bytes)`.
+pub struct CrosshairImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// Rasterize `cfg` into a transparent RGBA8 square canvas.
+pub fn crosshair_render_rgba(
+    cfg: CrosshairConfig,
+    logical_size: u32,
+    scale: f32,
+    zoom: f32,
+    dpr: f32,
+) -> CrosshairImage {
+    let logical = if logical_size > 0u32 { logical_size } else { 1u32 }
+    let safe_dpr = if f32_is_finite(dpr) && dpr > 0.0 { dpr } else { 1.0 }
+    let px = f32_clamp(f32_round(logical.to_f32() * safe_dpr), 1.0, 2800.0).to_u32()
+    let total = px.to_u64() * px.to_u64() * 4u64
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let center = px.to_f32() * 0.5
+    let mul = zoom * (px.to_f32() / logical.to_f32())
+    let layout = crosshair_compute_layout(cfg, scale)
+
+    // 1. Pip outlines.
+    if layout.pip_outline_border > 0.0 && cfg.pip_outline_opacity > 0.0 {
+        let border = layout.pip_outline_border * mul
+        for i in 0u64..layout.pip_outlines.len() {
+            let o = layout.pip_outlines[i]
+            fill_rect_frame(
+                mut buf,
+                px,
+                center + o.x * mul,
+                center + o.y * mul,
+                o.w * mul,
+                o.h * mul,
+                border,
+                cfg.outline_color,
+                cfg.pip_outline_opacity,
+            )
+        }
+    }
+    // 2. Dot outline annulus.
+    if layout.dot_outline_border > 0.0 && cfg.dot_outline_opacity > 0.0 && layout.dot_outline_size > 0.0 {
+        let sz = layout.dot_outline_size
+        let off = round_half_up(-sz * 0.5) + sz * 0.5
+        let c = center + off * mul
+        let r_out = (sz * 0.5) * mul
+        let r_in = f32_max(0.0, r_out - layout.dot_outline_border * mul)
+        fill_annulus(mut buf, px, c, c, r_out, r_in, cfg.outline_color, cfg.dot_outline_opacity)
+    }
+    // 3. Pips.
+    if cfg.pip_opacity > 0.0 {
+        for i in 0u64..layout.pips.len() {
+            let p = layout.pips[i]
+            fill_rect(
+                mut buf,
+                px,
+                center + p.x * mul,
+                center + p.y * mul,
+                p.w * mul,
+                p.h * mul,
+                cfg.color,
+                cfg.pip_opacity,
+            )
+        }
+    }
+    // 4. Center dot.
+    if cfg.dot_opacity > 0.0 && layout.dot_size > 0.0 {
+        let sz = layout.dot_size
+        let off = round_half_up(-sz * 0.5) + sz * 0.5
+        let c = center + off * mul
+        fill_annulus(mut buf, px, c, c, (sz * 0.5) * mul, 0.0, cfg.color, cfg.dot_opacity)
+    }
+    CrosshairImage { width: px, height: px, rgba: buf }
+}
+
+// --- ConVar serialization, parsing, and local share codes ---
+
+pub fn crosshair_convar_entries(c: CrosshairConfig) -> Vec<(str, str)> {
+    [
+        ("citadel_crosshair_pip_gap", js_number(c.gap)),
+        ("citadel_crosshair_pip_gap_static", if c.pip_gap_static { "true" } else { "false" }),
+        ("citadel_crosshair_pip_height", js_number(c.height)),
+        ("citadel_crosshair_pip_width", js_number(c.width)),
+        ("citadel_crosshair_pip_opacity", js_number_2dp(c.pip_opacity)),
+        ("citadel_crosshair_pip_outline_border", js_number(c.pip_outline_border)),
+        ("citadel_crosshair_pip_outline_gap", js_number(c.pip_outline_gap)),
+        ("citadel_crosshair_pip_outline_opacity", js_number_2dp(c.pip_outline_opacity)),
+        ("citadel_crosshair_dot_size", js_number(c.dot_size)),
+        ("citadel_crosshair_dot_opacity", js_number_2dp(c.dot_opacity)),
+        ("citadel_crosshair_dot_outline_border", js_number(c.dot_outline_border)),
+        ("citadel_crosshair_dot_outline_gap", js_number(c.dot_outline_gap)),
+        ("citadel_crosshair_dot_outline_opacity", js_number_2dp(c.dot_outline_opacity)),
+        ("citadel_crosshair_color_r", "${c.color.r}"),
+        ("citadel_crosshair_color_g", "${c.color.g}"),
+        ("citadel_crosshair_color_b", "${c.color.b}"),
+        ("citadel_crosshair_outline_color_r", "${c.outline_color.r}"),
+        ("citadel_crosshair_outline_color_g", "${c.outline_color.g}"),
+        ("citadel_crosshair_outline_color_b", "${c.outline_color.b}"),
+        ("citadel_crosshair_disable_hero_specific_crosshairs", if c.disable_hero_specific_crosshairs { "true" } else { "false" }),
+    ]
+}
+
+/// One-line `; `-separated console string for Deadlock's F7 console.
+pub fn crosshair_to_commands(c: CrosshairConfig) -> str {
+    let entries = crosshair_convar_entries(c)
+    let parts: Vec<str> = []
+    for i in 0u64..entries.len() {
+        parts.push("${entries[i].0} ${entries[i].1}")
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Export `c` as a `citadel_crosshair_*` convar map.
+pub fn crosshair_to_convar_map(c: CrosshairConfig) -> std.OrderedMap<str, str> {
+    let map: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let entries = crosshair_convar_entries(c)
+    for i in 0u64..entries.len() {
+        map.insert(entries[i].0.clone(), entries[i].1.clone())
+    }
+    map.insert("citadel_crosshair_pip_border", if c.pip_border_enabled() { "true" } else { "false" })
+    map
+}
+
+priv fn ch_parse_f32(s: str) -> Option<f32> {
+    let v = std.num.parse_f32(s.trim()) catch { std.Malformed { .. } => return .None }
+    if f32_is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn ch_parse_channel(value: str) -> Option<u8> {
+    let s = value.trim()
+    let end: u64 = 0u64
+    while end < s.len() {
+        let b = s.byte(end)
+        let is_d = b >= 48u8 && b <= 57u8
+        let is_sign = end == 0u64 && (b == 45u8 || b == 43u8)
+        if !is_d && !is_sign { break }
+        end += 1u64
+    }
+    if end == 0u64 { return .None }
+    let n = std.num.parse_i64(s[0u64..end]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let clamped = std.num.clamp<i64>(n, 0i64, 255i64)
+    .Some(clamped.to_u8())
+}
+
+priv fn ch_truthy(s: str) -> bool {
+    if eq_ascii_ci(s.trim(), "true") { return true }
+    match ch_parse_f32(s) {
+        .Some(v) => v > 0.0
+        .None => false
+    }
+}
+
+priv fn ch_fix(v: f32, round2: bool) -> f32 {
+    if round2 { round_2dp(v) } else { v }
+}
+
+priv fn ch_apply_kv(mut c: CrosshairConfig, key: str, value: str, round2: bool) -> bool {
+    let canon = if key.starts_with("citadel_") { key[8u64..key.len()] } else { key }
+    if canon == "crosshair_color_r" {
+        if (ch_parse_channel(value)) is .Some(v) { c.color.r = v }
+    } else if canon == "crosshair_color_g" {
+        if (ch_parse_channel(value)) is .Some(v) { c.color.g = v }
+    } else if canon == "crosshair_color_b" {
+        if (ch_parse_channel(value)) is .Some(v) { c.color.b = v }
+    } else if canon == "crosshair_outline_color_r" {
+        if (ch_parse_channel(value)) is .Some(v) { c.outline_color.r = v }
+    } else if canon == "crosshair_outline_color_g" {
+        if (ch_parse_channel(value)) is .Some(v) { c.outline_color.g = v }
+    } else if canon == "crosshair_outline_color_b" {
+        if (ch_parse_channel(value)) is .Some(v) { c.outline_color.b = v }
+    } else if canon == "crosshair_pip_gap" {
+        if (ch_parse_f32(value)) is .Some(v) { c.gap = f32_clamp(ch_fix(v, round2), -20.0, 50.0) }
+    } else if canon == "crosshair_pip_gap_static" {
+        c.pip_gap_static = ch_truthy(value)
+    } else if canon == "crosshair_pip_width" {
+        if (ch_parse_f32(value)) is .Some(v) { c.width = f32_clamp(ch_fix(v, round2), 0.0, 100.0) }
+    } else if canon == "crosshair_pip_height" {
+        if (ch_parse_f32(value)) is .Some(v) { c.height = f32_clamp(ch_fix(v, round2), 0.0, 100.0) }
+    } else if canon == "crosshair_pip_opacity" {
+        if (ch_parse_f32(value)) is .Some(v) { c.pip_opacity = f32_clamp(ch_fix(v, round2), 0.0, 1.0) }
+    } else if canon == "crosshair_pip_outline_border" {
+        if (ch_parse_f32(value)) is .Some(v) { c.pip_outline_border = f32_clamp(ch_fix(v, round2), 0.0, 10.0) }
+    } else if canon == "crosshair_pip_border" {
+        c.pip_outline_border = if ch_truthy(value) { 1.0 } else { 0.0 }
+    } else if canon == "crosshair_pip_outline_gap" {
+        if (ch_parse_f32(value)) is .Some(v) { c.pip_outline_gap = f32_clamp(ch_fix(v, round2), 0.0, 20.0) }
+    } else if canon == "crosshair_pip_outline_opacity" {
+        if (ch_parse_f32(value)) is .Some(v) { c.pip_outline_opacity = f32_clamp(ch_fix(v, round2), 0.0, 1.0) }
+    } else if canon == "crosshair_dot_size" {
+        if (ch_parse_f32(value)) is .Some(v) { c.dot_size = f32_clamp(ch_fix(v, round2), 0.0, 50.0) }
+    } else if canon == "crosshair_dot_opacity" {
+        if (ch_parse_f32(value)) is .Some(v) { c.dot_opacity = f32_clamp(ch_fix(v, round2), 0.0, 1.0) }
+    } else if canon == "crosshair_dot_outline_border" {
+        if (ch_parse_f32(value)) is .Some(v) { c.dot_outline_border = f32_clamp(ch_fix(v, round2), 0.0, 10.0) }
+    } else if canon == "crosshair_dot_outline_gap" {
+        if (ch_parse_f32(value)) is .Some(v) { c.dot_outline_gap = f32_clamp(ch_fix(v, round2), 0.0, 20.0) }
+    } else if canon == "crosshair_dot_outline_opacity" {
+        if (ch_parse_f32(value)) is .Some(v) { c.dot_outline_opacity = f32_clamp(ch_fix(v, round2), 0.0, 1.0) }
+    } else if canon == "crosshair_disable_hero_specific_crosshairs" {
+        c.disable_hero_specific_crosshairs = ch_truthy(value)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
+        t[1u64..(t.len() - 1u64)].clone()
+    } else {
+        t
+    }
+}
+
+/// Parse a convar map into `CrosshairConfig`, migrating legacy `pip_border`.
+pub fn crosshair_from_convar_map(map: std.OrderedMap<str, str>) -> Option<CrosshairConfig> {
+    let cfg = crosshair_default_config()
+    let found = false
+    let explicit_border = false
+    let legacy_border: Option<bool> = .None
+    map.for_each { k, v =>
+        let val = strip_quotes(v)
+        let canon = if k.starts_with("citadel_") { k[8u64..k.len()] } else { k }
+        if canon == "crosshair_pip_outline_border" && ch_parse_f32(val).is_some() {
+            explicit_border = true
+        }
+        if canon == "crosshair_pip_border" {
+            legacy_border = .Some(ch_truthy(val))
+            found = true
+        } else if ch_apply_kv(mut cfg, k, val, false) {
+            found = true
+        }
+    }
+    if !explicit_border {
+        if legacy_border is .Some(on) {
+            cfg.pip_outline_border = if on { 1.0 } else { 0.0 }
+        }
+    }
+    if found { .Some(cfg) } else { .None }
+}
+
+/// Parse `citadel_crosshair_*` pairs from `machine_convars.vcfg`, inheriting `crosshair_game_defaults()`.
+pub fn crosshair_parse_machine_convars(content: str) -> Option<CrosshairConfig> {
+    let cfg = crosshair_game_defaults()
+    let found = false
+    let explicit_border = false
+    let legacy_border: Option<bool> = .None
+    let pos: u64 = 0u64
+    let needle = "\"citadel_crosshair_"
+    while pos < content.len() {
+        let tail = content[pos..content.len()]
+        let rel_idx = tail.find(needle) catch { std.NotFound { .. } => break }
+        let kstart = pos + rel_idx + 1u64
+        let ktail = content[kstart..content.len()]
+        let kend_rel = ktail.find("\"") catch { std.NotFound { .. } => break }
+        let key = content[kstart..(kstart + kend_rel)].clone()
+        let after_key = content[(kstart + kend_rel + 1u64)..content.len()]
+        let vq_rel = after_key.find("\"") catch { std.NotFound { .. } => break }
+        let vstart = kstart + kend_rel + 1u64 + vq_rel + 1u64
+        let vtail = content[vstart..content.len()]
+        let vend_rel = vtail.find("\"") catch { std.NotFound { .. } => break }
+        let raw_val = content[vstart..(vstart + vend_rel)].trim()
+        pos = vstart + vend_rel + 1u64
+
+        if key == "citadel_crosshair_pip_outline_border" && ch_parse_f32(raw_val).is_some() {
+            explicit_border = true
+        }
+        if key == "citadel_crosshair_pip_border" {
+            legacy_border = .Some(ch_truthy(raw_val))
+            found = true
+        } else if ch_apply_kv(mut cfg, key, raw_val, true) {
+            found = true
+        }
+    }
+    if !explicit_border {
+        if legacy_border is .Some(on) {
+            cfg.pip_outline_border = if on { 1.0 } else { 0.0 }
+        }
+    }
+    if found { .Some(cfg) } else { .None }
+}
+
+/// True when `text` is a valid Deadlock `DL.` share code.
+pub fn crosshair_is_share_code(text: str) -> bool {
+    if !text.starts_with("DL.") { return false }
+    let rest = text[3u64..text.len()]
+    if rest.len() < 8u64 || rest.len() > 4096u64 { return false }
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 43u8 || b == 47u8 || b == 61u8 || b == 95u8 || b == 46u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Encode `cfg` as `shiv_api.CrosshairParam` list (`themed=false` + 19 shape/color fields).
+pub fn crosshair_to_share_params(c: CrosshairConfig) -> Vec<shiv_api.CrosshairParam> {
+    let out: Vec<shiv_api.CrosshairParam> = [shiv_api.CrosshairParam { key: "themed", value: "false" }]
+    let entries = crosshair_convar_entries(c)
+    for i in 0u64..entries.len() {
+        let k = entries[i].0
+        let short = if k.starts_with("citadel_crosshair_") { k[18u64..k.len()] } else { k }
+        if short == "disable_hero_specific_crosshairs" { continue }
+        out.push(shiv_api.CrosshairParam { key: short.clone(), value: entries[i].1.clone() })
+    }
+    out
+}
+
+/// Encode `cfg` into an offline `DL1.` share code using `shiv_api.encode_crosshair_local`.
+pub fn crosshair_encode_local(c: CrosshairConfig) -> str {
+    shiv_api.encode_crosshair_local(crosshair_to_share_params(c).view_of())
+}
+
+/// Decode an offline `DL1.` share code via `shiv_api.decode_crosshair_local` and merge onto `current`.
+pub fn crosshair_decode_local(code: str, current: CrosshairConfig) -> CrosshairConfig fails { shiv_api.ApiError } {
+    let params = shiv_api.decode_crosshair_local(code)?
+    let next = current
+    for i in 0u64..params.len() {
+        let k = params[i].key
+        if k == "themed" || k == "disable_hero_specific_crosshairs" { continue }
+        let _ = ch_apply_kv(mut next, "crosshair_$k", params[i].value, false)
+    }
+    next
+}
+
+// --- Preset store persistence (port of crosshair/presets.rs) ---
+
+@derive(Show, std.Json)
+pub struct CrosshairPreset {
+    pub id: str = ""
+    pub name: str = ""
+    pub config: CrosshairConfig = CrosshairConfig {}
+    pub created_at: str = ""
+}
+
+@derive(Show, std.Json)
+pub struct CrosshairPresetStore {
+    pub presets: Vec<CrosshairPreset> = []
+    @std.Json(omit_empty)
+    pub active_preset_id: Option<str> = .None
+}
+
+pub fn crosshair_presets_path() -> Option<str> needs { std.sys.Env } {
+    match settings_dir() {
+        .Some(d) => .Some(std.path.join(d, "crosshair-presets.json"))
+        .None => .None
+    }
+}
+
+pub fn crosshair_new_preset_id(seq: u64) -> str needs { std.sys.Clock } {
+    let ms = unix_now_secs() * 1000u64
+    "preset_${ms}_$seq"
+}
+
+pub fn crosshair_load_presets_from(path: str) -> CrosshairPresetStore needs { std.sys.Fs } {
+    let text = read_regular_string_limited(path, CROSSHAIR_MAX_PRESETS_BYTES) catch {
+        FsError.NotFound { .. } => return CrosshairPresetStore {},
+        FsError.InvalidInput { .. } => return CrosshairPresetStore {},
+        FsError.TooLarge { .. } => return CrosshairPresetStore {},
+        FsError.Io { .. } => return CrosshairPresetStore {},
+    }
+    std.json.decode<CrosshairPresetStore>(text) catch {
+        std.json.Bad { .. } => CrosshairPresetStore {},
+    }
+}
+
+pub fn crosshair_save_presets_to(
+    path: str,
+    store: CrosshairPresetStore,
+) -> () needs { std.sys.Fs } fails { CrosshairError } {
+    if (path_parent(path)) is .Some(par) {
+        if !par.is_empty() {
+            ensure_dir(par) catch {
+                e => fail .Io { action: "create", path: par, detail: e.message() },
+            }
+        }
+    }
+    let json = std.json.encode<CrosshairPresetStore>(store)
+    write_atomic(path, std.bytes.of_str(json).view_of()) catch {
+        e => fail .Io { action: "write", path: path.clone(), detail: e.message() },
+    }
+}
+
+// --- Hero-settings load/apply & legacy autoexec block stripping ---
+
+@derive(Copy, Show)
+pub struct LoadedCrosshair {
+    pub config: Option<CrosshairConfig>
+    pub themed_enabled: bool
+}
+
+pub fn crosshair_game_settings_path(paths: GamePaths) -> str {
+    std.path.join(std.path.join(paths.citadel_dir(), "cfg"), CROSSHAIR_SETTINGS_FILE)
+}
+
+pub fn crosshair_user_settings_path(user_dir: str) -> str {
+    std.path.join(std.path.join(user_dir, "remote"), std.path.join("cfg", CROSSHAIR_SETTINGS_FILE))
+}
+
+priv fn ch_settings_map(c: CrosshairConfig) -> std.OrderedMap<str, str> {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    out.insert("crosshair_themed", "\"false\"")
+    let entries = crosshair_convar_entries(c)
+    for i in 0u64..entries.len() {
+        let k = entries[i].0
+        let short = if k.starts_with("citadel_") { k[8u64..k.len()] } else { k }
+        out.insert(short.clone(), "\"${entries[i].1}\"")
+    }
+    out
+}
+
+/// Read crosshair state and `crosshair_themed` flag from parsed `HeroSettings`.
+pub fn crosshair_read_from_hero_settings(hs: HeroSettings) -> Option<LoadedCrosshair> {
+    let c = crosshair_game_defaults()
+    let found = false
+    let explicit_border = false
+    let keys = ch_settings_map(c)
+    let ok = true
+    keys.for_each { key, _ =>
+        if key == "crosshair_themed" { return () }
+        match (try hs.get(key)) {
+            .Ok(.Some(raw)) => {
+                let val = strip_quotes(raw)
+                if key == "crosshair_pip_outline_border" && ch_parse_f32(val).is_some() {
+                    explicit_border = true
+                }
+                if ch_apply_kv(mut c, key, val, false) {
+                    found = true
+                }
+            }
+            .Ok(.None) => ()
+            .Err(_) => ok = false
+        }
+    }
+    if !ok { return .None }
+    if !explicit_border {
+        if ((try hs.get("crosshair_pip_border"))) is .Ok(.Some(raw)) {
+            c.pip_outline_border = if ch_truthy(strip_quotes(raw)) { 1.0 } else { 0.0 }
+            found = true
+        }
+    }
+    let themed = match (try hs.get("crosshair_themed")) {
+        .Ok(.Some(raw)) => ch_truthy(strip_quotes(raw))
+        .Ok(.None) => false
+        .Err(_) => return .None
+    }
+    .Some(LoadedCrosshair {
+        config: if found { .Some(c) } else { .None }
+        themed_enabled: themed
+    })
+}
+
+/// Strip legacy Shiv/DMM crosshair blocks from `autoexec.cfg` text.
+/// Returns `.None` when no complete block was removed.
+pub fn crosshair_strip_autoexec_blocks(text: str) -> Option<str> {
+    let starts: [str; 2] = [
+        "// === Shiv - Crosshair Settings (DO NOT EDIT) ===",
+        "// === Deadlock Mod Manager - Crosshair Settings (DO NOT EDIT) ===",
+    ]
+    let ends: [str; 2] = [
+        "// === End Shiv Crosshair Settings ===",
+        "// === End Crosshair Settings ===",
+    ]
+    let segs: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        let start = pos
+        while pos < text.len() && text.byte(pos) != 10u8 { pos += 1u64 }
+        if pos < text.len() && text.byte(pos) == 10u8 { pos += 1u64 }
+        segs.push(text[start..pos].clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let removed = false
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let marker = strip_bom(segs[i]).trim()
+        let block_idx: Option<u64> = if marker == starts[0u64] {
+            .Some(0u64)
+        } else if marker == starts[1u64] {
+            .Some(1u64)
+        } else {
+            .None
+        }
+        let closed_at: Option<u64> = .None
+        if block_idx is .Some(bi) {
+            let j = i + 1u64
+            while j < segs.len() {
+                let m = strip_bom(segs[j]).trim()
+                if m == starts[0u64] || m == starts[1u64] { break }
+                if m == ends[bi] {
+                    closed_at = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+        }
+        if closed_at is .Some(end_i) {
+            if i == 0u64 && text.len() >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
+                out.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+            }
+            removed = true
+            i = end_i + 1u64
+        } else {
+            out.push_str(segs[i])
+            i += 1u64
+        }
+    }
+    if removed {
+        .Some(out.to_str() catch { std.Malformed { .. } => return .None })
+    } else {
+        .None
+    }
+}
+
+/// Load crosshair state from `user_dir`'s `citadel_hero_settings.lst` (falling back to game copy).
+pub fn crosshair_load_state(
+    paths: GamePaths,
+    user_dir: str,
+) -> LoadedCrosshair needs { std.sys.Fs } fails { CrosshairError } {
+    let upath = crosshair_user_settings_path(user_dir)
+    let path = if path_exists(upath) { upath } else { crosshair_game_settings_path(paths) }
+    let text: str = match (try read_regular_string_limited(path, CROSSHAIR_MAX_SETTINGS_BYTES)) {
+        .Ok(t) => if t.trim().is_empty() { EMPTY_HERO_SETTINGS.clone() } else { t.clone() }
+        .Err(.NotFound { .. }) => EMPTY_HERO_SETTINGS.clone()
+        .Err(.TooLarge { .. }) => fail .InvalidSettings { path: path.clone() }
+        .Err(.InvalidInput { .. }) => fail .NotText { path: path.clone() }
+        .Err(e) => fail .Io { action: "read", path: path.clone(), detail: e.message() }
+    }
+    let hs = HeroSettings.parse(text) catch { _ => fail .InvalidSettings { path: path.clone() }, }
+    match crosshair_read_from_hero_settings(hs) {
+        .Some(state) => state
+        .None => fail .InvalidSettings { path }
+    }
+}
+
+priv fn crosshair_prepare_target(
+    p: str,
+    changes: std.OrderedMap<str, str>,
+) -> (str, Option<str>, str) needs { std.sys.Fs } fails { CrosshairError } {
+    let read_res = try read_regular_string_limited(p, CROSSHAIR_MAX_SETTINGS_BYTES)
+    let original: Option<str> = match read_res {
+        .Ok(t) => .Some(t.clone())
+        .Err(.NotFound { .. }) => .None
+        .Err(.TooLarge { .. }) => fail .InvalidSettings { path: p.clone() }
+        .Err(.InvalidInput { .. }) => fail .NotText { path: p.clone() }
+        .Err(e) => fail .Io { action: "read", path: p.clone(), detail: e.message() }
+    }
+    let base_text: str = match original {
+        .Some(t) => if t.trim().is_empty() { EMPTY_HERO_SETTINGS.clone() } else { t.clone() }
+        .None => EMPTY_HERO_SETTINGS.clone()
+    }
+    let hs = HeroSettings.parse(base_text) catch { _ => fail .InvalidSettings { path: p.clone() }, }
+    let updated = hs.update(changes) catch { _ => fail .InvalidSettings { path: p.clone() }, }
+    (p.clone(), original, updated)
+}
+
+/// Write `c` to both game and Steam user `citadel_hero_settings.lst` with `.bak` backups.
+pub fn crosshair_apply(
+    paths: GamePaths,
+    user_dir: str,
+    c: CrosshairConfig,
+) -> () needs { std.sys.Fs } fails { CrosshairError } {
+    let targets: [str; 2] = [crosshair_game_settings_path(paths), crosshair_user_settings_path(user_dir)]
+    let changes = ch_settings_map(c)
+    let backups: Vec<(str, Option<str>, str)> = []
+    for i in 0u64..2u64 {
+        backups.push(crosshair_prepare_target(targets[i], changes)?)
+    }
+    for i in 0u64..backups.len() {
+        let p = backups[i].0.clone()
+        let upd = backups[i].2.clone()
+        if (path_parent(p)) is .Some(par) {
+            if !par.is_empty() {
+                ensure_dir(par) catch {
+                    e => fail .Io { action: "create", path: par, detail: e.message() },
+                }
+            }
+        }
+        if (backups[i].1) is .Some(old_text) {
+            let bak = "$p.bak"
+            write_atomic(bak, std.bytes.of_str(old_text).view_of()) catch {
+                e => fail .Io { action: "write", path: bak, detail: e.message() },
+            }
+        }
+        write_atomic(p, std.bytes.of_str(upd).view_of()) catch {
+            e => fail .Io { action: "write", path: p, detail: e.message() },
+        }
+    }
+}

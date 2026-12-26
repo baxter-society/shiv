@@ -1,0 +1,550 @@
+/// Sidecar metadata linking installed VPKs to an API mod id and version.
+///
+/// Files live in `<addons>/.shiv/<mod_id>.json`. `Sidecar.vpks` holds enabled-form
+/// file names (without `.disabled`) so toggling a mod never breaks the link.
+namespace shiv_core
+
+pub const SIDECAR_DIR: str = ".shiv"
+pub const LOCAL_PREFIX: str = "local-"
+priv const MAX_SIDECAR_BYTES: u64 = 524_288u64
+
+@derive(Eq, Show)
+pub enum SidecarError {
+    InvalidModId { mod_id: str }
+    Io { path: str, detail: str }
+    Parse { path: str, detail: str }
+    Addons { err: AddonsError }
+    NotAdoptable
+    BadPak { pak: u32 }
+    PakPush { pak: u32 }
+    DuplicatePak { pak: u32 }
+    StalePak { pak: u32 }
+    AlreadyLinked { mod_id: str }
+    NotLinkable
+    InvalidReorder
+}
+
+pub fn SidecarError.message(e: SidecarError) -> str {
+    match e {
+        .InvalidModId { mod_id } => "invalid mod id '$mod_id': only [A-Za-z0-9_-] allowed"
+        .Io { path, detail } => "io error on $path: $detail"
+        .Parse { path, detail } => "corrupt sidecar $path: $detail"
+        .Addons { err } => err.message()
+        .NotAdoptable => "no such mod, or it is already managed by Shiv"
+        .BadPak { pak } => "pak number $pak is outside 01..=99"
+        .PakPush { pak } => "setting pak $pak would push another VPK past 99"
+        .DuplicatePak { pak } => "the mods list has two VPKs on the same pak number ($pak)"
+        .StalePak { pak } => "pak $pak is still named by a sidecar whose file is gone"
+        .AlreadyLinked { mod_id } => "mod '$mod_id' is already linked to another installed mod"
+        .NotLinkable => "only unmanaged or local mods can be linked"
+        .InvalidReorder => "reorder list does not match the movable mods on disk"
+    }
+}
+
+/// On-disk identity snapshot for one installed VPK (dir VPK + chunks): total byte size
+/// and latest modification time in nanoseconds since the Unix epoch.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stamp {
+    pub size: u64
+    pub modified_ns: u64
+}
+
+/// Compute `Stamp` across `files` from metadata alone (no byte reads).
+pub fn Stamp.of_files(files: [str]) -> Stamp needs { std.sys.Fs } fails { SidecarError } {
+    let total_size: u64 = 0u64
+    let max_ns: u64 = 0u64
+    for i in 0u64..files.len() {
+        let p = files[i].clone()
+        let st = std.sys.Fs.stat(p) catch {
+            e => fail .Io { path: p, detail: e.kind.message() },
+        }
+        total_size += st.len
+        let m_ns = if st.modified.ns > 0i64 { st.modified.ns.to_u64() } else { 0u64 }
+        if m_ns > max_ns { max_ns = m_ns }
+    }
+    Stamp { size: total_size, modified_ns: max_ns }
+}
+
+/// Compute `Stamp` of an `InstalledVpk` (its dir file and chunks).
+pub fn Stamp.of_vpk(vpk: InstalledVpk) -> Stamp needs { std.sys.Fs } fails { SidecarError } {
+    let files: Vec<str> = [vpk.file.clone()]
+    for i in 0u64..vpk.chunks.len() {
+        files.push(vpk.chunks[i].clone())
+    }
+    Stamp.of_files(files.view_of())?
+}
+
+/// Persistent JSON metadata for one managed mod in `<addons>/.shiv/<mod_id>.json`.
+@derive(Eq, Show, std.Json)
+pub struct Sidecar {
+    pub mod_id: str
+    pub name: str
+    @std.Json(omit_empty)
+    pub version: Option<str> = .None
+    @std.Json(omit_empty)
+    pub version_label: Option<str> = .None
+    @std.Json(omit_empty)
+    pub thumbnail_url: Option<str> = .None
+    pub vpks: Vec<str> = []
+    @std.Json(omit_empty)
+    pub nsfw: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub hero: Option<str> = .None
+    @std.Json(omit_empty)
+    pub category: Option<str> = .None
+    @std.Json(omit_empty)
+    pub notes: Option<str> = .None
+    @std.Json(omit_empty)
+    pub source: Option<str> = .None
+    @std.Json(omit_empty)
+    pub stamps: Option<Vec<Stamp>> = .None
+    @std.Json(omit_empty)
+    pub unverified: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub files: Option<Vec<str>> = .None
+    @std.Json(omit_empty)
+    pub position_locked: Option<bool> = .None
+}
+
+/// One installed mod combining its optional sidecar with all matching on-disk VPKs.
+@derive(Eq, Show)
+pub struct InstalledMod {
+    pub sidecar: Option<Sidecar>
+    pub vpks: Vec<InstalledVpk>
+}
+
+/// Lowest pak number among the mod's VPKs (`u32.MAX` if none).
+pub fn InstalledMod.load_position(m: InstalledMod) -> u32 {
+    let best = std.u32.MAX
+    for i in 0u64..m.vpks.len() {
+        if (m.vpks[i].pak) is .Some(p) {
+            if p < best { best = p }
+        }
+    }
+    best
+}
+
+/// True when the mod has at least one VPK and all of them are enabled.
+pub fn InstalledMod.is_enabled(m: InstalledMod) -> bool {
+    if m.vpks.is_empty() { return false }
+    for i in 0u64..m.vpks.len() {
+        if !m.vpks[i].enabled { return false }
+    }
+    true
+}
+
+/// True when `mod_id` names a local (non-catalog) mod.
+pub fn is_local_mod_id(mod_id: str) -> bool {
+    mod_id.starts_with(LOCAL_PREFIX)
+}
+
+/// Validate that `mod_id` is non-empty and contains only `[A-Za-z0-9_-]`.
+pub fn validate_mod_id(mod_id: str) -> () fails { SidecarError } {
+    if mod_id.is_empty() {
+        fail .InvalidModId { mod_id: mod_id.clone() }
+    }
+    for i in 0u64..mod_id.len() {
+        let b = mod_id.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            fail .InvalidModId { mod_id: mod_id.clone() }
+        }
+    }
+}
+
+pub fn sidecar_path_for(addons: str, mod_id: str) -> str {
+    std.path.join(std.path.join(addons, SIDECAR_DIR), "$mod_id.json")
+}
+
+/// Generate a fresh unused local mod id (`local-<unix_secs>-<n>`).
+pub fn new_local_id(addons: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let secs = unix_now_secs()
+    let dir = std.path.join(addons, SIDECAR_DIR)
+    let n: u64 = 0u64
+    while n < 1_000_000u64 {
+        let id = "${LOCAL_PREFIX}${secs}-${n}"
+        if !path_exists(std.path.join(dir, "$id.json")) {
+            return id
+        }
+        n += 1u64
+    }
+    "${LOCAL_PREFIX}${secs}-overflow"
+}
+
+/// Read the sidecar for `mod_id`. Missing is `.None`; corrupt JSON fails.
+pub fn sidecar_read(addons: str, mod_id: str) -> Option<Sidecar> needs { std.sys.Fs } fails { SidecarError } {
+    validate_mod_id(mod_id)?
+    let p = sidecar_path_for(addons, mod_id)
+    let text = read_regular_string_limited(p, MAX_SIDECAR_BYTES) catch {
+        e => {
+            match e {
+                .NotFound { .. } => return .None
+                _ => fail .Io { path: p, detail: e.message() }
+            }
+        }
+    }
+    let sc = std.json.decode<Sidecar>(text) catch {
+        e => fail .Parse { path: p, detail: std.text.show(e) },
+    }
+    .Some(sc)
+}
+
+/// Write a sidecar atomically to `<addons>/.shiv/<mod_id>.json`.
+pub fn sidecar_write(addons: str, sc: Sidecar) -> () needs { std.sys.Fs } fails { SidecarError } {
+    validate_mod_id(sc.mod_id)?
+    let dir = std.path.join(addons, SIDECAR_DIR)
+    ensure_dir(dir) catch {
+        e => fail .Io { path: dir, detail: e.message() },
+    }
+    let opts = std.json.PrettyOptions { indent: 2u64, max_output: 0u64 }
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<Sidecar>(sc, opts, mut buf)
+    let p = sidecar_path_for(addons, sc.mod_id)
+    write_atomic(p, buf.view_of()) catch {
+        e => fail .Io { path: p, detail: e.message() },
+    }
+}
+
+/// Remove the sidecar file for `mod_id`. Missing is success.
+pub fn sidecar_remove(addons: str, mod_id: str) -> () needs { std.sys.Fs } fails { SidecarError } {
+    validate_mod_id(mod_id)?
+    let p = sidecar_path_for(addons, mod_id)
+    remove_file_if_exists(p) catch {
+        e => fail .Io { path: p, detail: e.message() },
+    }
+}
+
+/// List all valid sidecars stored in `<addons>/.shiv/`.
+pub fn sidecar_list_all(addons: str) -> Vec<Sidecar> needs { std.sys.Fs } fails { SidecarError } {
+    let dir = std.path.join(addons, SIDECAR_DIR)
+    let entries = std.sys.Fs.list(dir) catch {
+        e => {
+            if e.kind == .NotFound { return [] }
+            fail .Io { path: dir, detail: e.kind.message() }
+        }
+    }
+    let out: Vec<Sidecar> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".json") { continue }
+        let mod_id = name[0u64..(name.len() - 5u64)].clone()
+        if ((try sidecar_read(addons, mod_id))) is .Ok(.Some(sc)) {
+            out.push(sc)
+        }
+    }
+    out
+}
+
+/// Record an unmanaged mod as a local mod without moving or modifying its files.
+pub fn sidecar_adopt(
+    addons: str,
+    m: InstalledMod,
+    name: str,
+    notes: Option<str>,
+) -> Sidecar needs { std.sys.Clock, std.sys.Fs } fails { SidecarError } {
+    if m.sidecar.is_some() { fail .NotAdoptable }
+    let vpks: Vec<str> = []
+    for i in 0u64..m.vpks.len() {
+        let en = vpk_enabled_basename(m.vpks[i].file)
+        if !vpks.contains(en) { vpks.push(en) }
+    }
+    if vpks.is_empty() { fail .NotAdoptable }
+    vpks.sort()
+    let clean_notes: Option<str> = match notes {
+        .Some(n) => {
+            if n.trim().is_empty() { .None } else { .Some(n.clone()) }
+        }
+        .None => .None
+    }
+    let sc = Sidecar {
+        mod_id: new_local_id(addons)
+        name: name.trim()
+        vpks
+        nsfw: .Some(false)
+        notes: clean_notes
+    }
+    sidecar_write(addons, sc.clone())?
+    sc
+}
+
+/// Update `notes` on an existing sidecar (clearing when empty/whitespace).
+pub fn sidecar_set_notes(
+    addons: str,
+    mod_id: str,
+    notes: Option<str>,
+) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
+    let .Some(sc) = sidecar_read(addons, mod_id)? else {
+        fail .NotAdoptable
+    }
+    let clean: Option<str> = match notes {
+        .Some(n) => if n.trim().is_empty() { .None } else { .Some(n.clone()) }
+        .None => .None
+    }
+    sc.notes = clean
+    sidecar_write(addons, sc.clone())?
+    sc
+}
+
+/// Set or clear `position_locked` on an existing sidecar.
+pub fn sidecar_set_position_locked(
+    addons: str,
+    mod_id: str,
+    locked: Option<bool>,
+) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
+    let .Some(sc) = sidecar_read(addons, mod_id)? else {
+        fail .NotAdoptable
+    }
+    sc.position_locked = locked
+    sidecar_write(addons, sc.clone())?
+    sc
+}
+
+/// Catalog or GameBanana metadata used to link an unmanaged/local mod in place.
+@derive(Eq, Show)
+pub struct LinkTarget {
+    pub mod_id: str
+    pub name: str
+    pub version: Option<str> = .None
+    pub version_label: Option<str> = .None
+    pub thumbnail_url: Option<str> = .None
+    pub nsfw: Option<bool> = .None
+    pub hero: Option<str> = .None
+    pub category: Option<str> = .None
+}
+
+/// Link an unmanaged or local mod to a catalog `mod_id` in place.
+pub fn sidecar_link(
+    addons: str,
+    m: InstalledMod,
+    target: LinkTarget,
+) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
+    validate_mod_id(target.mod_id)?
+    if (m.sidecar) is .Some(cur) {
+        if !is_local_mod_id(cur.mod_id) {
+            fail .NotLinkable
+        }
+    }
+    if sidecar_read(addons, target.mod_id)?.is_some() {
+        fail .AlreadyLinked { mod_id: target.mod_id.clone() }
+    }
+    let vpks: Vec<str> = []
+    for i in 0u64..m.vpks.len() {
+        let en = vpk_enabled_basename(m.vpks[i].file)
+        if !vpks.contains(en) { vpks.push(en) }
+    }
+    if vpks.is_empty() { fail .NotLinkable }
+    vpks.sort()
+    let prev_notes: Option<str> = match m.sidecar {
+        .Some(cur) => cur.notes.clone()
+        .None => .None
+    }
+    let prev_source: Option<str> = match m.sidecar {
+        .Some(cur) => cur.source.clone()
+        .None => .None
+    }
+    let prev_lock: Option<bool> = match m.sidecar {
+        .Some(cur) => cur.position_locked
+        .None => .None
+    }
+    let sc = Sidecar {
+        mod_id: target.mod_id.clone()
+        name: target.name.clone()
+        version: target.version.clone()
+        version_label: target.version_label.clone()
+        thumbnail_url: target.thumbnail_url.clone()
+        vpks
+        nsfw: target.nsfw
+        hero: target.hero.clone()
+        category: target.category.clone()
+        notes: prev_notes
+        source: prev_source
+        position_locked: prev_lock
+    }
+    sidecar_write(addons, sc.clone())?
+    if (m.sidecar) is .Some(old) {
+        if is_local_mod_id(old.mod_id) && old.mod_id != sc.mod_id {
+            sidecar_remove(addons, old.mod_id)?
+        }
+    }
+    sc
+}
+
+/// Group on-disk VPKs in `addons` with their sidecars (plus unmanaged VPKs).
+pub fn list_mods(addons: str) -> Vec<InstalledMod> needs { std.sys.Fs } fails { SidecarError } {
+    let vpks = list_addons(addons) catch {
+        e => fail .Addons { err: e },
+    }
+    let sidecars = sidecar_list_all(addons)?
+    let claimed: Set<str> = Set.new()
+    let out: Vec<InstalledMod> = []
+    for i in 0u64..sidecars.len() {
+        let sc = sidecars[i].clone()
+        let owned: Vec<InstalledVpk> = []
+        for j in 0u64..vpks.len() {
+            let en = vpk_enabled_basename(vpks[j].file)
+            if sc.vpks.contains(en) {
+                owned.push(vpks[j].clone())
+                let _ = claimed.insert(en)
+            }
+        }
+        out.push(InstalledMod { sidecar: .Some(sc), vpks: owned })
+    }
+    for i in 0u64..vpks.len() {
+        let en = vpk_enabled_basename(vpks[i].file)
+        if !claimed.contains(en) {
+            out.push(InstalledMod { sidecar: .None, vpks: [vpks[i].clone()] })
+        }
+    }
+    out.sort_by { a, b => { }
+        let pa = a.load_position()
+        let pb = b.load_position()
+        if pa != pb { return pa.cmp(pb) }
+        let na = match a.sidecar {
+            .Some(s) => s.name
+            .None => if a.vpks.is_empty() { "" } else { vpk_enabled_basename(a.vpks[0u64].file) }
+        }
+        let nb = match b.sidecar {
+            .Some(s) => s.name
+            .None => if b.vpks.is_empty() { "" } else { vpk_enabled_basename(b.vpks[0u64].file) }
+        }
+        na.cmp(nb)
+    }
+    out
+}
+
+/// List all mods across `addons` and existing overflow shards (`addons2..=addons10`).
+pub fn list_mods_across_shards(addons: str) -> Vec<InstalledMod> needs { std.sys.Fs } fails { SidecarError } {
+    let shards = existing_shards(addons)
+    let out: Vec<InstalledMod> = []
+    for i in 0u64..shards.len() {
+        let mods = list_mods(shards[i].path)?
+        for j in 0u64..mods.len() {
+            out.push(mods[j].clone())
+        }
+    }
+    out
+}
+
+/// Enabled mods other than `mod_id` sharing the same `(hero, category)`.
+pub fn sidecar_conflicts(
+    mods: [InstalledMod],
+    mod_id: str,
+    hero: str,
+    category: Option<str>,
+) -> Vec<Sidecar> {
+    let out: Vec<Sidecar> = []
+    for i in 0u64..mods.len() {
+        if !mods[i].is_enabled() { continue }
+        if (mods[i].sidecar) is .Some(sc) {
+            if sc.mod_id != mod_id && sc.hero == .Some(hero.clone()) && sc.category == category {
+                out.push(sc.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Apply a reorder plan: rename VPKs under `InstallPermit` and update sidecar `vpks` lists.
+pub fn sidecar_reorder(
+    addons: str,
+    order: [InstalledVpk],
+    permit: InstallPermit,
+) -> ReorderPlan needs { std.sys.Fs } fails { SidecarError } {
+    let _p = permit
+    let plan = plan_reorder(order) catch {
+        e => fail .Addons { err: e },
+    }
+    apply_moves(plan.moves.view_of()) catch {
+        e => fail .Addons { err: e },
+    }
+    update_sidecars_after_rename(addons, plan.names.view_of())?
+    plan
+}
+
+/// Move one mod's VPK(s) to a target pak number (pushing others forward within `1..=99`).
+pub fn sidecar_set_pak(
+    addons: str,
+    target_vpk: InstalledVpk,
+    new_pak: u32,
+    permit: InstallPermit,
+) -> ReorderPlan needs { std.sys.Fs } fails { SidecarError } {
+    let _p = permit
+    if new_pak < 1u32 || new_pak > PAK_CAPACITY {
+        fail .BadPak { pak: new_pak }
+    }
+    let vpks = list_addons(addons) catch {
+        e => fail .Addons { err: e },
+    }
+    let occupied = pak_slot_occupied(addons) catch {
+        e => fail .Addons { err: e },
+    }
+    let ranked: Vec<InstalledVpk> = []
+    let numbers: Vec<u32> = []
+    let moved_found = false
+    for i in 0u64..vpks.len() {
+        if vpks[i].file == target_vpk.file {
+            ranked.push(vpks[i].clone())
+            numbers.push(new_pak)
+            moved_found = true
+        } else if (vpks[i].pak) is .Some(old_n) {
+            ranked.push(vpks[i].clone())
+            numbers.push(old_n)
+        }
+    }
+    if !moved_found { fail .InvalidReorder }
+    // Ensure uniqueness: if new_pak collided with an existing mod, swap or shift.
+    for i in 0u64..numbers.len() {
+        if ranked[i].file != target_vpk.file && numbers[i] == new_pak {
+            let next_n = new_pak + 1u32
+            while next_n <= PAK_CAPACITY && (occupied.contains(next_n) || numbers.contains(next_n)) {
+                next_n += 1u32
+            }
+            if next_n > PAK_CAPACITY {
+                fail .PakPush { pak: new_pak }
+            }
+            numbers[i] = next_n
+        }
+    }
+    let plan = plan_renumber(ranked.view_of(), numbers.view_of()) catch {
+        e => fail .Addons { err: e },
+    }
+    apply_moves(plan.moves.view_of()) catch {
+        e => fail .Addons { err: e },
+    }
+    update_sidecars_after_rename(addons, plan.names.view_of())?
+    plan
+}
+
+/// Update every sidecar in `addons` whose `vpks` contains an old name from `names`.
+pub fn update_sidecars_after_rename(
+    addons: str,
+    names: [NamePair],
+) -> () needs { std.sys.Fs } fails { SidecarError } {
+    if names.len() == 0u64 { return () }
+    let sidecars = sidecar_list_all(addons)?
+    for i in 0u64..sidecars.len() {
+        let sc = sidecars[i].clone()
+        let changed = false
+        let updated: Vec<str> = []
+        for j in 0u64..sc.vpks.len() {
+            let v = sc.vpks[j]
+            let mapped = v.clone()
+            for k in 0u64..names.len() {
+                if names[k].old_name == v {
+                    mapped = names[k].new_name.clone()
+                    changed = true
+                    break
+                }
+            }
+            updated.push(mapped)
+        }
+        if changed {
+            sc.vpks = updated
+            sidecar_write(addons, sc)?
+        }
+    }
+}

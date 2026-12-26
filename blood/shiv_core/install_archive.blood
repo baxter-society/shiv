@@ -1,0 +1,173 @@
+/// Bounded archive inspection & VPK extraction backed by `shiv_platform` (`libarchive`).
+///
+/// Supports `.vpk`, `.zip`, `.7z`, `.rar`, `.rar5`, and `.tar` with strict traversal,
+/// symlink, entry-count, and decompressed-byte limits.
+namespace shiv_core
+
+pub const ARCHIVE_MAX_ENTRIES: u64 = 8_192u64
+pub const ARCHIVE_MAX_TOTAL_BYTES: u64 = 2_147_483_648u64 // 2 GiB
+
+/// Archive format recognized by extension.
+@derive(Copy, Eq, Show)
+pub enum ArchiveFormat {
+    Vpk
+    Zip
+    SevenZ
+    Rar
+    Tar
+}
+
+/// Detect archive format from filename extension.
+pub fn detect_archive_format(name: str) -> Option<ArchiveFormat> {
+    let lower = ascii_lower(path_basename(name))
+    if lower.ends_with(".vpk") { return .Some(.Vpk) }
+    if lower.ends_with(".zip") { return .Some(.Zip) }
+    if lower.ends_with(".7z") { return .Some(.SevenZ) }
+    if lower.ends_with(".rar") || lower.ends_with(".rar5") { return .Some(.Rar) }
+    if lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        return .Some(.Tar)
+    }
+    .None
+}
+
+/// Validate an untrusted archive entry path (rejects absolute paths, `..`, `\`, NUL/controls).
+pub fn is_safe_archive_entry_path(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    if raw.starts_with("/") || raw.starts_with("\\") { return false }
+    // Reject Windows drive prefixes like `C:`.
+    if raw.len() >= 2u64 && raw.byte(1u64) == 58u8 {
+        let b0 = raw.byte(0u64)
+        if (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) {
+            return false
+        }
+    }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return false }
+    }
+    let norm = slash_normalize(raw)
+    let segs = norm.split("/")
+    for i in 0u64..segs.len() {
+        if segs[i] == ".." { return false }
+    }
+    true
+}
+
+/// List all VPK entry paths inside an archive file on disk (bounded).
+pub fn list_vpks_in_archive(
+    archive_path: str,
+    limits: shiv_platform.ArchiveLimits,
+) -> Vec<str> needs { shiv_platform.PlatformSys } fails { InstallError } {
+    let entries = shiv_platform.list_archive_file(archive_path, limits) catch {
+        e => fail .Archive { detail: std.text.show(e) },
+    }
+    let out: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let ent = entries[i].clone()
+        if !is_safe_archive_entry_path(ent.path) {
+            fail .PathTraversal { path: ent.path }
+        }
+        if ent.is_dir { continue }
+        let lower = ascii_lower(ent.path)
+        if lower.ends_with(".vpk") {
+            out.push(ent.path)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Extract all files from `archive_path` into `dst_dir` with bounded limits and
+/// return the sorted absolute paths of all extracted `.vpk` files.
+pub fn extract_archive_vpks(
+    archive_path: str,
+    dst_dir: str,
+    limits: shiv_platform.ArchiveLimits,
+) -> Vec<str> needs { shiv_platform.PlatformSys, std.sys.Fs } fails { InstallError } {
+    ensure_dir(dst_dir) catch {
+        e => fail .Io { path: dst_dir.clone(), detail: e.message() },
+    }
+    let fmt = detect_archive_format(archive_path)
+    let .Some(kind) = fmt else {
+        fail .UnsupportedFormat { name: path_basename(archive_path) }
+    }
+    if kind == .Vpk {
+        let dst = std.path.join(dst_dir, path_basename(archive_path))
+        clone_or_link(archive_path, dst) catch {
+            e => fail .Io { path: dst.clone(), detail: e.message() },
+        }
+        return [dst]
+    }
+    let vpk_entries = list_vpks_in_archive(archive_path, limits)?
+    if vpk_entries.is_empty() {
+        fail .NoVpks
+    }
+    shiv_platform.extract_archive_all(archive_path, dst_dir, limits) catch {
+        e => fail .Archive { detail: std.text.show(e) },
+    }
+    let out: Vec<str> = []
+    for i in 0u64..vpk_entries.len() {
+        let rel = slash_normalize(vpk_entries[i])
+        let full = std.path.join(dst_dir, rel)
+        if is_regular_file(full) {
+            out.push(full)
+        }
+    }
+    if out.is_empty() {
+        fail .NoVpks
+    }
+    out.sort()
+    out
+}
+
+/// True when `entry_path` is a dir VPK (`pakNN_dir.vpk` or any non-chunk `.vpk`).
+pub fn is_dir_vpk_path(path: str) -> bool {
+    let name = vpk_enabled_basename(path)
+    if (parse_pak(name)) is .Some(pp) {
+        return pp.kind == .Dir
+    }
+    ascii_lower(name).ends_with(".vpk")
+}
+
+/// Collect dir VPKs and their matching chunk files from a flat list of extracted VPK paths.
+@derive(Eq, Show)
+pub struct ExtractedVpkGroup {
+    pub dir_vpk: str
+    pub chunks: Vec<str>
+}
+
+pub fn group_extracted_vpks(paths: [str]) -> Vec<ExtractedVpkGroup> {
+    let groups: Vec<ExtractedVpkGroup> = []
+    let orphan_chunks: Vec<(u32, str)> = []
+    for i in 0u64..paths.len() {
+        let p = paths[i].clone()
+        let base = vpk_enabled_basename(p)
+        if (parse_pak(base)) is .Some(pp) {
+            match pp.kind {
+                .Dir => groups.push(ExtractedVpkGroup { dir_vpk: p, chunks: [] })
+                .Chunk { .. } => orphan_chunks.push((pp.number, p))
+            }
+        } else {
+            groups.push(ExtractedVpkGroup { dir_vpk: p, chunks: [] })
+        }
+    }
+    for i in 0u64..orphan_chunks.len() {
+        let num = orphan_chunks[i].0
+        let ch = orphan_chunks[i].1.clone()
+        let attached = false
+        for j in 0u64..groups.len() {
+            let base = vpk_enabled_basename(groups[j].dir_vpk)
+            if (parse_pak(base)) is .Some(pp) {
+                if pp.kind == .Dir && pp.number == num {
+                    groups[j].chunks.push(ch.clone())
+                    attached = true
+                    break
+                }
+            }
+        }
+        if !attached {
+            groups.push(ExtractedVpkGroup { dir_vpk: ch, chunks: [] })
+        }
+    }
+    groups
+}

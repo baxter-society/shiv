@@ -1,0 +1,111 @@
+/// Drift: how an installed mod relates to the release its source publishes.
+///
+/// Two independent facts determine the state: whether the files on disk still
+/// match the sidecar's recorded `Stamp`s, and whether the source still publishes
+/// the sidecar's `version`.
+namespace shiv_core
+
+/// What a mod's source publishes now, as far as Shiv can tell.
+@derive(Eq, Show)
+pub enum Published {
+    /// Revisions the source publishes today (one for a registry listing, one per
+    /// pak variant for a CompLock option). A sidecar whose `version` is among
+    /// them is current.
+    Current { revisions: Set<str> }
+    /// The source no longer publishes the mod.
+    Gone
+    /// No source answers for the mod (local mod, unreachable source, or unloaded).
+    Unknown
+}
+
+/// An installed mod compared against its source's release.
+@derive(Copy, Eq, Show)
+pub enum Drift {
+    /// Files match what Shiv placed and the source publishes their revision (or unknown).
+    Pristine
+    /// Files on disk differ from what Shiv placed.
+    Modified
+    /// Files are untouched, and the source moved on to another revision.
+    UpdateAvailable
+    /// Source no longer publishes the mod.
+    Retired
+    /// No sidecar stamps to compare against (and not retired).
+    Untracked
+}
+
+/// Construct a `Published.Current` from a slice of revision strings.
+pub fn published_current(revisions: [str]) -> Published {
+    let set: Set<str> = Set.new()
+    for i in 0u64..revisions.len() {
+        let _ = set.insert(revisions[i].clone())
+    }
+    .Current { revisions: set }
+}
+
+/// Compute the drift of `m` given what its source publishes.
+/// Order: retired > untracked > modified > update available > pristine.
+pub fn drift(m: InstalledMod, published: Published) -> Drift needs { std.sys.Fs } {
+    let version: Option<str> = match m.sidecar {
+        .Some(sc) => sc.version.clone()
+        .None => .None
+    }
+    drift_state(files_untouched(m), version, published)
+}
+
+/// Compute drift from its two precomputed facts:
+/// `untouched` (`.None` when no stamps to compare) and the sidecar's `version`.
+pub fn drift_state(untouched: Option<bool>, version: Option<str>, published: Published) -> Drift {
+    if published is .Gone {
+        return .Retired
+    }
+    let .Some(is_clean) = untouched else {
+        return .Untracked
+    }
+    if !is_clean {
+        return .Modified
+    }
+    match published {
+        .Current { revisions } => {
+            match version {
+                .Some(v) => {
+                    if revisions.contains(v) { .Pristine } else { .UpdateAvailable }
+                }
+                .None => .UpdateAvailable
+            }
+        }
+        .Gone => .Retired
+        .Unknown => .Pristine
+    }
+}
+
+/// Whether every VPK named by the sidecar sits on disk with its recorded `Stamp`.
+/// Returns `.None` when there is no sidecar, no stamps, or length mismatch.
+pub fn files_untouched(m: InstalledMod) -> Option<bool> needs { std.sys.Fs } {
+    let .Some(sidecar) = m.sidecar else { return .None }
+    let .Some(stamps) = sidecar.stamps else { return .None }
+    if stamps.len() != sidecar.vpks.len() {
+        return .None
+    }
+    for i in 0u64..sidecar.vpks.len() {
+        let want_name = sidecar.vpks[i]
+        let recorded = stamps[i]
+        let matched = false
+        for j in 0u64..m.vpks.len() {
+            let v = m.vpks[j]
+            if vpk_enabled_basename(v.file) == want_name {
+                let now_res = try Stamp.of_vpk(v)
+                match now_res {
+                    .Ok(now) => {
+                        if now == recorded { matched = true }
+                    }
+                    .Err(_) => return .Some(false)
+                }
+                break
+            }
+        }
+        if !matched {
+            return .Some(false)
+        }
+    }
+    .Some(true)
+}

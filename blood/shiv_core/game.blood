@@ -1,0 +1,323 @@
+/// Locating the Deadlock install and detecting a running game process.
+namespace shiv_core
+
+/// Steam app id of Deadlock.
+pub const DEADLOCK_APP_ID: u32 = 1_422_450u32
+
+@derive(Eq, Show)
+pub enum GameError {
+    NotFound
+    Steam { detail: str }
+    InvalidRoot { detail: str }
+}
+
+pub fn GameError.message(e: GameError) -> str {
+    match e {
+        .NotFound => "Deadlock was not found in any Steam library"
+        .Steam { detail } => "failed to read Steam libraries: $detail"
+        .InvalidRoot { detail } => detail.clone()
+    }
+}
+
+/// Key locations inside a Deadlock install.
+@derive(Eq, Show)
+pub struct GamePaths {
+    pub root: str
+    pub addons: str
+    pub gameinfo: str
+    pub autoexec: str
+}
+
+/// Derive all Deadlock paths from the install root (the `Deadlock` folder).
+pub fn GamePaths.from_root(root: str) -> GamePaths {
+    let citadel = std.path.join(std.path.join(root, "game"), "citadel")
+    GamePaths {
+        root: root.clone()
+        addons: std.path.join(citadel, "addons")
+        gameinfo: std.path.join(citadel, "gameinfo.gi")
+        autoexec: std.path.join(std.path.join(citadel, "cfg"), "autoexec.cfg")
+    }
+}
+
+/// Path to `game/citadel`.
+pub fn GamePaths.citadel_dir(p: GamePaths) -> str {
+    std.path.join(std.path.join(p.root, "game"), "citadel")
+}
+
+/// Path to `game/citadel/console.log`.
+pub fn GamePaths.console_log(p: GamePaths) -> str {
+    std.path.join(p.citadel_dir(), "console.log")
+}
+
+/// Validate a user-selected Deadlock install folder (accepting `Deadlock`, `game`, `citadel`,
+/// a child of `citadel` like `addons`/`cfg`, or a parent like `steamapps/common`).
+pub fn validate_root(path: str) -> GamePaths needs { std.sys.Fs } fails { GameError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail .InvalidRoot { detail: "Enter the Deadlock install folder path." }
+    }
+    let candidates: Vec<str> = [trimmed.clone()]
+    let leaf = path_basename(trim_end_slashes(trimmed))
+    if eq_ascii_ci(leaf, "citadel") {
+        if (path_parent(trimmed)) is .Some(game_dir) {
+            if eq_ascii_ci(path_basename(game_dir), "game") {
+                if (path_parent(game_dir)) is .Some(root) {
+                    candidates.push(root)
+                }
+            }
+        }
+    } else if eq_ascii_ci(leaf, "game") {
+        if (path_parent(trimmed)) is .Some(root) {
+            candidates.push(root)
+        }
+    } else {
+        if (path_parent(trimmed)) is .Some(citadel_dir) {
+            if eq_ascii_ci(path_basename(citadel_dir), "citadel") {
+                if (path_parent(citadel_dir)) is .Some(game_dir) {
+                    if eq_ascii_ci(path_basename(game_dir), "game") {
+                        if (path_parent(game_dir)) is .Some(root) {
+                            candidates.push(root)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidates.push(std.path.join(trimmed, "Deadlock"))
+    candidates.push(std.path.join(trimmed, "deadlock"))
+
+    for i in 0u64..candidates.len() {
+        let gp = GamePaths.from_root(candidates[i].clone())
+        if is_file_path(gp.gameinfo) {
+            return gp
+        }
+    }
+    fail .InvalidRoot { detail: "Folder must contain game/citadel/gameinfo.gi." }
+}
+
+/// Extract library paths from Steam's `libraryfolders.vdf` text.
+pub fn parse_steam_library_paths(vdf_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = vdf_text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("\"path\"") {
+            let rest = line[6u64..line.len()].trim()
+            if rest.starts_with("\"") && rest.len() >= 2u64 {
+                let inner = rest[1u64..rest.len()]
+                let end_opt: Option<u64> = try inner.find("\"")
+                if end_opt is .Some(end) {
+                    let val = inner[0u64..end].clone().replace("\\\\", "\\")
+                    if !val.is_empty() && !out.contains(val) {
+                        out.push(val)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract `installdir` from Steam's `appmanifest_1422450.acf`.
+pub fn parse_install_dir(acf_text: str) -> Option<str> {
+    let lines = acf_text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("\"installdir\"") {
+            let rest = line[12u64..line.len()].trim()
+            if rest.starts_with("\"") && rest.len() >= 2u64 {
+                let inner = rest[1u64..rest.len()]
+                let end_opt: Option<u64> = try inner.find("\"")
+                if end_opt is .Some(end) {
+                    let val = inner[0u64..end].clone()
+                    if !val.is_empty() { return .Some(val) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Search a single Steam root directory (`~/.local/share/Steam`, etc.) for Deadlock.
+pub fn locate_in_steam_dir(steam_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let libs: Vec<str> = [steam_dir.clone()]
+    let vdf_path = std.path.join(std.path.join(steam_dir, "steamapps"), "libraryfolders.vdf")
+    let vdf_opt: Option<str> = try std.sys.Fs.read_text(vdf_path)
+    if vdf_opt is .Some(vdf_text) {
+        let extra = parse_steam_library_paths(vdf_text)
+        for i in 0u64..extra.len() {
+            if !libs.contains(extra[i]) {
+                libs.push(extra[i].clone())
+            }
+        }
+    }
+    let manifest_name = "appmanifest_${DEADLOCK_APP_ID}.acf"
+    for i in 0u64..libs.len() {
+        let steamapps = std.path.join(libs[i], "steamapps")
+        let manifest = std.path.join(steamapps, manifest_name)
+        let acf_opt: Option<str> = try std.sys.Fs.read_text(manifest)
+        if acf_opt is .Some(acf_text) {
+            if (parse_install_dir(acf_text)) is .Some(installdir) {
+                let root = std.path.join(std.path.join(steamapps, "common"), installdir)
+                if is_dir_path(root) {
+                    return .Some(root)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Locate Deadlock across default Steam directories.
+pub fn locate() -> GamePaths needs { std.sys.Env, std.sys.Fs } fails { GameError } {
+    let dirs = default_steam_dirs()
+    for i in 0u64..dirs.len() {
+        if (locate_in_steam_dir(dirs[i])) is .Some(root) {
+            return GamePaths.from_root(root)
+        }
+    }
+    fail .NotFound
+}
+
+/// True when any name is `deadlock` or `deadlock.exe` (case-insensitive).
+pub fn any_deadlock_process(names: [str]) -> bool {
+    for i in 0u64..names.len() {
+        if eq_ascii_ci(names[i], "deadlock.exe") || eq_ascii_ci(names[i], "deadlock") {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `is_running` can inspect running processes on this OS.
+pub fn can_detect() -> bool {
+    CAN_SCAN_PROCESSES
+}
+
+/// True while any Deadlock process is running.
+pub fn is_running() -> bool needs { std.sys.Fs } {
+    let names = process_names()
+    any_deadlock_process(names.view_of())
+}
+
+priv fn is_game_process_name(name: str) -> bool {
+    let lower = ascii_lower(path_basename(name))
+    let stem = if lower.ends_with(".exe") {
+        lower[0u64..(lower.len() - 4u64)].clone()
+    } else {
+        lower
+    }
+    stem == "deadlock" || stem == "project8" || stem == "citadel"
+}
+
+priv fn is_absolute_host_path(raw: str) -> bool {
+    if raw.starts_with("/") { return true }
+    if raw.len() >= 3u64 {
+        let b0 = raw.byte(0u64)
+        let is_alpha = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)
+        let b1 = raw.byte(1u64)
+        let b2 = raw.byte(2u64)
+        return is_alpha && b1 == 58u8 && (b2 == 92u8 || b2 == 47u8)
+    }
+    false
+}
+
+priv fn canon_game_path(raw: str) -> str {
+    let slashed = slash_normalize(raw)
+    let without_drive = if slashed.len() >= 3u64 && slashed.byte(1u64) == 58u8 && slashed.byte(2u64) == 47u8 {
+        slashed[2u64..slashed.len()].clone()
+    } else {
+        slashed
+    }
+    let stripped = if without_drive.starts_with("/run/host") {
+        let rest = without_drive[9u64..without_drive.len()]
+        if rest.is_empty() || rest.starts_with("/") {
+            rest.clone()
+        } else {
+            without_drive
+        }
+    } else {
+        without_drive
+    }
+    ascii_lower(trim_end_slashes(stripped))
+}
+
+priv fn under_text(path: str, root: str) -> bool {
+    let p = canon_game_path(path)
+    let r = canon_game_path(root)
+    if r.is_empty() { return false }
+    p == r || p.starts_with("$r/")
+}
+
+priv fn matches_root_path(raw: str, root: str, canon_root: Option<str>) -> bool {
+    if under_text(raw, root) { return true }
+    match canon_root {
+        .Some(cr) => under_text(raw, cr)
+        .None => false
+    }
+}
+
+/// Pure check whether `view` represents a Deadlock process running from `root`.
+pub fn process_is_this_install(view: ProcessView, root: str, canon_root: Option<str>) -> bool {
+    let named = false
+    for i in 0u64..view.names.len() {
+        if is_game_process_name(view.names[i]) { named = true }
+    }
+    if (view.argv0) is .Some(a) {
+        if is_game_process_name(a) { named = true }
+    }
+    if !named { return false }
+    if view.exe_unreadable { return true }
+
+    if (view.exe) is .Some(exe) {
+        if matches_root_path(exe, root, canon_root) { return true }
+    }
+    if (view.argv0) is .Some(a) {
+        if matches_root_path(a, root, canon_root) { return true }
+    }
+    if (view.cwd) is .Some(cwd) {
+        if matches_root_path(cwd, root, canon_root) { return true }
+    }
+    let exe_is_game = match view.exe {
+        .Some(exe) => is_game_process_name(exe)
+        .None => false
+    }
+    let argv0_abs = match view.argv0 {
+        .Some(a) => is_absolute_host_path(a)
+        .None => false
+    }
+    !exe_is_game && view.cwd.is_none() && !argv0_abs
+}
+
+/// Return the PID of a matching game process belonging to `root`.
+pub fn running_pid_at(root: str) -> Option<u32> needs { std.sys.Fs } {
+    let canon_root: Option<str> = match (try std.sys.Fs.resolve(root)) {
+        .Ok(r) => .Some(r)
+        .Err(_) => .None
+    }
+    first_matching_process_pid(
+        |view| process_is_this_install(view, root, canon_root),
+        |names, argv0| {
+            for i in 0u64..names.len() {
+                if is_game_process_name(names[i]) { return true }
+            }
+            match argv0 {
+                .Some(a) => is_game_process_name(a)
+                .None => false
+            }
+        },
+    )
+}
+
+/// True while a Deadlock process from `root` is running.
+pub fn running_at(root: str) -> bool needs { std.sys.Fs } {
+    running_pid_at(root).is_some()
+}
+
+/// True while Deadlock is running here (`locate` then `running_at`, falling back to `is_running`).
+pub fn running_here() -> bool needs { std.sys.Env, std.sys.Fs } {
+    match (try locate()) {
+        .Ok(paths) => running_at(paths.root)
+        .Err(_) => is_running()
+    }
+}

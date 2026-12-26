@@ -1,0 +1,253 @@
+/// Read-only pre-launch health check of `addons/` shards and `gameinfo.gi` SearchPaths.
+namespace shiv_core
+
+pub const ADDONS_SEARCH_PATH: str = "citadel/addons"
+pub const QUARANTINE_DIR: str = "quarantine"
+priv const INLINE_ARCHIVE_IDX: u16 = 0x7FFFu16
+
+@derive(Copy, Eq, Show)
+pub enum FindingKind {
+    UnreadableVpk
+    TruncatedVpk
+    ZeroByte
+    PartialDownload
+    DuplicatePak
+    MissingSearchPath
+    GameinfoUnwritable
+    GameinfoOutdated
+    GameinfoReset
+    GameinfoEdited
+}
+
+@derive(Eq, Show)
+pub struct Finding {
+    pub kind: FindingKind
+    pub file: Option<str>
+    pub detail: str
+}
+
+/// Normalize a Valve SearchPath string (`\` -> `/`, trim trailing `/`).
+pub fn normalize_search_path(raw: str) -> str {
+    let s = slash_normalize(raw.trim())
+    trim_end_slashes(s)
+}
+
+/// Default condition symbol resolver for the Windows Deadlock client.
+pub fn client_symbol(sym: str) -> Option<bool> {
+    let up = ascii_lower(sym)
+    if up == "win32" || up == "win64" || up == "windows" || up == "pc" {
+        return .Some(true)
+    }
+    if up == "osx" || up == "linux" || up == "posix" || up == "xbox" || up == "ps3" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn is_partial_filename(name: str) -> bool {
+    let low = ascii_lower(name)
+    low.ends_with(".part")
+        || low.ends_with(".partial")
+        || low.ends_with(".crdownload")
+        || low.ends_with(".download")
+        || low.ends_with(".tmp")
+        || low.ends_with(".temp")
+}
+
+/// Return the set of shard indices (`1..=10`) actively mounted in `gameinfo.gi` text.
+pub fn mounted_shards_in_text(text: str) -> Set<u32> {
+    let mounted: Set<u32> = Set.new()
+    let doc = kv_parser.SourceDocument.parse(text, kv_parser.ParseOptions.default()) catch {
+        err => {
+            let _ = err
+            return mounted
+        }
+    }
+    for i in 0u64..doc.sites.len() {
+        let site = doc.sites[i].clone()
+        if site.path.len() != 4u64 { continue }
+        if !eq_ascii_ci(site.path[0u64], "GameInfo")
+            || !eq_ascii_ci(site.path[1u64], "FileSystem")
+            || !eq_ascii_ci(site.path[2u64], "SearchPaths")
+        {
+            continue
+        }
+        let roles = site.path[3u64].split("+")
+        let has_game = false
+        for r in 0u64..roles.len() {
+            if eq_ascii_ci(roles[r], "Game") { has_game = true }
+        }
+        if !has_game { continue }
+        let applies = site.applies(client_symbol) catch { err => { let _ = err; false } }
+        if !applies { continue }
+        if (site.kind) is .Scalar { value, .. } {
+            let norm = ascii_lower(normalize_search_path(value))
+            for shard in 1u32..=MAX_SHARDS {
+                if (shard_search_path(shard)) is .Some(sp) {
+                    if norm == ascii_lower(sp) {
+                        let _ = mounted.insert(shard)
+                    }
+                }
+            }
+        }
+    }
+    mounted
+}
+
+/// True when `gameinfo.gi` text mounts `citadel/addons`.
+pub fn has_addons_mount_text(text: str) -> bool {
+    mounted_shards_in_text(text).contains(1u32)
+}
+
+/// Run read-only health check across all existing addons shards and `gameinfo.gi`.
+pub fn health_check(paths: GamePaths) -> Vec<Finding> needs { std.sys.Fs } {
+    let findings: Vec<Finding> = []
+    let shards = existing_shards(paths.addons)
+    for i in 0u64..shards.len() {
+        health_check_addons_dir(shards[i].path, mut findings)
+    }
+    health_check_gameinfo(paths, mut findings)
+    findings
+}
+
+priv fn health_check_addons_dir(addons_dir: str, mut findings: Vec<Finding>) needs { std.sys.Fs } {
+    let vpks = list_addons(addons_dir) catch {
+        e => {
+            findings.push(Finding {
+                kind: .UnreadableVpk
+                file: .Some(addons_dir.clone())
+                detail: "The addons folder could not be read: ${e.message()}"
+            })
+            return ()
+        }
+    }
+    let seen_paks: Map<u32, str> = Map.new()
+    for i in 0u64..vpks.len() {
+        let v = vpks[i].clone()
+        if (v.pak) is .Some(n) {
+            if (seen_paks.lookup(n)) is .Some(prev) {
+                findings.push(Finding {
+                    kind: .DuplicatePak
+                    file: .Some(v.file.clone())
+                    detail: "pak${pad_u64(n.to_u64(), 2u64)} is claimed by ${path_basename(prev)} and ${path_basename(v.file)}"
+                })
+            } else {
+                seen_paks.insert(n, v.file.clone())
+            }
+        }
+        health_check_vpk_file(v.file, mut findings)
+        for j in 0u64..v.chunks.len() {
+            health_check_nonempty(v.chunks[j], mut findings)
+        }
+    }
+    // Check for leftover partial downloads.
+    let entries = std.sys.Fs.list(addons_dir) catch { std.sys.IoError { .. } => return () }
+    for i in 0u64..entries.len() {
+        if entries[i].kind == .File && is_partial_filename(entries[i].name) {
+            findings.push(Finding {
+                kind: .PartialDownload
+                file: .Some(std.path.join(addons_dir, entries[i].name))
+                detail: "Leftover from an interrupted download or write"
+            })
+        }
+    }
+}
+
+priv fn health_check_nonempty(path: str, mut findings: Vec<Finding>) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        e => {
+            findings.push(Finding {
+                kind: .UnreadableVpk
+                file: .Some(path.clone())
+                detail: "The file could not be read: ${e.kind.message()}"
+            })
+            return ()
+        }
+    }
+    if st.len == 0u64 {
+        findings.push(Finding {
+            kind: .ZeroByte
+            file: .Some(path.clone())
+            detail: "The file is empty"
+        })
+    }
+}
+
+priv fn health_check_vpk_file(path: str, mut findings: Vec<Finding>) needs { std.sys.Fs } {
+    let name = vpk_enabled_basename(path)
+    if (parse_pak(name)) is .Some(pp) {
+        match pp.kind {
+            .Chunk { .. } => {
+                health_check_nonempty(path, mut findings)
+                return ()
+            }
+            .Dir => ()
+        }
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        e => {
+            findings.push(Finding {
+                kind: .UnreadableVpk
+                file: .Some(path.clone())
+                detail: "The file could not be read: ${e.kind.message()}"
+            })
+            return ()
+        }
+    }
+    if st.len == 0u64 {
+        findings.push(Finding {
+            kind: .ZeroByte
+            file: .Some(path.clone())
+            detail: "The file is empty"
+        })
+        return ()
+    }
+    let hdr = vpk_parser.VpkParser.header_from_file(path) catch {
+        e => {
+            findings.push(Finding {
+                kind: .UnreadableVpk
+                file: .Some(path.clone())
+                detail: "Not a readable VPK: ${e.message()}"
+            })
+            return ()
+        }
+    }
+    let min_size = vpk_parser.VpkParser.header_size(hdr.version) + hdr.tree_length.to_u64()
+    if st.len < min_size {
+        findings.push(Finding {
+            kind: .TruncatedVpk
+            file: .Some(path.clone())
+            detail: "File is shorter than its VPK header and directory tree"
+        })
+        return ()
+    }
+    let _ignore_inline = INLINE_ARCHIVE_IDX
+}
+
+priv fn health_check_gameinfo(paths: GamePaths, mut findings: Vec<Finding>) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(paths.gameinfo) catch {
+        std.sys.IoError { kind, .. } => {
+            findings.push(Finding {
+                kind: .GameinfoUnwritable
+                file: .Some(paths.gameinfo.clone())
+                detail: "gameinfo.gi could not be read: ${kind.message()}"
+            })
+            return ()
+        }
+        std.Malformed => {
+            findings.push(Finding {
+                kind: .GameinfoUnwritable
+                file: .Some(paths.gameinfo.clone())
+                detail: "gameinfo.gi is not valid UTF-8"
+            })
+            return ()
+        }
+    }
+    if !has_addons_mount_text(text) {
+        findings.push(Finding {
+            kind: .MissingSearchPath
+            file: .Some(paths.gameinfo.clone())
+            detail: "gameinfo.gi does not mount $ADDONS_SEARCH_PATH"
+        })
+    }
+}

@@ -1,0 +1,100 @@
+/// Restoring the `Game citadel/addons` (and overflow shard) mounts in `gameinfo.gi`.
+namespace shiv_core
+
+/// Return `text` with `Game citadel/addons` mounted before `Game citadel`, or `.None` if already mounted.
+pub fn with_addons_mount(text: str) -> Option<str> fails { FsError } {
+    with_shard_mounts(text, [1u32])?
+}
+
+/// Return `text` with every requested shard (`1..=10`) mounted before `Game citadel`,
+/// or `.None` when all requested shards are already mounted.
+pub fn with_shard_mounts(text: str, shards: [u32]) -> Option<str> fails { FsError } {
+    let mounted = mounted_shards_in_text(text)
+    let missing: Vec<u32> = []
+    for i in 0u64..shards.len() {
+        let s = shards[i]
+        if s >= 1u32 && s <= MAX_SHARDS && !mounted.contains(s) && !missing.contains(s) {
+            missing.push(s)
+        }
+    }
+    if missing.is_empty() { return .None }
+    missing.sort()
+
+    // Find the first `Game citadel` line to anchor missing mounts right above it.
+    let lines = text.lines()
+    let anchor: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t.len() >= 12u64 && eq_ascii_ci(t[0u64..4u64], "Game") {
+            let rest = t[4u64..t.len()].trim()
+            let clean = vanilla_before_comment(rest).trim()
+            let unq = trim_quotes_simple(clean)
+            if eq_ascii_ci(normalize_search_path(unq), "citadel") {
+                anchor = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = anchor else {
+        fail .InvalidInput {
+            path: "gameinfo.gi"
+            detail: "no active `Game citadel` entry found in SearchPaths"
+        }
+    }
+
+    // Preserve line ending style (CRLF vs LF) and leading indent of the anchor line.
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let anchor_line = lines[idx]
+    let indent_end: u64 = 0u64
+    while indent_end < anchor_line.len() {
+        let b = anchor_line.byte(indent_end)
+        if b == 32u8 || b == 9u8 { indent_end += 1u64 } else { break }
+    }
+    let indent = anchor_line[0u64..indent_end].clone()
+
+    let out: Vec<str> = []
+    for i in 0u64..lines.len() {
+        if i == idx {
+            for k in 0u64..missing.len() {
+                if (shard_search_path(missing[k])) is .Some(sp) {
+                    out.push("${indent}Game\t\t\t\t$sp")
+                }
+            }
+        }
+        out.push(lines[i].clone())
+    }
+    let result = std.text.join(out, eol)
+    let trailing = if text.ends_with("\n") { eol } else { "" }
+    .Some("$result$trailing")
+}
+
+priv fn trim_quotes_simple(s: str) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && s.byte(start) == 34u8 { start += 1u64 }
+    while end > start && s.byte(end - 1u64) == 34u8 { end -= 1u64 }
+    s[start..end].clone()
+}
+
+/// Ensure `gameinfo.gi` mounts `citadel/addons` (returns `true` if modified).
+pub fn fix_addons_mount(paths: GamePaths) -> bool needs { std.sys.Fs } fails { FsError } {
+    sync_shard_mounts(paths)?
+}
+
+/// Ensure `gameinfo.gi` mounts `citadel/addons` and every existing overflow shard `addons2..=10`.
+pub fn sync_shard_mounts(paths: GamePaths) -> bool needs { std.sys.Fs } fails { FsError } {
+    let text = std.sys.Fs.read_text(paths.gameinfo) catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: paths.gameinfo.clone(), detail: kind.message() }
+        std.Malformed => fail .InvalidInput { path: paths.gameinfo.clone(), detail: "invalid UTF-8" }
+    }
+    let shards_info = existing_shards(paths.addons)
+    let shard_nums: Vec<u32> = []
+    for i in 0u64..shards_info.len() {
+        shard_nums.push(shards_info[i].shard)
+    }
+    let .Some(updated) = with_shard_mounts(text, shard_nums.view_of())? else {
+        return false
+    }
+    write_atomic(paths.gameinfo, std.bytes.of_str(updated).view_of())?
+    true
+}

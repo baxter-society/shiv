@@ -1,0 +1,447 @@
+/// CompLock part URL construction, raw-DEFLATE chunk assembly via `shiv_platform.inflate_raw`,
+/// CRC-32 / SHA-256 verification, and reusable pak claiming under `InstallPermit`.
+namespace shiv_core
+
+/// GitHub mirror repository publishing verified CompLock packs and releases.
+pub const COMPLOCK_MIRROR_REPO: str = "baxter-society/complock"
+
+priv const VPK_MAGIC_0: u8 = 0x34u8
+priv const VPK_MAGIC_1: u8 = 0x12u8
+priv const VPK_MAGIC_2: u8 = 0xAAu8
+priv const VPK_MAGIC_3: u8 = 0x55u8
+
+/// Resolve a part URL against `COMPLOCK_MIRROR_REPO`'s latest GitHub release.
+pub fn complock_part_url(url: str) -> Option<str> {
+    complock_part_url_for_tag(url, .None)
+}
+
+/// Resolve a part URL against a specific release tag (or latest when `.None`).
+/// Passes through `https://` and loopback `http://` URLs; rejects everything else.
+pub fn complock_part_url_for_tag(url: str, release_tag: Option<str>) -> Option<str> {
+    if url.is_empty() || url.contains("\\") {
+        return .None
+    }
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 { return .None }
+    }
+    if url.starts_with("https://") || complock_is_loopback_http(url) {
+        return .Some(url.clone())
+    }
+    if !url.starts_with("/dl/pack/") { return .None }
+    let name = url[9u64..url.len()].clone()
+    if name.is_empty() || name.contains("/") || name == "." || name == ".." {
+        return .None
+    }
+    match path_ext(name) {
+        .Some(ext) => if !eq_ascii_ci(ext.clone(), "z") { return .None }
+        .None => return .None
+    }
+    match release_tag {
+        .Some(tag) => {
+            if is_safe_release_tag(tag) {
+                .Some("https://github.com/$COMPLOCK_MIRROR_REPO/releases/download/$tag/$name")
+            } else {
+                .Some("https://github.com/$COMPLOCK_MIRROR_REPO/releases/latest/download/$name")
+            }
+        }
+        .None => .Some("https://github.com/$COMPLOCK_MIRROR_REPO/releases/latest/download/$name")
+    }
+}
+
+priv fn complock_is_loopback_http(url: str) -> bool {
+    if !url.starts_with("http://") { return false }
+    let rest = url[7u64..url.len()]
+    let authority: str = match (try rest.find("/")) {
+        .Ok(slash) => rest[0u64..slash].clone()
+        .Err(_) => rest.clone()
+    }
+    if authority.contains("@") { return false }
+    let host: str = if authority.starts_with("[") {
+        let inner = authority[1u64..authority.len()]
+        match (try inner.find("]")) {
+            .Ok(close) => inner[0u64..close].clone()
+            .Err(_) => ""
+        }
+    } else {
+        match (try authority.find(":")) {
+            .Ok(colon) => authority[0u64..colon].clone()
+            .Err(_) => authority.clone()
+        }
+    }
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+/// Concatenate numbered raw-DEFLATE pieces into one stream.
+pub fn complock_assemble(pieces: [Vec<u8>]) -> Vec<u8> {
+    let total: u64 = 0u64
+    for i in 0u64..pieces.len() {
+        total += pieces[i].len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..pieces.len() {
+        out.push_bytes(pieces[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Inflate a raw-DEFLATE (`wbits = -15`) stream via `shiv_platform.inflate_raw`,
+/// bounded by `max_out` bytes.
+pub fn complock_inflate(
+    stream: [u8],
+    max_out: u64,
+) -> Vec<u8> needs { shiv_platform.PlatformSys } fails { FsError } {
+    shiv_platform.inflate_raw(stream, max_out) catch {
+        e => fail .InvalidInput { path: "deflate-stream", detail: std.text.show(e) },
+    }
+}
+
+/// IEEE CRC-32 of `bytes`.
+pub fn complock_crc32(bytes: [u8]) -> u32 {
+    std.hash.crc32(bytes)
+}
+
+/// IEEE CRC-32 of the file at `path`.
+pub fn complock_crc32_file(path: str) -> u32 needs { std.sys.Fs } fails { FsError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail fs_err_from_io(path, e),
+    }
+    std.hash.crc32(bytes.view_of())
+}
+
+/// Verify that `bytes` matches `size` and IEEE `crc`.
+pub fn complock_verify_decompressed(bytes: [u8], crc: u32, size: u64) -> bool {
+    bytes.len() == size && std.hash.crc32(bytes) == crc
+}
+
+priv fn is_sha_prefix_10(hex: str) -> bool {
+    if hex.len() != 10u64 { return false }
+    for i in 0u64..10u64 {
+        let b = hex.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Extract the 10-hex SHA-256 prefix from `name.<10 hex>[.<digits>].z`.
+priv fn url_sha_prefix(url: str) -> Option<str> {
+    if !url.ends_with(".z") { return .None }
+    let stem = url[0u64..(url.len() - 2u64)]
+    let dot_pos: u64 = 0u64
+    let found = false
+    for i in 0u64..stem.len() {
+        if stem.byte(i) == 46u8 {
+            dot_pos = i
+            found = true
+        }
+    }
+    if !found { return .None }
+    let tail = stem[(dot_pos + 1u64)..stem.len()]
+    if is_sha_prefix_10(tail) {
+        return .Some(tail.clone())
+    }
+    if !is_all_ascii_digits(tail) { return .None }
+    let body = stem[0u64..dot_pos]
+    let dot2: u64 = 0u64
+    let found2 = false
+    for i in 0u64..body.len() {
+        if body.byte(i) == 46u8 {
+            dot2 = i
+            found2 = true
+        }
+    }
+    if !found2 { return .None }
+    let hex_part = body[(dot2 + 1u64)..body.len()]
+    if is_sha_prefix_10(hex_part) {
+        .Some(hex_part.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn has_vpk_signature(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64
+        && bytes[0u64] == VPK_MAGIC_0
+        && bytes[1u64] == VPK_MAGIC_1
+        && bytes[2u64] == VPK_MAGIC_2
+        && bytes[3u64] == VPK_MAGIC_3
+}
+
+/// Unpack a CompLock pak's downloaded piece files into `dest`, verifying:
+/// compressed total length (`csize`), raw-DEFLATE inflate bound (`size`), VPK signature,
+/// exact uncompressed length (`size`), IEEE CRC-32 (`crc_wanted`), optional full SHA-256
+/// (`expected_sha256`), and optional 10-hex SHA-256 prefix in `url`.
+/// On failure any partial `dest` is removed.
+pub fn complock_unpack_pak(
+    pieces: [str],
+    dest: str,
+    crc_wanted: u32,
+    size: u64,
+    csize: u64,
+    url: str,
+    expected_sha256: Option<str>,
+) -> () needs { shiv_platform.PlatformSys, std.sys.Fs } fails { FsError } {
+    if expected_sha256 is .Some(raw_sha) {
+        if !is_sha256_hex(raw_sha) {
+            fail .InvalidInput {
+                path: dest.clone()
+                detail: "invalid declared SHA-256 for part: $raw_sha"
+            }
+        }
+    }
+    let total_compressed: u64 = 0u64
+    let piece_buf = std.bytes.Bytes.new()
+    for i in 0u64..pieces.len() {
+        let p = pieces[i]
+        let st = std.sys.Fs.stat(p) catch {
+            e => fail fs_err_from_io(p, e),
+        }
+        if st.len > csize || total_compressed > csize - st.len {
+            fail .InvalidInput {
+                path: dest.clone()
+                detail: "compressed part exceeds declared $csize bytes"
+            }
+        }
+        total_compressed += st.len
+        let data = std.sys.Fs.read(p) catch {
+            e => fail fs_err_from_io(p, e),
+        }
+        piece_buf.push_bytes(data.view_of())
+    }
+    if total_compressed != csize {
+        fail .InvalidInput {
+            path: dest.clone()
+            detail: "compressed part is $total_compressed bytes, declared $csize"
+        }
+    }
+    let out = complock_inflate(piece_buf.view_of(), size)?
+    if !has_vpk_signature(out.view_of()) {
+        let _ = try remove_file_if_exists(dest)
+        fail .InvalidInput { path: dest.clone(), detail: "decompressed part is not a VPK" }
+    }
+    if out.len() != size {
+        let _ = try remove_file_if_exists(dest)
+        fail .InvalidInput {
+            path: dest.clone()
+            detail: "part decompressed to ${out.len()} bytes, declared $size"
+        }
+    }
+    let got_crc = std.hash.crc32(out.view_of())
+    if got_crc != crc_wanted {
+        let _ = try remove_file_if_exists(dest)
+        fail .InvalidInput {
+            path: dest.clone()
+            detail: "part CRC mismatch: got $got_crc, declared $crc_wanted"
+        }
+    }
+    let want_prefix = url_sha_prefix(url)
+    if expected_sha256.is_some() || want_prefix.is_some() {
+        let hex = shiv_api.sha256_hex(out.view_of())
+        if expected_sha256 is .Some(exp) {
+            if !eq_ascii_ci(hex, exp) {
+                let _ = try remove_file_if_exists(dest)
+                fail .InvalidInput {
+                    path: dest.clone()
+                    detail: "part SHA-256 ($hex) does not match declared SHA-256"
+                }
+            }
+        }
+        if want_prefix is .Some(pref) {
+            if !hex.starts_with(pref) {
+                let _ = try remove_file_if_exists(dest)
+                fail .InvalidInput {
+                    path: dest.clone()
+                    detail: "part SHA-256 does not start with $pref"
+                }
+            }
+        }
+    }
+    write_atomic(dest, out.view_of())?
+}
+
+/// One `pakNN_###.vpk` chunk belonging with a reused dir VPK.
+@derive(Eq, Show)
+pub struct ReusedChunk {
+    pub path: str
+    pub name: str
+}
+
+/// A pak already on disk matching a CompLock `Part` by length, CRC-32, and optional SHA-256.
+@derive(Eq, Show)
+pub struct ReusedPart {
+    pub path: str
+    pub moved_from: Option<str>
+    pub chunks: Vec<ReusedChunk>
+}
+
+priv fn matches_part_file(path: str, part: Part) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+    if bytes.len() != part.size { return false }
+    if std.hash.crc32(bytes.view_of()) != part.crc { return false }
+    if (part.sha256) is .Some(want) {
+        if !is_sha256_hex(want) { return false }
+        let got = shiv_api.sha256_hex(bytes.view_of())
+        return eq_ascii_ci(got, want)
+    }
+    true
+}
+
+priv fn find_reusable(addons: str, part: Part) -> Option<str> needs { std.sys.Fs } {
+    if (part.sha256) is .Some(want) {
+        if !is_sha256_hex(want) { return .None }
+    }
+    let direct = std.path.join(addons, part.name)
+    if is_regular_file(direct) && matches_part_file(direct, part) {
+        return .Some(direct)
+    }
+    let entries = std.sys.Fs.list(addons) catch { std.sys.IoError { .. } => return .None }
+    let other: Option<str> = .None
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if entries[i].kind != .File || name == part.name { continue }
+        if parse_pak(name).is_none() { continue }
+        let full = std.path.join(addons, name)
+        if matches_part_file(full, part) {
+            if eq_ascii_ci(name, part.name) {
+                return .Some(full)
+            }
+            other = .Some(full)
+        }
+    }
+    other
+}
+
+priv fn chunk_moves_for(from: str, dest: str) -> Vec<ReusedChunk> needs { std.sys.Fs } {
+    let from_name = path_basename(from)
+    let dest_name = path_basename(dest)
+    let .Some(fp) = parse_pak(from_name) else { return [] }
+    match fp.kind {
+        .Dir => ()
+        .Chunk { .. } => return []
+    }
+    let .Some(dp) = parse_pak(dest_name) else { return [] }
+    if fp.number == dp.number { return [] }
+    let dir = path_parent(from) ?? ""
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<ReusedChunk> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if (parse_pak(name)) is .Some(cp) {
+            match cp.kind {
+                .Chunk { digits } => {
+                    if cp.number == fp.number {
+                        let new_name = "pak${pad_u64(dp.number.to_u64(), 2u64)}_$digits.vpk"
+                        out.push(ReusedChunk {
+                            path: std.path.join(dir, name)
+                            name: new_name
+                        })
+                    }
+                }
+                .Dir => ()
+            }
+        }
+    }
+    out
+}
+
+/// Find `part`'s bytes under any `pakNN` name in `addons` without renaming.
+pub fn complock_locate_reusable(
+    addons: str,
+    part: Part,
+) -> Option<ReusedPart> needs { std.sys.Fs } fails { FsError } {
+    if !is_plain_filename(part.name) {
+        fail .InvalidInput { path: part.name.clone(), detail: "invalid part file name" }
+    }
+    let .Some(found) = find_reusable(addons, part) else {
+        return .None
+    }
+    let dest = std.path.join(addons, part.name)
+    if found == dest {
+        return .Some(ReusedPart { path: dest, moved_from: .None, chunks: [] })
+    }
+    let chunks = chunk_moves_for(found, dest)
+    let occupied = pak_slot_occupied(addons) catch {
+        e => fail .Io { path: addons.clone(), detail: e.message() },
+    }
+    let slot_taken = match parse_pak(part.name) {
+        .Some(pp) => occupied.contains(pp.number)
+        .None => false
+    }
+    let owned = false
+    if ((try list_mods(addons))) is .Ok(mods) {
+        for i in 0u64..mods.len() {
+            if mods[i].sidecar.is_some() {
+                for j in 0u64..mods[i].vpks.len() {
+                    if mods[i].vpks[j].file == found {
+                        owned = true
+                    }
+                }
+            }
+        }
+    }
+    let blocked = owned || slot_taken || path_exists(dest) || path_exists("${dest}$DISABLED_EXT")
+    if !blocked {
+        let dir = path_parent(dest) ?? addons
+        for i in 0u64..chunks.len() {
+            let target = std.path.join(dir, chunks[i].name)
+            if path_exists(target) || path_exists("${target}$DISABLED_EXT") {
+                blocked = true
+                break
+            }
+        }
+    }
+    let moved_from: Option<str> = if blocked { .None } else { .Some(path_basename(found)) }
+    .Some(ReusedPart { path: found, moved_from, chunks })
+}
+
+/// Find `part`'s bytes under any `pakNN` name and rename onto `part.name` if free.
+/// Requires an `InstallPermit` minted by `InstallGuard`.
+pub fn complock_claim_reusable(
+    addons: str,
+    part: Part,
+    permit: InstallPermit,
+) -> Option<ReusedPart> needs { std.sys.Fs } fails { FsError } {
+    let _p = permit
+    let .Some(found) = complock_locate_reusable(addons, part)? else {
+        return .None
+    }
+    let from_opt: Option<str> = found.moved_from.clone()
+    let .Some(from_name) = from_opt else {
+        return .Some(found.clone())
+    }
+    let dest = std.path.join(addons, part.name)
+    let moves: Vec<FileMove> = [FileMove { from: found.path.clone(), to: dest.clone() }]
+    for i in 0u64..found.chunks.len() {
+        let ch = found.chunks[i]
+        let target = std.path.join(addons, ch.name)
+        moves.push(FileMove { from: ch.path.clone(), to: target })
+    }
+    apply_moves(moves.view_of()) catch {
+        e => fail .Io { path: dest.clone(), detail: e.message() },
+    }
+    .Some(ReusedPart { path: dest, moved_from: .Some(from_name), chunks: [] })
+}
+
+/// Write a sidecar for CompLock pack files already on disk (without stamps).
+pub fn complock_adopt_reused(
+    addons: str,
+    mod_id: str,
+    name: str,
+    version: Option<str>,
+    version_label: Option<str>,
+    vpks: [str],
+) -> () needs { std.sys.Fs } fails { SidecarError } {
+    let list: Vec<str> = []
+    for i in 0u64..vpks.len() {
+        list.push(vpks[i].clone())
+    }
+    let sc = Sidecar {
+        mod_id: mod_id.clone()
+        name: name.clone()
+        version: version.clone()
+        version_label: version_label.clone()
+        vpks: list
+    }
+    sidecar_write(addons, sc)?
+}

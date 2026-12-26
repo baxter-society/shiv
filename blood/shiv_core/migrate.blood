@@ -1,0 +1,547 @@
+/// Cross-manager migration helpers: Grimoire `mp1:` share codes,
+/// `.modprofile` files, and local DMM / Grimoire installation discovery.
+namespace shiv_core
+
+priv const MAX_MP1_COMPRESSED_BYTES: u64 = 524_288u64 // 512 KiB
+priv const MAX_MP1_JSON_BYTES: u64 = 2_097_152u64     // 2 MiB
+
+@derive(Eq, Show)
+pub enum MigrateError {
+    InvalidPrefix
+    TooLarge
+    BadBase64
+    Decompress { detail: str }
+    BadJson { detail: str }
+    EmptyProfile
+    Io { path: str, detail: str }
+}
+
+pub fn MigrateError.message(e: MigrateError) -> str {
+    match e {
+        .InvalidPrefix => "invalid share code: expected `mp1:<payload>`"
+        .TooLarge => "share code exceeds maximum allowed size"
+        .BadBase64 => "invalid base64 payload in share code"
+        .Decompress { detail } => "could not decompress share code payload: $detail"
+        .BadJson { detail } => "invalid profile JSON: $detail"
+        .EmptyProfile => "no mods found in shared profile"
+        .Io { path, detail } => "io error reading $path: $detail"
+    }
+}
+
+/// One mod entry parsed from a Grimoire `mp1:` share code or `.modprofile` file.
+@derive(Eq, Show)
+pub struct Mp1Mod {
+    pub remote_id: str
+    pub name: Option<str> = .None
+    pub is_audio: bool = false
+    pub enabled: bool = true
+    pub file_id: Option<u64> = .None
+    pub vpk_index: Option<u32> = .None
+    pub vpk_stem: Option<str> = .None
+    pub priority: Option<u32> = .None
+}
+
+/// Decoded shared profile from a Grimoire `mp1:` string or `.modprofile` file.
+@derive(Eq, Show)
+pub struct Mp1Profile {
+    pub name: Option<str> = .None
+    pub mods: Vec<Mp1Mod>
+}
+
+/// Supported external Deadlock mod managers discovered on disk.
+@derive(Copy, Eq, Show)
+pub enum ManagerKind {
+    Dmm,
+    Grimoire,
+}
+
+/// Candidate `(kind, root)` pair for `migrate_detect_managers_in`.
+@derive(Eq, Show)
+pub struct ManagerCandidate {
+    pub kind: ManagerKind
+    pub root: str
+}
+
+/// An external mod manager installation detected on disk.
+@derive(Eq, Show)
+pub struct DetectedManager {
+    pub kind: ManagerKind
+    pub name: str
+    pub root: str
+    pub bundle_paths: Vec<str>
+    pub modprofile_paths: Vec<str>
+    pub mod_count: u64
+}
+
+priv fn map_modprofile_err(err: ModProfileError) -> MigrateError {
+    match err {
+        .InvalidPrefix => .InvalidPrefix
+        .TooLarge => .TooLarge
+        .BadBase64 => .BadBase64
+        .Compress { detail } => .Decompress { detail: detail.clone() }
+        .Decompress { detail } => .Decompress { detail: detail.clone() }
+        .BadJson { detail } => .BadJson { detail: detail.clone() }
+        .UnsupportedFormat { .. } => .BadJson { detail: err.message() }
+        .UnsupportedVersion { .. } => .BadJson { detail: err.message() }
+        .WrongGame { .. } => .BadJson { detail: err.message() }
+        .InvalidModRef { .. } => .BadJson { detail: err.message() }
+        .Io { path, detail } => .Io { path: path.clone(), detail: detail.clone() }
+    }
+}
+
+/// Decode and validate a Grimoire `mp1:` share code as a full `ModProfileDoc`.
+pub fn migrate_decode_mp1_document(code: str) -> ModProfileDoc fails { MigrateError } {
+    modprofile_decode_share_code(code) catch {
+        e => fail map_modprofile_err(e),
+    }
+}
+
+priv fn trimmed_mp1_text(bytes: [u8]) -> Option<str> {
+    let .Ok(text) = (try std.text.from_utf8_slice(bytes)) else { return .None }
+    let t = text.trim()
+    if t.len() >= 4u64 && eq_ascii_ci(t[0u64..4u64], "mp1:") {
+        .Some(t)
+    } else {
+        .None
+    }
+}
+
+/// Read and validate a `.modprofile.json` or `mp1:`-encoded `.modprofile` file as `ModProfileDoc`.
+pub fn migrate_read_modprofile_document(path: str) -> ModProfileDoc needs { std.sys.Fs } fails { MigrateError } {
+    match (try modprofile_read_file(path)) {
+        .Ok(doc) => doc
+        .Err(.BadJson { detail }) => {
+            let bytes = read_regular_bytes_limited(path, MAX_PROFILE_FILE_BYTES) catch {
+                e => fail .Io { path: path.clone(), detail: e.message() },
+            }
+            if (trimmed_mp1_text(bytes.view_of())) is .Some(trimmed) {
+                return migrate_decode_mp1_document(trimmed)?
+            }
+            fail .BadJson { detail }
+        }
+        .Err(err) => fail map_modprofile_err(err)
+    }
+}
+
+priv fn decompress_mp1_bounded(raw: [u8]) -> Vec<u8> fails { MigrateError } {
+    // Try gzip first.
+    match (try std.compress.gzip.decompress(raw, MAX_MP1_JSON_BYTES)) {
+        .Ok(v) => return v
+        .Err(err) => {
+            let msg = std.text.show(err)
+            if msg.contains("Limit") || msg.contains("TooLarge") || msg.contains("OutputLimit") {
+                fail .TooLarge
+            }
+        }
+    }
+    // Try zlib second.
+    let opts = std.compress.deflate.Options.default()
+    opts.max_out = MAX_MP1_JSON_BYTES
+    match (try std.compress.deflate.inflate_zlib(raw, opts)) {
+        .Ok(v) => return v
+        .Err(err) => {
+            let msg = std.text.show(err)
+            if msg.contains("Limit") || msg.contains("TooLarge") {
+                fail .TooLarge
+            }
+        }
+    }
+    // Try raw DEFLATE last.
+    match (try std.compress.deflate.inflate_raw(raw, MAX_MP1_JSON_BYTES)) {
+        .Ok(v) => v
+        .Err(err) => {
+            let msg = std.text.show(err)
+            if msg.contains("Limit") || msg.contains("TooLarge") {
+                fail .TooLarge
+            }
+            fail .Decompress { detail: "unsupported or corrupt stream" }
+        }
+    }
+}
+
+priv fn extract_mp1_json_bytes(code: str) -> Vec<u8> fails { MigrateError } {
+    let trimmed = code.trim()
+    if trimmed.len() < 4u64 || !eq_ascii_ci(trimmed[0u64..4u64], "mp1:") {
+        fail .InvalidPrefix
+    }
+    let payload = trimmed[4u64..trimmed.len()].trim()
+    if payload.is_empty() { fail .InvalidPrefix }
+    if payload.len() > MAX_MP1_COMPRESSED_BYTES * 2u64 { fail .TooLarge }
+    let raw = base64_decode_lenient(payload) catch {
+        e => fail map_modprofile_err(e),
+    }
+    if raw.len() > MAX_MP1_COMPRESSED_BYTES { fail .TooLarge }
+    if !raw.is_empty() && (raw[0u64] == 123u8 || raw[0u64] == 91u8) {
+        return raw
+    }
+    decompress_mp1_bounded(raw.view_of())?
+}
+
+priv fn is_audio_label(label: str) -> bool {
+    eq_ascii_ci(label, "sound") || eq_ascii_ci(label, "audio")
+}
+
+priv fn mp1_profile_from_doc(doc: ModProfileDoc) -> Mp1Profile fails { MigrateError } {
+    let pname: Option<str> = {
+        let t = doc.profile.name.trim()
+        if t.is_empty() { .None } else { .Some(t.clone()) }
+    }
+    let mods: Vec<Mp1Mod> = []
+    for i in 0u64..doc.mods.len() {
+        let m = doc.mods[i]
+        if (m.mod_ref) is .GameBanana { submission_id, file_id, section, vpk_index, vpk_stem } {
+            let is_audio = match section {
+                .Some(sec) => is_audio_label(sec)
+                .None => match m.hint {
+                    .Some(h) => match h.category {
+                        .Some(cat) => is_audio_label(cat)
+                        .None => false
+                    }
+                    .None => false
+                }
+            }
+            let name: Option<str> = match m.hint {
+                .Some(h) => match h.name {
+                    .Some(n) => {
+                        let tn = n.trim()
+                        if tn.is_empty() { .None } else { .Some(tn.clone()) }
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
+            mods.push(Mp1Mod {
+                remote_id: std.text.show(submission_id)
+                name
+                is_audio
+                enabled: m.enabled
+                file_id: .Some(file_id)
+                vpk_index
+                vpk_stem: vpk_stem.clone()
+                priority: .Some(m.priority)
+            })
+        }
+    }
+    if mods.is_empty() { fail .EmptyProfile }
+    mods.sort_by { a, b => (a.priority ?? std.u32.MAX).cmp(b.priority ?? std.u32.MAX) }
+    Mp1Profile { name: pname, mods }
+}
+
+priv fn value_as_id(v: view std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => {
+            let t = value.trim()
+            if t.is_empty() { return .None }
+            for i in 0u64..t.len() {
+                let b = t.byte(i)
+                let ok = (b >= 48u8 && b <= 57u8)
+                    || (b >= 65u8 && b <= 90u8)
+                    || (b >= 97u8 && b <= 122u8)
+                    || b == 45u8
+                    || b == 95u8
+                if !ok { return .None }
+            }
+            .Some(t)
+        }
+        .Number { .. } => {
+            match v.as_u64() {
+                .Some(n) => .Some(std.text.show(n))
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_legacy_mod_entry(entry: view std.json.Value) -> Option<Mp1Mod> {
+    if (value_as_id(entry)) is .Some(id) {
+        return .Some(Mp1Mod { remote_id: id })
+    }
+    if entry is .List { items } {
+        if items.len() == 0u64 { return .None }
+        let id = value_as_id(items[0u64])?
+        let is_audio = if items.len() > 1u64 {
+            match items[1u64].as_str() {
+                .Some(s) => is_audio_label(s)
+                .None => false
+            }
+        } else { false }
+        let enabled = if items.len() > 2u64 { items[2u64].as_bool() ?? true } else { true }
+        return .Some(Mp1Mod { remote_id: id, is_audio, enabled })
+    }
+    let id: Option<str> = .None
+    for k in ["remoteId", "remote_id", "gbId", "id", "m"] {
+        if (entry.get_view(k)) is .Some(v) {
+            if (value_as_id(v)) is .Some(found) {
+                id = .Some(found)
+                break
+            }
+        }
+    }
+    let .Some(remote_id) = id else { return .None }
+
+    let name: Option<str> = .None
+    for k in ["name", "n"] {
+        if (entry.get_view(k)) is .Some(v) {
+            if (v.as_str()) is .Some(s) {
+                let ts = s.trim()
+                if !ts.is_empty() {
+                    name = .Some(ts)
+                    break
+                }
+            }
+        }
+    }
+    let is_audio = false
+    let audio_flag: Option<bool> = .None
+    for k in ["isAudio", "is_audio"] {
+        if (entry.get_view(k)) is .Some(v) {
+            if (v.as_bool()) is .Some(b) {
+                audio_flag = .Some(b)
+                break
+            }
+        }
+    }
+    match audio_flag {
+        .Some(b) => is_audio = b
+        .None => {
+            for k in ["type", "t"] {
+                if (entry.get_view(k)) is .Some(v) {
+                    if (v.as_str()) is .Some(s) {
+                        is_audio = is_audio_label(s)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let enabled = true
+    for k in ["enabled", "e"] {
+        if (entry.get_view(k)) is .Some(v) {
+            if (v.as_bool()) is .Some(b) {
+                enabled = b
+                break
+            }
+        }
+    }
+    .Some(Mp1Mod { remote_id, name, is_audio, enabled })
+}
+
+priv fn parse_legacy_mp1_val(val: view std.json.Value) -> Mp1Profile fails { MigrateError } {
+    let pname: Option<str> = .None
+    for k in ["name", "n"] {
+        if (val.get_view(k)) is .Some(v) {
+            if (v.as_str()) is .Some(s) {
+                let ts = s.trim()
+                if !ts.is_empty() {
+                    pname = .Some(ts)
+                    break
+                }
+            }
+        }
+    }
+    let list_opt: Option<view std.json.Value> = match val {
+        .List { .. } => .Some(val)
+        .Object { .. } => {
+            let found: Option<view std.json.Value> = .None
+            for k in ["mods", "m", "entries"] {
+                if (val.get_view(k)) is .Some(v) {
+                    if v.is_array() {
+                        found = .Some(v)
+                        break
+                    }
+                }
+            }
+            found
+        }
+        _ => .None
+    }
+    let .Some(list_val) = list_opt else {
+        fail .BadJson { detail: "missing `mods` array" }
+    }
+    let .List { items } = list_val else {
+        fail .BadJson { detail: "missing `mods` array" }
+    }
+    let mods: Vec<Mp1Mod> = []
+    for i in 0u64..items.len() {
+        if (parse_legacy_mod_entry(items[i])) is .Some(m) {
+            mods.push(m)
+        }
+    }
+    if mods.is_empty() { fail .EmptyProfile }
+    Mp1Profile { name: pname, mods }
+}
+
+/// Decode a Grimoire `mp1:<base64-deflate-json>` profile share code.
+/// Supports v1.1 `mod-profile` JSON and legacy loose JSON formats, with gzip,
+/// zlib, raw DEFLATE, and uncompressed JSON fallback, bounded against bombs.
+pub fn migrate_decode_mp1_code(code: str) -> Mp1Profile fails { MigrateError } {
+    match (try modprofile_decode_share_code(code)) {
+        .Ok(doc) => mp1_profile_from_doc(doc)?
+        .Err(.InvalidPrefix) => fail .InvalidPrefix
+        .Err(.BadBase64) => fail .BadBase64
+        .Err(.TooLarge) => fail .TooLarge
+        .Err(.UnsupportedFormat { format }) => fail .BadJson { detail: "unsupported format '$format'" }
+        .Err(.UnsupportedVersion { version }) => fail .BadJson { detail: "unsupported version '$version'" }
+        .Err(.WrongGame { detail }) => fail .BadJson { detail: "wrong game: $detail" }
+        .Err(.InvalidModRef { detail }) => fail .BadJson { detail: "invalid mod ref: $detail" }
+        .Err(_) => {
+            let json_bytes = extract_mp1_json_bytes(code)?
+            let val = std.json.Value.parse_bytes(json_bytes.view_of()) catch {
+                e => fail .BadJson { detail: e.format() },
+            }
+            if val.get_view("format").is_some() {
+                let doc = modprofile_parse_json(json_bytes.view_of()) catch {
+                    e => fail map_modprofile_err(e),
+                }
+                return mp1_profile_from_doc(doc)?
+            }
+            parse_legacy_mp1_val(val)?
+        }
+    }
+}
+
+/// Read a Grimoire `.modprofile` or `.modprofile.json` file containing raw JSON or an `mp1:` code.
+pub fn migrate_read_modprofile_file(path: str) -> Mp1Profile needs { std.sys.Fs } fails { MigrateError } {
+    let bytes = read_regular_bytes_limited(path, MAX_PROFILE_FILE_BYTES) catch {
+        e => {
+            match e {
+                .TooLarge { .. } => fail .TooLarge
+                _ => fail .Io { path: path.clone(), detail: e.message() }
+            }
+        }
+    }
+    if (trimmed_mp1_text(bytes.view_of())) is .Some(trimmed) {
+        return migrate_decode_mp1_code(trimmed)?
+    }
+    let val = std.json.Value.parse_bytes(bytes.view_of()) catch {
+        e => fail .BadJson { detail: e.format() },
+    }
+    if val.get_view("format").is_some() {
+        let doc = modprofile_parse_json(bytes.view_of()) catch {
+            e => fail map_modprofile_err(e),
+        }
+        return mp1_profile_from_doc(doc)?
+    }
+    if bytes.len() > MAX_MP1_JSON_BYTES { fail .TooLarge }
+    parse_legacy_mp1_val(val)?
+}
+
+// ============================================================================
+// External manager discovery (DMM / Grimoire)
+// ============================================================================
+
+priv fn has_non_empty_suffix_ci(haystack: str, suffix: str) -> bool {
+    if haystack.len() <= suffix.len() { return false }
+    let start = haystack.len() - suffix.len()
+    eq_ascii_ci(haystack[start..haystack.len()], suffix)
+}
+
+priv fn is_modprofile_filename(name: str) -> bool {
+    has_non_empty_suffix_ci(name, ".modprofile")
+        || has_non_empty_suffix_ci(name, ".modprofile.json")
+}
+
+priv fn scan_dir_shallow(
+    dir: str,
+    depth: u64,
+    mut bundles: Vec<str>,
+    mut modprofiles: Vec<str>,
+    mut mod_count: u64,
+) needs { std.sys.Fs } {
+    if depth > 2u64 { return () }
+    let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return () }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let p = std.path.join(dir, e.name)
+        let .Ok(st) = (try std.sys.Fs.lstat(p)) else { continue }
+        if st.kind == .Symlink { continue }
+        if st.kind == .File {
+            if e.name == INTERCHANGE_MANIFEST {
+                bundles.push(dir.clone())
+            } else if is_modprofile_filename(e.name) {
+                modprofiles.push(p)
+            } else if (path_ext(e.name)) is .Some(ext) {
+                if eq_ascii_ci(ext, "vpk") {
+                    mod_count += 1u64
+                }
+            }
+        } else if st.kind == .Dir && depth < 2u64 {
+            scan_dir_shallow(p, depth + 1u64, mut bundles, mut modprofiles, mut mod_count)
+        }
+    }
+}
+
+priv fn dedup_sorted(mut items: Vec<str>) {
+    items.sort()
+    let out: Vec<str> = []
+    for i in 0u64..items.len() {
+        if out.is_empty() || out[out.len() - 1u64] != items[i] {
+            out.push(items[i].clone())
+        }
+    }
+    items = out
+}
+
+/// Scan the provided `(kind, root)` candidate folders for DMM / Grimoire installations.
+pub fn migrate_detect_managers_in(candidates: [ManagerCandidate]) -> Vec<DetectedManager> needs { std.sys.Fs } {
+    let seen_roots: Set<str> = Set.new()
+    let out: Vec<DetectedManager> = []
+    for i in 0u64..candidates.len() {
+        let c = candidates[i]
+        let .Ok(st) = (try std.sys.Fs.lstat(c.root)) else { continue }
+        if st.kind != .Dir { continue }
+        let .Ok(canon) = (try std.sys.Fs.resolve(c.root)) else { continue }
+        if !seen_roots.insert(canon) { continue }
+
+        let bundles: Vec<str> = []
+        let modprofiles: Vec<str> = []
+        let mod_count: u64 = 0u64
+        scan_dir_shallow(c.root, 0u64, mut bundles, mut modprofiles, mut mod_count)
+        dedup_sorted(mut bundles)
+        dedup_sorted(mut modprofiles)
+        if !bundles.is_empty() || !modprofiles.is_empty() || mod_count > 0u64 {
+            out.push(DetectedManager {
+                kind: c.kind
+                name: match c.kind {
+                    .Dmm => "Deadlock Mod Manager"
+                    .Grimoire => "Grimoire"
+                }
+                root: c.root.clone()
+                bundle_paths: bundles
+                modprofile_paths: modprofiles
+                mod_count
+            })
+        }
+    }
+    out
+}
+
+/// Scan standard OS directories for existing DMM or Grimoire installations.
+pub fn migrate_detect_managers() -> Vec<DetectedManager> needs { std.sys.Env, std.sys.Fs } {
+    let base_dirs: Vec<str> = []
+    if (config_dir()) is .Some(d) { base_dirs.push(d) }
+    if (platform_cache_dir()) is .Some(d) { base_dirs.push(d) }
+    if (std.sys.Env.var_non_empty("HOME")) is .Some(home) {
+        base_dirs.push(std.path.join(home, ".local/share"))
+        base_dirs.push(std.path.join(home, "Downloads"))
+    }
+    let dmm_names = [
+        "deadlock-mod-manager",
+        "DeadlockModManager",
+        "Deadlock Mod Manager",
+        "dev.deadlockmods.DeadlockModManager",
+    ]
+    let grim_names = ["grimoire", "Grimoire", "deadlock-grimoire"]
+    let candidates: Vec<ManagerCandidate> = []
+    for i in 0u64..base_dirs.len() {
+        let base = base_dirs[i]
+        for j in 0u64..dmm_names.len() {
+            candidates.push(ManagerCandidate { kind: .Dmm, root: std.path.join(base, dmm_names[j]) })
+        }
+        for j in 0u64..grim_names.len() {
+            candidates.push(ManagerCandidate { kind: .Grimoire, root: std.path.join(base, grim_names[j]) })
+        }
+    }
+    migrate_detect_managers_in(candidates.view_of())
+}

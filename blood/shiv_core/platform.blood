@@ -1,0 +1,173 @@
+/// OS-specific helpers: process scanning and default Steam / XDG locations.
+namespace shiv_core
+
+/// One running process: known names, executable path, argv[0], and cwd when readable.
+@derive(Eq, Show)
+pub struct ProcessView {
+    pub names: Vec<str>
+    pub exe: Option<str>
+    pub exe_unreadable: bool
+    pub argv0: Option<str>
+    pub cwd: Option<str>
+}
+
+/// Whether `process_names` can scan running processes on this OS (Linux `/proc`).
+pub const CAN_SCAN_PROCESSES: bool = true
+
+/// Steam installation roots to try when standard Steam lookup finds none.
+pub fn default_steam_dirs() -> Vec<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return [] }
+    [
+        std.path.join(home, ".local/share/Steam"),
+        std.path.join(home, ".steam/steam"),
+        std.path.join(home, ".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+    ]
+}
+
+/// The user's cache folder (`$XDG_CACHE_HOME` if absolute, else `~/.cache`).
+pub fn platform_cache_dir() -> Option<str> needs { std.sys.Env } {
+    if (std.sys.Env.var_non_empty("XDG_CACHE_HOME")) is .Some(xdg) {
+        if std.path.is_abs_in(std.path.host_flavor(), xdg) {
+            return .Some(xdg)
+        }
+    }
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => .Some(std.path.join(h, ".cache"))
+        .None => .None
+    }
+}
+
+/// The user's settings folder (`$XDG_CONFIG_HOME` if absolute, else `~/.config`).
+pub fn config_dir() -> Option<str> needs { std.sys.Env } {
+    if (std.sys.Env.var_non_empty("XDG_CONFIG_HOME")) is .Some(xdg) {
+        if std.path.is_abs_in(std.path.host_flavor(), xdg) {
+            return .Some(xdg)
+        }
+    }
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => .Some(std.path.join(h, ".config"))
+        .None => .None
+    }
+}
+
+/// Program that hands a URI to its registered OS handler.
+pub fn uri_opener() -> str {
+    "xdg-open"
+}
+
+/// Whether a non-zero exit status from `uri_opener` means the URI failed to open.
+pub fn opener_exit_status_is_meaningful() -> bool {
+    true
+}
+
+priv fn read_proc_comm(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, "comm")) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn read_proc_argv0(dir: str, mut names: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(std.path.join(dir, "cmdline")) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if bytes.is_empty() { return .None }
+    let limit = std.num.min<u64>(bytes.len(), 512u64)
+    let nul = limit
+    for i in 0u64..limit {
+        if bytes[i] == 0u8 {
+            nul = i
+            break
+        }
+    }
+    if nul == 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(nul)
+    for i in 0u64..nul {
+        let b = bytes[i]
+        out.push_byte(if b < 128u8 { b } else { 63u8 })
+    }
+    let argv0 = out.to_str() ?? ""
+    if argv0.is_empty() { return .None }
+    let base = path_basename(argv0)
+    if !base.is_empty() {
+        names.push(base)
+    }
+    .Some(argv0)
+}
+
+priv fn inspect_proc_dir(
+    dir: str,
+    keep_all: bool,
+    want_exe: |[str], Option<str>| -> bool,
+) -> Option<ProcessView> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if (read_proc_comm(dir)) is .Some(comm) {
+        names.push(comm)
+    }
+    let argv0 = read_proc_argv0(dir, mut names)
+    let argv0_ref: Option<str> = match argv0 {
+        .Some(a) => .Some(a.clone())
+        .None => .None
+    }
+    if want_exe(names.view_of(), argv0_ref) {
+        let exe: Option<str> = .None
+        let exe_unreadable = false
+        match (try std.sys.Fs.read_link(std.path.join(dir, "exe"))) {
+            .Ok(target) => exe = .Some(target)
+            .Err(_) => exe_unreadable = true
+        }
+        let cwd: Option<str> = match (try std.sys.Fs.read_link(std.path.join(dir, "cwd"))) {
+            .Ok(target) => .Some(target)
+            .Err(_) => .None
+        }
+        .Some(ProcessView { names, exe, exe_unreadable, argv0, cwd })
+    } else if keep_all {
+        .Some(ProcessView { names, exe: .None, exe_unreadable: false, argv0, cwd: .None })
+    } else {
+        .None
+    }
+}
+
+/// Names (comm and argv[0] basename) of every running process visible under `/proc`.
+pub fn process_names() -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/proc") catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let out: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !is_all_ascii_digits(name) { continue }
+        let dir = std.path.join("/proc", name)
+        if (inspect_proc_dir(dir, true, |_, _| false)) is .Some(view) {
+            for j in 0u64..view.names.len() {
+                out.push(view.names[j].clone())
+            }
+        }
+    }
+    out
+}
+
+/// Returns the PID of the first process matching `matches` (scanning `/proc`).
+pub fn first_matching_process_pid(
+    matches: |ProcessView| -> bool,
+    want_exe: |[str], Option<str>| -> bool,
+) -> Option<u32> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/proc") catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !is_all_ascii_digits(name) { continue }
+        let pid_u64 = std.num.parse_u64(name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        if pid_u64 > 4294967295u64 { continue }
+        let dir = std.path.join("/proc", name)
+        if (inspect_proc_dir(dir, false, want_exe)) is .Some(view) {
+            if matches(view) {
+                return .Some(pid_u64.to_u32())
+            }
+        }
+    }
+    .None
+}
