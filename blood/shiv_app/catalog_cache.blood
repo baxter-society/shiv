@@ -59,11 +59,11 @@ priv fn push_u64_le_bytes(mut out: Vec<u8>, v: u64) {
 
 priv fn intern_str(mut slab: Vec<u8>, s: str) -> (u32, u32) {
     let off: u32 = slab.len().to_u32()
-    let b: Vec<u8> = std.bytes.of_str(s)
-    for i in 0u64..b.len() {
-        slab.push(b[i])
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        slab.push(s.byte(i))
     }
-    (off, b.len().to_u32())
+    (off, n.to_u32())
 }
 
 priv fn intern_opt_str(mut slab: Vec<u8>, opt: Option<str>) -> (u32, u32) {
@@ -150,7 +150,7 @@ pub fn encode_binary_catalog(mods: [shiv_api.ModDto]) -> Vec<u8> fails { CacheEr
             }
         }
 
-        // Fixed 136-byte mod record: 32 bytes scalars + 13 * 8 bytes string refs.
+        // Fixed 140-byte mod record: 36 bytes scalars (8+8+4+4+4+4+4) + 13 * 8 bytes string refs.
         push_u64_le_bytes(mut records, m.likes)
         push_u64_le_bytes(mut records, m.download_count)
         push_u32_le_bytes(mut records, flags)
@@ -185,44 +185,30 @@ pub fn encode_binary_catalog(mods: [shiv_api.ModDto]) -> Vec<u8> fails { CacheEr
         fail .TooLarge
     }
 
+    // Compute payload CRC32 incrementally without allocating a copy of the payload.
+    let pcrc: u32 = std.hash.crc32_from(0u32, records.view_of())
+    pcrc = std.hash.crc32_from(pcrc, img_refs.view_of())
+    pcrc = std.hash.crc32_from(pcrc, don_refs.view_of())
+    pcrc = std.hash.crc32_from(pcrc, slab.view_of())
+
     let out: Vec<u8> = Vec.with_capacity<u8>(total_len)
-    // Reserve header bytes.
-    for _k in 0u64..SHVC_HEADER_BYTES {
-        out.push(0u8)
-    }
-    // Note: header layout puts mod_count/image_ref_count/donation_ref_count/strings_len
-    // and checksums below after appending payload slices.
-    let rc: Vec<u8> = records
-    let ir: Vec<u8> = img_refs
-    let dr: Vec<u8> = don_refs
-    let sl: Vec<u8> = slab
+    out.push(83u8) // 'S'
+    out.push(72u8) // 'H'
+    out.push(86u8) // 'V'
+    out.push(67u8) // 'C'
+    push_u32_le_bytes(mut out, CATALOG_CACHE_VERSION)
+    push_u32_le_bytes(mut out, mod_count.to_u32())
+    push_u32_le_bytes(mut out, total_images.to_u32())
+    push_u32_le_bytes(mut out, total_donations.to_u32())
+    push_u32_le_bytes(mut out, slab.len().to_u32())
+    push_u32_le_bytes(mut out, pcrc)
+    let hcrc: u32 = std.hash.crc32(out.view_of())
+    push_u32_le_bytes(mut out, hcrc)
 
-    // Pack payload checksum incrementally without extra allocations.
-    let pcrc: u32 = std.hash.crc32_from(0u32, rc.view_of())
-    pcrc = std.hash.crc32_from(pcrc, ir.view_of())
-    pcrc = std.hash.crc32_from(pcrc, dr.view_of())
-    pcrc = std.hash.crc32_from(pcrc, sl.view_of())
-
-    let hdr: Vec<u8> = Vec.with_capacity<u8>(SHVC_HEADER_BYTES)
-    hdr.push(83u8) // 'S'
-    hdr.push(72u8) // 'H'
-    hdr.push(86u8) // 'V'
-    hdr.push(67u8) // 'C'
-    push_u32_le_bytes(mut hdr, CATALOG_CACHE_VERSION)
-    push_u32_le_bytes(mut hdr, mod_count.to_u32())
-    push_u32_le_bytes(mut hdr, total_images.to_u32())
-    push_u32_le_bytes(mut hdr, total_donations.to_u32())
-    push_u32_le_bytes(mut hdr, sl.len().to_u32())
-    push_u32_le_bytes(mut hdr, pcrc)
-    let hcrc: u32 = std.hash.crc32(hdr.view_of())
-    push_u32_le_bytes(mut hdr, hcrc)
-
-    out.clear()
-    for i in 0u64..hdr.len() { out.push(hdr[i]) }
-    for i in 0u64..rc.len() { out.push(rc[i]) }
-    for i in 0u64..ir.len() { out.push(ir[i]) }
-    for i in 0u64..dr.len() { out.push(dr[i]) }
-    for i in 0u64..sl.len() { out.push(sl[i]) }
+    for i in 0u64..records.len() { out.push(records[i]) }
+    for i in 0u64..img_refs.len() { out.push(img_refs[i]) }
+    for i in 0u64..don_refs.len() { out.push(don_refs[i]) }
+    for i in 0u64..slab.len() { out.push(slab[i]) }
     out
 }
 
@@ -296,7 +282,7 @@ pub fn decode_binary_catalog(bytes: [u8]) -> Vec<shiv_api.ModDto> fails { CacheE
             .None
         }
 
-        // Fixed 136B? Wait: 8+8+4+4+4+4+4 = 36 bytes! Adjust string base below.
+        // Fixed 140-byte record: 8+8+4+4+4+4+4 = 36 bytes scalars + 13 * 8 bytes string refs.
         let sb: u64 = off + 36u64
         let remote_id: str = slice_slab_req(slab, read_u32_le(bytes, sb), read_u32_le(bytes, sb + 4u64))?
         let id: str = slice_slab_req(slab, read_u32_le(bytes, sb + 8u64), read_u32_le(bytes, sb + 12u64))?
