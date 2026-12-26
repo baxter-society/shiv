@@ -29,8 +29,8 @@ nix develop . --override-input blood-nix "path:/home/luxus/projects/blood-nix" -
 
 | Metric | DMM (`2.4.0`)* | Grimoire (`1.35.1`)* | Rust Shiv (`0.28–0.33.1`) | **Blood Shiv (`0.1.0`)** | Notes / Ratio |
 | --- | --- | --- | --- | --- | --- |
-| Stripped Linux ELF | `76 MB` pkg* | `163 MB` pkg* | `53.46 MB` (`0.33.1` local) / `45.95 MB` (`0.31.0`*) | **`4.79 MB`** (`4,785,496 B`) | **`11.2×` smaller** vs local `0.33.1` (`9.6×` vs `0.31.0`) |
-| Gzipped ELF (`gzip -9c`) | — | — | `23.72 MB` (`0.33.1` local) / `22.68 MB` (`0.31.0`*) | **`2.27 MB`** (`2,270,631 B`) | **`10.4×` smaller** vs local `0.33.1` (`10.0×` vs `0.31.0`) |
+| Stripped Linux ELF | `76 MB` pkg* | `163 MB` pkg* | `53.46 MB` (`0.33.1` local) / `45.95 MB` (`0.31.0`*) | **`8.91 MB`** (`8,906,456 B` w/ assets) / `4.79 MB` (pre-asset Wave 4) | **`6.0×` smaller** vs local `0.33.1` (`11.2×` code-only Wave 4) |
+| Gzipped ELF (`gzip -9c`) | — | — | `23.72 MB` (`0.33.1` local) / `22.68 MB` (`0.31.0`*) | **`4.24 MB`** (`4,237,988 B` w/ assets) / `2.27 MB` (pre-asset Wave 4) | **`5.6×` smaller** vs local `0.33.1` (`10.4×` code-only Wave 4) |
 | Nix runtime closure | `1.2 GiB`* | `1.6 GiB`* | `150.9 MiB` (`0.33.1` local, 41 paths) | **`~122.3 MiB`** (`117.7 MiB` `ldd` closure, 37 paths + `4.6 MiB` ELF) | `~19%` smaller than local `0.33.1`; `~10–13×` smaller than DMM/Grimoire |
 | Cold CLI `--version` (5-run med) | — | — | `1.065 ms` (`0.33.1` local) | `2.041 ms` (`1.914–2.357 ms`) | `+0.98 ms` (`1.92×`); dynamic loader loads ~32 `.so`s vs Rust's 8 |
 | Cold CLI `--help` (5-run med) | — | — | `0.981 ms` (`0.33.1` local) | `1.856 ms` (`1.821–1.886 ms`) | `+0.88 ms` (`1.89×`); same dynamic-link overhead |
@@ -44,7 +44,7 @@ nix develop . --override-input blood-nix "path:/home/luxus/projects/blood-nix" -
 
 ## Blood binary & dynamic-linking breakdown
 
-`target/shiv-blood-rel` and `target/shiv-blood-stripped` are identical at **`4,785,496 B` (`4.56 MiB`)** (`text = 4,767,237 B`, `data = 14,960 B`, `bss = 547,989 B`).
+Wave 4 `target/shiv-blood-rel` and `target/shiv-blood-stripped` (before embedding the real Phase 6 repair history and 8-locale i18n tables) were **`4,785,496 B` (`4.56 MiB`)** (`text = 4,767,237 B`, `data = 14,960 B`, `bss = 547,989 B`). Post-Phase-6 `target/shiv-stripped` (bundling `5.6 MB` of `blood/shiv_repair/assets/` including `vdata-history.bin.lzma2`, `44 KB` of `blood/shiv_core/assets/`, and 10,407 lines of 8-locale i18n) is **`8,906,456 B` (`8.91 MB`)**, **`4,237,988 B` (`4.24 MB`)** gzipped — **`6.0×` smaller** than local Rust `shiv 0.33.1` (`53.46 MB`) and **`5.6×` smaller** gzipped (`23.72 MB`).
 
 The ELF is `11.2×` smaller than `shiv 0.33.1` primarily because Blood dynamically links `libwgpu_native.so` (`9.3 MB`), `harfbuzz`, `fontconfig`, `freetype`, `libarchive` (pulling in `openssl-3.5.9` `9.0 MiB`, `zstd`, `xz`, `xml2`), `glib-2.90.1` (`15.8 MiB`), `wayland-client`, `xcb`, and `xkbcommon` (`21 MB` direct `.so` files via `du -shc`, `117.7 MiB` deduplicated transitive Nix store closure across 37 paths). Rust `shiv 0.33.1` statically links Rune/`wgpu`, fonts, and codecs into its `53.46 MB` ELF (`ldd` lists only 8 libraries).
 

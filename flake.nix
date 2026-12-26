@@ -26,25 +26,48 @@
 
     shivPackage = system: let
       pkgs = nixpkgs.legacyPackages.${system};
+      testFiles = [
+        "blood/kv_parser/tests/kv_parser_tests.blood"
+        "blood/vpk_parser/vpk_parser_tests.blood"
+        "blood/source2/source2_tests.blood"
+        "blood/shiv_platform/platform_tests.blood"
+        "blood/shiv_api/api_tests.blood"
+        "blood/shiv_core/tests/config_tests.blood"
+        "blood/shiv_core/tests/core_tests.blood"
+        "blood/shiv_core/tests/parity_tests.blood"
+        "blood/shiv_core/tests/profiles_tests.blood"
+        "blood/shiv_repair/tests/parity_tests.blood"
+        "blood/shiv_repair/tests/repair_tests.blood"
+        "blood/shiv_app/tests/cache_tests.blood"
+        "blood/shiv_app/tests/core_app_tests.blood"
+        "blood/shiv_app/tests/media_rpc_bridge_tests.blood"
+        "blood/shiv_ui/tests/i18n_tests.blood"
+        "blood/shiv_ui/tests/screens_tests.blood"
+        "blood/shiv_ui/tests/shell_tests.blood"
+        "blood/shiv_ui/tests/ui_headless_tests.blood"
+        "blood/shiv_ui/tests/worker_tests.blood"
+        "blood/shiv_tool/shiv_tool_tests.blood"
+      ];
+      checkPkgs = [
+        "kv_parser"
+        "vpk_parser"
+        "source2"
+        "shiv_platform"
+        "shiv_api"
+        "shiv_core"
+        "shiv_repair"
+        "shiv_app"
+        "shiv_ui"
+        "shiv_tool"
+      ];
     in
-      blood-nix.lib.${system}.buildBloodPackage {
+      (blood-nix.lib.${system}.buildBloodPackage {
         pname = "shiv";
         version = "0.1.0";
         src = ./.;
         entry = "shiv_ui.main";
         release = true;
-        extraTestFlags = [
-          "kv_parser"
-          "vpk_parser"
-          "source2"
-          "shiv_platform"
-          "shiv_api"
-          "shiv_core"
-          "shiv_repair"
-          "shiv_app"
-          "shiv_ui"
-          "shiv_tool"
-        ];
+        doCheck = false;
         buildInputs = runtimeDeps pkgs;
         nativeBuildInputs = nixpkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.pkg-config
@@ -62,7 +85,15 @@
           mainProgram = "shiv";
           platforms = platforms.linux ++ platforms.darwin;
         };
-      };
+      }).overrideAttrs (_: {
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          blood check ${pkgs.lib.escapeShellArgs checkPkgs}
+          blood test ${pkgs.lib.escapeShellArgs testFiles}
+          runHook postCheck
+        '';
+      });
   in {
     packages = forAllSystems (system: {
       default = shivPackage system;
