@@ -6,14 +6,19 @@ pub const SIDEBAR_WIDTH_EXPANDED: f32 = 224.0
 pub const SIDEBAR_WIDTH_COLLAPSED: f32 = 64.0
 pub const TOPBAR_HEIGHT: f32 = 52.0
 
-/// Complete UI shell state (composes Settings, Profiles, Activity, Updater).
-@derive(Eq, Show)
+/// Complete UI shell state (composes all 9 screens, Settings, Profiles, Activity, Updater).
 pub struct ShellState {
     pub screen: Screen = .Browse,
     pub boot: BootPhase = .Live,
     pub prefs: UiPrefs = UiPrefs {},
     pub system_dark: bool = true,
     pub os_locale: str = "en",
+    pub browse: BrowseState = browse_new(),
+    pub installed: InstalledState = installed_new(),
+    pub complock: CompLockState = complock_new(),
+    pub config: ConfigState = config_new(),
+    pub crosshair: CrosshairState = crosshair_new(),
+    pub repair: RepairState = repair_new(),
     pub settings: SettingsState = SettingsState {},
     pub profiles: ProfilesState = default_profiles_state(),
     pub activity: ActivityState = ActivityState {},
@@ -25,12 +30,17 @@ pub struct ShellState {
 }
 
 /// Top-level messages dispatched through the shell.
-@derive(Eq, Show)
 pub enum ShellMsg {
     Navigate { screen: Screen },
     ToggleSidebar,
     ToggleQuickPolarity,
     LaunchGame,
+    Browse { msg: BrowseMsg },
+    Installed { msg: InstalledMsg },
+    CompLock { msg: CompLockMsg },
+    Config { msg: ConfigMsg },
+    Crosshair { msg: CrosshairMsg },
+    Repair { msg: RepairMsg },
     Settings { msg: SettingsMsg },
     Profiles { msg: ProfilesMsg },
     Activity { msg: ActivityMsg },
@@ -52,7 +62,7 @@ pub fn ShellState.locale(s: ShellState) -> Locale {
 }
 
 /// Update `ShellState` in response to `msg` (zero blocking I/O on UI thread).
-pub fn update_shell(mut s: ShellState, msg: ShellMsg) {
+pub fn update_shell(mut s: ShellState, move msg: ShellMsg) {
     match msg {
         .Navigate { screen } => {
             s.screen = screen
@@ -74,6 +84,30 @@ pub fn update_shell(mut s: ShellState, msg: ShellMsg) {
                 level: .Info
                 message: "Queued Deadlock launch request."
             })
+        }
+        .Browse { msg: bmsg } => {
+            let empty_cmds = ui.Cmds.new<BrowseMsg>()
+            update_browse(mut s.browse, move bmsg, mut empty_cmds)
+        }
+        .Installed { msg: imsg } => {
+            let empty_cmds = ui.Cmds.new<InstalledMsg>()
+            update_installed(mut s.installed, move imsg, mut empty_cmds)
+        }
+        .CompLock { msg: cmsg } => {
+            let empty_cmds = ui.Cmds.new<CompLockMsg>()
+            update_complock(mut s.complock, move cmsg, mut empty_cmds)
+        }
+        .Config { msg: gmsg } => {
+            let empty_cmds = ui.Cmds.new<ConfigMsg>()
+            update_config(mut s.config, move gmsg, mut empty_cmds)
+        }
+        .Crosshair { msg: xmsg } => {
+            let empty_cmds = ui.Cmds.new<CrosshairMsg>()
+            update_crosshair(mut s.crosshair, move xmsg, mut empty_cmds)
+        }
+        .Repair { msg: rmsg } => {
+            let empty_cmds = ui.Cmds.new<RepairMsg>()
+            update_repair(mut s.repair, move rmsg, mut empty_cmds)
         }
         .Settings { msg: smsg } => {
             let want_check = update_settings(mut s.settings, mut s.prefs, smsg)
@@ -113,6 +147,15 @@ pub fn update_shell(mut s: ShellState, msg: ShellMsg) {
             s.settings.close_popovers(mut s.prefs)
             if !(s.profiles.modal is .Closed) {
                 s.profiles.modal = .Closed
+            }
+            s.browse.detail = .None
+            s.browse.component_picker = .None
+            s.browse.registries_open = false
+            s.installed.conflict_modal = .None
+            s.installed.install_modal.open = false
+            s.complock.builder_modal_open = false
+            if s.repair.phase is .Previewing {
+                s.repair.phase = .Ready
             }
             s.drag_hovering = false
         }
@@ -314,16 +357,27 @@ priv fn draw_topbar(s: ShellState, compact: bool, lang: Locale, p: Palette, mut 
     }
 }
 
-priv fn draw_screen_placeholder(sc: Screen, lang: Locale, p: Palette, mut v: ui.View<ShellMsg>) {
-    let _ = ui_theme_for(p)
-    v.col("ph", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: v.style(ui.Style { pad: ui.Insets.all(24.0) }) }) { mut v =>
-        section_header(mut v, "hdr", tr_screen(lang, sc), "Wave 3 screen slot — ready for ui-screens integration.", p)
-        empty_state(mut v, "box", screen_icon(sc), tr_screen(lang, sc), "Module slot ready to bind.", p)
-    }
-}
-
 priv fn draw_active_screen(s: ShellState, lang: Locale, p: Palette, mut v: ui.View<ShellMsg>) {
+    let lc = lang.code()
     match s.screen {
+        .Browse => v.scope("scr_browse", { move m => ShellMsg.Browse { msg: m } }) { mut v =>
+            draw_browse(s.browse, p, lc, mut v)
+        }
+        .Installed => v.scope("scr_installed", { move m => ShellMsg.Installed { msg: m } }) { mut v =>
+            draw_installed(s.installed, p, lc, mut v)
+        }
+        .CompLock => v.scope("scr_complock", { move m => ShellMsg.CompLock { msg: m } }) { mut v =>
+            draw_complock(s.complock, p, lc, mut v)
+        }
+        .Performance => v.scope("scr_config", { move m => ShellMsg.Config { msg: m } }) { mut v =>
+            draw_config(s.config, p, lc, mut v)
+        }
+        .Crosshair => v.scope("scr_crosshair", { move m => ShellMsg.Crosshair { msg: m } }) { mut v =>
+            draw_crosshair(s.crosshair, p, lc, mut v)
+        }
+        .Repair => v.scope("scr_repair", { move m => ShellMsg.Repair { msg: m } }) { mut v =>
+            draw_repair(s.repair, p, lc, mut v)
+        }
         .Settings => v.scope("scr_settings", { move m => ShellMsg.Settings { msg: m } }) { mut v =>
             draw_settings(s.settings, s.prefs, s.stage_w, s.system_dark, .None, lang, p, mut v)
         }
@@ -333,7 +387,6 @@ priv fn draw_active_screen(s: ShellState, lang: Locale, p: Palette, mut v: ui.Vi
         .Activity => v.scope("scr_activity", { move m => ShellMsg.Activity { msg: m } }) { mut v =>
             draw_activity(s.activity, lang, p, mut v)
         }
-        other => draw_screen_placeholder(other, lang, p, mut v)
     }
 }
 
