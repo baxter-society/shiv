@@ -73,6 +73,8 @@
           pkgs.pkg-config
         ];
         postInstall = nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+          mkdir -p "$out/share/shiv"
+          cp -r ${./blood/shiv_ui/assets} "$out/share/shiv/ui-assets"
           if [ -f ${./packaging/flatpak/io.github.baxter_society.shiv.128.png} ]; then
             install -Dm644 ${./packaging/flatpak/io.github.baxter_society.shiv.128.png} \
               "$out/share/icons/hicolor/128x128/apps/io.github.baxter_society.shiv.png"

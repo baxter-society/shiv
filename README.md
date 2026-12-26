@@ -31,7 +31,7 @@ Historical DMM (`2.4.0`), Grimoire (`1.35.1`), and Rust/Rune Shiv (`0.28.0–0.3
 
 | Metric | DMM (`2.4.0`)* | Grimoire (`1.35.1`)* | Rust/Rune Shiv (`0.28–0.33.1`) | **Blood Shiv (`0.1.0`, `v0.0.23`)** |
 | --- | --- | --- | --- | --- |
-| Stripped ELF / gzipped | `76 MB` pkg* | `163 MB` pkg* | `53.46 MB` / `23.72 MB` (`0.33.1` local) | **`8.91 MB` / `4.24 MB`** (`6.0×` smaller w/ 5.6 MB assets) |
+| Stripped ELF / gzipped | `76 MB` pkg* | `163 MB` pkg* | `53.46 MB` / `23.72 MB` (`0.33.1` local) | **`8.91 MB` / `4.25 MB`** (`6.0×` smaller w/ 5.6 MB assets) |
 | Package / Nix runtime closure | `76 MB` / `1.2 GiB`* | `163 MB` / `1.6 GiB`* | `150.9 MiB` (`0.33.1` local) | **`~122.3 MiB`** (`117.7 MiB` `ldd` + ELF) |
 | Cold CLI `--version` / `--help` | — | — | `1.07 ms` / `0.98 ms` (`0.33.1` local) | `2.04 ms` / `1.86 ms` (dyn-link overhead) |
 | Startup to window mapped | `203 ms`* | `529 ms`* | `45 ms` (`0.28.0`)* | *pending live worker sweep* |

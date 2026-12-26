@@ -1,0 +1,135 @@
+/// Bounded, symlink-safe loader and GPU texture uploader for bundled `shiv_ui`
+/// art (crosshair panoramas, CompLock damage previews, tracker icons, and
+/// offline Browse sample thumbnails) under `blood/shiv_ui/assets/`.
+namespace shiv_ui
+
+pub const UI_ASSETS_REL: str = "blood/shiv_ui/assets"
+pub const MAX_UI_ASSET_BYTES: u64 = 4_194_304u64
+
+/// Uploaded GPU texture handles for built-in UI artwork.
+/// All fields default to `.None` so pure headless unit tests remain hermetic.
+@derive(Copy)
+pub struct UiTextures {
+    pub crosshair_sandbox: Option<ui.ImageId> = .None,
+    pub crosshair_street: Option<ui.ImageId> = .None,
+    pub complock_damage_vanilla: Option<ui.ImageId> = .None,
+    pub complock_damage_cumulative: Option<ui.ImageId> = .None,
+    pub complock_damage_hidden: Option<ui.ImageId> = .None,
+    pub tracker_deadlocklabs: Option<ui.ImageId> = .None,
+    pub tracker_deadchaps: Option<ui.ImageId> = .None,
+    pub tracker_statlocker: Option<ui.ImageId> = .None,
+    pub tracker_deadlock_api: Option<ui.ImageId> = .None,
+}
+
+priv fn ui_asset_candidates(rel_path: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("SHIV_UI_ASSETS_DIR") is .Some(dir) {
+        if !dir.is_empty() {
+            out.push(std.path.join(dir, rel_path))
+        }
+    }
+    if std.sys.Env.var("SHIV_DATA_DIR") is .Some(dir) {
+        if !dir.is_empty() {
+            out.push(std.path.join(std.path.join(dir, "ui-assets"), rel_path))
+        }
+    }
+    out.push(std.path.join(UI_ASSETS_REL, rel_path))
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            out.push(std.path.join(std.path.join(std.path.join(xdg, "shiv"), "ui-assets"), rel_path))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            out.push(std.path.join(std.path.join(std.path.join(home, ".local/share/shiv"), "ui-assets"), rel_path))
+        }
+    }
+    out
+}
+
+priv fn read_ui_asset(rel_path: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    if rel_path.contains("..") || rel_path.starts_with("/") { return .None }
+    let candidates = ui_asset_candidates(rel_path)
+    for i in 0u64..candidates.len() {
+        let path = candidates[i]
+        if shiv_core.is_regular_file(path) {
+            if (try shiv_core.read_regular_bytes_limited(path, MAX_UI_ASSET_BYTES)) is .Ok(bytes) {
+                return .Some(bytes)
+            }
+        }
+    }
+    .None
+}
+
+priv fn upload_ui_asset(
+    mut sh: ui.Window,
+    rel_path: str,
+    max_w: u32,
+    max_h: u32,
+    fill: bool,
+) -> Option<ui.ImageId> needs { std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    let .Some(bytes) = read_ui_asset(rel_path) else { return .None }
+    let shape: shiv_app.ThumbShape = if fill {
+        .Fill { w: max_w, h: max_h }
+    } else {
+        .Fit { w: max_w, h: max_h }
+    }
+    let .Some(img) = shiv_app.decode_thumbnail(bytes.view_of(), shape) else { return .None }
+    let id = sh.upload_image(img.rgba.view_of(), img.width.to_u64(), img.height.to_u64())
+    if id.is_none() { .None } else { .Some(id) }
+}
+
+/// Decode and upload all bundled UI assets (and sample Browse thumbnails when in `.Sample` boot).
+pub fn upload_builtin_textures(
+    mut sh: ui.Window,
+    mut s: ShellState,
+) needs { std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    s.textures = UiTextures {
+        crosshair_sandbox: upload_ui_asset(mut sh, "crosshair/sandbox.webp", 1040u32, 560u32, true)
+        crosshair_street: upload_ui_asset(mut sh, "crosshair/street.webp", 1040u32, 560u32, true)
+        complock_damage_vanilla: upload_ui_asset(mut sh, "complock/damage-vanilla.webp", 640u32, 360u32, false)
+        complock_damage_cumulative: upload_ui_asset(mut sh, "complock/damage-cumulative.webp", 640u32, 360u32, false)
+        complock_damage_hidden: upload_ui_asset(mut sh, "complock/damage-hidden.webp", 640u32, 360u32, false)
+        tracker_deadlocklabs: upload_ui_asset(mut sh, "trackers/deadlocklabs.png", 64u32, 64u32, false)
+        tracker_deadchaps: upload_ui_asset(mut sh, "trackers/deadchaps.png", 64u32, 64u32, false)
+        tracker_statlocker: upload_ui_asset(mut sh, "trackers/statlocker.png", 64u32, 64u32, false)
+        tracker_deadlock_api: upload_ui_asset(mut sh, "trackers/deadlock-api.png", 64u32, 64u32, false)
+    }
+    if s.boot is .Sample {
+        let uploaded = 0u64
+        for idx in 1u64..10u64 {
+            let file = "samples/thumb_0$idx.webp"
+            let key = "builtin://sample-thumb-0$idx"
+            if upload_ui_asset(mut sh, file, 360u32, 112u32, true) is .Some(img_id) {
+                s.browse.thumb_slots.insert(key, img_id)
+                uploaded += 1u64
+            }
+        }
+        if uploaded > 0u64 {
+            s.browse.row_rev += 1u64
+            s.browse.col_rev += 1u64
+        }
+    }
+}
+
+/// Upload newly decoded thumbnails (from `WorkerEvent.ThumbDecoded`) into GPU `ui.ImageId` slots.
+pub fn flush_pending_thumbs(
+    mut sh: ui.Window,
+    mut s: ShellState,
+    move pending: Vec<(str, shiv_app.RgbaImage)>,
+) needs { ui.WindowHost } {
+    let uploaded = false
+    for (url, img) in move pending {
+        if !s.browse.thumb_slots.contains_str(url) {
+            let id = sh.upload_image(img.rgba.view_of(), img.width.to_u64(), img.height.to_u64())
+            if !id.is_none() {
+                s.browse.thumb_slots.insert(url, id)
+                uploaded = true
+            }
+        }
+    }
+    if uploaded {
+        s.browse.row_rev += 1u64
+        s.browse.col_rev += 1u64
+    }
+}
