@@ -1,4 +1,4 @@
-/// Self-updater state machine, release notes card, and dismissible update toast banner.
+/// Self-updater state machine, release notes card, channel awareness, and top-right update toast.
 namespace shiv_ui
 
 /// Explicit self-update lifecycle phase.
@@ -9,6 +9,7 @@ pub enum UpdatePhase {
     UpToDate,
     Available { version: str, notes: str },
     Downloading { version: str, progress: f32 },
+    Verifying { version: str },
     ReadyToRestart { version: str },
     Failed { message: str },
 }
@@ -19,15 +20,39 @@ pub struct UpdaterState {
     pub current_version: str = SHIV_VERSION,
     pub phase: UpdatePhase = .Idle,
     pub toast_dismissed: bool = false,
+    pub target_note: Option<str> = .None,
+    pub can_apply: bool = true,
+    pub release_url: str = "https://github.com/baxter-society/shiv/releases",
+    pub dismissed_tag: Option<str> = .None,
+    pub previous_version: Option<str> = .None,
+    pub changelog_expanded: bool = false,
 }
 
 /// Messages handled by `update_updater`.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum UpdaterMsg {
     CheckNow,
     ApplyUpdate,
+    CancelDownload,
     RestartNow,
     DismissToast,
+    SkipVersion { tag: str },
+    OpenUpdatesSettings,
+    OpenReleaseNotes,
+    ToggleChangelog,
+}
+
+/// True when the updater toast should be shown (not dismissed and not skipped for this tag).
+pub fn updater_toast_visible(s: UpdaterState) -> bool {
+    if s.toast_dismissed { return false }
+    match s.phase {
+        .Available { version, .. } => {
+            if s.dismissed_tag is .Some(dt) && dt == version { return false }
+            true
+        }
+        .ReadyToRestart { .. } => true
+        _ => false
+    }
 }
 
 /// Update `UpdaterState` in response to `msg`.
@@ -38,116 +63,182 @@ pub fn update_updater(mut s: UpdaterState, msg: UpdaterMsg) {
             s.toast_dismissed = false
         }
         .ApplyUpdate => {
+            if !s.can_apply { return }
             let next_phase: UpdatePhase = match s.phase {
                 .Available { version, .. } => UpdatePhase.Downloading { version: version.clone(), progress: 0.0 }
                 _ => s.phase.clone()
             }
             s.phase = next_phase
         }
+        .CancelDownload => {
+            if s.phase is .Downloading { version, .. } {
+                s.phase = .Available { version: version.clone(), notes: "" }
+            }
+        }
         .RestartNow => {
             s.toast_dismissed = true
         }
         .DismissToast => {
+            if s.phase is .Available { version, .. } {
+                s.dismissed_tag = .Some(version.clone())
+            }
             s.toast_dismissed = true
+        }
+        .SkipVersion { tag } => {
+            s.dismissed_tag = .Some(tag.clone())
+            s.toast_dismissed = true
+        }
+        .OpenUpdatesSettings => {
+            s.toast_dismissed = true
+        }
+        .OpenReleaseNotes => {}
+        .ToggleChangelog => {
+            s.changelog_expanded = !s.changelog_expanded
         }
     }
 }
 
-/// Draw the floating update toast banner when an update is available or ready.
+priv fn draw_updater_progress(mut v: ui.View<UpdaterMsg>, key: str, progress: f32, p: Palette) {
+    let clamped = std.num.clamp(progress, 0.0, 1.0)
+    let track_st = v.style(ui.Style { bg: .Some(p.sunken), radius: 3.0 })
+    let fill_st = v.style(ui.Style { bg: .Some(p.accent), radius: 3.0 })
+    let bar_w: f32 = 240.0
+    v.row(key, ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+        if clamped > 0.01 {
+            v.rect("fill", ui.Box { w: .Fixed { pt: bar_w * clamped }, h: .Fixed { pt: 6.0 }, style: fill_st })
+        }
+    }
+}
+
+/// Draw the floating top-right update toast banner when an update is available or staged.
 pub fn draw_update_toast(
     s: UpdaterState,
     lang: Locale,
     p: Palette,
     mut v: ui.View<UpdaterMsg>,
 ) {
-    let _ = lang
-    if s.toast_dismissed { return }
+    if !updater_toast_visible(s) { return }
     match s.phase {
         .Available { version, .. } => {
             let st = raised_style(mut v, p, 12.0)
             let t_st = text_style(mut v, p.text, 12.5, ui.FACE_SEMIBOLD)
-            let sub_st = text_style(mut v, p.text_muted, 11.5, ui.FACE_REGULAR)
-            v.row("upd_toast", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center, style: st }) { mut v =>
+            v.row("upd_toast", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
                 draw_icon(mut v, "ic", .Updates, 16.0, p.accent)
-                v.col("copy", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
-                    v.text("t", "Shiv $version available", t_st)
-                    v.text("s", "Signed via Minisign • ready to install", sub_st)
+                v.text("t", tr_1(lang, "settings.updates.available", "tag", version), t_st)
+                ghost_button(mut v, "wn", tr(lang, "updates.toast.whats_new"), p, .OpenReleaseNotes)
+                neutral_button(mut v, "ou", tr(lang, "updates.toast.open_updates"), p, .OpenUpdatesSettings)
+                if s.can_apply {
+                    primary_button(mut v, "upd", tr(lang, "common.update"), p, .ApplyUpdate)
                 }
-                primary_button(mut v, "upd", "Update", p, .ApplyUpdate)
-                ghost_button(mut v, "dis", "Dismiss", p, .DismissToast)
+                ghost_button(mut v, "dis", tr(lang, "common.dismiss"), p, .DismissToast)
             }
         }
         .ReadyToRestart { version } => {
             let st = raised_style(mut v, p, 12.0)
             let t_st = text_style(mut v, p.text, 12.5, ui.FACE_SEMIBOLD)
-            v.row("upd_toast", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center, style: st }) { mut v =>
+            v.row("upd_toast", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
                 draw_icon(mut v, "ic", .Check, 16.0, p.ok)
-                v.text("t", "Shiv $version ready — restart to finish", t_st)
-                primary_button(mut v, "rst", "Restart", p, .RestartNow)
-                ghost_button(mut v, "dis", "Later", p, .DismissToast)
+                v.text("t", tr_1(lang, "settings.updates.staged_ready", "tag", version), t_st)
+                primary_button(mut v, "rst", tr_1(lang, "settings.updates.restart", "ver", version), p, .RestartNow)
+                ghost_button(mut v, "dis", tr(lang, "common.dismiss"), p, .DismissToast)
             }
         }
         _ => {}
     }
 }
 
-/// Draw the full release-notes updater card for Settings → Updates.
+/// Draw the full release-notes updater card for Settings -> Updates.
 pub fn draw_updater_card(
     s: UpdaterState,
     lang: Locale,
     p: Palette,
     mut v: ui.View<UpdaterMsg>,
 ) {
-    let _ = lang
     let cst = card_style(mut v, p, 16.0)
     let t_st = text_style(mut v, p.text, 14.0, ui.FACE_SEMIBOLD)
     let b_st = text_style(mut v, p.text_muted, 12.5, ui.FACE_REGULAR)
     v.col("upd_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: cst }) { mut v =>
+        if s.previous_version is .Some(prev) {
+            let wn = tr_2(lang, "settings.updates.whats_new_since", "from", prev, "to", s.current_version)
+            callout_banner(mut v, "whats_new", wn, "", .Ok, p)
+        }
+        if s.target_note is .Some(note) && !note.is_empty() {
+            callout_banner(mut v, "chan_note", note, "", .Neutral, p)
+        }
         match s.phase {
             .Idle => {
                 v.row("r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("t", "Installed version: ${s.current_version}", t_st)
-                    primary_button(mut v, "chk", "Check for updates", p, .CheckNow)
+                    v.text("t", tr_1(lang, "settings.updates.current", "ver", s.current_version), t_st)
+                    primary_button(mut v, "chk", tr(lang, "settings.updates.check"), p, .CheckNow)
                 }
             }
             .Checking => {
                 v.row("r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    status_chip(mut v, "ch", "Checking", .Accent, p)
-                    v.text("t", "Querying GitHub Releases...", b_st)
+                    status_chip(mut v, "ch", tr(lang, "settings.updates.checking"), .Accent, p)
+                    v.text("t", tr_1(lang, "settings.updates.current", "ver", s.current_version), b_st)
                 }
             }
             .UpToDate => {
                 v.row("r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
                     v.row("l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        status_chip(mut v, "ok", "Up to date", .Ok, p)
-                        v.text("t", "Shiv ${s.current_version} is the latest release.", b_st)
+                        status_chip(mut v, "ok", tr(lang, "settings.state.up_to_date"), .Ok, p)
+                        v.text("t", tr_1(lang, "settings.updates.up_to_date", "ver", s.current_version), b_st)
                     }
-                    neutral_button(mut v, "chk", "Check again", p, .CheckNow)
+                    neutral_button(mut v, "chk", tr(lang, "settings.updates.check"), p, .CheckNow)
                 }
             }
             .Available { version, notes } => {
                 v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("t", "Shiv $version is available", t_st)
-                    primary_button(mut v, "go", "Download & install", p, .ApplyUpdate)
+                    v.row("l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        status_chip(mut v, "av", tr(lang, "settings.state.update_available"), .Accent, p)
+                        v.text("t", tr_1(lang, "settings.updates.available", "tag", version), t_st)
+                    }
+                    v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        ghost_button(mut v, "rel", tr(lang, "settings.updates.open_release"), p, .OpenReleaseNotes)
+                        if s.can_apply {
+                            primary_button(mut v, "go", tr(lang, "settings.updates.download_apply"), p, .ApplyUpdate)
+                        }
+                    }
                 }
                 if !notes.is_empty() {
-                    v.text("notes", notes, b_st)
+                    let preview = if s.changelog_expanded { notes } else { scr_utf8_truncate(notes, 240u64) }
+                    v.text("notes", preview, b_st)
+                    if notes.len() > 240u64 {
+                        let cl_lbl = if s.changelog_expanded {
+                            tr(lang, "settings.updates.changelog_show_less")
+                        } else {
+                            tr(lang, "settings.updates.changelog")
+                        }
+                        ghost_button(mut v, "cl_tog", cl_lbl, p, .ToggleChangelog)
+                    }
                 }
             }
             .Downloading { version, progress } => {
                 let pct = (std.num.clamp(progress, 0.0, 1.0) * 100.0).to_u64()
-                v.text("t", "Downloading Shiv $version ($pct%)", t_st)
+                v.row("dl_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.col("dl_l", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.text("t", tr_2(lang, "settings.updates.downloading_pct", "tag", version, "pct", "$pct"), t_st)
+                        draw_updater_progress(mut v, "pb", progress, p)
+                    }
+                    ghost_button(mut v, "can", tr(lang, "common.cancel"), p, .CancelDownload)
+                }
+            }
+            .Verifying { version } => {
+                v.row("ver_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    status_chip(mut v, "vf", tr(lang, "settings.updates.checking"), .Accent, p)
+                    v.text("t", tr_1(lang, "settings.updates.verifying", "tag", version), b_st)
+                }
             }
             .ReadyToRestart { version } => {
                 v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("t", "Shiv $version installed — restart to apply", t_st)
-                    primary_button(mut v, "rst", "Restart now", p, .RestartNow)
+                    v.text("t", tr_1(lang, "settings.updates.staged_ready", "tag", version), t_st)
+                    primary_button(mut v, "rst", tr_1(lang, "settings.updates.restart", "ver", version), p, .RestartNow)
                 }
             }
             .Failed { message } => {
-                callout_banner(mut v, "err", "Update check failed", message, .Danger, p)
+                callout_banner(mut v, "err", tr(lang, "settings.section.updates"), message, .Danger, p)
                 v.row("r", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
-                    neutral_button(mut v, "rty", "Retry", p, .CheckNow)
+                    neutral_button(mut v, "rty", tr(lang, "browse.retry"), p, .CheckNow)
                 }
             }
         }

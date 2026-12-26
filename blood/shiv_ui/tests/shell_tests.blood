@@ -150,3 +150,176 @@ test "shell renders headlessly across sidebar expanded, collapsed, topbar, and s
     let _ = sc.step_with(s6, mut sh, ui.OutlineText {}, draw_shell)
     assert s6.stage_w < SETTINGS_COLLAPSE_W
 }
+
+test "shell profile switcher, launch split menu & health modal, hidden sections, narrow auto-collapse, view sync, and floating toast" {
+    let sh = ui.FakeShell {}
+    let sc = ui.Scene.open<ShellMsg>(512, 1440.0, 810.0)
+    let s = state_for_scene(.Some("browse-brass"), 1440.0, 810.0)
+
+    // Profile quick-switcher toggles and switches profile; locked while game_running
+    assert !s.profile_picker_open
+    update_shell(mut s, .ToggleProfilePicker)
+    assert s.profile_picker_open
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .SwitchQuickProfile { id: "comp" })
+    assert !s.profile_picker_open
+    assert s.profiles.profiles[1u64].active
+    s.game_running = true
+    update_shell(mut s, .ToggleProfilePicker)
+    assert !s.profile_picker_open
+    s.game_running = false
+
+    // Launch menu + pre-launch health modal
+    update_shell(mut s, .ToggleLaunchMenu)
+    assert s.launch.menu_open
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    s.launch.findings.push(shiv_core.Finding {
+        kind: .MissingSearchPath
+        file: .Some("gameinfo.gi")
+        detail: "addons mount missing"
+    })
+    s.launch.repair_stale = true
+    update_shell(mut s, .OpenLaunchReview)
+    assert !s.launch.menu_open
+    assert s.launch.dialog_open
+    assert launch_problem_count(s.launch) == 2u64
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .CloseLaunchDialog)
+    assert !s.launch.dialog_open
+
+    // Hidden sections & narrow auto-collapse (< 1000.0)
+    s.app_settings.hidden.repair = true
+    s.app_settings.hidden.tracker_links = true
+    let vis = visible_primary_screens(s.app_settings.hidden)
+    assert !vis.contains(.Repair)
+    assert s.app_settings.visible_trackers().is_empty()
+    assert !shell_effective_collapsed(s)
+    s.stage_w = 960.0
+    assert shell_effective_collapsed(s)
+
+    // Sync browse.view_mode <-> prefs.browse_list_view both ways
+    assert !(s.browse.view_mode is .List)
+    assert !s.prefs.browse_list_view
+    update_shell(mut s, .Browse { msg: .ToggleViewMode })
+    assert s.browse.view_mode is .List
+    assert s.prefs.browse_list_view
+    update_shell(mut s, .Settings { msg: .ToggleBrowseListView })
+    assert !(s.browse.view_mode is .List)
+    assert !s.prefs.browse_list_view
+
+    // Floating toast renders across screens and dismisses
+    s.toast.show("Saved cleanly", .Ok)
+    assert s.toast.visible
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+    update_shell(mut s, .DismissToast)
+    assert !s.toast.visible
+}
+
+test "single-layer Z-order Escape closes strictly one topmost overlay per press" {
+    let s = state_for_scene(.Some("browse-brass"), 1440.0, 810.0)
+    s.browse.detail = .Some(mod_detail_open(s.browse.mods[0u64], ModStatusFlags {}, true))
+    s.browse.open_menu = .Hero
+    s.browse.hero_popover_open = true
+    s.profile_picker_open = true
+    s.launch.menu_open = true
+    s.launch.dialog_open = true
+    s.drag_hovering = true
+
+    // 1: drag_hovering
+    update_shell(mut s, .EscapePressed)
+    assert !s.drag_hovering && s.launch.dialog_open
+    // 2: launch.dialog_open
+    update_shell(mut s, .EscapePressed)
+    assert !s.launch.dialog_open && s.launch.menu_open
+    // 3: launch.menu_open
+    update_shell(mut s, .EscapePressed)
+    assert !s.launch.menu_open && s.profile_picker_open
+    // 4: profile_picker_open
+    update_shell(mut s, .EscapePressed)
+    assert !s.profile_picker_open && s.browse.detail is .Some(_)
+    // 5: detail
+    update_shell(mut s, .EscapePressed)
+    assert s.browse.detail is .None && s.browse.hero_popover_open
+    // 6: hero popover / open_menu
+    update_shell(mut s, .EscapePressed)
+    assert !s.browse.hero_popover_open && s.browse.open_menu is .None
+}
+
+test "45-hero taxonomy, 12 canonical categories, favorites, live-mode guards, activity bytes, and updater verifying" {
+    assert deadlock_heroes().len() == 45u64
+    assert all_canonical_categories().len() == 12u64
+    assert browse_normalize_hero("viktor") == .Some("Victor")
+    assert browse_normalize_hero("moandkrill") == .Some("Mo & Krill")
+    assert browse_normalize_hero("7") == .Some("Seven")
+    assert browse_normalize_hero("chessmaster") == .Some("Solomon")
+    assert browse_grid_columns(500.0) == 1u64
+    assert browse_grid_columns(800.0) == 2u64
+    assert browse_grid_columns(1200.0) == 3u64
+    assert browse_grid_columns(1500.0) == 4u64
+    assert browse_grid_columns(1900.0) == 5u64
+    assert format_short_date(.Some("2026-12-21T09:15:00Z")) == "Dec 21, 2026"
+
+    // Live-mode guards: no fake detail data, no optimistic installed_ids, no fake Custom Source N, no sample_component_plan
+    let live = browse_new()
+    live.status = .Ready
+    live.mods = sample_catalog_mods()
+    browse_rebuild_index(mut live)
+    let cmds = ui.Cmds.new<BrowseMsg>()
+    update_browse(mut live, .OpenDetail { mod_id: "haze-crimson-coat" }, mut cmds)
+    assert live.detail is .Some(d) && d.files.is_empty() && d.changes.is_empty()
+    update_browse(mut live, .InstallOrUpdateMod { mod_id: "haze-crimson-coat" }, mut cmds)
+    assert !live.installed_ids.contains("haze-crimson-coat")
+    assert live.active_installs.contains("haze-crimson-coat")
+    // Non-downloadable WIP cannot install
+    update_browse(mut live, .InstallOrUpdateMod { mod_id: "gb-wip-mina-sweet" }, mut cmds)
+    assert !live.active_installs.contains("gb-wip-mina-sweet")
+    // OpenComponentPicker without real plan does NOT inject sample_component_plan
+    update_browse(mut live, .OpenComponentPicker { mod_id: "src-community-pack-hud" }, mut cmds)
+    assert live.component_picker is .None
+    // AddRegistry enters two-step review (.Loading) rather than inserting fake stub
+    update_browse(mut live, .SetRegistryUrl { url: "https://mods.example.com/dmm-source.json" }, mut cmds)
+    update_browse(mut live, .AddRegistry, mut cmds)
+    assert live.registries.is_empty()
+    assert live.pending_source_review is .Loading { .. }
+
+    // Favorites & content tabs
+    update_browse(mut live, .ToggleFavorite { mod_id: "haze-crimson-coat" }, mut cmds)
+    assert live.favorites.contains("haze-crimson-coat")
+    update_browse(mut live, .ToggleFavoritesOnly, mut cmds)
+    assert live.filtered.len() == 1u64
+    update_browse(mut live, .ResetFilters, mut cmds)
+    update_browse(mut live, .SetContentTab { tab: .Wips }, mut cmds)
+    assert live.filtered.len() == 1u64
+
+    // Activity byte progress, Cancel, CopyLog
+    let act = ActivityState {
+        queue: [QueueItem {
+            id: 1u64
+            title: "Pack"
+            subtitle: ""
+            progress: 0.5
+            status: .Running
+            done_bytes: 5_000_000u64
+            total_bytes: .Some(10_000_000u64)
+            speed_bps: 2_500_000u64
+        }]
+        log: [ActivityLogEntry { id: 1u64, time_label: "12:00", level: .Ok, message: "Installed mod", kind: .Installed, superseded: true }]
+    }
+    assert activity_active_count(act) == 1u64
+    update_activity(mut act, .Cancel { id: 1u64 })
+    assert act.queue[0u64].cancelling
+    update_activity(mut act, .CopyLog)
+    assert act.copied_log
+    assert activity_format_log_text(act) == "[12:00] Installed mod"
+
+    // Updater real SHIV_VERSION, Verifying, CancelDownload, can_apply gate
+    let upd = UpdaterState {}
+    assert upd.current_version == "0.34.0"
+    upd.phase = .Available { version: "0.35.0", notes: "Notes" }
+    update_updater(mut upd, .ApplyUpdate)
+    assert upd.phase is .Downloading { .. }
+    update_updater(mut upd, .CancelDownload)
+    assert upd.phase is .Available { .. }
+    upd.phase = .Verifying { version: "0.35.0" }
+    assert upd.phase is .Verifying { .. }
+}

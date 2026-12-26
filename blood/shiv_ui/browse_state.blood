@@ -1,5 +1,253 @@
-/// Browse screen state, `CatalogIndex` query integration, thumbnails, and message handling.
+/// Browse screen state, canonical 45-hero & 12-category taxonomy, `CatalogIndex` query integration,
+/// multi-select Include/Exclude filters, favorites, detail/download/component pickers, and registries.
 namespace shiv_ui
+
+/// Sentinel stored in `selected_heroes` for mods with no specific hero (`General/Other`).
+pub const HERO_NONE: str = "None"
+
+/// DMM's Paint the Town cutoff (`2026-10-16T21:00:07Z`) for flagging outdated mods.
+pub const OUTDATED_CUTOFF_ISO: str = "2026-10-16T21:00:07Z"
+
+/// Canonical 45-hero Deadlock roster matching Rust `taxonomy.rs` (`DEADLOCK_HEROES`).
+pub fn deadlock_heroes() -> Vec<str> {
+    [
+        "Abrams", "Apollo", "Baba", "Bebop", "Billy",
+        "Calico", "Celeste", "Deadman Danny", "Doorman", "Drifter",
+        "Dynamo", "Graves", "Grey Talon", "Haze", "Holliday",
+        "Infernus", "Ivy", "Kelvin", "Lady Geist", "Lash",
+        "McGinnis", "Mina", "Mirage", "Mo & Krill", "Nurse Harrow",
+        "Paige", "Paradox", "Pocket", "Rat King", "Rem",
+        "Seven", "Shiv", "Silver", "Sinclair", "Solomon",
+        "Venator", "Victor", "Vindicta", "Violet", "Viscous",
+        "Vyper", "Warden", "Wraith", "Wrecker", "Yamato",
+    ]
+}
+
+priv fn ascii_alnum_fold(raw: str) -> str {
+    let low = shiv_core.ascii_lower(raw)
+    let out = ""
+    for i in 0u64..low.len() {
+        let b = low.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push(low[i..i + 1u64])
+        }
+    }
+    out
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn contains_ascii_word_ci(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 || hlen < nlen { return false }
+    let limit = hlen - nlen + 1u64
+    for start in 0u64..limit {
+        if start > 0u64 && is_ascii_alnum_byte(haystack.byte(start - 1u64)) {
+            continue
+        }
+        let end = start + nlen
+        if end < hlen && is_ascii_alnum_byte(haystack.byte(end)) {
+            continue
+        }
+        let ok = for j in 0u64..nlen {
+            let a = haystack.byte(start + j)
+            let b = needle.byte(j)
+            let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if la != lb { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+/// Normalize a raw hero string or alias into its canonical 45-hero roster name.
+pub fn browse_normalize_hero(raw: str) -> Option<str> {
+    let folded = ascii_alnum_fold(raw)
+    if folded.is_empty() { return .None }
+    let heroes = deadlock_heroes()
+    for i in 0u64..heroes.len() {
+        let h = heroes[i]
+        if ascii_alnum_fold(h) == folded {
+            return .Some(h.clone())
+        }
+    }
+    match folded {
+        "viktor" => .Some("Victor")
+        "moandkrill" => .Some("Mo & Krill")
+        "7" | "gigawatt" | "gigawattprisoner" => .Some("Seven")
+        "deadpack" => .Some("Deadman Danny")
+        "chessmaster" => .Some("Solomon")
+        _ => .None
+    }
+}
+
+/// Infer a canonical hero from a WIP title when `hero` metadata is absent.
+pub fn browse_hero_from_title(title: str) -> Option<str> {
+    let heroes = deadlock_heroes()
+    for i in 0u64..heroes.len() {
+        let h = heroes[i]
+        if contains_ascii_word_ci(title, h) {
+            return .Some(h.clone())
+        }
+    }
+    if contains_ascii_word_ci(title, "mo and krill") { return .Some("Mo & Krill") }
+    if contains_ascii_word_ci(title, "viktor") { return .Some("Victor") }
+    .None
+}
+
+/// Resolve a mod's canonical hero (checking `hero`, falling back to `category` and WIP titles).
+pub fn browse_effective_hero(m: shiv_api.ModDto) -> Option<str> {
+    if m.hero is .Some(h) {
+        if browse_normalize_hero(h) is .Some(norm) { return .Some(norm) }
+    }
+    if m.category is .Some(c) {
+        if browse_normalize_hero(c) is .Some(norm) { return .Some(norm) }
+    }
+    if m.is_wip_submission() {
+        return browse_hero_from_title(m.name)
+    }
+    .None
+}
+
+/// Curated 12 canonical mod categories matching Rust `CanonicalCategory`.
+@derive(Copy, Eq, Show)
+pub enum CanonicalCategory {
+    Skins
+    Gameplay
+    Hud
+    Models
+    Music
+    Maps
+    AbilitySounds
+    WeaponSounds
+    VoiceLines
+    KillSounds
+    KillstreakMusic
+    Other
+}
+
+/// All 12 canonical categories in display order.
+pub fn all_canonical_categories() -> Vec<CanonicalCategory> {
+    [
+        .Skins, .Gameplay, .Hud, .Models, .Music, .Maps,
+        .AbilitySounds, .WeaponSounds, .VoiceLines, .KillSounds, .KillstreakMusic, .Other,
+    ]
+}
+
+/// Stable ASCII key for `CanonicalCategory`.
+pub fn CanonicalCategory.key(c: CanonicalCategory) -> str {
+    match c {
+        .Skins => "skins"
+        .Gameplay => "gameplay"
+        .Hud => "hud"
+        .Models => "models"
+        .Music => "music"
+        .Maps => "maps"
+        .AbilitySounds => "ability-sounds"
+        .WeaponSounds => "weapon-sounds"
+        .VoiceLines => "voice-lines"
+        .KillSounds => "kill-sounds"
+        .KillstreakMusic => "killstreak-music"
+        .Other => "other"
+    }
+}
+
+/// Localized display label for `CanonicalCategory`.
+pub fn CanonicalCategory.label(c: CanonicalCategory, lang: Locale) -> str {
+    match c {
+        .Skins => tr(lang, "browse.cat.skins")
+        .Gameplay => tr(lang, "browse.cat.gameplay")
+        .Hud => tr(lang, "browse.cat.hud")
+        .Models => tr(lang, "browse.cat.models")
+        .Music => tr(lang, "browse.cat.music")
+        .Maps => tr(lang, "browse.cat.maps")
+        .AbilitySounds => tr(lang, "browse.cat.ability_sounds")
+        .WeaponSounds => tr(lang, "browse.cat.weapon_sounds")
+        .VoiceLines => tr(lang, "browse.cat.voice_lines")
+        .KillSounds => tr(lang, "browse.cat.kill_sounds")
+        .KillstreakMusic => tr(lang, "browse.cat.killstreak_music")
+        .Other => tr(lang, "browse.cat.misc")
+    }
+}
+
+/// Look up a `CanonicalCategory` by its stable ASCII key.
+pub fn canonical_category_from_key(key: str) -> CanonicalCategory {
+    match key {
+        "skins" => .Skins
+        "gameplay" => .Gameplay
+        "hud" => .Hud
+        "models" => .Models
+        "music" => .Music
+        "maps" => .Maps
+        "ability-sounds" => .AbilitySounds
+        "weapon-sounds" => .WeaponSounds
+        "voice-lines" => .VoiceLines
+        "kill-sounds" => .KillSounds
+        "killstreak-music" => .KillstreakMusic
+        _ => .Other
+    }
+}
+
+/// Map any raw catalog category string onto a curated `CanonicalCategory`.
+pub fn browse_canonical_category(raw: str) -> CanonicalCategory {
+    let low = shiv_core.ascii_lower(raw.trim())
+    match low {
+        "skins" | "skin" => .Skins
+        "gameplay modifications" | "gameplay" | "gameplay events" | "movement" | "quality of life/fixes" => .Gameplay
+        "hud" | "huds" | "guis" | "gui" | "ui" => .Hud
+        "model replacement" | "models" | "model" | "animations" | "npcs" | "soul container" => .Models
+        "music" | "in-game music" => .Music
+        "maps" | "map" => .Maps
+        "abilities" | "ability sounds" => .AbilitySounds
+        "weapons" | "weapon sounds" | "rifles" => .WeaponSounds
+        "vos" | "voice lines" | "vo" => .VoiceLines
+        "killsounds" | "kill sounds" => .KillSounds
+        "killstreak music" => .KillstreakMusic
+        _ => .Other
+    }
+}
+
+/// Resolve the `CanonicalCategory` of a `ModDto`.
+pub fn browse_mod_canonical_category(m: shiv_api.ModDto) -> CanonicalCategory {
+    match m.category {
+        .Some(c) => browse_canonical_category(c)
+        .None => .Other
+    }
+}
+
+/// True when `m` is an audio/sound submission.
+pub fn browse_is_audio_mod(m: shiv_api.ModDto) -> bool {
+    if m.is_audio { return true }
+    let .Some(c) = m.category else { return false }
+    let low = shiv_core.ascii_lower(c.trim())
+    match low {
+        "audio" | "sound" | "sounds" | "sound packs" | "in-game music"
+        | "vos" | "voice lines" | "item sounds" | "killsounds"
+        | "kill sounds" | "killstreak music" | "music"
+        | "ability sounds" | "weapon sounds" => true
+        _ => false
+    }
+}
+
+/// True when `m` predates `OUTDATED_CUTOFF_ISO` (native registry mods are never auto-flagged).
+pub fn browse_is_outdated_mod(m: shiv_api.ModDto) -> bool {
+    if m.id.starts_with(shiv_core.REGISTRY_ID_PREFIX) { return false }
+    let .Some(ts) = m.last_updated() else { return false }
+    ts.trim() < OUTDATED_CUTOFF_ISO
+}
+
+/// Responsive Browse grid column count (`1..=5`) based on available content width.
+pub fn browse_grid_columns(stage_w: f32) -> u64 {
+    if stage_w < 640.0 { 1u64 }
+    else if stage_w < 980.0 { 2u64 }
+    else if stage_w < 1380.0 { 3u64 }
+    else if stage_w < 1760.0 { 4u64 }
+    else { 5u64 }
+}
 
 /// Async catalog loading state machine.
 @derive(Eq, Show)
@@ -15,6 +263,61 @@ pub enum BrowseLoadStatus {
 pub enum BrowseViewMode {
     Grid
     List
+}
+
+/// Top-level Browse content tabs (`All` / `Mods` / `Sounds` / `Maps` / `WIPs`).
+@derive(Copy, Eq, Show)
+pub enum BrowseContentTab {
+    All
+    Mods
+    Sounds
+    Maps
+    Wips
+}
+
+pub fn BrowseContentTab.label(t: BrowseContentTab, lang: Locale) -> str {
+    match t {
+        .All => tr(lang, "browse.tab.all")
+        .Mods => tr(lang, "browse.tab.mods")
+        .Sounds => tr(lang, "browse.tab.sounds")
+        .Maps => tr(lang, "browse.tab.maps")
+        .Wips => tr(lang, "browse.tab.wips")
+    }
+}
+
+/// Include vs Exclude filter matching mode for selected heroes and categories.
+@derive(Copy, Eq, Show)
+pub enum BrowseFilterMode {
+    Include
+    Exclude
+}
+
+/// Which anchored filter popover is currently open in Browse.
+@derive(Copy, Eq, Show)
+pub enum BrowsePopover {
+    None
+    Hero
+    Category
+    Filters
+    Source
+    Sort
+}
+
+/// Two-step origin trust review state when adding a custom `dmm-source` registry.
+@derive(Eq, Show)
+pub enum PendingSourceReview {
+    None
+    Loading { url: str }
+    Ready { url: str, name: str, origins: Vec<str> }
+}
+
+/// Pending origin-expansion update for an already-trusted custom source.
+@derive(Eq, Show)
+pub struct PendingSourceUpdate {
+    pub source_id: str
+    pub name: str
+    pub previous_origins: Vec<str> = []
+    pub added_origins: Vec<str> = []
 }
 
 /// Typed messages for the Browse screen.
@@ -45,32 +348,92 @@ pub enum BrowseMsg {
     RemoveRegistry { idx: u64 }
     ScrollWindow { first: u64, end: u64 }
     RetryLoad
+    // New parity messages
+    SetContentTab { tab: BrowseContentTab }
+    ToggleMenu { menu: BrowsePopover }
+    CloseMenus
+    ToggleHero { hero: str }
+    ClearHeroes
+    SetHeroSearch { text: str }
+    ToggleCategory { key: str }
+    ClearCategories
+    SetCategorySearch { text: str }
+    SetFilterMode { mode: BrowseFilterMode }
+    ToggleNsfwOnly
+    ToggleHideOutdated
+    ResetFilters
+    SetSource { source: shiv_app.SourceKey }
+    SetAuthorFilter { author: Option<str> }
+    ToggleFavorite { mod_id: str }
+    ToggleFavoritesOnly
+    RefreshCatalog
+    SearchGameBananaFallback
+    ToggleGameBananaSource
+    ConfirmPendingSource
+    CancelPendingSource
+    ApproveSourceUpdate
+    DismissSourceUpdate
+    DetailOpenOnline { url: str }
+    DetailCopyLink { url: str }
+    DetailGalleryPrev
+    DetailGalleryNext
+    DetailGallerySelect { idx: u64 }
+    DetailSetPakFilter { text: str }
+    DetailLoadMoreChanges
+    DetailLoadMoreComments
+    ToggleDownloadFile { idx: u64 }
+    SelectAllDownloadFiles
+    SetDownloadReplaceMode { replace: bool }
+    ConfirmDownloadPicker
+    CloseDownloadPicker
+    OpenDownloadPicker { mod_id: str, files: Vec<shiv_api.DownloadFile> }
 }
 
 /// Complete state of the Browse catalog screen.
 pub struct BrowseState {
     pub status: BrowseLoadStatus = .Idle
+    pub is_sample: bool = false
     pub mods: Vec<shiv_api.ModDto> = []
     pub index: shiv_api.CatalogIndex = shiv_api.CatalogIndex {}
     pub filtered: Vec<u32> = []
     pub search: str = ""
+    pub content_tab: BrowseContentTab = .All
+    pub filter_mode: BrowseFilterMode = .Include
     pub active_hero: Option<str> = .None
     pub active_category: Option<str> = .None
+    pub selected_heroes: Set<str> = Set.new()
+    pub selected_categories: Set<str> = Set.new()
+    pub hero_search: str = ""
+    pub category_search: str = ""
+    pub open_menu: BrowsePopover = .None
     pub active_source: shiv_app.SourceKey = .All
     pub sort: shiv_api.SortKey = .MostDownloaded
     pub hide_nsfw: bool = true
+    pub nsfw_only: bool = false
+    pub hide_outdated: bool = false
+    pub author_filter: Option<str> = .None
+    pub favorites: Set<str> = Set.new()
+    pub favorites_only: bool = false
     pub gamebanana_enabled: bool = true
     pub hero_popover_open: bool = false
     pub view_mode: BrowseViewMode = .Grid
     pub installed_ids: Set<str> = Set.new()
     pub update_ids: Set<str> = Set.new()
+    pub active_installs: Set<str> = Set.new()
     pub revealed_nsfw: Set<str> = Set.new()
     pub detail: Option<ModDetailState> = .None
+    pub download_picker: Option<DownloadPickerState> = .None
     pub component_picker: Option<ComponentPickerState> = .None
+    pub component_plans: Map<str, shiv_api.ComponentPlan> = Map.new()
     pub registries_open: bool = false
     pub registries: Vec<shiv_core.AddedSource> = []
     pub registry_url_input: str = ""
     pub registry_error: Option<str> = .None
+    pub pending_source_review: PendingSourceReview = .None
+    pub pending_source_update: Option<PendingSourceUpdate> = .None
+    pub source_counts: Map<str, u64> = Map.new()
+    pub hero_icon_urls: Map<str, str> = Map.new()
+    pub hero_icon_slots: Map<str, ui.ImageId> = Map.new()
     pub thumb_cache: shiv_app.ThumbCache = default_thumb_cache()
     pub thumb_slots: Map<str, ui.ImageId> = Map.new()
     pub scroll_first: u64 = 0u64
@@ -90,18 +453,62 @@ pub fn browse_new() -> BrowseState {
     BrowseState { thumb_cache: default_thumb_cache() }
 }
 
-/// Rebuild the compact SoA `CatalogIndex` from `s.mods` and rerun the active query.
+/// True when no catalog source (GameBanana or enabled custom registry) is active.
+pub fn browse_no_sources_enabled(s: BrowseState) -> bool {
+    if s.gamebanana_enabled { return false }
+    for i in 0u64..s.registries.len() {
+        if s.registries[i].enabled { return false }
+    }
+    true
+}
+
+/// Count active filter flags inside the Filters popover (`Include`/`Exclude` + toggles).
+pub fn browse_active_filter_count(s: BrowseState) -> u64 {
+    let n: u64 = 0u64
+    if s.filter_mode is .Exclude { n += 1u64 }
+    if !s.hide_nsfw { n += 1u64 }
+    if s.nsfw_only { n += 1u64 }
+    if s.hide_outdated { n += 1u64 }
+    n
+}
+
+priv fn mod_registry_source_id(mod_id: str) -> Option<str> {
+    if !mod_id.starts_with(shiv_core.REGISTRY_ID_PREFIX) { return .None }
+    let rest = mod_id[shiv_core.REGISTRY_ID_PREFIX.len()..mod_id.len()]
+    .Some(rest.clone())
+}
+
+priv fn mod_matches_registry_source(mod_id: str, source_id: str) -> bool {
+    let prefix = "${shiv_core.REGISTRY_ID_PREFIX}$source_id-"
+    let prefix_colon = "${shiv_core.REGISTRY_ID_PREFIX}$source_id:"
+    mod_id.starts_with(prefix) || mod_id.starts_with(prefix_colon) || mod_id == "${shiv_core.REGISTRY_ID_PREFIX}$source_id"
+}
+
+/// Rebuild the compact SoA `CatalogIndex` from `s.mods`, refresh per-source counts, and rerun query.
 pub fn browse_rebuild_index(mut s: BrowseState) {
     s.index = shiv_api.CatalogIndex.build(s.mods.view_of())
+    let counts: Map<str, u64> = Map.new()
+    let gb_count: u64 = 0u64
+    for i in 0u64..s.mods.len() {
+        let mid = s.mods[i].id
+        if mid.starts_with(shiv_core.REGISTRY_ID_PREFIX) {
+            for r in s.registries {
+                if mod_matches_registry_source(mid, r.source_id) {
+                    let prev = counts.lookup(r.source_id) ?? 0u64
+                    counts.insert(r.source_id.clone(), prev + 1u64)
+                }
+            }
+        } else {
+            gb_count += 1u64
+        }
+    }
+    counts.insert("gamebanana", gb_count)
+    s.source_counts = counts
     browse_apply_filter(mut s)
 }
 
-/// Query `s.index` into `s.filtered` (reusing allocation) and apply source/NSFW filters.
+/// Query `s.index` into `s.filtered` (reusing allocation) and apply all active filters in-place.
 pub fn browse_apply_filter(mut s: BrowseState) {
-    let heroes: Vec<str> = match s.active_hero {
-        .Some(h) => [h.clone()]
-        .None => []
-    }
     let search_opt: Option<str> = if s.search.trim().is_empty() {
         .None
     } else {
@@ -110,14 +517,18 @@ pub fn browse_apply_filter(mut s: BrowseState) {
     let q = shiv_api.ModQuery {
         search: search_opt
         sort: s.sort
-        category: s.active_category.clone()
-        heroes
+        category: .None
+        heroes: []
         author_id: .None
         page: 0u64
         page_size: 20_000u64
     }
     s.index.query_into(q, mut s.filtered)
-    // Apply source filter and hide-NSFW filter in-place to avoid allocating a fresh Vec per keystroke.
+
+    let has_heroes = !s.selected_heroes.is_empty()
+    let has_cats = !s.selected_categories.is_empty()
+    let exclude = s.filter_mode is .Exclude
+
     let write_ix = 0u64
     let n = s.filtered.len()
     for read_ix in 0u64..n {
@@ -125,21 +536,67 @@ pub fn browse_apply_filter(mut s: BrowseState) {
         let i = raw_idx.to_u64()
         if i >= s.mods.len() { continue }
         let m = s.mods[i]
-        if s.hide_nsfw && m.is_nsfw { continue }
+
+        // Source filter + enabled-source enforcement
         let is_community = m.id.starts_with(shiv_core.REGISTRY_ID_PREFIX)
+        if !is_community && !s.gamebanana_enabled { continue }
         let keep_src = match s.active_source {
             .All => true
             .Catalog => !is_community
-            .Added { .. } => is_community
+            .Added { origin: _, source_id } => is_community && (mod_matches_registry_source(m.id, source_id) || mod_registry_source_id(m.id) is .Some(_))
         }
-        if keep_src {
-            s.filtered[write_ix] = raw_idx
-            write_ix += 1u64
+        if !keep_src { continue }
+
+        // Content tab filter
+        let is_wip = m.is_wip_submission()
+        let is_audio = browse_is_audio_mod(m)
+        let cat = browse_mod_canonical_category(m)
+        let is_map = cat is .Maps
+        let keep_tab = match s.content_tab {
+            .All => true
+            .Mods => !is_wip && !is_audio && !is_map
+            .Sounds => is_audio
+            .Maps => is_map
+            .Wips => is_wip
         }
+        if !keep_tab { continue }
+
+        // NSFW / Outdated / Favorites / Author filters
+        if s.nsfw_only {
+            if !m.is_nsfw { continue }
+        } else if s.hide_nsfw && m.is_nsfw {
+            continue
+        }
+        if s.hide_outdated && browse_is_outdated_mod(m) { continue }
+        if s.favorites_only && !s.favorites.contains(m.id) { continue }
+        if s.author_filter is .Some(af) {
+            let ma = m.author ?? ""
+            if shiv_core.ascii_lower(ma) != shiv_core.ascii_lower(af) { continue }
+        }
+
+        // Hero & Category multi-select (Include vs Exclude)
+        if has_heroes {
+            let hero_key = browse_effective_hero(m) ?? HERO_NONE
+            let hero_hit = s.selected_heroes.contains(hero_key)
+            if exclude {
+                if hero_hit { continue }
+            } else {
+                if !hero_hit { continue }
+            }
+        }
+        if has_cats {
+            let cat_hit = s.selected_categories.contains(cat.key())
+            if exclude {
+                if cat_hit { continue }
+            } else {
+                if !cat_hit { continue }
+            }
+        }
+
+        s.filtered[write_ix] = raw_idx
+        write_ix += 1u64
     }
-    while s.filtered.len() > write_ix {
-        let _ = try s.filtered.pop()
-    }
+    s.filtered.truncate(write_ix)
     s.scroll_first = 0u64
     s.scroll_anchor = 0u64
     s.scroll_top = 0.0
@@ -161,11 +618,34 @@ pub fn browse_open_detail(mut s: BrowseState, mod_id: str) {
     let installed = s.installed_ids.contains(dto.id)
     let has_update = s.update_ids.contains(dto.id)
     let revealed = s.revealed_nsfw.contains(dto.id)
-    let d = mod_detail_open(dto, ModStatusFlags { installed, has_update, nsfw_revealed: revealed })
-    if dto.id.starts_with(shiv_core.REGISTRY_ID_PREFIX) {
+    let is_fav = s.favorites.contains(dto.id)
+    let is_busy = s.active_installs.contains(dto.id)
+    let d = mod_detail_open(dto, ModStatusFlags {
+        installed
+        has_update
+        nsfw_revealed: revealed
+        is_fav
+        is_busy
+    }, s.is_sample)
+    if s.component_plans.lookup(dto.id) is .Some(_) {
         d.has_component_plan = true
     }
     s.detail = .Some(d)
+    s.open_menu = .None
+    s.hero_popover_open = false
+    s.col_rev += 1u64
+}
+
+/// Open the multi-file `DownloadPickerState` modal for `mod_id` from fetched `DownloadFile`s.
+pub fn browse_open_download_picker(
+    mut s: BrowseState,
+    mod_id: str,
+    files: Vec<shiv_api.DownloadFile>,
+    installed_names: Set<str>,
+) {
+    let .Some(dto) = browse_find_mod(s, mod_id) else { return }
+    let already_installed = s.installed_ids.contains(mod_id)
+    s.download_picker = .Some(download_picker_open(dto.id, dto.name, files, installed_names, already_installed))
     s.col_rev += 1u64
 }
 
@@ -173,32 +653,44 @@ pub fn browse_open_detail(mut s: BrowseState, mod_id: str) {
 pub fn browse_open_registries(mut s: BrowseState) {
     s.registries_open = true
     s.registry_error = .None
+    s.open_menu = .None
+    s.hero_popover_open = false
     s.col_rev += 1u64
 }
 
-/// Return a human-readable label for `shiv_api.SortKey`.
-pub fn browse_sort_label(sort: shiv_api.SortKey) -> str {
+/// Return a localized label for `shiv_api.SortKey`.
+pub fn browse_sort_label(sort: shiv_api.SortKey, lang: Locale = .En) -> str {
     match sort {
-        .Newest => "Newest"
-        .Updated => "Updated"
-        .MostDownloaded => "Downloads"
-        .MostLiked => "Likes"
-        .Name => "Name"
+        .Newest => tr(lang, "browse.sort.newest")
+        .Updated => tr(lang, "browse.sort.updated")
+        .MostDownloaded => tr(lang, "browse.sort.downloads")
+        .MostLiked => tr(lang, "browse.sort.liked")
+        .Name => tr(lang, "browse.sort.name")
     }
 }
 
-/// Return a human-readable label for `shiv_app.SourceKey`.
-pub fn browse_source_label(src: shiv_app.SourceKey) -> str {
+/// Return a localized label for `shiv_app.SourceKey`.
+pub fn browse_source_label(src: shiv_app.SourceKey, lang: Locale = .En) -> str {
     match src {
-        .All => "All sources"
-        .Catalog => "Deadlock Mods"
+        .All => tr(lang, "browse.source.all")
+        .Catalog => tr(lang, "browse.source.gamebanana")
         .Added { origin: _, source_id } => source_id.clone()
     }
 }
 
-/// Seed rich showcase mods, installed badges, update badges, and registries.
+/// Validate a registry descriptor URL (HTTPS or loopback HTTP).
+pub fn is_valid_registry_url(url: str) -> bool {
+    let t = url.trim()
+    t.starts_with("https://")
+        || t.starts_with("http://127.0.0.1")
+        || t.starts_with("http://localhost")
+        || t.starts_with("http://[::1]")
+}
+
+/// Seed rich showcase mods, installed badges, update badges, favorites, component plan, and registries.
 pub fn seed_browse_sample(mut s: BrowseState) {
     s.status = .Ready
+    s.is_sample = true
     s.mods = sample_catalog_mods()
     s.registries = sample_registries()
     s.installed_ids = Set.new()
@@ -207,11 +699,26 @@ pub fn seed_browse_sample(mut s: BrowseState) {
     s.installed_ids.insert("bebop-brass-overhaul")
     s.update_ids = Set.new()
     s.update_ids.insert("seven-storm-fx")
+    s.favorites = Set.new()
+    s.favorites.insert("haze-crimson-coat")
+    s.favorites.insert("shiv-executive-blade")
+    s.component_plans = Map.new()
+    s.component_plans.insert("src-community-pack-hud", sample_component_plan())
     s.revealed_nsfw = Set.new()
     s.active_source = .All
     s.active_hero = .None
     s.active_category = .None
+    s.selected_heroes = Set.new()
+    s.selected_categories = Set.new()
+    s.content_tab = .All
+    s.filter_mode = .Include
     s.hide_nsfw = false
+    s.nsfw_only = false
+    s.hide_outdated = false
+    s.favorites_only = false
+    s.author_filter = .None
+    s.open_menu = .None
+    s.hero_popover_open = false
     s.notice = .None
     browse_rebuild_index(mut s)
 }
@@ -233,20 +740,38 @@ pub fn update_browse(
             browse_apply_filter(mut s)
         }
         .SetHero { hero } => {
-            s.active_hero = hero
+            s.active_hero = hero.clone()
+            s.selected_heroes = Set.new()
+            if hero is .Some(h) {
+                let norm = browse_normalize_hero(h) ?? h.clone()
+                s.selected_heroes.insert(norm)
+            }
+            s.open_menu = .None
             s.hero_popover_open = false
             browse_apply_filter(mut s)
         }
         .ToggleHeroPopover => {
-            s.hero_popover_open = !s.hero_popover_open
+            if s.open_menu is .Hero {
+                s.open_menu = .None
+                s.hero_popover_open = false
+            } else {
+                s.open_menu = .Hero
+                s.hero_popover_open = true
+            }
             s.col_rev += 1u64
         }
         .SetCategory { category } => {
-            s.active_category = category
+            s.active_category = category.clone()
+            s.selected_categories = Set.new()
+            if category is .Some(c) {
+                s.selected_categories.insert(browse_canonical_category(c).key())
+            }
             browse_apply_filter(mut s)
         }
         .SetSort { sort } => {
             s.sort = sort
+            s.open_menu = .None
+            s.hero_popover_open = false
             browse_apply_filter(mut s)
         }
         .CycleSource => {
@@ -260,12 +785,23 @@ pub fn update_browse(
                         .All
                     }
                 }
-                .Added { .. } => .All
+                .Added { source_id, .. } => {
+                    let next_src: shiv_app.SourceKey = .All
+                    for i in 0u64..s.registries.len() {
+                        if s.registries[i].source_id == source_id && i + 1u64 < s.registries.len() {
+                            let nxt = s.registries[i + 1u64]
+                            next_src = .Added { origin: nxt.origin.clone(), source_id: nxt.source_id.clone() }
+                            break
+                        }
+                    }
+                    next_src
+                }
             }
             browse_apply_filter(mut s)
         }
         .ToggleHideNsfw => {
             s.hide_nsfw = !s.hide_nsfw
+            if s.hide_nsfw { s.nsfw_only = false }
             browse_apply_filter(mut s)
         }
         .ToggleViewMode => {
@@ -273,6 +809,8 @@ pub fn update_browse(
                 .Grid => .List
                 .List => .Grid
             }
+            s.scroll_first = 0u64
+            s.scroll_anchor = 0u64
             s.col_rev += 1u64
             s.row_rev += 1u64
         }
@@ -287,6 +825,15 @@ pub fn update_browse(
             if s.detail is .Some(d) {
                 let updated = d.clone()
                 updated.active_tab = tab
+                if !s.is_sample {
+                    match tab {
+                        .Files => if updated.files_status is .Idle { updated.files_status = .Loading }
+                        .Changelog => if updated.changes_status is .Idle { updated.changes_status = .Loading }
+                        .Comments => if updated.comments_status is .Idle { updated.comments_status = .Loading }
+                        .PakContents => if updated.installed && updated.pak_status is .Idle { updated.pak_status = .Loading }
+                        .Description => {}
+                    }
+                }
                 s.detail = .Some(updated)
                 s.col_rev += 1u64
             }
@@ -307,21 +854,31 @@ pub fn update_browse(
             }
         }
         .InstallOrUpdateMod { mod_id } => {
-            if s.update_ids.contains(mod_id) {
-                s.update_ids.remove(mod_id)
-                s.notice = .Some("Updated $mod_id to latest version.")
-            } else if !s.installed_ids.contains(mod_id) {
-                s.installed_ids.insert(mod_id.clone())
-                s.notice = .Some("Queued install for $mod_id.")
-            } else {
-                browse_open_detail(mut s, mod_id)
+            let .Some(dto) = browse_find_mod(s, mod_id) else { return }
+            if !dto.downloadable && !s.installed_ids.contains(mod_id) {
                 return
             }
-            if s.detail is .Some(d) {
-                if d.mod_dto.id == mod_id {
+            if s.is_sample {
+                if s.update_ids.contains(mod_id) {
+                    s.update_ids.remove(mod_id)
+                } else if !s.installed_ids.contains(mod_id) {
+                    s.installed_ids.insert(mod_id.clone())
+                } else {
+                    browse_open_detail(mut s, mod_id)
+                    return
+                }
+                if s.detail is .Some(d) && d.mod_dto.id == mod_id {
                     let updated = d.clone()
                     updated.installed = true
                     updated.has_update = false
+                    s.detail = .Some(updated)
+                }
+            } else {
+                // Live mode: never optimistically mark installed; mark busy until worker confirms.
+                s.active_installs.insert(mod_id.clone())
+                if s.detail is .Some(d) && d.mod_dto.id == mod_id {
+                    let updated = d.clone()
+                    updated.busy = true
                     s.detail = .Some(updated)
                 }
             }
@@ -330,7 +887,8 @@ pub fn update_browse(
         }
         .OpenComponentPicker { mod_id } => {
             let .Some(dto) = browse_find_mod(s, mod_id) else { return }
-            s.component_picker = .Some(component_picker_open(dto.id, dto.name, sample_component_plan()))
+            let .Some(plan) = s.component_plans.lookup(dto.id) else { return }
+            s.component_picker = .Some(component_picker_open(dto.id, dto.name, plan))
             s.col_rev += 1u64
         }
         .CloseComponentPicker => {
@@ -347,9 +905,11 @@ pub fn update_browse(
         }
         .ConfirmComponents => {
             if s.component_picker is .Some(pk) {
-                let count = pk.selected_ids.len()
-                s.installed_ids.insert(pk.mod_id.clone())
-                s.notice = .Some("Queued ${pk.mod_name} (${count_noun(count, "component", "components")}).")
+                if s.is_sample {
+                    s.installed_ids.insert(pk.mod_id.clone())
+                } else {
+                    s.active_installs.insert(pk.mod_id.clone())
+                }
                 s.component_picker = .None
                 s.row_rev += 1u64
                 s.col_rev += 1u64
@@ -360,6 +920,7 @@ pub fn update_browse(
         }
         .CloseRegistries => {
             s.registries_open = false
+            s.pending_source_review = .None
             s.col_rev += 1u64
         }
         .SetRegistryUrl { url } => {
@@ -368,28 +929,20 @@ pub fn update_browse(
         }
         .AddRegistry => {
             let url = s.registry_url_input.trim()
-            if !url.starts_with("https://") {
-                s.registry_error = .Some("Registry descriptor URL must use https://")
+            if !is_valid_registry_url(url) {
+                s.registry_error = .Some("settings.sources.err_https")
+                s.col_rev += 1u64
                 return
             }
-            let src = shiv_core.AddedSource {
-                descriptor_url: url.clone()
-                origin: url.clone()
-                source_id: "custom-${s.registries.len() + 1u64}"
-                name: "Custom Source ${s.registries.len() + 1u64}"
-                api_origins: [url.clone()]
-                download_origins: [url.clone()]
-                enabled: true
-            }
-            s.registries.push(src)
-            s.registry_url_input = ""
+            // Two-step origin trust review (never inserts fake "Custom Source N" stub!).
             s.registry_error = .None
+            s.pending_source_review = .Loading { url: url.clone() }
             s.col_rev += 1u64
         }
         .ToggleRegistry { idx } => {
             if idx < s.registries.len() {
                 s.registries[idx].enabled = !s.registries[idx].enabled
-                s.col_rev += 1u64
+                browse_apply_filter(mut s)
             }
         }
         .RemoveRegistry { idx } => {
@@ -399,7 +952,7 @@ pub fn update_browse(
                     if i != idx { next.push(s.registries[i].clone()) }
                 }
                 s.registries = next
-                s.col_rev += 1u64
+                browse_apply_filter(mut s)
             }
         }
         .ScrollWindow { first, end } => {
@@ -407,11 +960,258 @@ pub fn update_browse(
             s.scroll_first = first
             s.scroll_anchor = first
             s.row_rev += 1u64
-        }
-        .RetryLoad => {
-            s.status = .Loading
-            s.notice = .Some("Refreshing catalog index...")
             s.col_rev += 1u64
+        }
+        .RetryLoad | .RefreshCatalog => {
+            s.status = .Loading
+            s.col_rev += 1u64
+        }
+        .SetContentTab { tab } => {
+            s.content_tab = tab
+            browse_apply_filter(mut s)
+        }
+        .ToggleMenu { menu } => {
+            if s.open_menu == menu {
+                s.open_menu = .None
+                s.hero_popover_open = false
+            } else {
+                s.open_menu = menu
+                s.hero_popover_open = menu is .Hero
+            }
+            s.col_rev += 1u64
+        }
+        .CloseMenus => {
+            s.open_menu = .None
+            s.hero_popover_open = false
+            s.col_rev += 1u64
+        }
+        .ToggleHero { hero } => {
+            if s.selected_heroes.contains(hero) {
+                s.selected_heroes.remove(hero)
+            } else {
+                s.selected_heroes.insert(hero)
+            }
+            s.active_hero = if s.selected_heroes.len() == 1u64 {
+                .Some(s.selected_heroes.items_view()[0u64].clone())
+            } else { .None }
+            browse_apply_filter(mut s)
+        }
+        .ClearHeroes => {
+            s.selected_heroes = Set.new()
+            s.active_hero = .None
+            s.hero_search = ""
+            browse_apply_filter(mut s)
+        }
+        .SetHeroSearch { text } => {
+            s.hero_search = text
+            s.col_rev += 1u64
+        }
+        .ToggleCategory { key } => {
+            if s.selected_categories.contains(key) {
+                s.selected_categories.remove(key)
+            } else {
+                s.selected_categories.insert(key)
+            }
+            s.active_category = if s.selected_categories.len() == 1u64 {
+                .Some(s.selected_categories.items_view()[0u64].clone())
+            } else { .None }
+            browse_apply_filter(mut s)
+        }
+        .ClearCategories => {
+            s.selected_categories = Set.new()
+            s.active_category = .None
+            s.category_search = ""
+            browse_apply_filter(mut s)
+        }
+        .SetCategorySearch { text } => {
+            s.category_search = text
+            s.col_rev += 1u64
+        }
+        .SetFilterMode { mode } => {
+            s.filter_mode = mode
+            browse_apply_filter(mut s)
+        }
+        .ToggleNsfwOnly => {
+            s.nsfw_only = !s.nsfw_only
+            if s.nsfw_only { s.hide_nsfw = false }
+            browse_apply_filter(mut s)
+        }
+        .ToggleHideOutdated => {
+            s.hide_outdated = !s.hide_outdated
+            browse_apply_filter(mut s)
+        }
+        .ResetFilters => {
+            s.search = ""
+            s.content_tab = .All
+            s.filter_mode = .Include
+            s.selected_heroes = Set.new()
+            s.selected_categories = Set.new()
+            s.active_hero = .None
+            s.active_category = .None
+            s.hero_search = ""
+            s.category_search = ""
+            s.active_source = .All
+            s.author_filter = .None
+            s.favorites_only = false
+            s.nsfw_only = false
+            s.hide_outdated = false
+            s.open_menu = .None
+            s.hero_popover_open = false
+            browse_apply_filter(mut s)
+        }
+        .SetSource { source } => {
+            s.active_source = source
+            s.open_menu = .None
+            s.hero_popover_open = false
+            browse_apply_filter(mut s)
+        }
+        .SetAuthorFilter { author } => {
+            s.author_filter = author
+            s.detail = .None
+            browse_apply_filter(mut s)
+        }
+        .ToggleFavorite { mod_id } => {
+            if s.favorites.contains(mod_id) {
+                s.favorites.remove(mod_id)
+            } else {
+                s.favorites.insert(mod_id.clone())
+            }
+            if s.detail is .Some(d) && d.mod_dto.id == mod_id {
+                let updated = d.clone()
+                updated.is_fav = s.favorites.contains(mod_id)
+                s.detail = .Some(updated)
+            }
+            if s.favorites_only {
+                browse_apply_filter(mut s)
+            } else {
+                s.row_rev += 1u64
+                s.col_rev += 1u64
+            }
+        }
+        .ToggleFavoritesOnly => {
+            s.favorites_only = !s.favorites_only
+            browse_apply_filter(mut s)
+        }
+        .SearchGameBananaFallback => {
+            s.status = .Loading
+            s.col_rev += 1u64
+        }
+        .ToggleGameBananaSource => {
+            s.gamebanana_enabled = !s.gamebanana_enabled
+            browse_apply_filter(mut s)
+        }
+        .ConfirmPendingSource => {
+            s.registry_url_input = ""
+            s.pending_source_review = .None
+            s.col_rev += 1u64
+        }
+        .CancelPendingSource => {
+            s.pending_source_review = .None
+            s.col_rev += 1u64
+        }
+        .ApproveSourceUpdate | .DismissSourceUpdate => {
+            s.pending_source_update = .None
+            s.col_rev += 1u64
+        }
+        .DetailOpenOnline { url: _ } => {}
+        .DetailCopyLink { url: _ } => {
+            if s.detail is .Some(d) {
+                let updated = d.clone()
+                updated.copied_link = true
+                s.detail = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .DetailGalleryPrev => {
+            if s.detail is .Some(d) && d.gallery.len() > 1u64 {
+                let updated = d.clone()
+                updated.gallery_idx = if updated.gallery_idx == 0u64 { updated.gallery.len() - 1u64 } else { updated.gallery_idx - 1u64 }
+                s.detail = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .DetailGalleryNext => {
+            if s.detail is .Some(d) && d.gallery.len() > 1u64 {
+                let updated = d.clone()
+                updated.gallery_idx = (updated.gallery_idx + 1u64) % updated.gallery.len()
+                s.detail = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .DetailGallerySelect { idx } => {
+            if s.detail is .Some(d) && idx < d.gallery.len() {
+                let updated = d.clone()
+                updated.gallery_idx = idx
+                s.detail = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .DetailSetPakFilter { text } => {
+            if s.detail is .Some(d) {
+                let updated = d.clone()
+                updated.pak_filter = text
+                s.detail = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .DetailLoadMoreChanges => {
+            if s.detail is .Some(d) {
+                let updated = d.clone()
+                updated.changes_page += 1u32
+                s.detail = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .DetailLoadMoreComments => {
+            if s.detail is .Some(d) {
+                let updated = d.clone()
+                updated.comments_page += 1u32
+                s.detail = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .ToggleDownloadFile { idx } => {
+            if s.download_picker is .Some(dp) {
+                let updated = dp.clone()
+                download_picker_toggle(mut updated, idx)
+                s.download_picker = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .SelectAllDownloadFiles => {
+            if s.download_picker is .Some(dp) {
+                let updated = dp.clone()
+                download_picker_select_all(mut updated)
+                s.download_picker = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .SetDownloadReplaceMode { replace } => {
+            if s.download_picker is .Some(dp) {
+                let updated = dp.clone()
+                updated.replace_existing = replace
+                s.download_picker = .Some(updated)
+                s.col_rev += 1u64
+            }
+        }
+        .ConfirmDownloadPicker => {
+            if s.download_picker is .Some(dp) {
+                if !s.is_sample {
+                    s.active_installs.insert(dp.mod_id.clone())
+                } else {
+                    s.installed_ids.insert(dp.mod_id.clone())
+                }
+                s.download_picker = .None
+                s.row_rev += 1u64
+                s.col_rev += 1u64
+            }
+        }
+        .CloseDownloadPicker => {
+            s.download_picker = .None
+            s.col_rev += 1u64
+        }
+        .OpenDownloadPicker { mod_id, files } => {
+            browse_open_download_picker(mut s, mod_id, files, Set.new())
         }
     }
 }
