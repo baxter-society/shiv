@@ -80,17 +80,28 @@ priv fn starts_with_ascii_ci_gb(s: str, prefix: str) -> bool {
     true
 }
 
-/// Parse GameBanana / DMM 1-click install URI:
-/// `deadlock-mod-manager://<dl_url>,<Mod|Sound|Wip>,<id>` or `shiv://<dl_url>,<kind>,<id>`.
+/// Parse GameBanana / DMM 1-click install URI (both hierarchical `scheme://...` and opaque
+/// `scheme:https://...` across `deadlock-mod-manager:`, `deadlock-modmanager:`, `dlmm:`,
+/// `grimoire:`, `gb1click:`, and `shiv:`).
 pub fn parse_one_click_uri(uri: str) -> Option<OneClickUri> {
     let trimmed: str = uri.trim()
     if trimmed.is_empty() || has_control_or_ws(trimmed) { return .None }
-    let rest: str = if starts_with_ascii_ci_gb(trimmed, "deadlock-mod-manager://") {
-        trimmed[23u64..trimmed.len()].clone()
-    } else if starts_with_ascii_ci_gb(trimmed, "shiv://") {
-        trimmed[7u64..trimmed.len()].clone()
+    let prefix_len: u64 = if starts_with_ascii_ci_gb(trimmed, "deadlock-mod-manager:") {
+        21u64
+    } else if starts_with_ascii_ci_gb(trimmed, "deadlock-modmanager:") {
+        20u64
+    } else if starts_with_ascii_ci_gb(trimmed, "grimoire:") || starts_with_ascii_ci_gb(trimmed, "gb1click:") {
+        9u64
+    } else if starts_with_ascii_ci_gb(trimmed, "dlmm:") || starts_with_ascii_ci_gb(trimmed, "shiv:") {
+        5u64
     } else {
         return .None
+    }
+    let after_colon: str = trimmed[prefix_len..trimmed.len()].clone()
+    let rest: str = if after_colon.starts_with("//") {
+        after_colon[2u64..after_colon.len()].clone()
+    } else {
+        after_colon
     }
     let parts: Vec<str> = rest.split(",")
     if parts.len() < 3u64 { return .None }
@@ -452,4 +463,278 @@ pub fn GameBananaClient.downloads(
 ) -> Vec<DownloadFile> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
     let fs: Vec<ModFile> = client.files(kind, id)?
     gb_files_to_downloads(fs.view_of())
+}
+
+priv fn extract_gb_preview_images(val: Option<view std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(pm) = val else { return out }
+    let .Some(imgs) = pm.get_view("_aImages") else { return out }
+    if !imgs.is_array() { return out }
+    for i in 0u64..imgs.len() {
+        let .Some(img) = imgs.at_view(i) else { continue }
+        let base_opt: Option<str> = img.get_view("_sBaseUrl").and_then { move v => v.as_str() }
+        let file_opt: Option<str> = img.get_view("_sFile").and_then { move v => v.as_str() }
+        if base_opt is .Some(b) && file_opt is .Some(f) && !b.is_empty() && !f.is_empty() {
+            let joined: str = if b.ends_with("/") { "$b$f" } else { "$b/$f" }
+            if sanitize_https_url(.Some(joined)) is .Some(u) {
+                out.push(u)
+            }
+        }
+    }
+    out
+}
+
+priv fn gb_is_nsfw_visibility(vis: Option<str>) -> bool {
+    let .Some(v) = vis else { return false }
+    let low: str = lowercase_ascii(v.trim())
+    low == "hide" || low == "nsfw" || low == "warn"
+}
+
+priv fn parse_gb_profile_files_non_archived(root: view std.json.Value) -> Vec<ModFile> {
+    let out: Vec<ModFile> = []
+    let .Some(arr) = root.get_view("_aFiles") else { return out }
+    if !arr.is_array() { return out }
+    for i in 0u64..arr.len() {
+        let .Some(f) = arr.at_view(i) else { continue }
+        let archived: bool = f.get_view("_bIsArchived").and_then { move v => v.as_bool() } ?? false
+        if archived { continue }
+        let name: str = f.get_view("_sFile").and_then { move v => v.as_str() } ?? ""
+        if name.is_empty() { continue }
+        let size: u64 = f.get_view("_nFilesize").and_then { move v => v.as_u64() } ?? 0u64
+        let added: Option<i64> = f.get_view("_tsDateAdded").and_then { move v => v.as_i64() }
+        let downloads: u64 = f.get_view("_nDownloadCount").and_then { move v => v.as_u64() } ?? 0u64
+        let dl_url: Option<str> = sanitize_https_url(f.get_view("_sDownloadUrl").and_then { move v => v.as_str() })
+        let md5: Option<str> = f.get_view("_sMd5Checksum").and_then { move v => v.as_str() }
+        out.push(ModFile { name, size, added, downloads, download_url: dl_url, md5 })
+    }
+    out
+}
+
+/// Parse a GameBanana `ProfilePage` JSON payload into a `ModDto` summary.
+pub fn parse_gb_mod_summary_bytes(remote_id: str, kind: SubmissionKind, bytes: [u8]) -> ModDto fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid GameBanana profile JSON" },
+    }
+    let raw_name: Option<str> = root.get_view("_sName").and_then { move v => v.as_str() }
+    let .Some(n_str) = raw_name else {
+        fail .Parse { detail: "GameBanana profile is missing a mod name" }
+    }
+    let name: str = n_str.trim()
+    if name.is_empty() {
+        fail .Parse { detail: "GameBanana profile is missing a mod name" }
+    }
+    let images: Vec<str> = extract_gb_preview_images(root.get_view("_aPreviewMedia"))
+    let thumbnail_url: Option<str> = if images.len() > 0u64 { .Some(images[0u64].clone()) } else { .None }
+    let sub_cat: Option<str> = root.get_view("_aCategory").and_then { move c => c.get_view("_sName") }.and_then { move v => v.as_str() }
+    let root_cat: Option<str> = root.get_view("_aRootCategory").and_then { move c => c.get_view("_sName") }.and_then { move v => v.as_str() }
+    let category: Option<str> = match sub_cat {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+        _ => match root_cat {
+            .Some(r) if !r.trim().is_empty() => .Some(r.trim()),
+            _ => .None,
+        },
+    }
+    let files: Vec<ModFile> = parse_gb_profile_files_non_archived(root)
+    let downloadable: bool = for i in 0u64..files.len() {
+        if files[i].download_url.is_some() { break true }
+    } else {
+        false
+    }
+    let text_opt: Option<str> = root.get_view("_sText").and_then { move v => v.as_str() }
+    let desc_opt: Option<str> = root.get_view("_sDescription").and_then { move v => v.as_str() }
+    let description: Option<str> = match text_opt {
+        .Some(t) if !t.trim().is_empty() => .Some(t),
+        _ => match desc_opt {
+            .Some(d) if !d.trim().is_empty() => .Some(d),
+            _ => .None,
+        },
+    }
+    let is_nsfw_flag: bool = root.get_view("_bIsNsfw").and_then { move v => v.as_bool() } ?? false
+    let init_vis: Option<str> = root.get_view("_sInitialVisibility").and_then { move v => v.as_str() }
+    let is_nsfw: bool = is_nsfw_flag || gb_is_nsfw_visibility(init_vis)
+    let id: str = if kind.is_wip() { "$WIP_ID_PREFIX$remote_id" } else { "gb-$remote_id" }
+    let prof_url: Option<str> = sanitize_https_url(root.get_view("_sProfileUrl").and_then { move v => v.as_str() })
+    let remote_url: Option<str> = match prof_url {
+        .Some(u) => .Some(u),
+        .None => .Some("https://gamebanana.com/${kind.url_segment()}/$remote_id"),
+    }
+    let author: Option<str> = root.get_view("_aSubmitter").and_then { move s => s.get_view("_sName") }.and_then { move v => v.as_str() }
+    let likes: u64 = root.get_view("_nLikeCount").and_then { move v => v.as_u64() } ?? 0u64
+    let download_count: u64 = root.get_view("_nDownloadCount").and_then { move v => v.as_u64() } ?? 0u64
+    ModDto {
+        remote_id: remote_id.clone(),
+        id,
+        name,
+        description,
+        remote_url,
+        category,
+        author,
+        likes,
+        download_count,
+        downloadable,
+        images,
+        thumbnail_url,
+        is_audio: kind.is_audio(),
+        is_wip: kind.is_wip(),
+        is_nsfw,
+    }
+}
+
+/// Parse a GameBanana `ProfilePage` JSON payload into `ProfileHydration`.
+pub fn parse_gb_profile_hydration_bytes(bytes: [u8]) -> ProfileHydration fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid GameBanana profile JSON" },
+    }
+    let text_opt: Option<str> = root.get_view("_sText").and_then { move v => v.as_str() }
+    let desc_opt: Option<str> = root.get_view("_sDescription").and_then { move v => v.as_str() }
+    let description: Option<str> = match text_opt {
+        .Some(t) if !t.trim().is_empty() => .Some(t),
+        _ => match desc_opt {
+            .Some(d) if !d.trim().is_empty() => .Some(d),
+            _ => .None,
+        },
+    }
+    let download_count: Option<u64> = root.get_view("_nDownloadCount").and_then { move v => v.as_u64() }
+    let images: Vec<str> = extract_gb_preview_images(root.get_view("_aPreviewMedia"))
+    let files: Vec<ModFile> = parse_gb_profile_files_non_archived(root)
+    ProfileHydration { description, download_count, images, files }
+}
+
+/// Fetch basic mod, sound, or WIP metadata from GameBanana's `ProfilePage`.
+pub fn GameBananaClient.mod_summary_for(
+    client: GameBananaClient,
+    remote_id: str,
+    kind: SubmissionKind,
+) -> ModDto needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let url: str = "${client.base}/${kind.api_model()}/${encode_segment(remote_id)}/ProfilePage"
+    let reply: HttpReply = http_get_bounded(url, [], .None, GB_BODY_LIMIT, client.allow_http)?
+    parse_gb_mod_summary_bytes(remote_id, kind, reply.body.view_of())?
+}
+
+/// Hydrate description, download count, gallery images, and files from `ProfilePage` in one request.
+pub fn GameBananaClient.profile_hydration(
+    client: GameBananaClient,
+    remote_id: str,
+    kind: SubmissionKind,
+) -> ProfileHydration needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let url: str = "${client.base}/${kind.api_model()}/${encode_segment(remote_id)}/ProfilePage"
+    let reply: HttpReply = http_get_bounded(url, [], .None, GB_BODY_LIMIT, client.allow_http)?
+    parse_gb_profile_hydration_bytes(reply.body.view_of())?
+}
+
+/// Parse one page of GameBanana `/Wip/Index` or `/Game/{id}/Subfeed` records into `(items, complete)`.
+pub fn parse_gb_feed_page_bytes(bytes: [u8], wips_only: bool) -> (Vec<ModDto>, bool) fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid GameBanana feed JSON" },
+    }
+    let err_opt: Option<str> = root.get_view("_sErrorMessage").and_then { move v => v.as_str() }
+    if err_opt is .Some(msg) && !msg.trim().is_empty() {
+        fail .Parse { detail: "GameBanana API error: $msg" }
+    }
+    let complete: bool = root.get_view("_aMetadata").and_then { move m => m.get_view("_bIsComplete") }.and_then { move v => v.as_bool() } ?? true
+    let out: Vec<ModDto> = []
+    if root.get_view("_aRecords") is .Some(arr) && arr.is_array() {
+        for i in 0u64..arr.len() {
+            let .Some(rec) = arr.at_view(i) else { continue }
+            let rid_num: Option<u64> = rec.get_view("_idRow").and_then { move v => v.as_u64() }
+            let rid: str = match rid_num {
+                .Some(n) => "$n",
+                .None => rec.get_view("_idRow").and_then { move v => v.as_str() } ?? "",
+            }
+            if rid.is_empty() { continue }
+            let model: str = rec.get_view("_sModelName").and_then { move v => v.as_str() } ?? (if wips_only { "Wip" } else { "Mod" })
+            if wips_only && model != "Wip" { continue }
+            let .Some(kind) = SubmissionKind.from_name(model) else { continue }
+            let .Some(raw_name) = rec.get_view("_sName").and_then { move v => v.as_str() } else { continue }
+            let name: str = raw_name.trim()
+            if name.is_empty() { continue }
+            let images: Vec<str> = extract_gb_preview_images(rec.get_view("_aPreviewMedia"))
+            let thumbnail_url: Option<str> = if images.len() > 0u64 { .Some(images[0u64].clone()) } else { .None }
+            let id: str = if kind.is_wip() { "$WIP_ID_PREFIX$rid" } else { "gb-$rid" }
+            let sub_cat: Option<str> = rec.get_view("_aCategory").and_then { move c => c.get_view("_sName") }.and_then { move v => v.as_str() }
+            let root_cat: Option<str> = rec.get_view("_aRootCategory").and_then { move c => c.get_view("_sName") }.and_then { move v => v.as_str() }
+            let category: Option<str> = match sub_cat {
+                .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+                _ => match root_cat {
+                    .Some(r) if !r.trim().is_empty() => .Some(r.trim()),
+                    _ => .None,
+                },
+            }
+            let prof_url: Option<str> = sanitize_https_url(rec.get_view("_sProfileUrl").and_then { move v => v.as_str() })
+            let remote_url: Option<str> = match prof_url {
+                .Some(u) => .Some(u),
+                .None => .Some("https://gamebanana.com/${kind.url_segment()}/$rid"),
+            }
+            let author: Option<str> = rec.get_view("_aSubmitter").and_then { move s => s.get_view("_sName") }.and_then { move v => v.as_str() }
+            let likes: u64 = rec.get_view("_nLikeCount").and_then { move v => v.as_u64() } ?? 0u64
+            let has_files: bool = rec.get_view("_bHasFiles").and_then { move v => v.as_bool() } ?? true
+            let is_nsfw_flag: bool = rec.get_view("_bIsNsfw").and_then { move v => v.as_bool() } ?? false
+            let init_vis: Option<str> = rec.get_view("_sInitialVisibility").and_then { move v => v.as_str() }
+            out.push(ModDto {
+                remote_id: rid,
+                id,
+                name,
+                remote_url,
+                category,
+                author,
+                likes,
+                download_count: 0u64,
+                downloadable: has_files,
+                images,
+                thumbnail_url,
+                is_audio: kind.is_audio(),
+                is_wip: kind.is_wip(),
+                is_nsfw: is_nsfw_flag || gb_is_nsfw_visibility(init_vis),
+            })
+        }
+    }
+    (out, complete)
+}
+
+/// Fetch Deadlock WIPs directly from GameBanana's `/Wip/Index` API.
+pub fn GameBananaClient.list_deadlock_wips(
+    client: GameBananaClient,
+    max_pages: u32,
+) -> Vec<ModDto> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let pages: u32 = std.num.clamp(max_pages, 1u32, 20u32)
+    let out: Vec<ModDto> = []
+    let seen: Set<str> = Set.new<str>()
+    for p in 1u32..=pages {
+        let url: str = "${client.base}/Wip/Index?_nPerpage=50&_aFilters[Generic_Game]=$DEADLOCK_GAME_ID&_nPage=$p&_sSort=Generic_Oldest"
+        let reply: HttpReply = http_get_bounded(url, [], .None, GB_BODY_LIMIT, client.allow_http)?
+        let (items, complete) = parse_gb_feed_page_bytes(reply.body.view_of(), true)?
+        if items.is_empty() { break }
+        for i in 0u64..items.len() {
+            let item: ModDto = items[i].clone()
+            if seen.insert(item.remote_id.clone()) {
+                out.push(item)
+            }
+        }
+        if complete { break }
+    }
+    out
+}
+
+/// Fetch Deadlock mods directly from GameBanana's Subfeed API (fallback when primary API fails).
+pub fn GameBananaClient.list_deadlock_mods(
+    client: GameBananaClient,
+    max_pages: u32,
+) -> Vec<ModDto> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let pages: u32 = std.num.clamp(max_pages, 1u32, 10u32)
+    let out: Vec<ModDto> = []
+    let seen: Set<str> = Set.new<str>()
+    for p in 1u32..=pages {
+        let url: str = "${client.base}/Game/$DEADLOCK_GAME_ID/Subfeed?_nPage=$p&_sSort=default"
+        let reply: HttpReply = http_get_bounded(url, [], .None, GB_BODY_LIMIT, client.allow_http)?
+        let (items, complete) = parse_gb_feed_page_bytes(reply.body.view_of(), false)?
+        if items.is_empty() { break }
+        for i in 0u64..items.len() {
+            let item: ModDto = items[i].clone()
+            if seen.insert(item.id.clone()) {
+                out.push(item)
+            }
+        }
+        if complete { break }
+    }
+    out
 }

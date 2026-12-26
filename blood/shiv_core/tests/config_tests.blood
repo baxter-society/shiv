@@ -333,3 +333,71 @@ test "complock assemble crc32 and verify_decompressed" {
     assert(!complock_verify_decompressed(joined.view_of(), crc, 7u64))
     assert(!complock_verify_decompressed(joined.view_of(), crc + 1u32, 8u64))
 }
+
+// --- Hermetic Steam userdata & localconfig.vdf LaunchOptions tests ---
+
+test "crosshair_user_dir_for resolves override, loginusers, and userdata fallback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shiv-xh-steam-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let steam = dir.path()
+
+        // Explicit account override always wins.
+        let ov = crosshair_user_dir_for(steam, .Some(9999u32)) catch { _ => { assert(false); return } }
+        assert(ov == std.path.join(std.path.join(std.path.join(steam, "userdata"), "9999"), LAUNCH_DEADLOCK_APP_ID))
+
+        // No loginusers and no userdata -> NoSteamAccount error.
+        assert((try crosshair_user_dir_for(steam, .None)).is_err())
+
+        // Create two accounts in userdata, rank via loginusers.vdf most_recent.
+        let acc1_dir = std.path.join(std.path.join(std.path.join(steam, "userdata"), "1111"), LAUNCH_DEADLOCK_APP_ID)
+        let acc2_dir = std.path.join(std.path.join(std.path.join(steam, "userdata"), "2222"), LAUNCH_DEADLOCK_APP_ID)
+        ensure_dir(acc1_dir) catch { _ => { assert(false); return } }
+        ensure_dir(acc2_dir) catch { _ => { assert(false); return } }
+        let cfg_dir = std.path.join(steam, "config")
+        ensure_dir(cfg_dir) catch { _ => { assert(false); return } }
+        let id64_1 = STEAM_ID64_BASE + 1111u64
+        let id64_2 = STEAM_ID64_BASE + 2222u64
+        let login_vdf = "\"users\"\n{\n\t\"$id64_1\"\n\t{\n\t\t\"AccountName\"\t\t\"alpha\"\n\t\t\"PersonaName\"\t\t\"Alpha\"\n\t\t\"MostRecent\"\t\t\"0\"\n\t\t\"Timestamp\"\t\t\"100\"\n\t}\n\t\"$id64_2\"\n\t{\n\t\t\"AccountName\"\t\t\"beta\"\n\t\t\"PersonaName\"\t\t\"Beta\"\n\t\t\"MostRecent\"\t\t\"1\"\n\t\t\"Timestamp\"\t\t\"200\"\n\t}\n}\n"
+        std.sys.write_text(std.path.join(cfg_dir, "loginusers.vdf"), login_vdf)?
+
+        let resolved = crosshair_user_dir_for(steam, .None) catch { _ => { assert(false); return } }
+        assert(resolved == acc2_dir)
+    }
+}
+
+test "launch_options_status_in_dirs and launch_options_write_in_dirs roundtrip with Steam-running guard" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shiv-launch-vdf-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let steam = dir.path()
+        let cfg_dir = std.path.join(std.path.join(std.path.join(steam, "userdata"), "4242"), "config")
+        ensure_dir(cfg_dir) catch { _ => { assert(false); return } }
+        let vdf_path = std.path.join(cfg_dir, "localconfig.vdf")
+        let initial_vdf = "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"1422450\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"-novid\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n"
+        std.sys.write_text(vdf_path, initial_vdf)?
+
+        let dirs: [str; 1] = [steam]
+        let st = launch_options_status_in_dirs(dirs, .Some(4242u32), false)
+        assert(!st.steam_running)
+        let .Some(lk) = st.lookup else { assert(false); return }
+        assert(lk.account_id == 4242u32)
+        assert(lk.current_value == .Some("-novid"))
+
+        // Refuses write when Steam is running.
+        let blocked = try launch_options_write_in_dirs(dirs, "-high +exec autoexec -condebug", .Some(4242u32), true)
+        assert(blocked.is_err())
+
+        // Writes cleanly when Steam is closed and creates one-time .shiv.bak.
+        let written = launch_options_write_in_dirs(dirs, "-high +exec autoexec -condebug", .Some(4242u32), false) catch { _ => { assert(false); return } }
+        assert(written.account_id == 4242u32)
+        assert(written.current_value == .Some("-high +exec autoexec -condebug"))
+        assert(path_exists("$vdf_path.shiv.bak"))
+
+        let after = launch_options_status_in_dirs(dirs, .None, false)
+        let .Some(lk2) = after.lookup else { assert(false); return }
+        assert(lk2.current_value == .Some("-high +exec autoexec -condebug"))
+        assert(any_steam_process(["bash", "steamwebhelper"]))
+        assert(!any_steam_process(["bash", "deadlock"]))
+    }
+}

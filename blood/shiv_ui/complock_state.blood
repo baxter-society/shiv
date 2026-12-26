@@ -1,51 +1,53 @@
-/// CompLock Pack Studio (`deadlockconfig.com`) state, presets, staging diff, and builder modal.
+/// CompLock Pack Studio (`deadlockconfig.com`) state, PackLoad integration,
+/// FPS/manifest calculations, collapsible groups, preview drawers, and web builder modal.
 namespace shiv_ui
 
-/// Section filter tabs for CompLock Pack Studio.
+/// Section filter tabs for CompLock Pack Studio (4 tabs matching Rust v0.34.0).
 @derive(Copy, Eq, Show)
 pub enum CompLockSection {
     All
-    Hud
+    Base
     Effects
-    Lighting
-    Performance
-    Audio
-    Presets
+    Physics
 }
 
 pub fn CompLockSection.index(s: CompLockSection) -> u64 {
     match s {
         .All => 0u64
-        .Hud => 1u64
+        .Base => 1u64
         .Effects => 2u64
-        .Lighting => 3u64
-        .Performance => 4u64
-        .Audio => 5u64
-        .Presets => 6u64
+        .Physics => 3u64
     }
 }
 
 pub fn CompLockSection.from_index(i: u64) -> CompLockSection {
     match i {
-        1u64 => .Hud
+        1u64 => .Base
         2u64 => .Effects
-        3u64 => .Lighting
-        4u64 => .Performance
-        5u64 => .Audio
-        6u64 => .Presets
+        3u64 => .Physics
         _ => .All
     }
 }
 
-pub fn CompLockSection.label(s: CompLockSection) -> str {
+pub fn CompLockSection.label(s: CompLockSection, lang: Locale) -> str {
     match s {
-        .All => "All"
-        .Hud => "HUD++"
-        .Effects => "Effects"
-        .Lighting => "Lighting"
-        .Performance => "FPS"
-        .Audio => "Audio"
-        .Presets => "Presets"
+        .All => tr(lang, "complock.section.all")
+        .Base => tr(lang, "complock.section.base")
+        .Effects => tr(lang, "complock.section.effects")
+        .Physics => tr(lang, "complock.section.physics")
+    }
+}
+
+pub fn CompLockSection.shows_base(s: CompLockSection) -> bool {
+    s is .All || s is .Base
+}
+
+pub fn CompLockSection.shows_group(s: CompLockSection, group_id: str) -> bool {
+    match s {
+        .All => true
+        .Base => group_id == "engine"
+        .Effects => group_id == "effects"
+        .Physics => group_id == "physics" || group_id == "visibility"
     }
 }
 
@@ -70,7 +72,7 @@ pub struct CompLockPresetCard {
     pub summary: str
 }
 
-/// One toggleable option row inside CompLock Pack Studio.
+/// One toggleable option row inside CompLock Pack Studio (mirrors `PackLoad` options).
 @derive(Eq, Show)
 pub struct CompLockOptionRow {
     pub id: str
@@ -85,6 +87,13 @@ pub struct CompLockOptionRow {
     pub has_pak: bool = false
     pub choices: Vec<str> = []
     pub selected_choice: u64 = 0u64
+    pub how: Option<str> = .None
+    pub warn: Option<str> = .None
+    pub before_label: Option<str> = .None
+    pub after_label: Option<str> = .None
+    pub pak_bytes: u64 = 0u64
+    pub pak_revision: str = ""
+    pub choice_ids: Vec<str> = []
 }
 
 /// Typed messages for CompLock Pack Studio.
@@ -93,40 +102,87 @@ pub enum CompLockMsg {
     SelectPreset { id: str }
     ToggleOption { id: str }
     CycleOptionChoice { id: str }
+    SelectOptionChoice { opt_id: str, choice_id: str }
+    SelectHudChoice { idx: u64 }
     SetFov { value: str }
+    StepFov { delta: i64 }
     ToggleHudEnhanced
+    ToggleHudGallery
+    ToggleGroup { group_id: str }
+    TogglePreview { opt_id: str }
     ToggleCompareMode
     SetCompareSplit { split: f32 }
+    SetOptionCompareSplit { opt_id: str, split: f32 }
+    ToggleManifest
+    ResetDefaults
     StageChanges
     ApplyStaged
     UpdatePack
     RestoreBackup
+    InstallOptionPak { opt_id: str }
+    InstallHudPak
+    RequestRemoveAll
+    CancelRemoveAll
+    ConfirmRemoveAll
     OpenBuilderModal { kind: shiv_app.BuilderKind }
     CloseBuilderModal
+    CopyBuilderUrl
+    RestoreBuilderPak { kind: shiv_app.BuilderKind }
     AcceptBuilderUpload
     DiscardBuilderUpload
+    OpenExternalUrl { url: str }
+}
+
+/// Flags accompanying a loaded CompLock pack snapshot.
+@derive(Copy, Eq, Show)
+pub struct CompLockPackFlags {
+    pub can_restore: bool = false
+    pub outdated: bool = false
 }
 
 /// Complete state of the CompLock Pack Studio screen.
 pub struct CompLockState {
+    pub pack: Option<shiv_core.PackLoad> = .None
+    pub prefs: shiv_core.CompLockPreferences = shiv_core.CompLockPreferences {}
     pub section: CompLockSection = .All
     pub fov_value: str = "2.15"
-    pub fov_stops: Vec<str> = ["1.78", "2.00", "2.15", "2.30", "2.45"]
+    pub fov_default: str = "2.15"
+    pub fov_stops: Vec<str> = ["0", "1.85", "1.90", "1.95", "2.00", "2.05", "2.10", "2.15", "2.20", "2.25", "2.30", "2.35", "2.40", "2.45", "2.50", "2.55", "2.60"]
     pub hud_choice: u64 = 0u64
-    pub hud_enhanced: bool = true
+    pub hud_enhanced: bool = false
+    pub hud_gallery_open: bool = true
+    pub manifest_open: bool = false
     pub compare_mode: bool = false
-    pub compare_split: f32 = 0.52
+    pub compare_split: f32 = 0.50
+    pub compare_splits: Map<str, f32> = Map.new()
+    pub collapsed_groups: Set<str> = Set.new()
+    pub collapsed_previews: Set<str> = Set.new()
+    pub option_choices: Map<str, str> = Map.new()
     pub presets: Vec<CompLockPresetCard> = []
     pub active_preset_id: str = "esports-balanced"
     pub options: Vec<CompLockOptionRow> = []
+    pub installed_packs: Map<str, str> = Map.new()
+    pub pack_transfers: Map<str, f32> = Map.new()
+    pub toggling_options: Set<str> = Set.new()
     pub staged_diff: Vec<str> = []
     pub stage_status: CompLockStageStatus = .Clean
-    pub installed_version: Option<str> = .Some("2.15.0")
-    pub latest_version: str = "2.18.0"
+    pub installed_version: Option<str> = .None
+    pub latest_version: str = ""
+    pub offline: bool = false
+    pub outdated: bool = false
+    pub game_running: bool = false
+    pub remove_all_confirm: bool = false
     pub builder_modal_open: bool = false
     pub builder_kind: shiv_app.BuilderKind = .HpBars
+    pub bridge_port: Option<u16> = .None
+    pub bridge_url: Option<str> = .None
+    pub builder_busy: bool = false
+    pub builder_error: Option<str> = .None
+    pub builder_url_copied: bool = false
+    pub builder_hpbars_installed: Option<str> = .None
+    pub builder_hitsound_installed: Option<str> = .None
     pub pending_upload: Option<shiv_app.PendingBuilderUpload> = .None
-    pub can_restore: bool = true
+    pub can_restore: bool = false
     pub notice: Option<str> = .None
 }
 
@@ -135,42 +191,635 @@ pub fn complock_new() -> CompLockState {
     CompLockState {}
 }
 
-/// Rebuild the live `gameinfo.gi` staged diff lines from current options and FOV.
-pub fn complock_rebuild_diff(mut s: CompLockState) {
-    let diff: Vec<str> = [
-        "+ \"fov_scale\" \"${s.fov_value}\""
-    ]
-    for opt in s.options {
-        if opt.enabled {
-            let suffix = if !opt.choices.is_empty() && opt.selected_choice < opt.choices.len() {
-                " (${opt.choices[opt.selected_choice]})"
-            } else {
-                ""
+priv fn section_for_group(group_id: str) -> CompLockSection {
+    if group_id == "engine" {
+        .Base
+    } else if group_id == "effects" {
+        .Effects
+    } else if group_id == "physics" || group_id == "visibility" {
+        .Physics
+    } else {
+        .All
+    }
+}
+
+/// Convert `shiv_core.ConfigEntry` slice into `shiv_app.ConfigEntry` vec for pure calculators.
+priv fn core_entries_to_app(entries: [shiv_core.ConfigEntry]) -> Vec<shiv_app.ConfigEntry> {
+    let out: Vec<shiv_app.ConfigEntry> = []
+    for i in 0u64..entries.len() {
+        out.push(shiv_app.ConfigEntry {
+            path: entries[i].path.clone()
+            value: entries[i].value.clone()
+        })
+    }
+    out
+}
+
+priv fn core_pak_to_ref(pak: Option<shiv_core.Pak>) -> Option<shiv_app.PakRef> {
+    match pak {
+        .Some(pk) => .Some(shiv_app.PakRef {
+            title: pk.title.clone()
+            download_bytes: pk.download_size()
+        })
+        .None => .None
+    }
+}
+
+/// Build a `shiv_app.PackLoadRef` projection from `s.pack` for FPS gain, manifest, and profile entry math.
+pub fn complock_pack_ref(s: CompLockState) -> Option<shiv_app.PackLoadRef> {
+    let .Some(pk) = s.pack else { return .None }
+    let hud_ref: Option<shiv_app.HudRef> = match pk.data.hud {
+        .Some(h) => {
+            let cs: Vec<shiv_app.ChoiceRef> = []
+            for i in 0u64..h.choices.len() {
+                let c = h.choices[i]
+                cs.push(shiv_app.ChoiceRef {
+                    id: c.id.clone()
+                    title: c.title.clone()
+                    flag: c.flag.clone()
+                    is_default: c.is_default
+                    avg: c.avg.clone()
+                    low: c.low.clone()
+                    est_avg: c.est_avg.clone()
+                    est_low: c.est_low.clone()
+                    pak: core_pak_to_ref(c.pak)
+                    convars: core_entries_to_app(c.convars.view_of())
+                    off_convars: core_entries_to_app(c.off_convars.view_of())
+                })
             }
-            diff.push("+ enable ${opt.id}$suffix  // est ${opt.avg_gain} avg")
+            let enh_pak: Option<shiv_app.PakRef> = match pk.enhanced_hud {
+                .Some(eh) => core_pak_to_ref(eh.default_pak)
+                .None => .None
+            }
+            .Some(shiv_app.HudRef {
+                avg: h.avg.clone()
+                low: h.low.clone()
+                choices: cs
+                base_pak: core_pak_to_ref(h.default_pak)
+                enhanced_pak: enh_pak
+            })
+        }
+        .None => .None
+    }
+    let fov_ref: Option<shiv_app.FovRef> = match pk.data.gameinfo {
+        .Some(gi) => match gi.fov {
+            .Some(f) => .Some(shiv_app.FovRef {
+                cvar: f.cvar.clone()
+                default_value: f.default_val.clone()
+                from: f.from
+                to: f.to
+                by: f.by
+            })
+            .None => .None
+        }
+        .None => .None
+    }
+    let est_ref: Option<shiv_app.EstScaleRef> = match pk.data.est_scale {
+        .Some(es) => .Some(shiv_app.EstScaleRef { n: es.n, avg: es.avg, low: es.low })
+        .None => .None
+    }
+    let opt_refs: Vec<shiv_app.PackOptionRef> = []
+    for i in 0u64..pk.data.options.len() {
+        let o = pk.data.options[i]
+        let cs: Vec<shiv_app.ChoiceRef> = []
+        for j in 0u64..o.choices.len() {
+            let c = o.choices[j]
+            cs.push(shiv_app.ChoiceRef {
+                id: c.id.clone()
+                title: c.title.clone()
+                flag: c.flag.clone()
+                is_default: c.is_default
+                avg: c.avg.clone()
+                low: c.low.clone()
+                est_avg: c.est_avg.clone()
+                est_low: c.est_low.clone()
+                pak: core_pak_to_ref(c.pak)
+                convars: core_entries_to_app(c.convars.view_of())
+                off_convars: core_entries_to_app(c.off_convars.view_of())
+            })
+        }
+        opt_refs.push(shiv_app.PackOptionRef {
+            id: o.id.clone()
+            title: o.title.clone()
+            flag: o.flag.clone()
+            avg: o.avg.clone()
+            low: o.low.clone()
+            est_avg: o.est_avg.clone()
+            est_low: o.est_low.clone()
+            pak: core_pak_to_ref(o.pak)
+            choices: cs
+            convars: core_entries_to_app(o.convars.view_of())
+            off_convars: core_entries_to_app(o.off_convars.view_of())
+            off_comment_convars: core_entries_to_app(o.off_comment_convars.view_of())
+        })
+    }
+    let gi_avg: Option<str> = match pk.data.gameinfo { .Some(g) => g.avg.clone(), .None => .None }
+    let gi_low: Option<str> = match pk.data.gameinfo { .Some(g) => g.low.clone(), .None => .None }
+    let gi_cvars: Vec<shiv_app.ConfigEntry> = match pk.data.gameinfo {
+        .Some(g) => core_entries_to_app(g.convars.view_of())
+        .None => []
+    }
+    .Some(shiv_app.PackLoadRef {
+        baseline_entries: core_entries_to_app(pk.entries.view_of())
+        gameinfo_card_avg: gi_avg
+        gameinfo_card_low: gi_low
+        gameinfo_card_convars: gi_cvars
+        hud: hud_ref
+        fov: fov_ref
+        est_scale: est_ref
+        options: opt_refs
+    })
+}
+
+/// Set of currently enabled CompLock option IDs.
+pub fn complock_enabled_set(s: CompLockState) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in 0u64..s.options.len() {
+        if s.options[i].enabled {
+            out.insert(s.options[i].id.clone())
+        }
+    }
+    out
+}
+
+/// Compute estimated FPS gain `(avg_frac, low_frac)` using `shiv_app.estimate_fps_gain`.
+pub fn complock_estimated_fps(s: CompLockState) -> (f64, f64) {
+    let .Some(pref) = complock_pack_ref(s) else { return (0.0, 0.0) }
+    let enabled = complock_enabled_set(s)
+    shiv_app.estimate_fps_gain(pref, s.hud_choice, enabled, s.option_choices)
+}
+
+/// Resolve the current CompLock VPK + ConVar manifest via `shiv_app.resolve_manifest`.
+pub fn complock_resolved_manifest(s: CompLockState) -> shiv_app.ResolvedManifest {
+    let .Some(pref) = complock_pack_ref(s) else {
+        return shiv_app.ResolvedManifest { paks: [], convar_count: 0u64, total_bytes: 0u64 }
+    }
+    let enabled = complock_enabled_set(s)
+    shiv_app.resolve_manifest(pref, s.hud_choice, s.hud_enhanced, s.fov_value, enabled, s.option_choices)
+}
+
+/// Export UI-persisted CompLock preferences into `shiv_core.CompLockPreferences`.
+pub fn CompLockState.to_prefs(s: CompLockState) -> shiv_core.CompLockPreferences {
+    let cg: Vec<str> = []
+    let cg_items = s.collapsed_groups.items_view()
+    for i in 0u64..cg_items.len() { cg.push(cg_items[i].clone()) }
+    let cp: Vec<str> = []
+    let cp_items = s.collapsed_previews.items_view()
+    for i in 0u64..cp_items.len() { cp.push(cp_items[i].clone()) }
+    let hud_choice_id: Option<str> = match s.pack {
+        .Some(pk) => match pk.data.hud {
+            .Some(h) => if s.hud_choice < h.choices.len() { .Some(h.choices[s.hud_choice].id.clone()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    shiv_core.CompLockPreferences {
+        collapsed_previews: cp
+        hud_gallery_collapsed: !s.hud_gallery_open
+        collapsed_groups: cg
+        hud_enhanced: s.hud_enhanced
+        hud_choice: hud_choice_id
+    }
+}
+
+/// Restore persisted `shiv_core.CompLockPreferences` into `CompLockState`.
+pub fn CompLockState.apply_prefs(mut s: CompLockState, prefs: shiv_core.CompLockPreferences) {
+    s.collapsed_groups = Set.new()
+    for i in 0u64..prefs.collapsed_groups.len() {
+        s.collapsed_groups.insert(prefs.collapsed_groups[i].clone())
+    }
+    s.collapsed_previews = Set.new()
+    for i in 0u64..prefs.collapsed_previews.len() {
+        s.collapsed_previews.insert(prefs.collapsed_previews[i].clone())
+    }
+    s.hud_gallery_open = !prefs.hud_gallery_collapsed
+    s.hud_enhanced = prefs.hud_enhanced
+    if prefs.hud_choice is .Some(cid) {
+        if s.pack is .Some(pk) {
+            if pk.data.hud is .Some(h) {
+                for i in 0u64..h.choices.len() {
+                    if h.choices[i].id == cid {
+                        s.hud_choice = i
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Populate `CompLockState` from a resolved `shiv_core.PackLoad` snapshot.
+pub fn complock_apply_pack_load(
+    mut s: CompLockState,
+    pack: shiv_core.PackLoad,
+    installed_packs: Map<str, str>,
+    builder_hpbars: Option<str>,
+    builder_hitsound: Option<str>,
+    flags: CompLockPackFlags = CompLockPackFlags {},
+) {
+    s.installed_packs = installed_packs.clone()
+    s.builder_hpbars_installed = builder_hpbars.clone()
+    s.builder_hitsound_installed = builder_hitsound.clone()
+    s.can_restore = flags.can_restore
+    s.outdated = flags.outdated
+    s.offline = pack.origin is .Cache || pack.origin is .Baked
+    s.latest_version = pack.game.clone()
+    if !s.installed_packs.is_empty() && s.installed_version is .None {
+        s.installed_version = .Some(pack.game.clone())
+    }
+
+    // Derive FOV stops & default from PackLoad.
+    if pack.data.gameinfo is .Some(gi) {
+        if gi.fov is .Some(f) {
+            let fref = shiv_app.FovRef {
+                cvar: f.cvar.clone()
+                default_value: f.default_val.clone()
+                from: f.from
+                to: f.to
+                by: f.by
+            }
+            s.fov_stops = shiv_app.fov_stops(fref)
+            s.fov_default = f.default_val.clone()
+            if s.fov_value.is_empty() || !s.fov_stops.contains(s.fov_value) {
+                s.fov_value = if s.fov_stops.contains(f.default_val) { f.default_val.clone() } else { "2.15" }
+            }
+        }
+    }
+
+    // Build option rows from pack.data.options.
+    let rows: Vec<CompLockOptionRow> = []
+    for i in 0u64..pack.data.options.len() {
+        let o = pack.data.options[i]
+        let grp = o.group ?? "engine"
+        let choice_titles: Vec<str> = []
+        let choice_ids: Vec<str> = []
+        let def_idx: u64 = 0u64
+        for j in 0u64..o.choices.len() {
+            choice_titles.push(o.choices[j].title.clone())
+            choice_ids.push(o.choices[j].id.clone())
+            if o.choices[j].is_default { def_idx = j }
+        }
+        let picked_idx = if s.option_choices.lookup(o.id) is .Some(cid) {
+            let found = for j in 0u64..choice_ids.len() {
+                if choice_ids[j] == cid { break j }
+            } else { def_idx }
+            found
         } else {
-            diff.push("- disable ${opt.id}")
+            if !choice_ids.is_empty() {
+                s.option_choices.insert(o.id.clone(), choice_ids[def_idx].clone())
+            }
+            def_idx
+        }
+        let pak_bytes: u64 = match o.pak {
+            .Some(pk) => pk.download_size()
+            .None => if picked_idx < o.choices.len() {
+                match o.choices[picked_idx].pak {
+                    .Some(pk) => pk.download_size()
+                    .None => 0u64
+                }
+            } else { 0u64 }
+        }
+        let pak_rev: str = match o.pak {
+            .Some(pk) => shiv_core.complock_revision(pk)
+            .None => if picked_idx < o.choices.len() {
+                match o.choices[picked_idx].pak {
+                    .Some(pk) => shiv_core.complock_revision(pk)
+                    .None => ""
+                }
+            } else { "" }
+        }
+        let has_pak = o.pak.is_some() || pak_bytes > 0u64
+        let prev_en: Option<bool> = for j in 0u64..s.options.len() {
+            if s.options[j].id == o.id { break .Some(s.options[j].enabled) }
+        } else { .None }
+        let mod_id = "${shiv_core.COMPLOCK_MOD_PREFIX}${o.id}"
+        let enabled = prev_en ?? (o.default_on || s.installed_packs.contains(mod_id))
+        rows.push(CompLockOptionRow {
+            id: o.id.clone()
+            group: grp.clone()
+            section: section_for_group(grp)
+            title: o.title.clone()
+            author: (o.by ?? "deadlockconfig").clone()
+            detail: (o.text ?? "").clone()
+            enabled
+            avg_gain: (o.avg ?? "+0%").clone()
+            low_gain: (o.low ?? "+0%").clone()
+            has_pak
+            choices: choice_titles
+            selected_choice: picked_idx
+            how: o.how.clone()
+            warn: o.warn.clone()
+            before_label: o.before_label.clone()
+            after_label: o.after_label.clone()
+            pak_bytes
+            pak_revision: pak_rev
+            choice_ids
+        })
+    }
+    s.options = rows
+    s.pack = .Some(pack.clone())
+    complock_rebuild_diff(mut s)
+}
+
+/// Load the bundled CompLock pack from disk (`blood/shiv_core/assets/`) for offline/live seeding.
+pub fn complock_load_bundled_from_disk(mut s: CompLockState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(pack_json) = (try shiv_core.complock_bundled_json()) else { return false }
+    let gi_text: str = match (try shiv_core.complock_bundled_gameinfo()) {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+    let meta = shiv_core.ArtifactMeta {
+        schema: shiv_core.COMPLOCK_ARTIFACT_SCHEMA
+        model: shiv_core.COMPLOCK_MODEL_LEVEL
+        game: "bundled"
+        fetched: "bundled"
+        source: "bundled"
+        source_sha256: ""
+    }
+    if shiv_core.complock_build_pack_load(pack_json, meta, .Baked) is .Some(load) {
+        let final_load = load
+        if final_load.gameinfo_text.is_empty() && !gi_text.is_empty() {
+            final_load.gameinfo_text = gi_text
+            final_load.entries = shiv_core.complock_entries_of(final_load.gameinfo_text)
+        }
+        complock_apply_pack_load(
+            mut s,
+            final_load,
+            Map.new(),
+            .None,
+            .None,
+            CompLockPackFlags { can_restore: s.can_restore, outdated: false },
+        )
+        return true
+    }
+    false
+}
+
+/// Rebuild the live `gameinfo.gi` staged diff lines using `shiv_app.complock_profile_entries`.
+pub fn complock_rebuild_diff(mut s: CompLockState) {
+    let diff: Vec<str> = []
+    if complock_pack_ref(s) is .Some(pref) {
+        let enabled = complock_enabled_set(s)
+        let entries = shiv_app.complock_profile_entries(pref, s.hud_choice, s.fov_value, enabled, s.option_choices)
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            let key = if e.path.len() >= 2u64 { e.path[1u64] } else if !e.path.is_empty() { e.path[0u64] } else { "" }
+            match e.value {
+                .Some(val) => diff.push("+ \"$key\" \"$val\"")
+                .None => diff.push("- // $key")
+            }
+        }
+    } else {
+        diff.push("+ \"r_aspectratio\" \"${s.fov_value}\"")
+        for opt in s.options {
+            if opt.enabled {
+                diff.push("+ enable ${opt.id} // ${opt.avg_gain}")
+            } else {
+                diff.push("- disable ${opt.id}")
+            }
         }
     }
     s.staged_diff = diff
-    s.stage_status = .Staged
+    s.stage_status = if s.staged_diff.is_empty() { .Clean } else { .Staged }
 }
 
-/// Seed realistic CompLock presets, options, staged diff, and optional compare mode.
+priv fn make_sample_pak(title: str, fname: str, csize: u64, crc: u32) -> shiv_core.Pak {
+    shiv_core.Pak {
+        title: title.clone()
+        parts: [shiv_core.Part { name: fname.clone(), size: csize * 2u64, crc, csize, urls: [] }]
+    }
+}
+
+/// Build an in-memory realistic `shiv_core.PackLoad` for offline showcase scenes and tests.
+priv fn build_sample_pack_load() -> shiv_core.PackLoad {
+    let hud_variants: std.OrderedMap<str, shiv_core.Pak> = std.OrderedMap.new()
+    hud_variants.insert("cumulative", make_sample_pak("CompLock HUD++ (Cumulative)", "pak01_dir.vpk", 4_820_000u64, 0xA1B2C3D4u32))
+    hud_variants.insert("hidden", make_sample_pak("CompLock HUD++ (Hidden)", "pak01_dir.vpk", 4_790_000u64, 0xB2C3D4E5u32))
+    let hud = shiv_core.Hud {
+        id: "hud"
+        title: "HUD++"
+        by: .Some("hoppcx & jcstani")
+        link: .Some("https://deadlockconfig.com")
+        text: .Some("Streamlined combat HUD with clearer soul orbs, stamina segments, and damage number controls.")
+        avg: .Some("+3%")
+        low: .Some("+5%")
+        default_pak: .Some(make_sample_pak("CompLock HUD++ Base", "pak01_dir.vpk", 4_850_000u64, 0x99887766u32))
+        variants: hud_variants
+        choices: [
+            shiv_core.Choice {
+                id: "vanilla"
+                title: "Vanilla"
+                text: .Some("Stock floating damage numbers with HUD++ frame.")
+                avg: .Some("+0%")
+                low: .Some("+0%")
+                is_default: true
+                clip_mp4: .Some("https://deadlockconfig.com/clips/damage-vanilla")
+            },
+            shiv_core.Choice {
+                id: "cumulative"
+                title: "Cumulative"
+                text: .Some("Stacks rapid hits into one readable counter.")
+                avg: .Some("+2%")
+                low: .Some("+4%")
+                flag: .Some("cumulative")
+                clip_mp4: .Some("https://deadlockconfig.com/clips/damage-cumulative")
+            },
+            shiv_core.Choice {
+                id: "hidden"
+                title: "Hidden"
+                text: .Some("Hides floating damage popups for clearest sightlines.")
+                avg: .Some("+4%")
+                low: .Some("+6%")
+                flag: .Some("hidden")
+                clip_mp4: .Some("https://deadlockconfig.com/clips/damage-hidden")
+            },
+        ]
+        shots: [
+            shiv_core.PreviewShot { area: "combat", src: "hud-combat", title: "Teamfight clarity", caption: "Clean overhead bars and trimmed screen-edge clutter.", alt: "HUD++ combat view" },
+            shiv_core.PreviewShot { area: "shop", src: "hud-shop", title: "Compact lane HUD", caption: "High-contrast stamina ticks and crisp soul counter.", alt: "HUD++ lane view" },
+        ]
+    }
+    let enh_variants: std.OrderedMap<str, shiv_core.Pak> = std.OrderedMap.new()
+    let enh_crcs: std.OrderedMap<str, u32> = std.OrderedMap.new()
+    let enh = shiv_core.EnhancedHud {
+        game: "2026.12"
+        fetched: "2026-12-24"
+        patches_sha256: "sample"
+        enhancements: [
+            shiv_core.HudEnhancement { id: "soul-ring", title: "Soul ring accent", desc: "High-contrast secure/deny ring." },
+            shiv_core.HudEnhancement { id: "stamina-bars", title: "Crisp stamina ticks", desc: "Sharp dash recharge segments." },
+        ]
+        default_pak: .Some(make_sample_pak("Enhanced HUD++", "pak01_dir.vpk", 5_010_000u64, 0x11223344u32))
+        variants: enh_variants
+        variant_upstream_crcs: enh_crcs
+    }
+    let gi_card = shiv_core.GameinfoCard {
+        id: "gameinfo"
+        title: "CompLock gameinfo.gi"
+        by: .Some("hoppcx & jcstani")
+        avg: .Some("+14%")
+        low: .Some("+19%")
+        convars: [
+            shiv_core.ConfigEntry { path: ["ConVars", "r_ssao"], value: .Some("0") },
+            shiv_core.ConfigEntry { path: ["ConVars", "r_shadows"], value: .Some("0") },
+            shiv_core.ConfigEntry { path: ["ConVars", "r_particle_max_detail_level"], value: .Some("1") },
+        ]
+        fov: .Some(shiv_core.Fov {
+            cvar: "r_aspectratio"
+            default_val: "2.15"
+            from: 1.85
+            to: 2.60
+            by: 0.05
+            src: .Some("fov.webp")
+            src_at: .Some(2.60)
+            alt: .Some("Deadlock FOV preview")
+        })
+    }
+    let groups: Vec<shiv_core.ComplockGroup> = [
+        shiv_core.ComplockGroup { id: "engine", title: "Engine fixes", text: "Less work per frame. Nothing looks or sounds different." },
+        shiv_core.ComplockGroup { id: "effects", title: "Effects and map", text: "Less to draw. These change how the game looks." },
+        shiv_core.ComplockGroup { id: "physics", title: "Physics", text: "Less to simulate. Some things stop moving." },
+        shiv_core.ComplockGroup { id: "visibility", title: "Visibility", text: "Easier to read in a fight." },
+    ]
+    let options: Vec<shiv_core.PackOption> = [
+        shiv_core.PackOption {
+            id: "no-fog"
+            group: .Some("engine")
+            title: "Disable volumetric & gradient fog"
+            by: .Some("deadlockconfig")
+            avg: .Some("+6%")
+            low: .Some("+9%")
+            default_on: true
+            text: .Some("Strips heavy atmospheric fog passes while keeping lane silhouettes sharp.")
+            how: .Some("Sets SceneSystem fog flags and disables volumetric fog scatter in gameinfo.gi.")
+            convars: [
+                shiv_core.ConfigEntry { path: ["SceneSystem", "VolumetricFog"], value: .Some("0") },
+                shiv_core.ConfigEntry { path: ["SceneSystem", "CubemapFog"], value: .Some("0") },
+            ]
+        },
+        shiv_core.PackOption {
+            id: "particles"
+            group: .Some("effects")
+            title: "Low-overdraw combat particles"
+            by: .Some("deadlockconfig")
+            avg: .Some("+11%")
+            low: .Some("+16%")
+            default_on: true
+            text: .Some("Keeps hero ability telegraphs crisp while pruning dense ambient smoke & sparks.")
+            how: .Some("Installs trimmed particle VPK into reserved CompLock slot and lowers ambient particle cap.")
+            warn: .Some("Some decorative map embers and chimney smoke are removed.")
+            before_label: .Some("Stock")
+            after_label: .Some("CompLock")
+            pak: .Some(make_sample_pak("Low-Overdraw Particles", "pak02_dir.vpk", 6_420_000u64, 0x22334455u32))
+            convars: [
+                shiv_core.ConfigEntry { path: ["ConVars", "r_particle_max_detail_level"], value: .Some("0") },
+            ]
+            choices: [
+                shiv_core.Choice { id: "balanced", title: "Balanced", is_default: true, avg: .Some("+9%"), low: .Some("+13%") },
+                shiv_core.Choice { id: "ultra", title: "Ultra Low", avg: .Some("+13%"), low: .Some("+18%") },
+            ]
+        },
+        shiv_core.PackOption {
+            id: "flat-lighting"
+            group: .Some("effects")
+            title: "Flat readability lighting"
+            by: .Some("comp_lab")
+            avg: .Some("+8%")
+            low: .Some("+10%")
+            default_on: true
+            text: .Some("Disables SSAO and evens out deep shadow contrast inside Midtown tunnels.")
+            how: .Some("Disables r_ssao and trims world shadow cascades in gameinfo.gi.")
+            before_label: .Some("Stock")
+            after_label: .Some("CompLock")
+            convars: [
+                shiv_core.ConfigEntry { path: ["ConVars", "r_ssao"], value: .Some("0") },
+                shiv_core.ConfigEntry { path: ["ConVars", "r_drawmodeldecals"], value: .Some("0") },
+            ]
+        },
+        shiv_core.PackOption {
+            id: "ragdoll-trim"
+            group: .Some("physics")
+            title: "Simplified ragdoll & prop physics"
+            by: .Some("deadlockconfig")
+            avg: .Some("+5%")
+            low: .Some("+8%")
+            default_on: true
+            text: .Some("Skips off-lane breakable prop physics and settles ragdolls immediately.")
+            how: .Some("Installs lightweight prop physics overrides and lowers solver substeps.")
+            pak: .Some(make_sample_pak("Prop & Ragdoll Trim", "pak03_dir.vpk", 2_140_000u64, 0x33445566u32))
+            convars: [
+                shiv_core.ConfigEntry { path: ["ConVars", "cl_ragdoll_limit"], value: .Some("0") },
+            ]
+        },
+        shiv_core.PackOption {
+            id: "clean-sky"
+            group: .Some("visibility")
+            title: "High-contrast silhouettes & clean sky"
+            by: .Some("sightline_dev")
+            avg: .Some("+3%")
+            low: .Some("+5%")
+            default_on: false
+            text: .Some("Removes visual bloom and skybox clutter for instant Vindicta / Grey Talon tracking.")
+            how: .Some("Applies stripped skybox VPK and disables post-process bloom.")
+            pak: .Some(make_sample_pak("Clean Skybox", "pak04_dir.vpk", 3_180_000u64, 0x44556677u32))
+            convars: [
+                shiv_core.ConfigEntry { path: ["ConVars", "mat_disable_bloom"], value: .Some("1") },
+            ]
+        },
+    ]
+    shiv_core.PackLoad {
+        origin: .Live
+        compat: .Adopted
+        game: "2026.12"
+        revision: .Some(18u64)
+        fetched: "2026-12-24"
+        source_sha256: "sample"
+        gameinfo_text: ""
+        data: shiv_core.PackData {
+            est_scale: .Some(shiv_core.EstScale { n: 4.0, avg: 0.85, low: 0.88 })
+            hud: .Some(hud)
+            gameinfo: .Some(gi_card)
+            groups
+            options
+        }
+        entries: [
+            shiv_core.ConfigEntry { path: ["ConVars", "r_aspectratio"], value: .Some("2.15") },
+            shiv_core.ConfigEntry { path: ["ConVars", "r_ssao"], value: .Some("0") },
+            shiv_core.ConfigEntry { path: ["ConVars", "r_shadows"], value: .Some("0") },
+        ]
+        enhanced_hud: .Some(enh)
+    }
+}
+
+/// Seed realistic CompLock PackLoad, options, staged diff, and installed pack state for showcase scenes.
 pub fn seed_complock_sample(mut s: CompLockState) {
     s.section = .All
     s.fov_value = "2.15"
-    s.fov_stops = ["1.78", "2.00", "2.15", "2.30", "2.45"]
-    s.hud_choice = 0u64
+    s.hud_choice = 1u64
     s.hud_enhanced = true
+    s.hud_gallery_open = false
+    s.manifest_open = false
     s.compare_mode = false
-    s.compare_split = 0.52
+    s.compare_split = 0.50
+    s.compare_splits = Map.new()
+    s.collapsed_groups = Set.new()
+    s.collapsed_previews = Set.new()
+    s.collapsed_previews.insert("flat-lighting")
+    s.collapsed_previews.insert("ragdoll-trim")
+    s.collapsed_previews.insert("clean-sky")
+    s.option_choices = Map.new()
     s.active_preset_id = "esports-balanced"
-    s.installed_version = .Some("2.15.0")
-    s.latest_version = "2.18.0"
+    s.installed_version = .Some("2026.12")
+    s.latest_version = "2026.12"
     s.can_restore = true
     s.notice = .None
+    s.remove_all_confirm = false
     s.builder_modal_open = false
+    s.bridge_port = .None
+    s.bridge_url = .None
+    s.builder_error = .None
+    s.builder_hpbars_installed = .Some("Custom Brass HP Bar")
+    s.builder_hitsound_installed = .None
     s.pending_upload = .None
     s.presets = [
         CompLockPresetCard {
@@ -198,74 +847,18 @@ pub fn seed_complock_sample(mut s: CompLockState) {
             summary: "Aggressive geometry/effect trim tuned for 240+ Hz competitive play."
         },
     ]
-    s.options = [
-        CompLockOptionRow {
-            id: "hud-pp"
-            group: "HUD"
-            section: .Hud
-            title: "HUD++ Compact Healthbars"
-            author: "deadlockconfig"
-            detail: "Refined segmented bars, stamina ticks, and legible spirit shield glow."
-            enabled: true
-            avg_gain: "+2%"
-            low_gain: "+4%"
-            has_pak: true
-            choices: ["Compact", "Classic", "Colorblind"]
-            selected_choice: 0u64
-        },
-        CompLockOptionRow {
-            id: "particles"
-            group: "Effects"
-            section: .Effects
-            title: "Low-Overdraw Combat Particles"
-            author: "deadlockconfig"
-            detail: "Keeps hero ability rings crisp while trimming dense smoke & spark layers."
-            enabled: true
-            avg_gain: "+11%"
-            low_gain: "+16%"
-            has_pak: true
-            choices: ["Balanced", "Ultra Low"]
-            selected_choice: 0u64
-        },
-        CompLockOptionRow {
-            id: "lighting-flat"
-            group: "Lighting"
-            section: .Lighting
-            title: "Flat Readability Lighting"
-            author: "comp_lab"
-            detail: "Disables SSAO and softens heavy skylight contrast in Midtown tunnels."
-            enabled: true
-            avg_gain: "+8%"
-            low_gain: "+10%"
-            has_pak: false
-        },
-        CompLockOptionRow {
-            id: "fps-cull"
-            group: "Performance"
-            section: .Performance
-            title: "Background Prop Culling"
-            author: "deadlockconfig"
-            detail: "Skips off-lane decorative props and far dynamic decals."
-            enabled: true
-            avg_gain: "+7%"
-            low_gain: "+9%"
-            has_pak: false
-        },
-        CompLockOptionRow {
-            id: "audio-focus"
-            group: "Audio"
-            section: .Audio
-            title: "Competitive Footstep EQ"
-            author: "sound_ops"
-            detail: "Attenuates ambient wind loops so dashes and parries cut through clearly."
-            enabled: false
-            avg_gain: "+0%"
-            low_gain: "+1%"
-            has_pak: true
-        },
-    ]
-    complock_rebuild_diff(mut s)
-    s.stage_status = if s.staged_diff.is_empty() { .Clean } else { .Staged }
+    let installed: Map<str, str> = Map.new()
+    installed.insert("complock-hud", "crc32:99887766")
+    installed.insert("complock-particles", "crc32:00000001")
+    complock_apply_pack_load(
+        mut s,
+        build_sample_pack_load(),
+        installed,
+        .Some("Custom Brass HP Bar"),
+        .None,
+        CompLockPackFlags { can_restore: true, outdated: false },
+    )
+    s.prefs = s.to_prefs()
 }
 
 /// Handle a `CompLockMsg`.
@@ -283,15 +876,14 @@ pub fn update_complock(
             s.active_preset_id = id.clone()
             for i in 0u64..s.options.len() {
                 if id == "clarity-light" {
-                    s.options[i].enabled = s.options[i].id == "hud-pp" || s.options[i].id == "particles"
+                    s.options[i].enabled = s.options[i].group == "engine" || s.options[i].id == "particles"
                 } else if id == "max-frames" {
-                    s.options[i].enabled = s.options[i].id != "audio-focus"
+                    s.options[i].enabled = true
                 } else {
-                    s.options[i].enabled = s.options[i].id != "audio-focus"
+                    s.options[i].enabled = s.options[i].id != "clean-sky"
                 }
             }
             complock_rebuild_diff(mut s)
-            s.notice = .Some("Staged preset '$id' — review diff before applying.")
         }
         .ToggleOption { id } => {
             for i in 0u64..s.options.len() {
@@ -304,73 +896,173 @@ pub fn update_complock(
         .CycleOptionChoice { id } => {
             for i in 0u64..s.options.len() {
                 if s.options[i].id == id && !s.options[i].choices.is_empty() {
-                    s.options[i].selected_choice = (s.options[i].selected_choice + 1u64) % s.options[i].choices.len()
+                    let next_idx = (s.options[i].selected_choice + 1u64) % s.options[i].choices.len()
+                    s.options[i].selected_choice = next_idx
+                    if next_idx < s.options[i].choice_ids.len() {
+                        s.option_choices.insert(id.clone(), s.options[i].choice_ids[next_idx].clone())
+                    }
                 }
             }
+            complock_rebuild_diff(mut s)
+        }
+        .SelectOptionChoice { opt_id, choice_id } => {
+            s.option_choices.insert(opt_id.clone(), choice_id.clone())
+            for i in 0u64..s.options.len() {
+                if s.options[i].id == opt_id {
+                    for j in 0u64..s.options[i].choice_ids.len() {
+                        if s.options[i].choice_ids[j] == choice_id {
+                            s.options[i].selected_choice = j
+                        }
+                    }
+                }
+            }
+            complock_rebuild_diff(mut s)
+        }
+        .SelectHudChoice { idx } => {
+            s.hud_choice = idx
+            s.prefs = s.to_prefs()
             complock_rebuild_diff(mut s)
         }
         .SetFov { value } => {
             s.fov_value = value
             complock_rebuild_diff(mut s)
         }
+        .StepFov { delta } => {
+            if !s.fov_stops.is_empty() {
+                let cur = for i in 0u64..s.fov_stops.len() {
+                    if s.fov_stops[i] == s.fov_value { break i }
+                } else { 0u64 }
+                let raw = cur.to_i64() + delta
+                let max_i = (s.fov_stops.len() - 1u64).to_i64()
+                let clamped = if raw < 0i64 { 0i64 } else if raw > max_i { max_i } else { raw }
+                s.fov_value = s.fov_stops[clamped.to_u64()].clone()
+                complock_rebuild_diff(mut s)
+            }
+        }
         .ToggleHudEnhanced => {
             s.hud_enhanced = !s.hud_enhanced
+            s.prefs = s.to_prefs()
             complock_rebuild_diff(mut s)
+        }
+        .ToggleHudGallery => {
+            s.hud_gallery_open = !s.hud_gallery_open
+            s.prefs = s.to_prefs()
+        }
+        .ToggleGroup { group_id } => {
+            if s.collapsed_groups.contains(group_id) {
+                let _ = s.collapsed_groups.remove(group_id)
+            } else {
+                let _ = s.collapsed_groups.insert(group_id)
+            }
+            s.prefs = s.to_prefs()
+        }
+        .TogglePreview { opt_id } => {
+            if s.collapsed_previews.contains(opt_id) {
+                let _ = s.collapsed_previews.remove(opt_id)
+            } else {
+                let _ = s.collapsed_previews.insert(opt_id)
+            }
+            s.prefs = s.to_prefs()
         }
         .ToggleCompareMode => {
             s.compare_mode = !s.compare_mode
+            if s.compare_mode {
+                let _ = s.collapsed_previews.remove("particles")
+            }
         }
         .SetCompareSplit { split } => {
-            s.compare_split = if split < 0.1 { 0.1 } else if split > 0.9 { 0.9 } else { split }
+            s.compare_split = std.num.clamp(split, 0.05, 0.95)
+        }
+        .SetOptionCompareSplit { opt_id, split } => {
+            let clamped = std.num.clamp(split, 0.05, 0.95)
+            s.compare_splits.insert(opt_id, clamped)
+        }
+        .ToggleManifest => {
+            s.manifest_open = !s.manifest_open
+        }
+        .ResetDefaults => {
+            s.fov_value = s.fov_default.clone()
+            s.hud_choice = 0u64
+            s.hud_enhanced = false
+            for i in 0u64..s.options.len() {
+                s.options[i].enabled = i < 3u64
+            }
+            complock_rebuild_diff(mut s)
         }
         .StageChanges => {
             complock_rebuild_diff(mut s)
-            s.notice = .Some("Staged ${count_noun(s.staged_diff.len(), "gameinfo.gi change", "gameinfo.gi changes")}.")
         }
         .ApplyStaged => {
             s.stage_status = .Applied
             s.installed_version = .Some(s.latest_version.clone())
             s.can_restore = true
-            s.notice = .Some("Applied CompLock pack changes in place with backup.")
         }
         .UpdatePack => {
             s.installed_version = .Some(s.latest_version.clone())
             s.stage_status = .Applied
-            s.notice = .Some("Updated CompLock pack to v${s.latest_version}.")
         }
         .RestoreBackup => {
             s.stage_status = .Clean
-            s.notice = .Some("Restored previous gameinfo.gi backup.")
+        }
+        .InstallOptionPak { opt_id } => {
+            let mod_id = "${shiv_core.COMPLOCK_MOD_PREFIX}$opt_id"
+            for i in 0u64..s.options.len() {
+                if s.options[i].id == opt_id {
+                    s.options[i].enabled = true
+                    s.installed_packs.insert(mod_id.clone(), s.options[i].pak_revision.clone())
+                }
+            }
+            complock_rebuild_diff(mut s)
+        }
+        .InstallHudPak => {
+            s.installed_packs.insert("complock-hud", "installed")
+        }
+        .RequestRemoveAll => {
+            s.remove_all_confirm = true
+        }
+        .CancelRemoveAll => {
+            s.remove_all_confirm = false
+        }
+        .ConfirmRemoveAll => {
+            s.remove_all_confirm = false
+            s.installed_packs = Map.new()
+            s.installed_version = .None
+            s.stage_status = .Clean
         }
         .OpenBuilderModal { kind } => {
             s.builder_kind = kind
             s.builder_modal_open = true
-            s.pending_upload = .Some(shiv_app.PendingBuilderUpload {
-                kind
-                staged_path: "/tmp/shiv-builder-pending.vpk"
-                byte_len: 2_457_600u64
-                existing_name: .Some(match kind {
-                    .HpBars => "Custom Brass HP Bar"
-                    .Hitsound => "Crisp Bell Hitsound"
-                })
-                existing_pak: .Some("pak01_dir.vpk")
-            })
+            s.builder_error = .None
+            s.builder_url_copied = false
+            // Never fabricate a fake pending upload; real POSTed uploads arrive via BuilderUploadPending.
+            s.pending_upload = .None
         }
         .CloseBuilderModal => {
             s.builder_modal_open = false
+            s.bridge_port = .None
+            s.bridge_url = .None
+            s.builder_url_copied = false
+        }
+        .CopyBuilderUrl => {
+            s.builder_url_copied = true
+        }
+        .RestoreBuilderPak { kind: _ } => {
+            s.builder_busy = false
         }
         .AcceptBuilderUpload => {
-            if s.pending_upload is .Some(u) {
-                let uname = u.existing_name ?? "Custom Builder Pack"
-                s.notice = .Some("Queued custom builder pack '$uname' (${shiv_app.fmt_bytes(u.byte_len)}).")
+            let taken = std.mem.replace(mut s.pending_upload, .None)
+            if taken is .Some(u) {
+                match u.kind {
+                    .HpBars => s.builder_hpbars_installed = .Some((u.existing_name ?? "Custom HP Bars").clone())
+                    .Hitsound => s.builder_hitsound_installed = .Some((u.existing_name ?? "Custom Hitsound").clone())
+                }
             }
-            s.pending_upload = .None
             s.builder_modal_open = false
         }
         .DiscardBuilderUpload => {
             s.pending_upload = .None
             s.builder_modal_open = false
-            s.notice = .Some("Discarded pending builder upload.")
         }
+        .OpenExternalUrl { url: _ } => {}
     }
 }

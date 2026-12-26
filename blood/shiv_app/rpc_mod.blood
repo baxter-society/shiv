@@ -241,3 +241,188 @@ pub fn RpcSession.next_activity(
     let changed: bool = s.last_sent_activity != .Some(act.clone()) || s.last_timer_bucket != bucket
     (act, changed, bucket)
 }
+
+/// Convert `shiv_core.DiscordRpcSettings` into `shiv_app.DiscordRpcSettings`.
+pub fn rpc_settings_from_core(s: shiv_core.DiscordRpcSettings) -> DiscordRpcSettings {
+    let style: HeroPortraitStyle = match s.hero_portrait_style {
+        .Normal => .Normal,
+        .Gloat => .Gloat,
+        .Critical => .Critical,
+        .Icon => .Icon,
+        .FullBody => .FullBody,
+    }
+    let site: Option<TrackerSite> = match s.profile_button_site {
+        .Some(.DeadlockLabs) => .Some(.DeadlockLabs),
+        .Some(.Deadchaps) => .Some(.Deadchaps),
+        .Some(.Statlocker) => .Some(.Statlocker),
+        .Some(.DeadlockApi) => .Some(.DeadlockApi),
+        .None => .None,
+    }
+    DiscordRpcSettings {
+        enabled: s.enabled,
+        show_hero_image: s.show_hero_image,
+        show_match_timer: s.show_match_timer,
+        hero_portrait_style: style,
+        profile_button_site: site,
+    }
+}
+
+/// Live Discord Rich Presence runner pairing `RpcSession`, hero-asset cache, and `DiscordIpcClient`.
+pub linear struct RpcRunner {
+    pub session: RpcSession,
+    client: Option<DiscordIpcClient>,
+    hero_cache: Map<str, shiv_api.HeroAsset>,
+    last_connect_try_ns: u64,
+}
+
+/// Create a fresh `RpcRunner` anchored at the current wall-clock epoch.
+pub fn RpcRunner.new(session_start_epoch: i64) -> RpcRunner {
+    RpcRunner {
+        session: RpcSession.new(session_start_epoch),
+        client: .None,
+        hero_cache: Map.new(),
+        last_connect_try_ns: 0u64,
+    }
+}
+
+priv fn close_opt_client(move opt: Option<DiscordIpcClient>) needs { shiv_platform.PlatformSys } {
+    match move opt {
+        .Some(c) => c.close()
+        .None => {}
+    }
+}
+
+/// Disconnect any active Discord IPC client (best-effort `clear_activity` + `close`).
+pub fn RpcRunner.disconnect(mut r: RpcRunner) needs { shiv_platform.PlatformSys } {
+    let prev = std.mem.replace(mut r.client, .None)
+    match move prev {
+        .Some(c) => {
+            let _ = (try c.clear_activity()).is_ok()
+            c.close()
+        }
+        .None => {}
+    }
+    r.session.last_sent_activity = .None
+    r.session.last_timer_bucket = .None
+}
+
+/// Advance one poll tick: tail `log_path`, fetch hero portrait if needed, connect/publish to Discord IPC.
+pub fn RpcRunner.step(
+    mut r: RpcRunner,
+    log_path: str,
+    config: RpcConfig,
+) -> RpcStatus needs {
+    shiv_platform.PlatformSys,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} {
+    let now_ns: u64 = std.sys.Clock.now()
+    if !r.session.poll_log(log_path, now_ns) {
+        r.disconnect()
+        let st: RpcStatus = .WaitingForLog
+        r.session.last_status = .Some(st.clone())
+        return st
+    }
+    let hero_asset: Option<shiv_api.HeroAsset> = if config.settings.show_hero_image {
+        match r.session.game.hero_key {
+            .Some(hk) => match r.hero_cache.get_cloned(hk) {
+                .Some(cached) => .Some(cached),
+                .None => {
+                    let fetched = (try shiv_api.fetch_hero_asset(hk)).ok() ?? shiv_api.HeroAsset.fallback(hk)
+                    r.hero_cache.insert(hk.clone(), fetched.clone())
+                    .Some(fetched)
+                },
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let (act, changed, bucket) = r.session.next_activity(config, hero_asset, now_ns)
+    let summary: str = act.details.clone() ?? "Deadlock"
+
+    let just_connected = false
+    if r.client.is_none() {
+        let should_try = r.last_connect_try_ns == 0u64
+            || (now_ns >= r.last_connect_try_ns && (now_ns - r.last_connect_try_ns) >= RPC_DISCORD_RETRY_NS)
+        if should_try {
+            r.last_connect_try_ns = now_ns
+            if (try discord_ipc_connect(DEFAULT_DISCORD_APP_ID)) is .Ok(c) {
+                let old = std.mem.replace(mut r.client, .Some(move c))
+                close_opt_client(move old)
+                just_connected = true
+            }
+        }
+    }
+    let conn_opt = std.mem.replace(mut r.client, .None)
+    let .Some(c) = move conn_opt else {
+        let st: RpcStatus = .ConnectingDiscord { summary }
+        r.session.last_status = .Some(st.clone())
+        return st
+    }
+    if changed || just_connected {
+        let send_res = try c.set_activity(act)
+        if send_res is .Err(_) {
+            c.close()
+            r.session.last_sent_activity = .None
+            r.session.last_timer_bucket = .None
+            let st: RpcStatus = .ConnectingDiscord { summary }
+            r.session.last_status = .Some(st.clone())
+            return st
+        }
+        r.session.last_sent_activity = .Some(act)
+        r.session.last_timer_bucket = bucket
+    }
+    let put_back = std.mem.replace(mut r.client, .Some(move c))
+    close_opt_client(move put_back)
+    let st: RpcStatus = .Connected { summary }
+    r.session.last_status = .Some(st.clone())
+    st
+}
+
+/// Close `RpcRunner` cleanly, clearing any active Discord Rich Presence.
+pub fn RpcRunner.close(move r: RpcRunner) needs { shiv_platform.PlatformSys } {
+    r.disconnect()
+    let RpcRunner { client, .. } = move r
+    close_opt_client(move client)
+}
+
+/// Blocking headless Discord RPC loop for `shiv rpc` and `shiv --launch-with-command`.
+/// Runs until `should_continue()` returns false, polling `log_path` every `RPC_LOG_POLL_NS`.
+pub fn run_rpc_headless(
+    log_path: str,
+    config: RpcConfig,
+    should_continue: || -> bool,
+    on_status: RpcStatus -> (),
+) needs {
+    shiv_platform.PlatformSys,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} {
+    let start_epoch: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let runner = RpcRunner.new(start_epoch)
+    defer runner.close()
+    let last_reported: Option<RpcStatus> = .None
+    while should_continue() {
+        let st = runner.step(log_path, config)
+        if last_reported != .Some(st.clone()) {
+            on_status(st.clone())
+            last_reported = .Some(st)
+        }
+        std.sys.Clock.sleep(std.time.nanos(RPC_LOG_POLL_NS))
+    }
+}

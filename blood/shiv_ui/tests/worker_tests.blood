@@ -310,11 +310,11 @@ test "emit_effects_for_msg covers all 9 screens and shell actions" {
     assert is_prefs_saving_msg(.ToggleQuickPolarity)
     assert is_prefs_saving_msg(.Browse { msg: .ToggleViewMode })
     assert is_prefs_saving_msg(.Settings { msg: .SetColorMode { mode: .Light } })
-    assert has_tag(v, "toggle_rpc")
+    assert has_tag(v, "sync_rpc")
     assert has_tag(v, "check_self_update")
     assert has_tag(v, "apply_self_update")
     assert has_tag(v, "delete_all_mods")
-    assert has_tag(v, "restore_danger_backup")
+    assert has_tag(v, "reset_all_configs")
 }
 
 test "apply_worker_event updates ShellState across all event variants" {
@@ -571,5 +571,144 @@ test "worker_types and pure worker_apply paths contain zero blocking I/O" {
         assert !pure_prefix.contains("std.sys.Fs")
         assert !pure_prefix.contains("std.sys.Net")
         assert !pure_prefix.contains("std.sys.Process")
+    }
+}
+
+test "RepairState defaults are zero-init, live mode never falls back to sample data" {
+    let s = RepairState {}
+    assert s.game_build is .None
+    assert s.overlay_state is .Absent
+    assert !s.can_undo
+    assert s.backup_count == 0u64
+    assert !s.is_sample
+    assert s.mods.is_empty()
+
+    let cmds = ui.Cmds.new<RepairMsg>()
+    // In live mode (is_sample == false), ApplyFixes does not fabricate .Current state.
+    update_repair(mut s, .ApplyFixes, mut cmds)
+    assert s.phase is .Applying
+    assert s.overlay_state is .Absent
+
+    // Filter, tab, modal, and diagnostics JSON helpers work cleanly.
+    update_repair(mut s, .SetTab { tab: .Conflicts }, mut cmds)
+    assert s.tab is .Conflicts
+    update_repair(mut s, .SetFilter { filter: .Fixable }, mut cmds)
+    assert s.filter is .Fixable
+    let diag = repair_diagnostics_json(s)
+    assert diag.contains("\"overlay_state\":\"absent\"")
+}
+
+test "ui_prefs.json enforces 4096-byte cap and ui_asset_candidates_with_exe resolves exe-relative share dir" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-prefs-cap-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let sp = std.path.join(tmp.path(), "settings.json")
+        let ui_p = std.path.join(tmp.path(), "ui_prefs.json")
+        let huge = Vec.filled<u8>(5000u64, 32u8)
+        std.sys.Fs.write(ui_p, huge)?
+        assert load_ui_prefs_from(sp) is .None
+
+        let cands = ui_asset_candidates_with_exe("brand-mark.png", .Some("/usr/local/bin/shiv"))
+        let found = for i in 0u64..cands.len() {
+            if cands[i] == "/usr/local/share/shiv/ui-assets/brand-mark.png" { break true }
+        } else {
+            false
+        }
+        assert found
+    }
+}
+
+test "zero-stub worker handlers: PeekDanger, PersistRepairOptOut, SaveAppSettings, ConflictsReportScanned, ResetAllConfigs, RpcRunner, deep links" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        shiv_platform.PlatformSys
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-worker-parity-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        make_temp_game_fixture(root)?
+        let settings_path = std.path.join(root, "settings.json")
+        let cache_dir = std.path.join(root, "cache")
+        let user_dir = std.path.join(root, "user")
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(user_dir)?
+
+        let ctx = WorkerContext {
+            game_root: .Some(root.clone())
+            settings_path: .Some(settings_path.clone())
+            cache_dir: .Some(cache_dir.clone())
+            user_dir: .Some(user_dir.clone())
+        }
+        let state = WorkerState.new()
+        defer { state.close() }
+
+        // SaveAppSettings roundtrip
+        let st = shiv_core.AppSettings.default()
+        st.show_nsfw_by_default = true
+        let (_, e_save) = run_cmd_collect(.SaveAppSettings { settings: st }, mut ctx, mut state)
+        assert e_save.len() >= 1u64
+        assert shiv_core.settings_load_from(settings_path).show_nsfw_by_default
+
+        // RpcRunner returns WaitingForLog when console.log is missing and closes cleanly
+        let runner = shiv_app.RpcRunner.new(1_700_000_000i64)
+        let rcfg = shiv_app.RpcConfig { settings: shiv_app.DiscordRpcSettings { enabled: true } }
+        let rst = runner.step(std.path.join(root, "missing-console.log"), rcfg)
+        assert rst == .WaitingForLog
+        runner.close()
+
+        // PeekDanger emits DangerPeeked (never stubbed!)
+        let (_, e_peek) = run_cmd_collect(.PeekDanger { for_configs: true }, mut ctx, mut state)
+        assert e_peek.len() == 1u64
+        assert e_peek[0] is .DangerPeeked { .. }
+
+        // PersistRepairOptOut persists repair prefs JSON
+        let (_, e_opt) = run_cmd_collect(.PersistRepairOptOut { opted_out: ["gb-1"] }, mut ctx, mut state)
+        assert !e_opt.is_empty()
+
+        // ResetAllConfigs deletes autoexec.cfg and emits Notice
+        let ae_path = std.path.join(root, "game/citadel/cfg/autoexec.cfg")
+        std.sys.Fs.write(ae_path, std.bytes.of_str("fps_max 144\n"))?
+        assert std.sys.Fs.exists(ae_path)?
+        let (_, e_rst) = run_cmd_collect(.ResetAllConfigs { account_id: .None }, mut ctx, mut state)
+        assert !e_rst.is_empty()
+        assert !(std.sys.Fs.exists(ae_path)?)
+
+        // ScanConflicts emits ConflictsReportScanned
+        let (_, e_sc) = run_cmd_collect(.ScanConflicts { mod_id: "gb-1" }, mut ctx, mut state)
+        let saw_report = for i in 0u64..e_sc.len() {
+            if e_sc[i] is .ConflictsReportScanned { .. } { break true }
+        } else {
+            false
+        }
+        assert saw_report
+
+        // ClearActivityLog clears persistent activity.json
+        let (_, e_clr) = run_cmd_collect(.ClearActivityLog, mut ctx, mut state)
+        assert !e_clr.is_empty()
+
+        // ReloadLaunchOptions + LoadPerfCatalog + PollGameRunning run cleanly
+        let (_, e_lo) = run_cmd_collect(.ReloadLaunchOptions, mut ctx, mut state)
+        assert !e_lo.is_empty()
+        let (_, _e_pc) = run_cmd_collect(.LoadPerfCatalog, mut ctx, mut state)
+        let (_, _) = run_cmd_collect(.PollGameRunning, mut ctx, mut state)
+
+        // dispatch_deep_link_uri handles opaque 1-click URI, registry descriptor, and shiv://focus
+        let sh = ShellState {}
+        let dl_cmds: Vec<WorkerCmd> = []
+        dispatch_deep_link_uri("shiv://focus", mut dl_cmds, mut sh)
+        assert dl_cmds.is_empty()
+        dispatch_deep_link_uri("deadlock-mod-manager:https://gamebanana.com/dl/999,Mod,123", mut dl_cmds, mut sh)
+        dispatch_deep_link_uri("deadlock-mod-manager://sources/add?url=https%3A%2F%2Fexample.org%2Fdmm-source.json", mut dl_cmds, mut sh)
+        let dv = dl_cmds.view_of()
+        assert has_tag(dv, "install_catalog_mod")
+        assert has_tag(dv, "review_registry")
     }
 }

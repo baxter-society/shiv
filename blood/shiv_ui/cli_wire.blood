@@ -1,49 +1,44 @@
-/// Real headless CLI wiring connecting `shiv_app.CliHooks` to `shiv_core`, `shiv_api`,
+/// Real headless CLI wiring connecting `shiv_app.CliCommand` to `shiv_core`, `shiv_api`,
 /// `shiv_repair`, `shiv_app`, and `shiv_platform`.
-/// All callbacks are top-level non-capturing functions matching Blood's stored `fn(...)` rules.
 namespace shiv_ui
 
 priv const CLI_API_URL: str = "https://api.deadlockmods.app/api"
-priv const CLI_USER_AGENT: str = "shiv/0.1.0"
 priv const CLI_MAX_DOWNLOAD_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 priv const CLI_MAX_COMPLOCK_ARTIFACT_BYTES: u64 = 2u64 * 1024u64 * 1024u64
 priv const CLI_MAX_SIG_BYTES: u64 = 16u64 * 1024u64
 
-priv fn locate_paths() -> Result<shiv_core.GamePaths, str> needs { std.sys.Env, std.sys.Fs } {
-    try { .Ok(shiv_core.locate()?) } catch { e => .Err(e.message()) }
+priv fn cli_user_agent() -> str {
+    "shiv/$SHIV_VERSION"
 }
 
+priv fn locate_paths() -> Result<shiv_core.GamePaths, str> needs { std.sys.Env, std.sys.Fs } {
+    worker_resolve_paths(WorkerContext.default_live())
+}
+
+/// Group installed mods by sidecar across all shards (`addons` + `addons2..=10`).
 priv fn collect_cli_mods(paths: shiv_core.GamePaths) -> Result<Vec<shiv_app.CliModInfo>, str> needs { std.sys.Fs } {
-    let vpks = try { shiv_core.list_addons(paths.addons)? } catch { e => return .Err(e.message()) }
-    let sidecars = shiv_core.sidecar_list_all(paths.addons) catch { e => return .Err(e.message()) }
+    let imods = try { shiv_core.list_mods_across_shards(paths.addons)? } catch { e => return .Err(e.message()) }
     let out: Vec<shiv_app.CliModInfo> = []
-    for i in 0u64..vpks.len() {
-        let v = vpks[i]
-        let base = shiv_core.path_basename(v.file)
-        let en_base = shiv_core.vpk_enabled_basename(v.file)
-        let mod_id: Option<str> = .None
-        let name = base.clone()
-        let version: Option<str> = .None
-        for j in 0u64..sidecars.len() {
-            let sc = sidecars[j]
-            if sc.vpks.contains(en_base) || sc.vpks.contains(base) || sc.vpks.contains(v.file) {
-                mod_id = .Some(sc.mod_id.clone())
-                name = sc.name.clone()
-                version = sc.version.clone()
-                break
-            }
+    for i in 0u64..imods.len() {
+        let im = imods[i]
+        if im.vpks.is_empty() { continue }
+        let slots: Vec<u32> = []
+        let file_names: Vec<str> = []
+        for j in 0u64..im.vpks.len() {
+            file_names.push(shiv_core.path_basename(im.vpks[j].file))
+            if im.vpks[j].pak is .Some(n) { slots.push(n) }
         }
-        let slots: Vec<u32> = match v.pak {
-            .Some(n) => [n]
-            .None => []
+        let (mod_id, name, version): (Option<str>, str, Option<str>) = match im.sidecar {
+            .Some(sc) => (.Some(sc.mod_id.clone()), sc.name.clone(), sc.version.clone())
+            .None => (.None, file_names[0].clone(), .None)
         }
         out.push(shiv_app.CliModInfo {
-            mod_id: mod_id
-            name: name
-            version: version.clone()
-            enabled: v.enabled
-            slots: slots
-            file_names: [base]
+            mod_id
+            name
+            version
+            enabled: im.is_enabled()
+            slots
+            file_names
             load_position: i
         })
     }
@@ -108,19 +103,15 @@ priv fn cli_select_remote_file(files: [shiv_api.DownloadFile], selector: Option<
     .Err("$label has multiple download files; re-run with `--file <index|name>`:\n${cli_format_file_list(files)}")
 }
 
-priv fn cli_download_to_temp(
+priv fn cli_stream_to_temp(
     paths: shiv_core.GamePaths,
     url: str,
     file_name: str,
     max_bytes: u64,
-) -> Result<(Vec<u8>, str), str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    expected_md5: Option<str>,
+) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     if !cli_is_safe_https_url(url) {
         return .Err("refused non-HTTPS or unsafe download URL")
-    }
-    let client = shiv_api.Client.new(CLI_API_URL, false)
-    let bytes = match (try client.download_bytes(url, max_bytes)) {
-        .Ok(b) => b
-        .Err(e) => return .Err(e.describe())
     }
     let tmp_dir = cli_temp_dir(paths)
     if (try shiv_platform.ensure_dir(tmp_dir)) is .Err(e) {
@@ -128,10 +119,22 @@ priv fn cli_download_to_temp(
     }
     let safe = shiv_core.path_basename(file_name)
     let dest = std.path.join(tmp_dir, if safe.is_empty() { "mod.zip" } else { safe })
-    if (try shiv_platform.write_atomic(dest, bytes.view_of())) is .Err(e) {
-        return .Err("$e")
+    let _ = worker_download_stream_to_file(url, dest, cli_user_agent(), max_bytes, false)?
+    if expected_md5 is .Some(want_md5) {
+        let clean_want = shiv_core.ascii_lower(want_md5.trim())
+        if clean_want.len() == 32u64 {
+            let bytes = try { shiv_core.read_regular_bytes_limited(dest, max_bytes)? } catch { e => {
+                let _ = try std.sys.Fs.remove(dest)
+                return .Err("could not verify MD5: ${e.message()}")
+            } }
+            let actual = std.enc.hex_str(std.crypto.md5(bytes.view_of()))
+            if actual != clean_want {
+                let _ = try std.sys.Fs.remove(dest)
+                return .Err("MD5 checksum mismatch for $file_name (expected $clean_want, got $actual)")
+            }
+        }
     }
-    .Ok((bytes, dest))
+    .Ok(dest)
 }
 
 priv fn cli_install_remote_archive(
@@ -141,8 +144,9 @@ priv fn cli_install_remote_archive(
     mod_id: str,
     display_name: str,
     version: Option<str>,
+    expected_md5: Option<str>,
 ) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
-    let (_bytes, tmp_path) = cli_download_to_temp(paths, url, file_name, CLI_MAX_DOWNLOAD_BYTES)?
+    let tmp_path = cli_stream_to_temp(paths, url, file_name, CLI_MAX_DOWNLOAD_BYTES, expected_md5)?
     defer { let _ = try std.sys.Fs.remove(tmp_path) }
     let guard = try { shiv_core.InstallGuard.acquire(paths.addons)? } catch { e => return .Err(e.message()) }
     defer { guard.release() }
@@ -165,17 +169,21 @@ priv fn cli_install_gamebanana(
     let client = shiv_api.Client.new(CLI_API_URL, false)
     let gb = shiv_api.GameBananaClient.default()
     let files: Vec<shiv_api.DownloadFile> = match (try client.downloads(remote_id)) {
-        .Ok(list) if !list.is_empty() => list
+        .Ok(list) if !list.is_empty() && !kind.is_wip() => list
         _ => match (try gb.downloads(kind, remote_id)) {
             .Ok(list) => list
-            .Err(e) => return .Err(e.describe())
+            .Err(e) => return .Err(worker_format_api_error(e))
         }
     }
-    let label = "GameBanana submission $remote_id"
+    let label = "GameBanana ${kind.api_model()} $remote_id"
     let chosen = cli_select_remote_file(files.view_of(), file_selector, label)?
-    let mod_id = "gb-$remote_id"
-    let name = if chosen.name.trim().is_empty() { "GameBanana #$remote_id" } else { chosen.name.trim().clone() }
-    cli_install_remote_archive(paths, chosen.url, chosen.name, mod_id, name, .None)
+    let mod_id = if kind.is_wip() { "${shiv_api.WIP_ID_PREFIX}$remote_id" } else { "gb-$remote_id" }
+    // Fetch real GameBanana submission title instead of naming after archive filename.
+    let name = match (try gb.mod_summary_for(remote_id, kind)) {
+        .Ok(dto) if !dto.name.trim().is_empty() => dto.name.trim().clone()
+        _ => if chosen.name.trim().is_empty() { "GameBanana #$remote_id" } else { chosen.name.trim().clone() }
+    }
+    cli_install_remote_archive(paths, chosen.url, chosen.name, mod_id, name, .None, chosen.md5_checksum)
 }
 
 priv fn cli_on_launch(profile: Option<str>, vanilla: bool, no_fix: bool) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
@@ -183,13 +191,26 @@ priv fn cli_on_launch(profile: Option<str>, vanilla: bool, no_fix: bool) -> Resu
     if profile is .Some(target) {
         let _ = cli_on_profiles_switch(target)?
     }
+    let settings = match shiv_core.settings_default_path() {
+        .Some(sp) => shiv_core.settings_load_from(sp)
+        .None => shiv_core.AppSettings.default()
+    }
     if vanilla {
         try { shiv_core.vanilla_enable(paths)? } catch { e => return .Err(e.message()) }
-    } else if !no_fix {
-        let ctx = shiv_repair.RepairContext.from_game_root(paths.root)
-        let _r = try { shiv_repair.apply(ctx)? }
+    } else {
+        if shiv_core.vanilla_is_active(paths) {
+            let _ = try shiv_core.vanilla_restore(paths)
+        }
+        let _ = try shiv_core.sync_shard_mounts(paths)
+        if !no_fix {
+            let ctx = shiv_repair.RepairContext.from_game_root(paths.root)
+            let _r = try { shiv_repair.apply(ctx)? }
+        }
     }
-    try { shiv_core.launch_deadlock(paths, !vanilla)? } catch { e => return .Err(e.message()) }
+    let need_condebug = !vanilla
+        && settings.discord_rpc.enabled
+        && !shiv_core.provides_condebug(settings.steam_launch_options)
+    try { shiv_core.launch_deadlock(paths, need_condebug)? } catch { e => return .Err(e.message()) }
     .Ok(if vanilla { "Launched Deadlock (vanilla).\n" } else { "Launched Deadlock.\n" })
 }
 
@@ -216,17 +237,17 @@ priv fn cli_on_status() -> Result<shiv_app.CliStatusSnapshot, str> needs { shiv_
     let raw_findings = shiv_core.health_check(paths)
     let findings: Vec<shiv_app.CliHealthFinding> = []
     for i in 0u64..raw_findings.len() {
-        findings.push(shiv_app.CliHealthFinding { detail: "${raw_findings[i].kind}" })
+        findings.push(shiv_app.CliHealthFinding { detail: raw_findings[i].detail.clone() })
     }
     .Ok(shiv_app.CliStatusSnapshot {
         game_root: paths.root.clone()
-        running: running
-        profile_name: profile_name
-        profile_id: profile_id
+        running
+        profile_name
+        profile_id
         total_mods: mods.len()
         enabled_mods: enabled
         conflict_pairs: report.pairs.len()
-        findings: findings
+        findings
     })
 }
 
@@ -253,21 +274,30 @@ priv fn cli_on_list(show_conflicts: bool) -> Result<(Vec<shiv_app.CliModInfo>, V
 
 priv fn cli_on_set_enabled(query: str, enabled: bool) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
     let paths = locate_paths()?
+    if shiv_core.running_at(paths.root) {
+        return .Err("cannot toggle mods while Deadlock is running")
+    }
     let mods = collect_cli_mods(paths)?
     let idx = shiv_app.find_installed_mod(mods.view_of(), query)?
-    let vpks = try { shiv_core.list_addons(paths.addons)? } catch { e => return .Err(e.message()) }
-    if idx >= vpks.len() { return .Err("mod index out of range") }
-    try { shiv_core.set_enabled(vpks[idx], enabled)? } catch { e => return .Err(e.message()) }
+    let imods = try { shiv_core.list_mods_across_shards(paths.addons)? } catch { e => return .Err(e.message()) }
+    if idx >= imods.len() { return .Err("mod index out of range") }
+    let target_mod = imods[idx]
+    for j in 0u64..target_mod.vpks.len() {
+        try { shiv_core.set_enabled(target_mod.vpks[j], enabled)? } catch { e => return .Err(e.message()) }
+    }
     let verb = if enabled { "Enabled" } else { "Disabled" }
     .Ok("$verb ${mods[idx].name}.\n")
 }
 
-priv fn cli_on_remove(query: str) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+priv fn cli_on_remove(query: str) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Env, std.sys.Fs } {
     let paths = locate_paths()?
+    if shiv_core.running_at(paths.root) {
+        return .Err("cannot remove mods while Deadlock is running")
+    }
     let mods = collect_cli_mods(paths)?
     let idx = shiv_app.find_installed_mod(mods.view_of(), query)?
-    let vpks = try { shiv_core.list_addons(paths.addons)? } catch { e => return .Err(e.message()) }
-    if idx >= vpks.len() { return .Err("mod index out of range") }
+    let imods = try { shiv_core.list_mods_across_shards(paths.addons)? } catch { e => return .Err(e.message()) }
+    if idx >= imods.len() { return .Err("mod index out of range") }
     let guard = try { shiv_core.InstallGuard.acquire(paths.addons)? } catch { e => return .Err(e.message()) }
     defer { guard.release() }
     if mods[idx].mod_id is .Some(mid) {
@@ -280,12 +310,15 @@ priv fn cli_on_remove(query: str) -> Result<str, str> needs { shiv_platform.Plat
             .Err(e) => return .Err(e.message())
         }
     }
-    let target = vpks[idx]
-    let _ = std.sys.Fs.remove(target.file) catch { std.sys.IoError => return .Err("failed to remove ${target.file}") }
+    let target_mod = imods[idx]
     let warnings: Vec<str> = []
-    for j in 0u64..target.chunks.len() {
-        let ch = target.chunks[j]
-        std.sys.Fs.remove(ch) catch { std.sys.IoError => warnings.push("chunk remove failed: $ch") }
+    for k in 0u64..target_mod.vpks.len() {
+        let v = target_mod.vpks[k]
+        let _ = std.sys.Fs.remove(v.file) catch { std.sys.IoError => return .Err("failed to remove ${v.file}") }
+        for j in 0u64..v.chunks.len() {
+            let ch = v.chunks[j]
+            std.sys.Fs.remove(ch) catch { std.sys.IoError => warnings.push("chunk remove failed: $ch") }
+        }
     }
     let _ = try shiv_core.sync_shard_mounts(paths)
     let suffix = if warnings.is_empty() { "" } else { " (${count_noun(warnings.len(), "cleanup warning", "cleanup warnings")})" }
@@ -306,7 +339,7 @@ priv fn cli_on_install(source: str, file_selector: Option<str>) -> Result<str, s
         defer { guard.release() }
         let base = shiv_core.path_basename(source)
         let mod_id = shiv_core.new_local_id(paths.addons)
-        let meta = shiv_core.InstallMeta { mod_id: mod_id, name: base }
+        let meta = shiv_core.InstallMeta { mod_id, name: base }
         let res = try { shiv_core.install_from_path(paths.addons, source, meta, shiv_platform.ArchiveLimits.default(), guard.permit())? } catch { e => return .Err(e.message()) }
         let _ = try shiv_core.sync_shard_mounts(paths)
         return .Ok("Installed ${res.sidecar.mod_id} (${count_noun(res.placed_files.len(), "file", "files")}).\n")
@@ -322,21 +355,31 @@ priv fn cli_on_install(source: str, file_selector: Option<str>) -> Result<str, s
             }
             let leaf = cli_url_leaf(url)
             let mod_id = shiv_core.new_local_id(paths.addons)
-            cli_install_remote_archive(paths, url, leaf, mod_id, leaf, .None)
+            cli_install_remote_archive(paths, url, leaf, mod_id, leaf, .None, .None)
         }
-        .ManagerInstall { archive_url, mod_id, .. } => {
+        .ManagerInstall { archive_url, kind, mod_id } => {
             if archive_url.starts_with("http://") {
                 return .Err("only https:// download URLs are supported")
             }
             let leaf = cli_url_leaf(archive_url)
-            let id = match mod_id { .Some(rid) => "gb-$rid", .None => shiv_core.new_local_id(paths.addons) }
-            cli_install_remote_archive(paths, archive_url, leaf, id, leaf, .None)
+            let id = match mod_id {
+                .Some(rid) => if kind.is_wip() { "${shiv_api.WIP_ID_PREFIX}$rid" } else { "gb-$rid" }
+                .None => shiv_core.new_local_id(paths.addons)
+            }
+            let title = match mod_id {
+                .Some(rid) => match (try shiv_api.GameBananaClient.default().mod_summary_for(rid, kind)) {
+                    .Ok(dto) if !dto.name.trim().is_empty() => dto.name.trim().clone()
+                    _ => leaf.clone()
+                }
+                .None => leaf.clone()
+            }
+            cli_install_remote_archive(paths, archive_url, leaf, id, title, .None, .None)
         }
         .GameBananaPage { kind, remote_id } => cli_install_gamebanana(paths, remote_id, kind, file_selector)
         .DeadlockerPage { slug } => {
             let resolved = match (try shiv_api.DeadlockerClient.default().mod_link(slug, false)) {
                 .Ok(u) => u
-                .Err(e) => return .Err(e.describe())
+                .Err(e) => return .Err(worker_format_api_error(e))
             }
             let inner = shiv_app.classify(resolved)?
             match inner {
@@ -351,46 +394,60 @@ priv fn cli_on_install(source: str, file_selector: Option<str>) -> Result<str, s
 
 priv fn cli_on_repair(apply: bool) -> Result<(u64, u64, Vec<shiv_app.CliRepairItem>, u64), str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let paths = locate_paths()?
+    if apply && shiv_core.running_at(paths.root) {
+        return .Err("cannot apply repairs while Deadlock is running")
+    }
     let ctx = shiv_repair.RepairContext.from_game_root(paths.root)
     let build = (shiv_repair.game_build(ctx) ?? 0u32).to_u64()
-    let health = try { shiv_repair.analyze(ctx)? } catch { e => return .Err("$e") }
+    let health = try { shiv_repair.analyze(ctx)? } catch { e => return .Err(shiv_repair.RepairError.message(e)) }
     let items: Vec<shiv_app.CliRepairItem> = []
     for i in 0u64..health.len() {
         let h = health[i]
+        // Map healthy "works" -> "OK" so format_repair_output does not list healthy mods as issues!
+        let tag = match h.status {
+            "works" => "OK"
+            "fixed" => "FIXED"
+            "fixable" => "FIXABLE"
+            "partlyFixable" => "PARTIAL"
+            "needsUpdate" => "NEEDS UPDATE"
+            "originalFiles" => "ORIGINAL"
+            _ => h.status.clone()
+        }
         items.push(shiv_app.CliRepairItem {
             mod_id: h.mod_id.clone()
             name: h.name.clone()
-            tag: h.status.clone()
+            tag
             summary: h.summary.clone()
             fixable: h.is_repairable()
         })
     }
     let applied = 0u64
     if apply {
-        let rep = try { shiv_repair.apply(ctx)? } catch { e => return .Err("$e") }
+        let rep = try { shiv_repair.apply(ctx)? } catch { e => return .Err(shiv_repair.RepairError.message(e)) }
         applied = rep.fixed.len()
     }
     .Ok((build, health.len(), items, applied))
 }
 
-priv fn cli_fetch_complock_pack() -> Result<(shiv_core.ArtifactMeta, shiv_core.PackLoad), str> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
-    let pack_text = match (try shiv_api.complock_mirror_text(shiv_core.COMPLOCK_MIRROR_PACK_URL, CLI_USER_AGENT, CLI_MAX_COMPLOCK_ARTIFACT_BYTES)) {
+priv fn cli_fetch_complock_pack() -> Result<(shiv_core.ArtifactMeta, shiv_core.PackLoad), str> needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let ua = cli_user_agent()
+    let pack_text = match (try shiv_api.complock_mirror_text(shiv_core.COMPLOCK_MIRROR_PACK_URL, ua, CLI_MAX_COMPLOCK_ARTIFACT_BYTES)) {
         .Ok(t) => t
-        .Err(e) => return .Err("failed to fetch CompLock pack: ${e.describe()}")
+        .Err(e) => return .Err("failed to fetch CompLock pack: ${worker_format_api_error(e)}")
     }
-    let sig_text = match (try shiv_api.complock_mirror_text(shiv_core.COMPLOCK_MIRROR_SIG_URL, CLI_USER_AGENT, CLI_MAX_SIG_BYTES)) {
+    let sig_text = match (try shiv_api.complock_mirror_text(shiv_core.COMPLOCK_MIRROR_SIG_URL, ua, CLI_MAX_SIG_BYTES)) {
         .Ok(t) => t
-        .Err(e) => return .Err("failed to fetch CompLock signature: ${e.describe()}")
+        .Err(e) => return .Err("failed to fetch CompLock signature: ${worker_format_api_error(e)}")
     }
     let pack_bytes = std.bytes.of_str(pack_text)
     if !shiv_core.verify_pack_signature(pack_bytes.view_of(), sig_text.trim()) {
         return .Err("CompLock pack Ed25519 signature verification failed")
     }
-    let meta = match (try shiv_api.complock_mirror_text(shiv_core.COMPLOCK_MIRROR_META_URL, CLI_USER_AGENT, 65_536u64)) {
+    let meta = match (try shiv_api.complock_mirror_text(shiv_core.COMPLOCK_MIRROR_META_URL, ua, 65_536u64)) {
         .Ok(mt) => shiv_core.parse_artifact_meta(mt) ?? shiv_core.ArtifactMeta { schema: 1u64, game: "deadlock", fetched: "live", source_sha256: "" }
         .Err(_) => shiv_core.ArtifactMeta { schema: 1u64, game: "deadlock", fetched: "live", source_sha256: "" }
     }
-    let .Some(load) = shiv_core.complock_build_pack_load(pack_text, meta.clone(), .Live) else {
+    let .Some(load) = shiv_core.complock_build_pack_load(pack_text, meta, .Live) else {
         return .Err("failed to parse verified CompLock pack")
     }
     .Ok((meta, load))
@@ -417,22 +474,38 @@ priv fn cli_on_update() -> Result<str, str> needs { shiv_platform.PlatformSys, s
     }
     let sidecars = try { shiv_core.sidecar_list_all(paths.addons)? } catch { e => return .Err(e.message()) }
     let client = shiv_api.Client.new(CLI_API_URL, false)
+    let gb = shiv_api.GameBananaClient.default()
     let catalog = match (try client.list_mods()) {
         .Ok(mods) => mods
-        .Err(e) => return .Err(e.describe())
+        .Err(_) => match (try gb.list_deadlock_mods(2u32)) {
+            .Ok(gb_mods) => gb_mods
+            .Err(e) => return .Err(worker_format_api_error(e))
+        }
+    }
+    if (try gb.list_deadlock_wips(2u32)) is .Ok(wips) {
+        shiv_api.merge_gamebanana_wips(mut catalog, wips.view_of())
     }
     let updated_mods = 0u64
+    let skipped_multi = 0u64
     let errors = 0u64
     for i in 0u64..sidecars.len() {
         let sc = sidecars[i]
-        if shiv_core.is_legacy_complock_id(sc.mod_id) { continue }
+        if shiv_core.is_legacy_complock_id(sc.mod_id) || sc.mod_id.starts_with("complock-") { continue }
+        let (kind, rid) = worker_parse_gb_id(sc.mod_id)
         for j in 0u64..catalog.len() {
             let m = catalog[j]
-            if m.id == sc.mod_id || m.remote_id == sc.mod_id {
+            if m.id == sc.mod_id || m.remote_id == sc.mod_id || m.remote_id == rid {
                 if m.remote_updated_at is .Some(latest) && sc.version is .Some(cur) && latest != cur {
-                    if (try client.downloads(m.remote_id)) is .Ok(files) && !files.is_empty() {
+                    let files = match (try client.downloads(m.remote_id)) {
+                        .Ok(fs) if !fs.is_empty() && !kind.is_wip() => fs
+                        _ => (try gb.downloads(kind, m.remote_id)).ok() ?? []
+                    }
+                    // Multi-file variant guard: never blindly grab files[0] when multiple variants exist.
+                    if files.len() > 1u64 {
+                        skipped_multi += 1u64
+                    } else if files.len() == 1u64 {
                         let chosen = files[0]
-                        if cli_install_remote_archive(paths, chosen.url, chosen.name, sc.mod_id.clone(), sc.name.clone(), .Some(latest.clone())).is_ok() {
+                        if cli_install_remote_archive(paths, chosen.url, chosen.name, sc.mod_id, sc.name, .Some(latest.clone()), chosen.md5_checksum).is_ok() {
                             updated_mods += 1u64
                         } else {
                             errors += 1u64
@@ -447,23 +520,32 @@ priv fn cli_on_update() -> Result<str, str> needs { shiv_platform.PlatformSys, s
         .Ok(s) => s.trim()
         .Err(e) => "CompLock update skipped: $e"
     }
-    let err_suffix = if errors > 0u64 { " (${count_noun(errors, "error", "errors")})" } else { "" }
-    .Ok("Updated ${count_noun(updated_mods, "mod", "mods")}$err_suffix. $complock_msg\n")
+    let notes: Vec<str> = []
+    if errors > 0u64 { notes.push(count_noun(errors, "error", "errors")) }
+    if skipped_multi > 0u64 { notes.push("$skipped_multi multi-file mod(s) skipped") }
+    let suffix = if notes.is_empty() { "" } else { " (${std.text.join(notes, ", ")})" }
+    .Ok("Updated ${count_noun(updated_mods, "mod", "mods")}$suffix. $complock_msg\n")
 }
 
 priv fn cli_on_self_update(check: bool) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
     let target = shiv_app.detect_update_target()
     let release = match (try shiv_api.latest_release_cached(.None)) {
         .Ok(.Modified { release, .. }) => release
-        .Ok(.NotModified) => return .Ok("Shiv is up to date (v0.1.0).\n")
-        .Err(e) => return .Err("could not check latest release: ${e.describe()}")
+        .Ok(.NotModified) => return .Ok("Shiv is up to date (v$SHIV_VERSION).\n")
+        .Err(e) => return .Err("could not check latest release: ${worker_format_api_error(e)}")
     }
     let latest_ver = if release.tag.starts_with("v") { release.tag[1u64..release.tag.len()].clone() } else { release.tag.clone() }
-    if !shiv_api.tag_is_newer(release.tag, "0.1.0") {
-        return .Ok("Shiv is up to date (v0.1.0).\n")
+    if !shiv_api.tag_is_newer(release.tag, SHIV_VERSION) {
+        return .Ok("Shiv is up to date (v$SHIV_VERSION).\n")
     }
     if check {
-        return .Ok("Update available: v0.1.0 -> v$latest_ver\n")
+        return .Ok("Update available: v$SHIV_VERSION -> v$latest_ver\n")
+    }
+    if shiv_app.managed_channel_message(target) is .Some(guidance) {
+        return .Ok("Update available (v$latest_ver). $guidance\n")
+    }
+    let .Swap(target_path) = target else {
+        return .Ok("Update available (v$latest_ver), but automatic swap is not supported for this install channel.\n")
     }
     let .Some(asset_kind) = shiv_app.asset_for_target(target) else {
         return .Ok("Update available (v$latest_ver), but automatic swap is not supported for this install channel.\n")
@@ -478,21 +560,25 @@ priv fn cli_on_self_update(check: bool) -> Result<str, str> needs { shiv_platfor
     }
     let signature = match (try shiv_api.asset_signature(sig_asset.url)) {
         .Ok(s) => s
-        .Err(e) => return .Err("failed to fetch signature $sig_name: ${e.describe()}")
+        .Err(e) => return .Err("failed to fetch signature $sig_name: ${worker_format_api_error(e)}")
     }
-    let bytes = match (try shiv_api.release_asset_bytes(bin_asset.url, CLI_USER_AGENT, CLI_MAX_DOWNLOAD_BYTES)) {
-        .Ok(b) => b
-        .Err(e) => return .Err("download failed: ${e.describe()}")
-    }
+    let (staged, _) = shiv_app.update_swap_siblings(target_path)
+    let _ = worker_download_stream_to_file(bin_asset.url, staged, cli_user_agent(), CLI_MAX_DOWNLOAD_BYTES, false)?
+    let bytes = try { shiv_core.read_regular_bytes_limited(staged, CLI_MAX_DOWNLOAD_BYTES)? } catch { e => {
+        let _ = try std.sys.Fs.remove(staged)
+        return .Err("could not read staged binary: ${e.message()}")
+    } }
     if (try shiv_api.verify_release_signature_bytes(shiv_api.UPDATE_PUBLIC_KEY, signature, bytes.view_of())) is .Err(e) {
+        let _ = try std.sys.Fs.remove(staged)
         return .Err("signature verification failed: ${e.describe()}")
     }
     if release.asset("SHA256SUMS.txt") is .Some(sums_asset) {
-        if (try shiv_api.release_asset_text(sums_asset.url, CLI_USER_AGENT, 65_536u64)) is .Ok(sums_txt) {
+        if (try shiv_api.release_asset_text(sums_asset.url, cli_user_agent(), 65_536u64)) is .Ok(sums_txt) {
             let lines = sums_txt.lines()
             for i in 0u64..lines.len() {
                 if lines[i].contains(asset_name) {
                     if (try shiv_api.verify_sha256(lines[i], bytes.view_of())) is .Err(e) {
+                        let _ = try std.sys.Fs.remove(staged)
                         return .Err("SHA-256 verification failed: ${e.describe()}")
                     }
                     break
@@ -500,21 +586,13 @@ priv fn cli_on_self_update(check: bool) -> Result<str, str> needs { shiv_platfor
             }
         }
     }
-    let exe_path = match (try std.sys.Process.self_path()) {
-        .Ok(p) => p
-        .Err(_) => return .Err("could not determine current executable path")
-    }
-    let staged = "$exe_path.new"
-    if (try shiv_platform.write_atomic(staged, bytes.view_of())) is .Err(e) {
-        return .Err("failed to stage update: $e")
-    }
-    try { shiv_app.swap_binary(staged, exe_path)? } catch { std.sys.IoError => return .Err("failed to swap binary at $exe_path") }
-    .Ok("Updated Shiv to v$latest_ver at $exe_path.\n")
+    try { shiv_app.swap_binary(staged, target_path)? } catch { std.sys.IoError => return .Err("failed to swap binary at $target_path") }
+    .Ok("Updated Shiv to v$latest_ver at $target_path.\n")
 }
 
 priv fn cli_on_complock_status() -> Result<(str, str, Vec<shiv_app.CliComplockItem>), str> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let paths = locate_paths()?
-    let installed = try { shiv_core.list_mods(paths.addons)? } catch { e => return .Err(e.message()) }
+    let installed = try { shiv_core.list_mods_across_shards(paths.addons)? } catch { e => return .Err(e.message()) }
     let pack_opt = cli_load_complock_pack().ok()
     let has_complock = false
     let items: Vec<shiv_app.CliComplockItem> = []
@@ -572,7 +650,8 @@ priv fn cli_on_complock_update() -> Result<str, str> needs { shiv_platform.Platf
         return .Err("cannot update CompLock while Deadlock is running")
     }
     let (meta, load) = cli_load_complock_pack()?
-    let installed = try { shiv_core.list_mods(paths.addons)? } catch { e => return .Err(e.message()) }
+    let installed = try { shiv_core.list_mods_across_shards(paths.addons)? } catch { e => return .Err(e.message()) }
+    let all_paks = load.all_mod_paks()
     let updates = 0u64
     let has_complock = false
     for i in 0u64..installed.len() {
@@ -581,12 +660,63 @@ priv fn cli_on_complock_update() -> Result<str, str> needs { shiv_platform.Platf
         if !sc.mod_id.starts_with("complock-") && !shiv_core.is_legacy_complock_id(sc.mod_id) { continue }
         has_complock = true
         if shiv_core.drift(im, load.published(sc.mod_id)) is .UpdateAvailable {
-            updates += 1u64
+            // Download, unpack, verify CRC32, and install updated CompLock VPK pieces!
+            for pi in 0u64..all_paks.len() {
+                let (pid, pak) = all_paks[pi]
+                if pid != sc.mod_id { continue }
+                let tmp_dir = std.path.join(cli_temp_dir(paths), "cl-${sc.mod_id}")
+                let _ = try std.sys.Fs.make_dir_all(tmp_dir)
+                defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+                let all_ok = true
+                let unpacked_vpks: Vec<str> = []
+                for pti in 0u64..pak.parts.len() {
+                    let part = pak.parts[pti]
+                    let piece_paths: Vec<str> = []
+                    for pci in 0u64..part.urls.len() {
+                        let raw_piece_url = part.urls[pci]
+                        let .Some(purl) = shiv_core.complock_part_url_for_tag(raw_piece_url, meta.release_tag) else {
+                            all_ok = false
+                            break
+                        }
+                        let pdest = std.path.join(tmp_dir, "part-$pti-piece-$pci.z")
+                        if worker_download_stream_to_file(purl, pdest, cli_user_agent(), shiv_core.COMPLOCK_MAX_PART_BYTES, false).is_err() {
+                            all_ok = false
+                            break
+                        }
+                        piece_paths.push(pdest)
+                    }
+                    if !all_ok || part.urls.is_empty() { break }
+                    let vpk_out = std.path.join(tmp_dir, part.name)
+                    if (try shiv_core.complock_unpack_pak(piece_paths.view_of(), vpk_out, part.crc, part.size, part.csize, part.urls[0], part.sha256)).is_err() {
+                        all_ok = false
+                        break
+                    }
+                    unpacked_vpks.push(vpk_out)
+                }
+                if all_ok && !unpacked_vpks.is_empty() {
+                    if (try shiv_core.InstallGuard.acquire(paths.addons)) is .Ok(guard) {
+                        defer { guard.release() }
+                        let new_meta = shiv_core.InstallMeta {
+                            mod_id: sc.mod_id.clone()
+                            name: sc.name.clone()
+                            version: .Some(artifact_meta_version(meta))
+                        }
+                        if (try shiv_core.install_from_path(paths.addons, unpacked_vpks[0], new_meta, shiv_platform.ArchiveLimits.default(), guard.permit())).is_ok() {
+                            let _ = try shiv_core.sync_shard_mounts(paths)
+                            updates += 1u64
+                        }
+                    }
+                }
+                break
+            }
         }
     }
     if has_complock {
         if (try shiv_core.perf_read_current(paths)) is .Ok(current) && !current.is_empty() {
             if !shiv_core.complock_gameinfo_matches_pack(current.view_of(), load) {
+                if load.data.gameinfo is .Some(gi_card) && !gi_card.convars.is_empty() {
+                    let _ = try shiv_core.perf_apply(paths, gi_card.convars.view_of())
+                }
                 let _ = try shiv_core.save_active_gameinfo(paths, .Some(.CompLock))
                 updates += 1u64
             }
@@ -617,20 +747,24 @@ priv fn cli_on_profiles_list() -> Result<Vec<shiv_app.CliProfileInfo>, str> need
 
 priv fn cli_on_profiles_switch(target: str) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let paths = locate_paths()?
+    if shiv_core.running_at(paths.root) {
+        return .Err("cannot switch profiles while Deadlock is running")
+    }
     let list = cli_on_profiles_list()?
     let pid = shiv_app.find_profile_id(list.view_of(), target)?
     let guard = try { shiv_core.InstallGuard.acquire(paths.addons)? } catch { e => return .Err(e.message()) }
     defer { guard.release() }
     try { shiv_core.profiles_switch_with_permit(paths, pid, guard.permit())? } catch { e => return .Err(e.message()) }
+    let _ = try shiv_core.sync_shard_mounts(paths)
     .Ok("Switched to profile $pid.\n")
 }
 
 priv fn lookup_remote_origin(id: str) -> Option<shiv_core.PortableOrigin> needs { std.sys.Env, std.sys.Fs } {
-    if id.starts_with("gb-") {
-        let sub_str = id[3u64..id.len()]
-        let parsed: Option<u64> = try std.num.parse_u64(sub_str)
-        if parsed is .Some(sid) {
-            return .Some(shiv_core.PortableOrigin { submission_id: sid })
+    let (kind, rid) = worker_parse_gb_id(id)
+    if shiv_core.is_all_ascii_digits(rid) {
+        let parsed: Option<u64> = try std.num.parse_u64(rid)
+        if parsed is .Some(sid) && sid > 0u64 {
+            return .Some(shiv_core.PortableOrigin { submission_id: sid, is_audio: kind.is_audio() })
         }
     }
     let .Ok(paths) = locate_paths() else { return .None }
@@ -638,19 +772,10 @@ priv fn lookup_remote_origin(id: str) -> Option<shiv_core.PortableOrigin> needs 
     for i in 0u64..sidecars.len() {
         if sidecars[i].mod_id == id {
             if sidecars[i].source is .Some(src) && src.starts_with("https://") {
-                if (try src.find("/mods/")) is .Ok(ix) {
-                    let tail = src[ix + 6u64..src.len()]
-                    let digits = ""
-                    for b in tail.chars() {
-                        if b >= 48u32 && b <= 57u32 {
-                            digits.push("${(b - 48u32).to_u64()}")
-                        } else {
-                            break
-                        }
-                    }
-                    let parsed: Option<u64> = try std.num.parse_u64(digits)
-                    if parsed is .Some(sid) {
-                        return .Some(shiv_core.PortableOrigin { submission_id: sid })
+                if shiv_app.classify(src) is .Ok(.Some(.GameBananaPage { kind: pk, remote_id: prid })) {
+                    let parsed: Option<u64> = try std.num.parse_u64(prid)
+                    if parsed is .Some(sid) && sid > 0u64 {
+                        return .Some(shiv_core.PortableOrigin { submission_id: sid, is_audio: pk.is_audio() })
                     }
                 }
             }
@@ -665,7 +790,7 @@ priv fn cli_on_profile_export_code(target: str, include_gameinfo: bool, include_
     let list = cli_on_profiles_list()?
     let pid = shiv_app.find_profile_id(list.view_of(), target)?
     let exp = try { shiv_core.export_portable(paths, pid, lookup_remote_origin, include_gameinfo, include_crosshair)? } catch { e => return .Err(e.message()) }
-    let code = try { shiv_core.modprofile_encode_share_code(exp.doc, .Compact)? } catch { e => return .Err(e.message()) }
+    let code = try { shiv_core.modprofile_encode_share_code(exp.doc, .PortableShare)? } catch { e => return .Err(e.message()) }
     .Ok(code)
 }
 
@@ -675,11 +800,15 @@ priv fn cli_on_profile_export_file(target: str, out_path: str, include_gameinfo:
     let pid = shiv_app.find_profile_id(list.view_of(), target)?
     let exp = try { shiv_core.export_portable(paths, pid, lookup_remote_origin, include_gameinfo, include_crosshair)? } catch { e => return .Err(e.message()) }
     try { shiv_core.modprofile_write_file(out_path, exp.doc)? } catch { e => return .Err(e.message()) }
-    .Ok("Wrote profile export to $out_path.\n")
+    let warn_msg = if exp.warnings.is_empty() { "" } else { " (${exp.warnings.len()} local-only mod(s) skipped)" }
+    .Ok("Wrote profile export to $out_path$warn_msg.\n")
 }
 
-priv fn cli_on_profile_import(source: str, name_override: Option<str>) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+priv fn cli_on_profile_import(source: str, name_override: Option<str>) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let paths = locate_paths()?
+    if shiv_core.running_at(paths.root) {
+        return .Err("cannot import a profile while Deadlock is running")
+    }
     let doc = if shiv_app.looks_like_profile_path(source) {
         try { shiv_core.modprofile_read_file(source)? } catch { e => return .Err(e.message()) }
     } else {
@@ -693,18 +822,59 @@ priv fn cli_on_profile_import(source: str, name_override: Option<str>) -> Result
     let created = try { shiv_core.profiles_create(paths, final_name)? } catch { e => return .Err(e.message()) }
     try { shiv_core.store_write_profile_doc(paths, created.id, doc)? } catch { e => return .Err(e.message()) }
     let guard = try { shiv_core.InstallGuard.acquire(paths.addons)? } catch { e => return .Err(e.message()) }
-    defer { guard.release() }
-    try { shiv_core.materialize_profile(paths, created.id, guard.permit())? } catch { e => return .Err(e.message()) }
-    .Ok("Imported profile \"$final_name\" (${count_noun(doc.mods.len(), "mod", "mods")}).\n")
+    let mat_res = try shiv_core.materialize_profile(paths, created.id, guard.permit())
+    guard.release()
+    if mat_res is .Err(e) { return .Err(e.message()) }
+
+    // Download any remote GameBanana mods not already present in Vault/addons.
+    let installed_ids: Set<str> = Set.new()
+    if (try shiv_core.sidecar_list_all(paths.addons)) is .Ok(scs) {
+        for sc in scs { let _ = installed_ids.insert(sc.mod_id.clone()) }
+    }
+    let downloaded: u64 = 0u64
+    for i in 0u64..doc.mods.len() {
+        if doc.mods[i].mod_ref is .GameBanana { submission_id, section, .. } && submission_id > 0u64 {
+            let gid = "gb-$submission_id"
+            if installed_ids.contains(gid) || installed_ids.contains("$submission_id") { continue }
+            let kind: shiv_api.SubmissionKind = match section {
+                .Some(sec) => shiv_api.SubmissionKind.from_name(sec) ?? .Mod
+                .None => .Mod
+            }
+            if cli_install_gamebanana(paths, "$submission_id", kind, .None).is_ok() {
+                downloaded += 1u64
+            }
+        }
+    }
+    let _ = try shiv_core.sync_shard_mounts(paths)
+    .Ok("Imported profile \"$final_name\" (${count_noun(doc.mods.len(), "mod", "mods")}, downloaded $downloaded).\n")
 }
 
-priv fn cli_on_rpc() -> shiv_app.CliOutcome needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    let ctrl = shiv_app.RpcController.new()
-    defer { let _ = ctrl.shutdown() }
-    let log_opt: Option<str> = match locate_paths() { .Ok(p) => .Some(p.console_log()), .Err(_) => .None }
-    let running = match locate_paths() { .Ok(p) => shiv_core.running_at(p.root), .Err(_) => false }
-    let _ = ctrl.sync(running, log_opt, shiv_app.RpcConfig { settings: shiv_app.DiscordRpcSettings { enabled: true } })
-    shiv_app.CliOutcome.ok("Discord Rich Presence RPC status: ${ctrl.status()}.\n")
+priv fn cli_on_rpc() -> shiv_app.CliOutcome needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
+    let paths = match locate_paths() {
+        .Ok(p) => p
+        .Err(e) => return shiv_app.CliOutcome.err("Discord RPC: $e\n")
+    }
+    let settings = match shiv_core.settings_default_path() {
+        .Some(sp) => shiv_core.settings_load_from(sp).discord_rpc
+        .None => shiv_core.DiscordRpcSettings { enabled: true }
+    }
+    let app_rpc = shiv_app.rpc_settings_from_core(settings)
+    app_rpc.enabled = true
+    let detected = worker_resolve_steam_account_id(WorkerContext.default_live(), .None)
+    let cfg = shiv_app.RpcConfig { settings: app_rpc, account_id_override: .None, detected_account_id: detected }
+    let log_path = paths.console_log()
+    let last_status: shiv_app.RpcStatus = .WaitingForLog
+    let polls: u64 = 0u64
+    shiv_app.run_rpc_headless(
+        log_path,
+        cfg,
+        || {
+            polls += 1u64
+            polls == 1u64 || shiv_core.running_at(paths.root)
+        },
+        |st| { last_status = st.clone() },
+    )
+    shiv_app.CliOutcome.ok("Discord Rich Presence RPC finished (last status: $last_status).\n")
 }
 
 priv fn cli_inject_condebug(args: [str]) -> (str, Vec<str>) {
@@ -720,24 +890,39 @@ priv fn cli_inject_condebug(args: [str]) -> (str, Vec<str>) {
     (program, out)
 }
 
-priv fn cli_on_launch_with_command(args: Vec<str>) -> shiv_app.CliOutcome needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn cli_on_launch_with_command(args: Vec<str>) -> shiv_app.CliOutcome needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
     if args.is_empty() {
         return shiv_app.CliOutcome.err("missing command after --\n", 2u8)
     }
     let (program, child_args) = cli_inject_condebug(args.view_of())
     let cmd = std.sys.command(program)
     cmd.args = child_args
-    let child_res = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    // Inherit stdio so the child process cannot deadlock on a 64 KiB unread pipe buffer!
+    let inherit_opts = std.sys.SpawnOptions {
+        stdin: .Inherit
+        stdout: .Inherit
+        stderr: .Inherit
+        own_group: false
+        reset_sigpipe: true
+        detached: false
+    }
+    let child_res = try std.sys.spawn_io(cmd, inherit_opts)
     let .Ok(child) = move child_res else {
         return shiv_app.CliOutcome.err("failed to spawn launcher command '$program'\n", 1u8)
     }
-    let ctrl = shiv_app.RpcController.new()
-    defer { let _ = ctrl.shutdown() }
     let log_opt: Option<str> = match locate_paths() { .Ok(p) => .Some(p.console_log()), .Err(_) => .None }
-    let _ = ctrl.sync(true, log_opt, shiv_app.RpcConfig { settings: shiv_app.DiscordRpcSettings { enabled: true } })
+    let detected = worker_resolve_steam_account_id(WorkerContext.default_live(), .None)
+    let rpc_cfg = shiv_app.RpcConfig {
+        settings: shiv_app.DiscordRpcSettings { enabled: true }
+        account_id_override: .None
+        detected_account_id: detected
+    }
+    let start_epoch: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let runner = shiv_app.RpcRunner.new(start_epoch)
+    defer runner.close()
     let exit_code = 0u8
     loop {
-        match (try child.wait_within(250_000_000u64)) {
+        match (try child.wait_within(500_000_000u64)) {
             .Ok(.Some(.Code { code })) => {
                 exit_code = code
                 break
@@ -751,7 +936,9 @@ priv fn cli_on_launch_with_command(args: Vec<str>) -> shiv_app.CliOutcome needs 
                 break
             }
             .Ok(.None) => {
-                let _ = ctrl.sync(true, log_opt, shiv_app.RpcConfig { settings: shiv_app.DiscordRpcSettings { enabled: true } })
+                if log_opt is .Some(lp) {
+                    let _ = runner.step(lp, rpc_cfg)
+                }
             }
             .Err(_) => {
                 exit_code = 1u8
@@ -760,7 +947,7 @@ priv fn cli_on_launch_with_command(args: Vec<str>) -> shiv_app.CliOutcome needs 
         }
     }
     let _ = try child.close()
-    shiv_app.CliOutcome { stdout: "", stderr: "", exit_code: exit_code }
+    shiv_app.CliOutcome { stdout: "", stderr: "", exit_code }
 }
 
 /// Dispatch a parsed `shiv_app.CliCommand` directly against real `shiv_core`, `shiv_api`, and `shiv_repair` backends.

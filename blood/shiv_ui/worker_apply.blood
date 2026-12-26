@@ -2,13 +2,80 @@
 /// `emit_effects_for_msg` and `apply_worker_event` perform zero blocking I/O.
 namespace shiv_ui
 
+priv fn apply_font_choice(mut sh: ui.Window, choice: FontChoice) needs { ui.WindowHost } {
+    let spec: str = match choice {
+        .System => ""
+        .Inter => "Inter"
+        .SystemSans => "sans-serif"
+        .IbmPlexSans => "IBM Plex Sans"
+        .Geist => "Geist"
+        .JetBrainsMono => "JetBrains Mono"
+        .CommitMono => "Commit Mono"
+    }
+    if !spec.is_empty() {
+        let _ = sh.font(ui.FACE_REGULAR, spec, 40u8)
+        let _ = sh.font(ui.FACE_MEDIUM, spec, 50u8)
+        let _ = sh.font(ui.FACE_SEMIBOLD, spec, 60u8)
+    }
+}
+
+/// Dispatch a validated deep-link URI across all `shiv_app.LinkTarget` variants.
+pub fn dispatch_deep_link_uri(uri: str, mut cmds: Vec<WorkerCmd>, mut s: ShellState) {
+    let clean = uri.trim()
+    if !shiv_platform.validate_deep_link(clean) { return }
+    if clean == "shiv://focus" { return }
+    match shiv_app.classify(clean) {
+        .Ok(.Some(.Download { url })) => {
+            cmds.push(.InstallCatalogMod {
+                mod_id: "deeplink"
+                url: url.clone()
+                file_name: shiv_core.path_basename(url)
+            })
+        }
+        .Ok(.Some(.ManagerInstall { archive_url, kind, mod_id })) => {
+            let id = match mod_id {
+                .Some(rid) => if kind.is_wip() { "${shiv_api.WIP_ID_PREFIX}$rid" } else { "gb-$rid" }
+                .None => "deeplink"
+            }
+            cmds.push(.InstallCatalogMod {
+                mod_id: id
+                url: archive_url.clone()
+                file_name: shiv_core.path_basename(archive_url)
+            })
+        }
+        .Ok(.Some(.GameBananaPage { kind, remote_id })) => {
+            let id = if kind.is_wip() { "${shiv_api.WIP_ID_PREFIX}$remote_id" } else { "gb-$remote_id" }
+            cmds.push(.InstallCatalogMod { mod_id: id, url: "", file_name: "" })
+        }
+        .Ok(.Some(.GameBananaCollection { id })) => {
+            s.screen = .Profiles
+            cmds.push(.ResolveProfileShare { input: "https://gamebanana.com/collections/$id" })
+        }
+        .Ok(.Some(.DeadlockerPage { slug })) => {
+            s.screen = .Browse
+            cmds.push(.SearchFallbackGameBanana { query: slug })
+        }
+        .Ok(.Some(.RegistryDescriptor { url })) => {
+            s.screen = .Browse
+            cmds.push(.ReviewRegistry { url })
+        }
+        .Ok(.Some(.SourceInstall { url, listing, .. })) => {
+            s.screen = .Browse
+            cmds.push(.ReviewRegistry { url })
+            s.toast.show("Source install link received for $listing.", .Info)
+        }
+        _ => {}
+    }
+}
+
 /// Translate a user `ShellMsg` into zero or more non-blocking `WorkerCmd` effects.
-/// Call with the `ShellState` snapshot from the same dispatch turn so IDs and dirty fields match.
 pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd>) {
     match msg {
         .Navigate { screen } => {
             if screen is .Profiles {
                 out.push(.LoadProfiles)
+            } else if screen is .Repair && s.repair.phase is .Idle {
+                out.push(.ScanRepair)
             }
         }
         .LaunchGame => {
@@ -30,24 +97,25 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                     }
                 }
                 .OpenDetail { mod_id } => {
-                    out.push(.FetchModDetails { mod_id: mod_id.clone() })
+                    out.push(.FetchDetailFiles { mod_id: mod_id.clone() })
+                    out.push(.FetchDetailChangelog { mod_id: mod_id.clone(), page: 1u32 })
+                    out.push(.FetchDetailComments { mod_id: mod_id.clone(), page: 1u32 })
                     if browse_find_mod(s.browse, mod_id) is .Some(dto) {
-                        if dto.thumbnail_url is .Some(url) && !url.trim().is_empty() {
-                            out.push(.FetchThumbnail { url: url.clone(), nsfw: dto.is_nsfw })
+                        if shiv_app.thumb_url(dto) is .Some(url) {
+                            out.push(.FetchThumbnail { url, nsfw: dto.is_nsfw })
                         }
                     }
                 }
                 .InstallOrUpdateMod { mod_id } => {
+                    // Always resolve real archive downloads in worker (never download HTML remote_url!).
                     if browse_find_mod(s.browse, mod_id) is .Some(dto) {
-                        if dto.remote_url is .Some(url) && url.starts_with("https://") {
-                            out.push(.InstallCatalogMod {
-                                mod_id: dto.id.clone()
-                                url: url.clone()
-                                file_name: "${dto.id}.vpk"
-                            })
-                        } else {
-                            out.push(.FetchModDetails { mod_id: dto.id.clone() })
-                        }
+                        out.push(.InstallCatalogMod {
+                            mod_id: dto.id.clone()
+                            url: ""
+                            file_name: ""
+                        })
+                    } else {
+                        out.push(.ResolveModDownloads { mod_id: mod_id.clone() })
                     }
                 }
                 .AddRegistry => {
@@ -79,7 +147,7 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                 .RemoveMod { mod_id } => out.push(.UninstallMod { mod_id: mod_id.clone() })
                 .CheckUpdates => out.push(.CheckModUpdates)
                 .UpdateAll => out.push(.UpdateAllMods)
-                .UpdateOne { mod_id } => out.push(.FetchModDetails { mod_id: mod_id.clone() })
+                .UpdateOne { mod_id } => out.push(.UpdateOneMod { mod_id: mod_id.clone() })
                 .SubmitInstall => {
                     let trimmed = s.installed.install_modal.input.trim()
                     if !trimmed.is_empty() {
@@ -131,11 +199,10 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                     out.push(.StageCompLock { fov: s.complock.fov_value.clone(), options: opts })
                 }
                 .ApplyStaged => out.push(.ApplyCompLock)
-                .UpdatePack => out.push(.FetchCompLockFeed)
+                .UpdatePack => out.push(.UpdateCompLockPack)
                 .RestoreBackup => out.push(.RestoreCompLockBackup)
                 .OpenBuilderModal { kind } => out.push(.StartBuilderBridge { kind })
-                .CloseBuilderModal => out.push(.StopBuilderBridge)
-                .DiscardBuilderUpload => out.push(.StopBuilderBridge)
+                .CloseBuilderModal | .DiscardBuilderUpload => out.push(.StopBuilderBridge)
                 .AcceptBuilderUpload => {
                     if s.complock.pending_upload is .Some(u) {
                         out.push(.AcceptBuilderUpload { staged_path: u.staged_path.clone() })
@@ -169,6 +236,7 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
         .Crosshair { msg: xmsg } => {
             match xmsg {
                 .WriteToConfig => out.push(.ApplyCrosshair { cfg: s.crosshair.config })
+                .ExportShareCode => out.push(.CopyCrosshairCode { cfg: s.crosshair.config })
                 .SavePreset => {
                     let name = s.crosshair.preset_name_input.trim()
                     if !name.is_empty() {
@@ -181,15 +249,43 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
         .Repair { msg: rmsg } => {
             match rmsg {
                 .RunScan => out.push(.ScanRepair)
-                .ApplyFixes => {
-                    let opted_out: Vec<str> = []
-                    let items = s.repair.opted_out.items_view()
-                    for i in 0u64..items.len() {
-                        opted_out.push(items[i].clone())
-                    }
-                    out.push(.ApplyRepair { opted_out })
-                }
+                .ApplyFixes => out.push(.ApplyRepair { opted_out: repair_opted_out_vec(s.repair) })
                 .RestoreLastBackup => out.push(.RestoreRepairBackup)
+                .RemovePackage => out.push(.RemoveRepairPackage)
+                .ConfirmRestoreNamedBackup { id } => out.push(.RestoreNamedBackup { id: id.clone() })
+                .ConfirmDeleteBackup { id } => out.push(.DeleteRepairBackup { id: id.clone() })
+                .ConfirmQuarantineBroken => out.push(.QuarantineBrokenFiles { paths: [] })
+                .AnalyzeConflicts => out.push(.AnalyzeRepairCombined)
+                .CopyDiagnostics => out.push(.WriteClipboard { text: repair_diagnostics_json(s.repair) })
+                .CopyModDiagnostics { mod_id } => out.push(.WriteClipboard { text: repair_mod_diagnostics_json(s.repair, mod_id) })
+                .DisableSelectedMods => {
+                    let ids: Vec<str> = []
+                    for id in s.repair.checked_mods.items_view() { ids.push(id.clone()) }
+                    if !ids.is_empty() {
+                        out.push(.BulkSetModEnabled { mod_ids: ids, enabled: false })
+                    }
+                }
+                .ToggleOptOut { mod_id } => {
+                    let next: Vec<str> = []
+                    let was_out = s.repair.opted_out.contains(mod_id)
+                    for id in s.repair.opted_out.items_view() {
+                        if !was_out || id != mod_id { next.push(id.clone()) }
+                    }
+                    if !was_out { next.push(mod_id.clone()) }
+                    out.push(.PersistRepairOptOut { opted_out: next })
+                }
+                .OptOutSelectedMods => {
+                    let next = repair_opted_out_vec(s.repair)
+                    for id in s.repair.checked_mods.items_view() {
+                        if !next.contains(id) { next.push(id.clone()) }
+                    }
+                    out.push(.PersistRepairOptOut { opted_out: next })
+                }
+                .ToggleAutoFix => {
+                    let next_settings = s.app_settings.clone()
+                    next_settings.auto_fix_mods = !s.repair.auto_fix_before_launch
+                    out.push(.SaveAppSettings { settings: next_settings })
+                }
                 _ => {}
             }
         }
@@ -224,6 +320,14 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                 .OpenExportFile { id, .. } => {
                     out.push(.ExportProfileFile { id: id.clone(), include_gameinfo: true, include_crosshair: false })
                 }
+                .OpenDmmShare { id, .. } => {
+                    out.push(.UploadDmmShare { id: id.clone(), include_gameinfo: true, include_crosshair: false })
+                }
+                .CopyExportCode => {
+                    if s.profiles.modal is .ExportCode { code, .. } && !code.trim().is_empty() {
+                        out.push(.WriteClipboard { text: code.clone() })
+                    }
+                }
                 .OpenInterchange { id } => {
                     out.push(.ExportInterchange { id: id.clone() })
                 }
@@ -251,7 +355,9 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                     }
                 }
                 .ToggleDiscordRpc => {
-                    out.push(.ToggleRpc { enabled: !s.settings.discord_rpc_enabled })
+                    let next_rpc = s.app_settings.discord_rpc.clone()
+                    next_rpc.enabled = !s.settings.discord_rpc_enabled
+                    out.push(.SyncRpc { settings: next_rpc, account_id: .None })
                 }
                 .RequestCheckUpdates => {
                     out.push(.CheckSelfUpdate)
@@ -260,7 +366,7 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                     out.push(.DeleteAllMods)
                 }
                 .ConfirmResetConfigs => {
-                    out.push(.RestoreDangerBackup)
+                    out.push(.ResetAllConfigs { account_id: .None })
                 }
                 _ => {}
             }
@@ -269,7 +375,10 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
             match umsg {
                 .CheckNow => out.push(.CheckSelfUpdate)
                 .ApplyUpdate => out.push(.ApplySelfUpdate)
-                .RestartNow => out.push(.Shutdown)
+                .RestartNow => {
+                    out.push(.RestartUpdatedApp)
+                    out.push(.Shutdown)
+                }
                 _ => {}
             }
         }
@@ -319,16 +428,18 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             }
             browse_rebuild_index(mut s.browse)
         }
-        .GameDetected { root, running: _, vanilla, uri_registered: _, steam_label } => {
+        .GameDetected { root, running, vanilla, uri_registered: _, steam_label } => {
             s.settings.game_path = root
             s.settings.game_detected = true
             s.settings.steam_account_label = steam_label
             s.config.vanilla_active = vanilla
+            s.game_running = running
+            s.repair.game_running = running
         }
         .InstalledLoaded { entries, notice } => {
             s.browse.installed_ids = Set.new()
             for i in 0u64..entries.len() {
-                s.browse.installed_ids.insert(entries[i].mod_id.clone())
+                let _ = s.browse.installed_ids.insert(entries[i].mod_id.clone())
             }
             s.installed.entries = entries
             s.installed.load_order_rev += 1u64
@@ -336,8 +447,11 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
                 s.installed.notice = .Some(n)
             }
         }
-        .ProfilesLoaded { profiles, active_id: _, notice } => {
+        .ProfilesLoaded { profiles, active_id, notice } => {
             s.profiles.profiles = profiles
+            for i in 0u64..s.profiles.profiles.len() {
+                s.profiles.profiles[i].active = s.profiles.profiles[i].id == active_id
+            }
             if notice is .Some(n) {
                 s.profiles.status_banner = n
             }
@@ -411,6 +525,7 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             s.repair.overlaps = overlaps
             s.repair.can_undo = can_undo
             s.repair.backup_count = backup_count
+            s.repair.analyzing_conflicts = false
             s.repair.phase = .Ready
             s.repair.preview_diff = repair_build_diff(s.repair)
         }
@@ -423,6 +538,11 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             } else {
                 s.repair.overlay_state = .Current
             }
+        }
+        .RepairBackupsLoaded { backups, health_issues } => {
+            s.repair.backup_count = backups.len()
+            s.repair.backups = backups
+            s.repair.health_issues = health_issues
         }
         .ConflictsFound { mod_id, target_name, items } => {
             s.installed.conflict_modal = .Some(ConflictInspectorState {
@@ -462,7 +582,7 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             s.browse.update_ids = Set.new()
             for i in 0u64..updates.len() {
                 let (mid, latest) = updates[i]
-                s.browse.update_ids.insert(mid.clone())
+                let _ = s.browse.update_ids.insert(mid.clone())
                 for j in 0u64..s.installed.entries.len() {
                     if s.installed.entries[j].mod_id == mid {
                         s.installed.entries[j].has_update = true
@@ -499,6 +619,7 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
         }
         .GameRunningChanged { running } => {
             s.game_running = running
+            s.repair.game_running = running
             if running {
                 if !(s.launch.activity is .VanillaRunning) {
                     s.launch.activity = .Running
@@ -523,6 +644,12 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             s.installed.install_modal.mode_url = false
         }
         .AppSettingsLoaded { settings } => {
+            s.repair.auto_fix_before_launch = settings.auto_fix_mods
+            s.settings.auto_repair_on_launch = settings.auto_fix_mods
+            s.settings.discord_rpc_enabled = settings.discord_rpc.enabled
+            s.settings.discord_show_hero = settings.discord_rpc.show_hero_image
+            s.settings.auto_check_updates = settings.auto_check_updates
+            s.settings.launch_options = settings.steam_launch_options.clone()
             s.app_settings = settings
         }
         .SteamAccountsLoaded { accounts: _, resolved_id: _, label } => {
@@ -540,12 +667,18 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             }
         }
         .BuilderBridgeReady { kind: _, port: _, url: _ } => {}
-        .BuilderUploadPending { kind: _, staged_path: _, byte_len: _, existing_mod: _ } => {}
+        .BuilderUploadPending { kind, staged_path, byte_len, existing_mod } => {
+            s.complock.pending_upload = .Some(shiv_app.PendingBuilderUpload {
+                kind
+                staged_path
+                byte_len
+                existing_mod_id: existing_mod
+            })
+        }
         .PerfCatalogLoaded { catalog: _, current: _ } => {}
         .LaunchOptionsStatusLoaded { in_steam: _, in_sync: _, steam_running: _, steam_found: _, account_label } => {
             s.settings.steam_account_label = account_label
         }
-        .RepairBackupsLoaded { backups: _, health_issues: _ } => {}
         .ConflictsReportScanned { report: _ } => {}
         .ProfileSharePreview { name: _, total_mods: _, resolved_mods: _, in_vault: _, unresolvable: _, has_gameinfo: _, has_crosshair: _, raw_input: _, is_file: _, error } => {
             if error is .Some(e) {
@@ -605,6 +738,39 @@ priv fn is_prefs_saving_msg(msg: ShellMsg) -> bool {
     }
 }
 
+priv fn is_app_settings_saving_msg(msg: ShellMsg) -> bool {
+    match msg {
+        .Settings { msg: smsg } => match smsg {
+            .SetNavLayout { .. }
+            | .SetStartupScreen { .. }
+            | .ToggleAutoRepair
+            | .GamePathChanged { .. }
+            | .LaunchOptionsChanged { .. }
+            | .ToggleTrackers
+            | .ToggleDiscordRpc
+            | .ToggleDiscordHero
+            | .ToggleAutoCheckUpdates => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn sync_app_settings_from_ui(mut s: ShellState) -> shiv_core.AppSettings {
+    let next = s.app_settings.clone()
+    next.auto_fix_mods = s.settings.auto_repair_on_launch
+    next.auto_check_updates = s.settings.auto_check_updates
+    next.discord_rpc.enabled = s.settings.discord_rpc_enabled
+    next.discord_rpc.show_hero_image = s.settings.discord_show_hero
+    next.steam_launch_options = s.settings.launch_options.clone()
+    next.nav_layout = match s.settings.nav_layout {
+        .Sidebar => .Sidebar
+        .Topbar | .TopbarCompact => .TopBar
+    }
+    s.app_settings = next.clone()
+    next
+}
+
 priv struct LiveApp {
     pub shell: ShellState
     pub pending: EffectQueue
@@ -620,27 +786,54 @@ priv fn on_live_shell(
     move cmds: ui.Cmds<ShellMsg>,
 ) -> ui.Cmds<ShellMsg> {
     let want_save_prefs = is_prefs_saving_msg(msg)
+    let want_save_app = is_app_settings_saving_msg(msg)
     emit_effects_for_msg(s.shell, msg, mut s.pending.items)
     update_shell(mut s.shell, move msg)
-    // Emit SavePrefs after update_shell so disk persistence always reflects post-click UiPrefs.
+    // Emit SavePrefs & SaveAppSettings AFTER update_shell so disk persistence reflects post-click state.
     if want_save_prefs {
         s.pending.items.push(.SavePrefs { prefs: s.shell.prefs.clone_prefs() })
+    }
+    if want_save_app {
+        let updated = sync_app_settings_from_ui(mut s.shell)
+        s.pending.items.push(.SaveAppSettings { settings: updated })
     }
     move cmds
 }
 
-/// Run the live desktop GPU window backed by the worker command dispatcher.
-/// Parks when idle (`wait_ms = 250` with zero unbounded frame timers) and closes cleanly.
-///
-/// NOTE (Blood 0.0.23): `shiv_platform.PlatformSys` is already `shareable`, but `run_worker_loop`
-/// reaches a non-shareable stdlib `extern service` under `std.sys.Host` (`worker_violation` in `fork`).
-/// `run_live_window` therefore pumps at most one queued command per frame cooperatively outside `fork`
-/// until Blood marks all reached `std.sys.*` bindings `shareable`.
+priv fn queue_visible_browse_thumbs(
+    s: ShellState,
+    mut requested: Set<str>,
+    mut out: Vec<WorkerCmd>,
+) {
+    if !(s.screen is .Browse) || s.boot is .Sample { return }
+    let limit = std.num.min<u64>(s.browse.filtered.len(), 24u64)
+    let queued: u64 = 0u64
+    for i in 0u64..limit {
+        if queued >= 4u64 { break }
+        let idx = s.browse.filtered[i]
+        if idx >= s.browse.mods.len() { continue }
+        let dto = s.browse.mods[idx]
+        if shiv_app.thumb_url(dto) is .Some(url) {
+            if !s.browse.thumb_slots.contains_str(url) && !requested.contains(url) {
+                let _ = requested.insert(url.clone())
+                out.push(.FetchThumbnail { url, nsfw: dto.is_nsfw })
+                queued += 1u64
+            }
+        }
+    }
+}
+
+/// Run the live desktop GPU window with bounded per-frame worker execution and non-blocking
+/// IPC / BuilderBridge / Discord RPC polling.
+/// Note: Blood v0.0.24 rejects `scope { fork { run_worker_loop(...) } }` with `worker_violation`
+/// because `std.sys.Host` wraps non-`shareable` stdlib `extern service`s; `run_worker_loop` and
+/// `make_worker_channels` remain ready for dedicated-thread adoption once `std.sys.Host` is `shareable`.
 pub fn run_live_window(
     move initial: ShellState,
     vw: f32,
     vh: f32,
     ctx: WorkerContext = WorkerContext.default_live(),
+    initial_uri: Option<str> = .None,
 ) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, ui.WindowHost, shiv_platform.PlatformSys } {
     let p = initial.palette()
     let sh = ui.Window.open(vw, vh, "Shiv", tokens_theme_for(p), .Standard)
@@ -650,20 +843,49 @@ pub fn run_live_window(
     let text_sys = ui.OutlineText {}
     let app = LiveApp { shell: initial, pending: EffectQueue.new() }
     upload_builtin_textures(mut sh, mut app.shell)
+    apply_font_choice(mut sh, app.shell.prefs.font)
+    let last_font = app.shell.prefs.font
+    let last_theme = app.shell.prefs.theme
+    let last_mode = app.shell.prefs.mode
+
     let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
 
-    let worker_ctx = ctx.clone()
-    let worker_state = WorkerState.new()
-    defer { worker_state.close() }
     let ipc_sock = shiv_platform.single_instance_socket_path()
     let ipc_listener: Option<shiv_platform.UnixListener> = (try shiv_platform.UnixListener.bind(ipc_sock)).ok()
-    let cmd_queue = EffectQueue.new()
-    cmd_queue.push(.BootLoad { api_url: worker_ctx.api_url.clone() })
-    let ev_queue: Vec<WorkerEvent> = []
+    let requested_thumbs: Set<str> = Set.new()
+    let last_poll_ns: u64 = std.sys.Clock.now()
+
+    let w_state = WorkerState.new()
+    let w_ctx = ctx.clone()
+    let cmd_queue: Vec<WorkerCmd> = []
+    cmd_queue.push(.BootLoad { api_url: w_ctx.api_url.clone() })
+    if initial_uri is .Some(init_link) {
+        dispatch_deep_link_uri(init_link, mut cmd_queue, mut app.shell)
+    }
 
     let running = true
     while running {
+        // Sync live viewport resize to ShellState.
+        let vp = scene.vp()
+        if vp.w > 0.0 && vp.h > 0.0 && (vp.w != app.shell.stage_w || vp.h != app.shell.stage_h) {
+            app.shell.stage_w = vp.w
+            app.shell.stage_h = vp.h
+            scene.invalidate()
+        }
+        // Sync font and theme polarity changes to native window host.
+        if app.shell.prefs.font != last_font {
+            last_font = app.shell.prefs.font
+            apply_font_choice(mut sh, last_font)
+            scene.invalidate()
+        }
+        if app.shell.prefs.theme != last_theme || app.shell.prefs.mode != last_mode {
+            last_theme = app.shell.prefs.theme
+            last_mode = app.shell.prefs.mode
+            sh.set_theme(tokens_theme_for(app.shell.palette()))
+            scene.invalidate()
+        }
+
         if ipc_listener is .Some(l) {
             let acc: Result<Option<shiv_platform.UnixStream>, shiv_platform.Error> = try l.accept(0u32)
             match move acc {
@@ -671,24 +893,8 @@ pub fn run_live_window(
                     let raw = (try stream.recv(4096u64, 50u32)).ok() ?? []
                     stream.close()
                     if (try std.text.from_utf8(raw)) is .Ok(uri) {
-                        let clean_uri = uri.trim()
-                        if shiv_platform.validate_deep_link(clean_uri) {
-                            if shiv_app.classify(clean_uri) is .Ok(.Some(.Download { url })) {
-                                cmd_queue.push(.InstallCatalogMod {
-                                    mod_id: "deeplink"
-                                    url: url.clone()
-                                    file_name: shiv_core.path_basename(url)
-                                })
-                            } else if shiv_app.classify(clean_uri) is .Ok(.Some(.ManagerInstall { archive_url, mod_id, .. })) {
-                                let id = mod_id ?? "deeplink"
-                                cmd_queue.push(.InstallCatalogMod {
-                                    mod_id: id
-                                    url: archive_url.clone()
-                                    file_name: shiv_core.path_basename(archive_url)
-                                })
-                            }
-                            scene.invalidate()
-                        }
+                        dispatch_deep_link_uri(uri, mut cmd_queue, mut app.shell)
+                        scene.invalidate()
                     }
                 }
                 .Ok(.None) => {}
@@ -701,43 +907,70 @@ pub fn run_live_window(
             update_shell(mut app.shell, .FilesDropped { paths: pending_drops })
             scene.invalidate()
         }
+
+        // Enqueue visible Browse thumbnails and periodic game-running poll (every 2s).
+        queue_visible_browse_thumbs(app.shell, mut requested_thumbs, mut app.pending.items)
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= last_poll_ns && (now_ns - last_poll_ns) >= 2_000_000_000u64 {
+            last_poll_ns = now_ns
+            app.pending.items.push(.PollGameRunning)
+        }
+
         let staged = app.pending.take_all()
         for cmd in move staged {
+            if is_shutdown_cmd(cmd) { running = false }
             cmd_queue.push(move cmd)
         }
-        // Pump at most one queued command per frame so input remains responsive.
-        if !cmd_queue.is_empty() {
-            let batch = cmd_queue.take_all()
-            let first_taken = false
-            for cmd in move batch {
-                if !first_taken {
-                    first_taken = true
-                    let keep = execute_worker_cmd(move cmd, mut worker_ctx, mut worker_state) { move ev =>
-                        ev_queue.push(move ev)
+
+        // Execute up to 2 queued worker commands per pump tick + poll background bridges.
+        let pending_thumbs: Vec<(str, shiv_app.RgbaImage)> = []
+        let got_any_ev = false
+        let executed: u64 = 0u64
+        let remaining: Vec<WorkerCmd> = []
+        let batch = std.mem.replace(mut cmd_queue, [])
+        for cmd in move batch {
+            if executed < 2u64 && running {
+                executed += 1u64
+                let keep_going = execute_worker_cmd(move cmd, mut w_ctx, mut w_state) { move ev =>
+                    got_any_ev = true
+                    if ev is .ThumbDecoded { url, rgba, w, h } {
+                        pending_thumbs.push((url.clone(), shiv_app.RgbaImage { width: w, height: h, rgba: rgba.clone() }))
                     }
-                    if !keep { running = false }
-                } else {
-                    cmd_queue.push(move cmd)
+                    apply_worker_event(mut app.shell, move ev)
                 }
+                if !keep_going { running = false }
+            } else {
+                remaining.push(move cmd)
             }
         }
-        if !ev_queue.is_empty() {
-            let evs = std.mem.replace(mut ev_queue, [])
-            let pending_thumbs: Vec<(str, shiv_app.RgbaImage)> = []
-            for ev in move evs {
-                if ev is .ThumbDecoded { url, rgba, w, h } {
-                    pending_thumbs.push((url.clone(), shiv_app.RgbaImage { width: w, height: h, rgba: rgba.clone() }))
-                }
-                apply_worker_event(mut app.shell, move ev)
-            }
-            if !pending_thumbs.is_empty() {
-                flush_pending_thumbs(mut sh, mut app.shell, move pending_thumbs)
-            }
+        let followups = std.mem.replace(mut w_state.boot_followups, [])
+        for fcmd in move followups {
+            remaining.push(move fcmd)
+        }
+        cmd_queue = move remaining
+
+        poll_worker_background(w_ctx, mut w_state) { move ev =>
+            got_any_ev = true
+            apply_worker_event(mut app.shell, move ev)
+        }
+
+        if !pending_thumbs.is_empty() {
+            flush_pending_thumbs(mut sh, mut app.shell, move pending_thumbs)
+        }
+        if got_any_ev {
             scene.invalidate()
         }
+
         let kind = scene.step_host_with(app, mut sh, draw_live_shell)
         let _ = sh.present(mut scene, kind, false)
-        let wait_ms: u64 = if !cmd_queue.is_empty() || scene.wants_frame_now() { 16u64 } else { 250u64 }
+        let bg_active = !cmd_queue.is_empty() || w_state.builder_bridge.is_some() || w_state.rpc_runner.is_some()
+        let wait_ms: u64 = if scene.wants_frame_now() || !cmd_queue.is_empty() {
+            16u64
+        } else if bg_active {
+            100u64
+        } else {
+            250u64
+        }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
         if !sh.poll_inputs_with(wait_ms, mut into, mut scene, mut app, text_sys, draw_live_shell, on_live_shell) {
             running = false
@@ -746,6 +979,7 @@ pub fn run_live_window(
             running = false
         }
     }
+    w_state.close()
     match move ipc_listener {
         .Some(l) => l.close()
         .None => {}

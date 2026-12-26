@@ -1,7 +1,7 @@
 /// Entry point for `shiv_ui.main`.
 /// Handles CLI dispatch via `cli_wire.blood`, single-instance forwarding,
-/// `--scene`, `--headless-render <png> [--frames N]`, `--size WxH`, `--scale S`,
-/// `--bench`, and live native GPU window execution with zero unbounded idle timers.
+/// `--scene`, `--headless-render <png> [--frames N]`, `--prepare-scene-cache`,
+/// `--size WxH`, `--scale S`, `--bench`, and live native GPU window execution.
 namespace shiv_ui
 
 /// Build initial `ShellState` configured for any of the 32 named showcase scenes.
@@ -79,7 +79,7 @@ pub fn state_for_scene_with_env(
         message: "Switched to Default profile."
     })
     if spec.show_update_toast {
-        s.updater.phase = .Available { version: "0.32.0", notes: "Pure Blood rewrite: faster startup and lower RAM." }
+        s.updater.phase = .Available { version: SHIV_VERSION, notes: "Pure Blood rewrite: faster startup and lower RAM." }
         s.updater.toast_dismissed = false
     }
     if spec.show_theme_picker {
@@ -119,7 +119,7 @@ priv fn run_headless_render(
     vh: f32,
     scale: f64,
     frames: u64,
-) -> u8 needs { std.sys.Env, std.sys.Fs, ui.WindowHost } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
     let p = s.palette()
     let mode: ui.SurfaceMode = if scale >= 1.5 { .Headless { scale: .Retina2x } } else { .Headless { scale: .Scale1x } }
     let sh = ui.Window.open(vw, vh, "Shiv", tokens_theme_for(p), mode)
@@ -137,15 +137,49 @@ priv fn run_headless_render(
 }
 
 priv fn try_forward_single_instance(uri: Option<str>) -> bool needs { shiv_platform.PlatformSys, std.sys.Env } {
-    let .Some(link) = uri else { return false }
-    if !shiv_platform.validate_deep_link(link) { return false }
+    let payload: str = match uri {
+        .Some(link) => {
+            if !shiv_platform.validate_deep_link(link) { return false }
+            link.clone()
+        }
+        .None => "shiv://focus"
+    }
     let sock = shiv_platform.single_instance_socket_path()
-    let r = try { shiv_platform.forward_deep_link(sock, link, 500u32)?; true }
+    let r = try { shiv_platform.forward_deep_link(sock, payload, 500u32)?; true }
     r.is_ok()
 }
 
+priv fn run_prepare_scene_cache(out_dir: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, shiv_platform.PlatformSys } {
+    let target_dir = if out_dir.trim().is_empty() {
+        shiv_core.cache_dir() ?? "."
+    } else {
+        out_dir.trim().clone()
+    }
+    if (try shiv_platform.ensure_dir(target_dir)) is .Err(e) {
+        std.sys.Stdio.eprintln("prepare-scene-cache mkdir failed: $e")
+        return 1u8
+    }
+    let client = shiv_api.Client.default()
+    match (try client.list_mods_conditional(.None)) {
+        .Ok(.Some(resp)) => {
+            let saved: Option<()> = try shiv_app.catalog_cache_save_to(target_dir, resp.etag, resp.mods.view_of())
+            if saved.is_none() {
+                std.sys.Stdio.eprintln("prepare-scene-cache save failed for $target_dir")
+                return 1u8
+            }
+            let _ = try { let _ = std.sys.Stdio.write_out(std.bytes.of_str("Prepared scene cache (${resp.mods.len()} mods) in $target_dir.\n"))?; true } catch { std.sys.IoError => false }
+            0u8
+        }
+        .Ok(.None) => 0u8
+        .Err(e) => {
+            std.sys.Stdio.eprintln("prepare-scene-cache failed: ${worker_format_api_error(e)}")
+            1u8
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, shiv_platform.PlatformSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, shiv_platform.PlatformSys } {
         let raw_args = std.os.args()
         let parsed = shiv_app.parse_cli(raw_args.view_of(), SHIV_VERSION)
         match parsed {
@@ -168,10 +202,14 @@ pub fn main() -> u8 {
                 out.exit_code
             }
             .Run { uri, ui: opts } => {
+                if opts.prepare_scene_cache is .Some(cache_dir) {
+                    return run_prepare_scene_cache(cache_dir)
+                }
                 if opts.bench {
                     std.sys.Stdio.write_out(std.bytes.of_str("shiv bench: use Wave 4 perf-bench harness.\n")) catch { std.sys.IoError => return 1u8 }
                     return 0u8
                 }
+                // Always probe single-instance on GUI boot (prevents duplicate windows & forwards URIs).
                 if !opts.is_headless_or_scene() && try_forward_single_instance(uri) {
                     return 0u8
                 }
@@ -196,7 +234,7 @@ pub fn main() -> u8 {
                 if opts.headless_render is .Some(png_path) {
                     return run_headless_render(mut s, png_path, vw, vh, scale, opts.frames)
                 }
-                run_live_window(move s, vw, vh)
+                run_live_window(move s, vw, vh, WorkerContext.default_live(), uri)
             }
         }
     }

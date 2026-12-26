@@ -952,6 +952,84 @@ priv fn crosshair_prepare_target(
     (p.clone(), original, updated)
 }
 
+/// Locate a Steam installation directory that contains a `userdata/` folder.
+pub fn crosshair_locate_steam() -> str needs { std.sys.Env, std.sys.Fs } fails { CrosshairError } {
+    let dirs = default_steam_dirs()
+    for i in 0u64..dirs.len() {
+        let userdata = std.path.join(dirs[i], "userdata")
+        if is_dir_path(userdata) {
+            return dirs[i].clone()
+        }
+    }
+    fail .SteamNotFound
+}
+
+/// Resolve `userdata/<account>/1422450` inside `steam` for the overridden or most recent Steam account.
+pub fn crosshair_user_dir_for(
+    steam: str,
+    account_id_override: Option<u32>,
+) -> str needs { std.sys.Fs } fails { CrosshairError } {
+    let userdata = std.path.join(steam, "userdata")
+    if account_id_override is .Some(id) && id > 0u32 {
+        return std.path.join(std.path.join(userdata, "$id"), LAUNCH_DEADLOCK_APP_ID)
+    }
+    let login_path = std.path.join(std.path.join(steam, "config"), "loginusers.vdf")
+    if (try read_regular_string_limited(login_path, 1_048_576u64)) is .Ok(vdf_text) {
+        let accts = parse_loginusers_vdf(vdf_text)
+        // Prefer the highest-ranked account that already has a Deadlock userdata folder.
+        for i in 0u64..accts.len() {
+            let aid = accts[i].account_id
+            let adir = std.path.join(std.path.join(userdata, "$aid"), LAUNCH_DEADLOCK_APP_ID)
+            if is_dir_path(adir) {
+                return adir
+            }
+        }
+        if !accts.is_empty() {
+            let aid = accts[0u64].account_id
+            return std.path.join(std.path.join(userdata, "$aid"), LAUNCH_DEADLOCK_APP_ID)
+        }
+    }
+    let entries = std.sys.Fs.list(userdata) catch {
+        std.sys.IoError { .. } => fail .NoSteamAccount,
+    }
+    let with_settings: Vec<u32> = []
+    let with_dir: Vec<u32> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !is_all_ascii_digits(name) || name.is_empty() { continue }
+        let parsed_id = std.num.parse_u64(name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        if parsed_id == 0u64 || parsed_id > std.u32.MAX.to_u64() { continue }
+        let aid = parsed_id.to_u32()
+        let adir = std.path.join(std.path.join(userdata, "$aid"), LAUNCH_DEADLOCK_APP_ID)
+        if is_dir_path(adir) {
+            if is_file_path(crosshair_user_settings_path(adir)) {
+                with_settings.push(aid)
+            } else {
+                with_dir.push(aid)
+            }
+        }
+    }
+    if !with_settings.is_empty() {
+        with_settings.sort()
+        let aid = with_settings[0u64]
+        return std.path.join(std.path.join(userdata, "$aid"), LAUNCH_DEADLOCK_APP_ID)
+    }
+    if !with_dir.is_empty() {
+        with_dir.sort()
+        let aid = with_dir[0u64]
+        return std.path.join(std.path.join(userdata, "$aid"), LAUNCH_DEADLOCK_APP_ID)
+    }
+    fail .NoSteamAccount
+}
+
+/// Locate Steam and resolve `userdata/<account>/1422450` in one step.
+pub fn crosshair_resolve_user_dir(
+    account_id_override: Option<u32>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { CrosshairError } {
+    let steam = crosshair_locate_steam()?
+    crosshair_user_dir_for(steam, account_id_override)?
+}
+
 /// Write `c` to both game and Steam user `citadel_hero_settings.lst` with `.bak` backups.
 pub fn crosshair_apply(
     paths: GamePaths,

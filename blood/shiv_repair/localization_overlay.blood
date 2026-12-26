@@ -313,8 +313,11 @@ pub fn build_overlay_plan(
     let vdata_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
     let model_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
     let skel_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
+    let clip_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
+    let mod_by_id: Map<str, LocalizationModInput> = Map.new()
     let priority: u64 = 0u64
     for m in mods {
+        mod_by_id.insert(m.mod_id.clone(), m.clone())
         for vpk in m.vpks {
             let vpk_name = path_file_name(vpk) ?? vpk.clone()
             let entries = resources.list_mod_entries(vpk)
@@ -341,6 +344,11 @@ pub fn build_overlay_plan(
                     let b = read_vpk_entry(vpk, raw)?
                     if b is .Some(bytes) {
                         push_source(mut skel_sources, norm, CompiledDataSource { mod_id: m.mod_id.clone(), source_vpk: vpk_name.clone(), priority, bytes })
+                    }
+                } else if norm.ends_with(".vnmclip_c") {
+                    let b = read_vpk_entry(vpk, raw)?
+                    if b is .Some(bytes) {
+                        push_source(mut clip_sources, norm, CompiledDataSource { mod_id: m.mod_id.clone(), source_vpk: vpk_name.clone(), priority, bytes })
                     }
                 }
             }
@@ -371,13 +379,59 @@ pub fn build_overlay_plan(
         }
     }
 
-    // 3. Rebase compatible NM skeletons.
+    // 3. Validate and rebase compatible NM skeletons (pose, mask, and rig checks).
     let skel_keys = sorted_map_keys(skel_sources)
     for path in skel_keys {
         let .Some(sources) = skel_sources.get_view(path) else { continue }
         if sources.len() != 1u64 { continue }
         let src = sources[0]
+        if !validate_skeleton_bytes(src.bytes.view_of(), path) {
+            analysis.asset_warnings.push(AssetWarning {
+                mod_id: src.mod_id.clone(),
+                source_vpk: src.source_vpk.clone(),
+                file_path: path.clone(),
+                kind: AssetWarningKind.InvalidSkeleton.as_str(),
+                detail: "Mod NM skeleton has an invalid bone hierarchy or cycle",
+            })
+            continue
+        }
         let .Some(base_bytes) = resources.game_bytes(path)? else { continue }
+        let src_dec_opt = (try decode_compiled_resource(src.bytes.view_of(), path)).ok()
+        let base_dec_opt = (try decode_compiled_resource(base_bytes.view_of(), path)).ok()
+        if src_dec_opt is .Some(sdec) && base_dec_opt is .Some(bdec) {
+            match check_rig_rebase(sdec.root, bdec.root) {
+                .Compatible => {
+                    let _ = rebase_animation_masks(sdec.root, bdec.root)
+                }
+                .MissingBone { bone } => {
+                    analysis.asset_warnings.push(AssetWarning {
+                        mod_id: src.mod_id.clone(),
+                        source_vpk: src.source_vpk.clone(),
+                        file_path: path.clone(),
+                        kind: AssetWarningKind.InvalidBoneRemapping.as_str(),
+                        detail: "Skeleton references bone '$bone' missing from the current rig",
+                    })
+                }
+                .IncompatiblePose { bone } => {
+                    analysis.asset_warnings.push(AssetWarning {
+                        mod_id: src.mod_id.clone(),
+                        source_vpk: src.source_vpk.clone(),
+                        file_path: path.clone(),
+                        kind: AssetWarningKind.AnimationMapping.as_str(),
+                        detail: "Skeleton bone '$bone' reference pose diverged from current rig",
+                    })
+                }
+                .InvalidRig { detail } => {
+                    analysis.asset_warnings.push(AssetWarning {
+                        mod_id: src.mod_id.clone(),
+                        source_vpk: src.source_vpk.clone(),
+                        file_path: path.clone(),
+                        kind: AssetWarningKind.UnverifiedSkeleton.as_str(),
+                        detail,
+                    })
+                }
+            }
+        }
         if rebase_nm_skeleton(src.bytes.view_of(), base_bytes.view_of()) is .Some(rebased) {
             analysis.asset_repairs.push(AssetRepair {
                 mod_id: src.mod_id.clone(),
@@ -390,39 +444,164 @@ pub fn build_overlay_plan(
         }
     }
 
-    // 4. Repair model camera interfaces & tagged sound bindings.
+    // 3b. Validate and rebase NM animation clip track order against current game clips.
+    let clip_keys = sorted_map_keys(clip_sources)
+    for path in clip_keys {
+        let .Some(sources) = clip_sources.get_view(path) else { continue }
+        if sources.len() != 1u64 { continue }
+        let src = sources[0]
+        let .Some(base_bytes) = resources.game_bytes(path)? else { continue }
+        let .Some(sdec) = (try decode_compiled_resource(src.bytes.view_of(), path)).ok() else { continue }
+        let .Some(bdec) = (try decode_compiled_resource(base_bytes.view_of(), path)).ok() else { continue }
+        let src_tracks = extract_clip_track_names(sdec.root)
+        let tgt_tracks = extract_clip_track_names(bdec.root)
+        if src_tracks.is_empty() || tgt_tracks.is_empty() { continue }
+        match validate_clip_track_order(src_tracks.view_of(), tgt_tracks.view_of()) {
+            .Aligned => {}
+            .Reordered { count } => {
+                if clip_track_remap(src_tracks.view_of(), tgt_tracks.view_of()) is .Some(remap) {
+                    if kv3_value_get_ci(sdec.root, "m_tracks") is .Some(.Array(raw_tracks)) {
+                        if rewrite_clip_tracks(raw_tracks.view_of(), remap.view_of()) is .Some(reordered) {
+                            if rebuild_clip_with_tracks(src.bytes.view_of(), sdec, move reordered) is .Some(rebuilt) {
+                                analysis.asset_repairs.push(AssetRepair {
+                                    mod_id: src.mod_id.clone(),
+                                    source_vpk: src.source_vpk.clone(),
+                                    file_path: path.clone(),
+                                    kind: AssetRepairKind.AnimationClipTracks.as_str(),
+                                })
+                                repaired_map.insert(path.clone(), rebuilt.clone())
+                                files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: rebuilt })
+                            }
+                        }
+                    }
+                } else {
+                    analysis.asset_warnings.push(AssetWarning {
+                        mod_id: src.mod_id.clone(),
+                        source_vpk: src.source_vpk.clone(),
+                        file_path: path.clone(),
+                        kind: AssetWarningKind.AnimationMapping.as_str(),
+                        detail: "Animation clip has $count reordered tracks that cannot be remapped cleanly",
+                    })
+                }
+            }
+            .MissingBone { name } => {
+                analysis.asset_warnings.push(AssetWarning {
+                    mod_id: src.mod_id.clone(),
+                    source_vpk: src.source_vpk.clone(),
+                    file_path: path.clone(),
+                    kind: AssetWarningKind.AnimationMapping.as_str(),
+                    detail: "Animation clip track '$name' is missing from the current game clip",
+                })
+            }
+            .Invalid { detail } => {
+                analysis.asset_warnings.push(AssetWarning {
+                    mod_id: src.mod_id.clone(),
+                    source_vpk: src.source_vpk.clone(),
+                    file_path: path.clone(),
+                    kind: AssetWarningKind.AnimationMapping.as_str(),
+                    detail,
+                })
+            }
+        }
+    }
+
+    // 4. Repair model camera interfaces, camera attachments, tagged sounds, relocations, and animation contracts.
     let model_keys = sorted_map_keys(model_sources)
+    let relocated_models = historical_hero_models(mut resources, history, model_keys.view_of())?
     for path in model_keys {
         let .Some(sources) = model_sources.get_view(path) else { continue }
         if sources.len() != 1u64 { continue }
         let src = sources[0]
-        let .Some(base_bytes) = resources.game_bytes(path)? else { continue }
+        if relocated_models.contains(path) {
+            analysis.asset_warnings.push(AssetWarning {
+                mod_id: src.mod_id.clone(),
+                source_vpk: src.source_vpk.clone(),
+                file_path: path.clone(),
+                kind: AssetWarningKind.ModelMapping.as_str(),
+                detail: "Hero model path moved in a newer game build",
+            })
+        }
         let current_bytes = src.bytes.clone()
         let modified = false
 
-        if repair_model_camera(current_bytes.view_of(), base_bytes.view_of()) is .Some((cam_bytes, kind)) {
-            analysis.asset_repairs.push(AssetRepair {
-                mod_id: src.mod_id.clone(),
-                source_vpk: src.source_vpk.clone(),
-                file_path: path.clone(),
-                kind: kind.as_str(),
-            })
-            current_bytes = cam_bytes
-            modified = true
+        if resources.game_bytes(path)? is .Some(base_bytes) {
+            if repair_model_camera(current_bytes.view_of(), base_bytes.view_of()) is .Some((cam_bytes, kind)) {
+                analysis.asset_repairs.push(AssetRepair {
+                    mod_id: src.mod_id.clone(),
+                    source_vpk: src.source_vpk.clone(),
+                    file_path: path.clone(),
+                    kind: kind.as_str(),
+                })
+                current_bytes = cam_bytes
+                modified = true
+            } else {
+                // Report camera attachment or control mismatches that could not be auto-repaired.
+                let sdec_opt = (try decode_compiled_resource(current_bytes.view_of(), path)).ok()
+                let bdec_opt = (try decode_compiled_resource(base_bytes.view_of(), path)).ok()
+                if sdec_opt is .Some(sdec) && bdec_opt is .Some(bdec) {
+                    if model_missing_camera_attachments(sdec.root, bdec.root) {
+                        let inf_ok = camera_attachment_influence_matches(sdec.root, bdec.root, "camera")
+                        let _ = extend_camera_controls([], ["camera"])
+                        if !inf_ok {
+                            analysis.asset_warnings.push(AssetWarning {
+                                mod_id: src.mod_id.clone(),
+                                source_vpk: src.source_vpk.clone(),
+                                file_path: path.clone(),
+                                kind: AssetWarningKind.MissingCameraAttachments.as_str(),
+                                detail: "Model omits current AttachmentCameraData and rig bones do not match for safe copy",
+                            })
+                        }
+                    }
+                }
+            }
+            if repair_model_tagged_sounds(current_bytes.view_of(), base_bytes.view_of(), mut resources) is .Some(snd_bytes) {
+                analysis.asset_repairs.push(AssetRepair {
+                    mod_id: src.mod_id.clone(),
+                    source_vpk: src.source_vpk.clone(),
+                    file_path: path.clone(),
+                    kind: AssetRepairKind.TaggedSounds.as_str(),
+                })
+                current_bytes = snd_bytes
+                modified = true
+            }
+            if modified {
+                repaired_map.insert(path.clone(), current_bytes.clone())
+                files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: current_bytes.clone() })
+            }
         }
-        if repair_model_tagged_sounds(current_bytes.view_of(), base_bytes.view_of(), mut resources) is .Some(snd_bytes) {
-            analysis.asset_repairs.push(AssetRepair {
+
+        // Check model animation dependency contract before and after repairs (populates analysis.animation_checks).
+        let empty_repaired: Map<str, Vec<u8>> = Map.new()
+        let before_opt = check_model_animation_dependencies(mut resources, empty_repaired, path, src.bytes.view_of())
+        let after_opt = check_model_animation_dependencies(mut resources, repaired_map, path, current_bytes.view_of())
+        if before_opt is .Some(before) && after_opt is .Some(after) {
+            analysis.animation_checks.push(AnimationDependencyCheck {
                 mod_id: src.mod_id.clone(),
-                source_vpk: src.source_vpk.clone(),
                 file_path: path.clone(),
-                kind: AssetRepairKind.TaggedSounds.as_str(),
+                before: before.clone(),
+                after: after.clone(),
             })
-            current_bytes = snd_bytes
-            modified = true
+        } else if after_opt is .Some(after) {
+            analysis.animation_checks.push(AnimationDependencyCheck {
+                mod_id: src.mod_id.clone(),
+                file_path: path.clone(),
+                before: after.clone(),
+                after: after.clone(),
+            })
         }
-        if modified {
-            repaired_map.insert(path.clone(), current_bytes.clone())
-            files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: current_bytes })
+
+        // Check mixed animation dependencies across overlapping mods.
+        if mod_by_id.get_cloned(src.mod_id) is .Some(owner_input) {
+            let mixed = mixed_animation_dependencies(mut resources, owner_input, path)?
+            if !mixed.is_empty() {
+                analysis.asset_warnings.push(AssetWarning {
+                    mod_id: src.mod_id.clone(),
+                    source_vpk: src.source_vpk.clone(),
+                    file_path: path.clone(),
+                    kind: AssetWarningKind.OverlappingModel.as_str(),
+                    detail: "Mixed animation dependencies: ${describe_mixed_dependencies(mixed.view_of())}",
+                })
+            }
         }
     }
 
@@ -772,6 +951,37 @@ priv fn merge_vdata_file(
                 })
                 changed = true
             }
+            if vdata_unsupported_definition(row_val, base_dec.root) is .Some(unsupported_reason) {
+                analysis.data_warnings.push(DataWarning {
+                    mod_id: src.mod_id.clone(),
+                    source_vpk: src.source_vpk.clone(),
+                    file_path: path.clone(),
+                    row_name: sp.key.clone(),
+                    kind: DataWarningKind.UnverifiedDefinition.as_str(),
+                    field_path: "",
+                    target_file: "",
+                    target_row: "",
+                    reason: DataWarningReason.UnrecognizedClassOrEnum.as_str(),
+                    detail: unsupported_reason,
+                })
+            }
+            let refs = vdata_references(row_val, path)
+            for vr in refs {
+                if vr.table == path && kv3_obj_get_ci(base_rows.view_of(), vr.row).is_none() && kv3_obj_get_ci(src_rows.view_of(), vr.row).is_none() {
+                    analysis.data_warnings.push(DataWarning {
+                        mod_id: src.mod_id.clone(),
+                        source_vpk: src.source_vpk.clone(),
+                        file_path: path.clone(),
+                        row_name: sp.key.clone(),
+                        kind: DataWarningKind.MissingDefinition.as_str(),
+                        field_path: "",
+                        target_file: vr.table.clone(),
+                        target_row: vr.row.clone(),
+                        reason: DataWarningReason.DefinitionUnavailable.as_str(),
+                        detail: "Referenced definition '${vr.row}' is missing from ${vr.table}",
+                    })
+                }
+            }
             kv3_obj_set_ci(mut merged_rows, sp.key, move row_val)
             kv3_enc_set_ci(mut merged_encs, sp.key, move row_enc)
             changed = true
@@ -794,4 +1004,32 @@ priv fn merge_vdata_file(
         e => fail .ModInvalid("Failed to rebuild $path: ${source2.DecodeError.message(e)}")
     }
     .Some(rebuilt)
+}
+
+priv fn extract_clip_track_names(root: source2.Kv3Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if kv3_value_get_ci(root, "m_boneNames") is .Some(.Array(items)) {
+        for item in items {
+            if item.as_str() is .Some(s) { out.push(s) }
+        }
+    } else if kv3_value_get_ci(root, "m_trackNames") is .Some(.Array(items)) {
+        for item in items {
+            if item.as_str() is .Some(s) { out.push(s) }
+        }
+    }
+    out
+}
+
+priv fn rebuild_clip_with_tracks(
+    source_bytes: [u8],
+    dec: DecodedResource,
+    move reordered: Vec<source2.Kv3Value>,
+) -> Option<Vec<u8>> {
+    let .Object(pairs) = dec.root else { return .None }
+    let new_pairs = clone_kv3_pairs(pairs.view_of())
+    kv3_obj_set_ci(mut new_pairs, "m_tracks", .Array(reordered))
+    let updated: source2.Kv3Value = .Object(new_pairs)
+    let data = (try source2.kv3_encode_preserving(updated, dec.encoding, dec.format)).ok()?
+    let res = (try source2.resource_parse(source_bytes)).ok()?
+    (try res.rebuild_with_data_preserving(data.view_of())).ok()
 }

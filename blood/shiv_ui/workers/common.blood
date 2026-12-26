@@ -1,7 +1,288 @@
-/// Shared worker module helpers (`blood/shiv_ui/workers/` holds split `worker_io.blood` handlers).
+/// Shared worker helpers: path/settings resolution, streaming HTTP downloads, TLS diagnostics,
+/// Steam userdata lookup, and persistent `activity.json` recording.
 namespace shiv_ui
 
-/// Error detail reported for commands queued prior to Phase 3 worker wiring.
-pub fn worker_pending_detail() -> str {
-    "Pending Phase 3 worker wiring."
+/// Resolve Deadlock `GamePaths`, honoring `SHIV_GAME_ROOT`, `ctx.game_root`,
+/// `settings.json`'s `game_path_override`, and auto-detection via `shiv_core.locate()`.
+pub fn worker_resolve_paths(ctx: WorkerContext) -> Result<shiv_core.GamePaths, str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SHIV_GAME_ROOT") is .Some(env_root) {
+        let trimmed = env_root.trim()
+        if !trimmed.is_empty() {
+            return try { .Ok(shiv_core.validate_root(trimmed)?) } catch { e => .Err(e.message()) }
+        }
+    }
+    if ctx.game_root is .Some(root) {
+        let trimmed = root.trim()
+        if !trimmed.is_empty() {
+            return try { .Ok(shiv_core.validate_root(trimmed)?) } catch { e => .Err(e.message()) }
+        }
+    }
+    if worker_effective_settings_path(ctx) is .Ok(sp) {
+        let settings = shiv_core.settings_load_from(sp)
+        if settings.game_path_override is .Some(ovr) {
+            let trimmed = ovr.trim()
+            if !trimmed.is_empty() {
+                return try { .Ok(shiv_core.validate_root(trimmed)?) } catch { e => .Err(e.message()) }
+            }
+        }
+    }
+    try { .Ok(shiv_core.locate()?) } catch { e => .Err(e.message()) }
+}
+
+pub fn worker_require_paths(
+    ctx: WorkerContext,
+    label: str,
+    emit: |move WorkerEvent| -> (),
+) -> Option<shiv_core.GamePaths> needs { std.sys.Env, std.sys.Fs } {
+    match worker_resolve_paths(ctx) {
+        .Ok(p) => .Some(p)
+        .Err(e) => {
+            emit(.ErrorToast { context: label.clone(), detail: e })
+            .None
+        }
+    }
+}
+
+pub fn worker_effective_settings_path(ctx: WorkerContext) -> Result<str, str> needs { std.sys.Env } {
+    if ctx.settings_path is .Some(p) && !p.trim().is_empty() { return .Ok(p.trim().clone()) }
+    match shiv_core.settings_default_path() {
+        .Some(p) => .Ok(p)
+        .None => .Err("could not determine settings file path")
+    }
+}
+
+pub fn worker_effective_cache_dir(ctx: WorkerContext) -> Option<str> needs { std.sys.Env } {
+    if ctx.cache_dir is .Some(d) && !d.trim().is_empty() { return .Some(d.trim().clone()) }
+    shiv_core.cache_dir()
+}
+
+pub fn worker_effective_user_dir(ctx: WorkerContext) -> Result<str, str> needs { std.sys.Env } {
+    if ctx.user_dir is .Some(d) && !d.trim().is_empty() { return .Ok(d.trim().clone()) }
+    match shiv_core.settings_dir() {
+        .Some(d) => .Ok(d)
+        .None => .Err("could not determine user config directory")
+    }
+}
+
+pub fn worker_activity_path(ctx: WorkerContext) -> Option<str> needs { std.sys.Env } {
+    match worker_effective_settings_path(ctx) {
+        .Ok(sp) => {
+            let dir = shiv_core.path_parent(sp) ?? "."
+            .Some(std.path.join(dir, "activity.json"))
+        }
+        .Err(_) => shiv_core.activity_default_path()
+    }
+}
+
+pub fn worker_record_activity(
+    ctx: WorkerContext,
+    kind: shiv_core.ActivityKind,
+    title: str,
+    detail: str,
+    target: Option<str> = .None,
+    folder: Option<str> = .None,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(path) = worker_activity_path(ctx) else { return }
+    let ts = shiv_core.activity_now_secs()
+    let id = "act-$ts-${std.sys.Clock.now()}"
+    let entry = shiv_core.ActivityEntry {
+        id
+        timestamp: ts
+        kind
+        title: title.clone()
+        detail: detail.clone()
+        target: target.clone()
+        folder: folder.clone()
+    }
+    let _ = try shiv_core.activity_append_to(path, move entry)
+}
+
+pub fn worker_is_safe_http_url(url: str, allow_http: bool) -> bool {
+    let trimmed = url.trim()
+    if trimmed.starts_with("https://") { return shiv_platform.validate_url(trimmed) }
+    if allow_http && trimmed.starts_with("http://") { return shiv_platform.validate_url(trimmed) }
+    false
+}
+
+/// Format an `ApiError`, surfacing a clear TLS 1.2 incompatibility diagnostic on handshake errors.
+pub fn worker_format_api_error(err: shiv_api.ApiError) -> str {
+    let raw = err.describe()
+    let low = shiv_core.ascii_lower(raw)
+    if low.contains("tls") || low.contains("handshake") || low.contains("protocol_version") || low.contains("alert") {
+        return "$raw (Note: Blood pkg/tls requires TLS 1.3; TLS 1.2-only hosts are currently unsupported.)"
+    }
+    raw
+}
+
+/// Stream an HTTPS (or loopback HTTP when allowed) resource directly to `dest_path` using
+/// `shiv_api.http_download_stream` with bounded RAM and atomic rename into `dest_path`.
+pub fn worker_download_stream_to_file(
+    url: str,
+    dest_path: str,
+    ua: str,
+    max_bytes: u64,
+    allow_http: bool,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    let parent = shiv_core.path_parent(dest_path) ?? "."
+    if (try std.sys.Fs.make_dir_all(parent)) is .Err(e) {
+        return .Err("could not create download directory $parent: ${e.kind.message()}")
+    }
+    let part_path = "$dest_path.part"
+    let _ = try std.sys.Fs.remove(part_path)
+    let fd = match (try std.sys.Fs.open(part_path, .Truncate)) {
+        .Ok(f) => move f
+        .Err(e) => return .Err("could not open $part_path: ${e.kind.message()}")
+    }
+    let hdrs: Vec<shiv_api.HeaderPair> = [
+        shiv_api.HeaderPair { name: "User-Agent", value: ua.clone() },
+    ]
+    let total_res = try {
+        shiv_api.http_download_stream(
+            url,
+            hdrs.view_of(),
+            max_bytes,
+            |chunk| {
+                let wr = try std.sys.Fs.write_all(fd, chunk)
+                match wr {
+                    .Ok(_) => .Ok(())
+                    .Err(e) => .Err(.Network { detail: "disk write failed: ${e.kind.message()}" })
+                }
+            },
+            allow_http,
+        )?
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    match total_res {
+        .Ok(total) => {
+            if (try std.sys.Fs.rename(part_path, dest_path)) is .Err(e) {
+                let _ = try std.sys.Fs.remove(part_path)
+                return .Err("could not move downloaded file into place: ${e.kind.message()}")
+            }
+            .Ok(total)
+        }
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(part_path)
+            .Err(worker_format_api_error(err))
+        }
+    }
+}
+
+/// Locate the user's Steam root directory on Linux (standard + Flatpak).
+pub fn worker_find_steam_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    let candidates: Vec<str> = [
+        std.path.join(home, ".steam/steam"),
+        std.path.join(home, ".local/share/Steam"),
+        std.path.join(home, ".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+    ]
+    for i in 0u64..candidates.len() {
+        let c = candidates[i]
+        if shiv_core.is_dir_path(std.path.join(c, "userdata")) {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Resolve the active Steam3 account ID from explicit override, Settings override, or Steam accounts.
+pub fn worker_resolve_steam_account_id(
+    ctx: WorkerContext,
+    override_id: Option<u32>,
+) -> Option<u32> needs { std.sys.Env, std.sys.Fs } {
+    if override_id is .Some(id) && id > 0u32 { return .Some(id) }
+    if worker_effective_settings_path(ctx) is .Ok(sp) {
+        let settings = shiv_core.settings_load_from(sp)
+        if settings.tracker.player_id_override is .Some(raw) {
+            if shiv_core.parse_steam_account_id(raw) is .Some(parsed) {
+                return .Some(parsed)
+            }
+        }
+    }
+    let accounts = shiv_core.discover_steam_accounts()
+    if !accounts.is_empty() {
+        return .Some(accounts[0].account_id)
+    }
+    .None
+}
+
+/// Resolve the Steam `userdata/<account_id>/1422450` folder used by Deadlock's crosshair/settings files.
+pub fn worker_steam_deadlock_user_dir(
+    ctx: WorkerContext,
+    account_override: Option<u32> = .None,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(steam_root) = worker_find_steam_root() else { return .None }
+    let .Some(acct_id) = worker_resolve_steam_account_id(ctx, account_override) else { return .None }
+    let candidate = std.path.join(std.path.join(std.path.join(steam_root, "userdata"), "$acct_id"), shiv_core.LAUNCH_DEADLOCK_APP_ID)
+    if shiv_core.is_dir_path(candidate) {
+        return .Some(candidate)
+    }
+    let acct_dir = std.path.join(std.path.join(steam_root, "userdata"), "$acct_id")
+    if shiv_core.is_dir_path(acct_dir) {
+        return .Some(candidate)
+    }
+    .None
+}
+
+/// Resolve Steam's `userdata/<account_id>/config/localconfig.vdf` path.
+pub fn worker_steam_localconfig_path(
+    ctx: WorkerContext,
+    account_override: Option<u32> = .None,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(steam_root) = worker_find_steam_root() else { return .None }
+    let .Some(acct_id) = worker_resolve_steam_account_id(ctx, account_override) else { return .None }
+    let p = std.path.join(std.path.join(std.path.join(steam_root, "userdata"), "$acct_id"), "config/localconfig.vdf")
+    if shiv_core.is_regular_file(p) { .Some(p) } else { .None }
+}
+
+/// Emit `GameDetected` with live running state, vanilla state, URI handler status, and Steam account label.
+pub fn worker_emit_game_detected(paths: shiv_core.GamePaths, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let accounts = shiv_core.discover_steam_accounts()
+    let steam_lbl = if accounts.is_empty() { "Not detected" } else { accounts[0].display_label() }
+    emit(.GameDetected {
+        root: paths.root.clone()
+        running: shiv_core.running_at(paths.root)
+        vanilla: shiv_core.vanilla_is_active(paths)
+        uri_registered: shiv_core.is_uri_handler_registered()
+        steam_label: steam_lbl
+    })
+}
+
+/// Emit `ConfigLoaded` for `paths` (reading `autoexec.cfg`, `settings.json`, and `gameinfo.gi` ConVars).
+pub fn worker_emit_config_loaded(paths: shiv_core.GamePaths, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let autoexec_text = match (try shiv_core.autoexec_read(paths)) {
+        .Ok(loaded) => std.text.join(loaded.data.commands, "\n")
+        .Err(_) => ""
+    }
+    let launch_opts = match worker_effective_settings_path(ctx) {
+        .Ok(sp) => shiv_core.settings_load_from(sp).steam_launch_options
+        .Err(_) => ""
+    }
+    let convars: Vec<(str, str)> = []
+    if (try shiv_core.perf_read_current(paths)) is .Ok(entries) {
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if !e.path.is_empty() {
+                let val = match e.value { .Some(v) => v.clone(), .None => "" }
+                convars.push((e.path[e.path.len() - 1u64].clone(), val))
+            }
+        }
+    }
+    emit(.ConfigLoaded {
+        gameinfo_path: paths.gameinfo.clone()
+        autoexec: autoexec_text
+        launch_options: launch_opts
+        vanilla: shiv_core.vanilla_is_active(paths)
+        convars
+    })
+}
+
+/// Infer GameBanana `SubmissionKind` and numeric `remote_id` from a Shiv mod ID (`gb-123`, `gb-wip-123`, `123`).
+pub fn worker_parse_gb_id(mod_id: str) -> (shiv_api.SubmissionKind, str) {
+    if mod_id.starts_with(shiv_api.WIP_ID_PREFIX) {
+        return (.Wip, mod_id[shiv_api.WIP_ID_PREFIX.len()..mod_id.len()].clone())
+    }
+    if mod_id.starts_with("gb-") {
+        return (.Mod, mod_id[3u64..mod_id.len()].clone())
+    }
+    (.Mod, mod_id.clone())
 }

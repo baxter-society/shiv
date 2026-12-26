@@ -1,5 +1,5 @@
-/// Unified Config / Performance screen state (`gameinfo.gi` ConVars + FPS presets,
-/// `autoexec.cfg` editor, Steam Launch Options editor, and Vanilla launch toggle).
+/// Unified Config / Performance screen state (`gameinfo.gi` ConVars + `PerfCatalog` + Inspector,
+/// `autoexec.cfg` 2-column preset library & managed/manual split, Steam `localconfig.vdf` Launch Options).
 namespace shiv_ui
 
 /// Tabs on the unified Config / Performance screen.
@@ -26,7 +26,15 @@ pub fn ConfigTab.from_index(i: u64) -> ConfigTab {
     }
 }
 
-/// One searchable ConVar entry rendered in the `gameinfo.gi` editor.
+pub fn ConfigTab.label(t: ConfigTab, lang: Locale) -> str {
+    match t {
+        .GameInfo => tr(lang, "config.tab.gameinfo")
+        .Autoexec => tr(lang, "config.tab.autoexec")
+        .LaunchOptions => tr(lang, "config.tab.launch_options")
+    }
+}
+
+/// One searchable ConVar entry rendered in the `gameinfo.gi` editor and Inspector.
 @derive(Eq, Show)
 pub struct ConvarRow {
     pub key: str
@@ -38,6 +46,13 @@ pub struct ConvarRow {
     pub kind: shiv_core.ConvarKind
     pub description: str
     pub status: shiv_core.ConvarStatus
+    pub min_val: Option<f64> = .None
+    pub max_val: Option<f64> = .None
+    pub step_val: Option<f64> = .None
+    pub enum_values: Vec<shiv_core.EnumValue> = []
+    pub denied_reason: Option<str> = .None
+    pub pending_commented: bool = false
+    pub on_disk_unset: bool = false
 }
 
 /// Typed messages for the Config / Performance screen.
@@ -45,18 +60,37 @@ pub enum ConfigMsg {
     SetTab { tab: ConfigTab }
     SetSearch { text: str }
     SetCategory { category: Option<str> }
+    SelectConvar { key: str }
     SelectPresetTier { tier: shiv_core.Tier }
     ToggleBoolConvar { key: str }
     SetConvarValue { key: str, value: str }
+    CommentOutConvar { key: str }
+    UndoConvar { key: str }
     ToggleDiffPreview
+    ToggleReview
     ApplyGameInfo
+    /// Discards in-memory pending edits ONLY (never touches on-disk backups).
     RevertGameInfo
+    /// Explicitly restores on-disk `gameinfo.gi` from `.shiv-orig` backup.
+    RestoreOriginalGameInfo
     SetAutoexecText { text: str }
+    SetAutoexecSearch { text: str }
+    SetCustomCmdInput { text: str }
+    AddCustomCommand
     AppendAutoexecPreset { command: str }
+    RemoveAutoexecCommand { idx: u64 }
+    RequestClearAutoexec
+    CancelClearAutoexec
+    ConfirmClearAutoexec
+    CopyAutoexec
+    ReloadAutoexec
     SaveAutoexec
     SetLaunchOptions { text: str }
     ToggleCondebug
+    ToggleExecAutoexec
     SaveLaunchOptions
+    WriteLaunchOptionsNow
+    ReloadLaunchOptions
     ToggleVanilla
     LaunchVanilla
 }
@@ -64,18 +98,37 @@ pub enum ConfigMsg {
 /// Complete state of the unified Config / Performance screen.
 pub struct ConfigState {
     pub active_tab: ConfigTab = .GameInfo
-    pub active_tier: Option<shiv_core.Tier> = .Some(.Balanced)
+    pub active_tier: Option<shiv_core.Tier> = .None
     pub search: str = ""
     pub active_category: Option<str> = .None
+    pub catalog: Option<shiv_core.PerfCatalog> = .None
+    pub selected_convar: Option<str> = .None
+    pub pending: Vec<shiv_core.ConfigEntry> = []
+    pub review_open: bool = false
+    pub presets_locked: bool = false
+    pub game_running: bool = false
+    pub catalog_offline: bool = false
     pub convars: Vec<ConvarRow> = []
     pub show_diff: bool = true
     pub gameinfo_path: str = "game/citadel/gameinfo.gi"
     pub autoexec_text: str = ""
+    pub autoexec_commands: Vec<str> = []
+    pub manual_commands: Vec<str> = []
+    pub autoexec_search: str = ""
+    pub custom_cmd_input: str = ""
+    pub autoexec_clear_confirm: bool = false
+    pub autoexec_exists: bool = false
+    pub autoexec_copied: bool = false
     pub autoexec_dirty: bool = false
     pub autoexec_presets: Vec<shiv_core.PresetCommand> = []
-    pub launch_options: str = "-novid -high"
-    pub launch_saved: str = "-novid -high"
-    pub launch_steam_account: Option<u32> = .Some(48192014u32)
+    pub launch_options: str = ""
+    pub launch_saved: str = ""
+    pub launch_in_steam: Option<str> = .None
+    pub launch_in_sync: bool = true
+    pub launch_steam_running: bool = false
+    pub launch_steam_found: bool = true
+    pub launch_writing: bool = false
+    pub launch_steam_account: Option<u32> = .None
     pub vanilla_active: bool = false
     pub can_launch_vanilla: bool = true
     pub notice: Option<str> = .None
@@ -83,23 +136,174 @@ pub struct ConfigState {
 
 /// Create an empty `ConfigState`.
 pub fn config_new() -> ConfigState {
-    ConfigState {}
+    ConfigState {
+        autoexec_presets: shiv_core.autoexec_preset_commands()
+    }
 }
 
-/// Count ConVars whose `pending_value` differs from on-disk `value`.
+/// True when a ConVar row has an unsaved edit or comment-out staged.
+pub fn convar_is_dirty(r: ConvarRow) -> bool {
+    r.pending_commented || r.pending_value != r.value
+}
+
+/// Count ConVars with pending edits or comment-outs.
 pub fn config_dirty_count(s: ConfigState) -> u64 {
     let n: u64 = 0u64
     for r in s.convars {
-        if r.pending_value != r.value { n += 1u64 }
+        if convar_is_dirty(r) { n += 1u64 }
     }
     n
 }
 
-/// Apply an FPS preset tier (`Pretty`, `Balanced`, `Sweaty`, `Potato`) to sample ConVars.
+/// Rebuild `s.pending: Vec<shiv_core.ConfigEntry>` from current dirty ConVar rows.
+pub fn config_rebuild_pending(mut s: ConfigState) {
+    let out: Vec<shiv_core.ConfigEntry> = []
+    for i in 0u64..s.convars.len() {
+        let r = s.convars[i]
+        if r.pending_commented {
+            out.push(shiv_core.ConfigEntry { path: ["ConVars", r.key.clone()], value: .None })
+        } else if r.pending_value != r.value {
+            out.push(shiv_core.ConfigEntry { path: ["ConVars", r.key.clone()], value: .Some(r.pending_value.clone()) })
+        }
+    }
+    s.pending = out
+}
+
+priv fn sync_autoexec_text_from_commands(mut s: ConfigState) {
+    s.autoexec_text = std.text.join(s.autoexec_commands, "\n")
+}
+
+priv fn sync_autoexec_commands_from_text(mut s: ConfigState) {
+    let cmds: Vec<str> = []
+    let lines = s.autoexec_text.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() && !cmds.contains(t) {
+            cmds.push(t)
+        }
+    }
+    s.autoexec_commands = cmds
+}
+
+/// Populate `ConfigState` from a live/cached `shiv_core.PerfCatalog` and on-disk `current` entries.
+pub fn config_apply_perf_catalog(
+    mut s: ConfigState,
+    catalog: shiv_core.PerfCatalog,
+    current: [shiv_core.ConfigEntry],
+) {
+    let disk_map: Map<str, Option<str>> = Map.new()
+    for i in 0u64..current.len() {
+        let e = current[i]
+        if e.path.len() == 2u64 && shiv_core.eq_ascii_ci(e.path[0u64], "ConVars") {
+            disk_map.insert(shiv_core.ascii_lower(e.path[1u64]), e.value.clone())
+        }
+    }
+    let rows: Vec<ConvarRow> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..catalog.convars.len() {
+        let meta = catalog.convars[i]
+        let low = shiv_core.ascii_lower(meta.name)
+        let _ = seen.insert(low.clone())
+        let def_v = (meta.default_val ?? "").clone()
+        let (cur_v, unset): (str, bool) = match disk_map.lookup(low) {
+            .Some(.Some(v)) => (v.clone(), false)
+            .Some(.None) => ("", true)
+            .None => (def_v.clone(), true)
+        }
+        let denied = catalog.denied_reason(["ConVars", meta.name.clone()])
+        let cat_lbl = catalog.category_label(meta.category)
+        rows.push(ConvarRow {
+            key: meta.name.clone()
+            label: (meta.label ?? meta.name).clone()
+            category: cat_lbl
+            value: cur_v.clone()
+            default_value: def_v
+            pending_value: cur_v
+            kind: meta.kind
+            description: (meta.help_text() ?? "").clone()
+            status: meta.status
+            min_val: meta.min
+            max_val: meta.max
+            step_val: meta.step
+            enum_values: meta.enum_values.clone()
+            denied_reason: denied
+            pending_commented: false
+            on_disk_unset: unset
+        })
+    }
+    // Include any unknown on-disk ConVars not listed in the catalog.
+    for i in 0u64..current.len() {
+        let e = current[i]
+        if e.path.len() == 2u64 && shiv_core.eq_ascii_ci(e.path[0u64], "ConVars") {
+            let k = e.path[1u64]
+            let low = shiv_core.ascii_lower(k)
+            if !seen.contains(low) {
+                let _ = seen.insert(low)
+                let cur_v = (e.value ?? "").clone()
+                let denied = catalog.denied_reason(e.path.view_of())
+                rows.push(ConvarRow {
+                    key: k.clone()
+                    label: k.clone()
+                    category: "Other"
+                    value: cur_v.clone()
+                    default_value: ""
+                    pending_value: cur_v
+                    kind: .String
+                    description: ""
+                    status: .Active
+                    denied_reason: denied
+                    pending_commented: false
+                    on_disk_unset: e.value.is_none()
+                })
+            }
+        }
+    }
+    s.convars = rows
+    s.catalog = .Some(catalog.clone())
+    s.catalog_offline = false
+    if s.selected_convar.is_none() && !s.convars.is_empty() {
+        s.selected_convar = .Some(s.convars[0u64].key.clone())
+    }
+    config_rebuild_pending(mut s)
+}
+
+/// Apply an FPS preset tier (`Pretty`, `Balanced`, `Sweaty`, `Potato`) using `PerfCatalog.preset(tier)`.
 pub fn config_apply_tier(mut s: ConfigState, tier: shiv_core.Tier) {
+    if s.presets_locked { return }
     s.active_tier = .Some(tier)
+    if s.catalog is .Some(cat) {
+        let entries = cat.preset(tier)
+        // Reset previous pending values before staging the picked tier.
+        for i in 0u64..s.convars.len() {
+            s.convars[i].pending_value = s.convars[i].value.clone()
+            s.convars[i].pending_commented = false
+        }
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if e.path.len() == 2u64 && shiv_core.eq_ascii_ci(e.path[0u64], "ConVars") {
+                let target_k = e.path[1u64]
+                for j in 0u64..s.convars.len() {
+                    if shiv_core.eq_ascii_ci(s.convars[j].key, target_k) {
+                        match e.value {
+                            .Some(val) => {
+                                s.convars[j].pending_value = val.clone()
+                                s.convars[j].pending_commented = false
+                            }
+                            .None => {
+                                s.convars[j].pending_commented = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        config_rebuild_pending(mut s)
+        return
+    }
+    // Fallback when catalog has not been loaded yet (unit tests / minimal state).
     for i in 0u64..s.convars.len() {
         let k = s.convars[i].key
+        s.convars[i].pending_commented = false
         match tier {
             .Pretty => {
                 if k == "r_ssao" { s.convars[i].pending_value = "1" }
@@ -128,26 +332,145 @@ pub fn config_apply_tier(mut s: ConfigState, tier: shiv_core.Tier) {
             }
         }
     }
+    config_rebuild_pending(mut s)
 }
 
-/// Seed realistic `gameinfo.gi` ConVars, `autoexec.cfg` presets, and Steam launch options.
+priv fn build_sample_perf_catalog() -> Option<shiv_core.PerfCatalog> {
+    let json = """
+{
+  "schemaVersion": 1,
+  "version": "2026.12.26-sample",
+  "categories": [
+    {"id": "lighting", "label": "Lighting", "weight": 1.0},
+    {"id": "effects", "label": "Effects", "weight": 0.9},
+    {"id": "latency", "label": "Latency", "weight": 0.8},
+    {"id": "network", "label": "Network", "weight": 0.7},
+    {"id": "hud", "label": "HUD", "weight": 0.6}
+  ],
+  "convars": [
+    {"name": "r_ssao", "kind": "bool", "default": "1", "label": "Screen-space ambient occlusion", "description": "Disabling SSAO recovers steady GPU frametime in crowded mid-boss fights.", "category": "lighting", "status": "active"},
+    {"name": "r_shadows", "kind": "bool", "default": "1", "label": "Dynamic world shadows", "description": "Shadow map rendering for geometry and heroes.", "category": "lighting", "status": "active"},
+    {"name": "r_particle_max_detail_level", "kind": "int", "default": "3", "min": 0, "max": 3, "step": 1, "label": "Particle detail level", "description": "Lowers non-essential ambient particle density while preserving ability rings.", "category": "effects", "status": "active"},
+    {"name": "r_drawmodeldecals", "kind": "bool", "default": "1", "label": "Model bullet decals", "description": "Reduces draw-call churn during sustained SMG fire.", "category": "effects", "status": "active"},
+    {"name": "r_low_latency", "kind": "enum", "default": "1", "enumValues": [{"value": "0", "label": "Off"}, {"value": "1", "label": "On"}, {"value": "2", "label": "On + Boost"}], "label": "Low-latency frame pacing", "description": "Controls Nvidia Reflex / engine frame-queue pacing.", "category": "latency", "status": "active"},
+    {"name": "fps_max", "kind": "int", "default": "400", "min": 0, "max": 500, "step": 10, "label": "Frame rate cap", "description": "0 uncaps FPS; capping slightly below peak reduces frame-time spikes.", "category": "latency", "status": "active"},
+    {"name": "rate", "kind": "int", "default": "786432", "min": 196608, "max": 1000000, "step": 65536, "label": "Network bandwidth cap", "description": "Maximum server-to-client snapshot rate in bytes/s.", "category": "network", "status": "active"},
+    {"name": "citadel_unit_status_use_new", "kind": "bool", "default": "true", "label": "Modern overhead healthbars", "description": "Uses the streamlined health and spirit shield bar layout.", "category": "hud", "status": "active"},
+    {"name": "sv_cheats", "kind": "bool", "default": "0", "label": "Server cheats", "description": "Protected anti-cheat convar.", "category": "network", "status": "blocked"}
+  ],
+  "presets": [
+    {"id": "pretty", "name": "Pretty", "author": "Shiv", "tier": "pretty", "blurb": "High fidelity", "recommended": true, "entries": [{"path": ["ConVars", "r_ssao"], "value": "1"}, {"path": ["ConVars", "r_shadows"], "value": "1"}, {"path": ["ConVars", "r_particle_max_detail_level"], "value": "3"}]},
+    {"id": "balanced", "name": "Balanced", "author": "Shiv", "tier": "balanced", "blurb": "Balanced clarity", "recommended": true, "entries": [{"path": ["ConVars", "r_ssao"], "value": "0"}, {"path": ["ConVars", "r_shadows"], "value": "1"}, {"path": ["ConVars", "r_particle_max_detail_level"], "value": "2"}]},
+    {"id": "sweaty", "name": "Sweaty", "author": "Shiv", "tier": "sweaty", "blurb": "Competitive FPS", "recommended": true, "entries": [{"path": ["ConVars", "r_ssao"], "value": "0"}, {"path": ["ConVars", "r_shadows"], "value": "0"}, {"path": ["ConVars", "r_particle_max_detail_level"], "value": "1"}, {"path": ["ConVars", "r_drawmodeldecals"], "value": "0"}]},
+    {"id": "potato", "name": "Potato", "author": "Shiv", "tier": "potato", "blurb": "Maximum FPS", "recommended": true, "entries": [{"path": ["ConVars", "r_ssao"], "value": "0"}, {"path": ["ConVars", "r_shadows"], "value": "0"}, {"path": ["ConVars", "r_particle_max_detail_level"], "value": "0"}, {"path": ["ConVars", "r_drawmodeldecals"], "value": "0"}, {"path": ["ConVars", "fps_max"], "value": "0"}]}
+  ],
+  "rules": {
+    "excludedSections": ["FileSystem"],
+    "guardedSections": ["SceneSystem"],
+    "denied": [{"path": ["ConVars", "sv_cheats"], "reason": "Blocked for matchmaking safety"}]
+  }
+}
+"""
+    (try shiv_core.PerfCatalog.parse(json)).ok()
+}
+
+/// Seed realistic `gameinfo.gi` PerfCatalog, `autoexec.cfg` presets & manual lines, and Steam launch options.
 pub fn seed_config_sample(mut s: ConfigState) {
     s.active_tab = .GameInfo
     s.active_tier = .Some(.Balanced)
     s.search = ""
     s.active_category = .None
-    s.convars = sample_convar_rows()
     s.show_diff = true
+    s.review_open = false
+    s.presets_locked = false
+    s.game_running = false
+    s.catalog_offline = false
     s.gameinfo_path = "game/citadel/gameinfo.gi"
+    if build_sample_perf_catalog() is .Some(cat) {
+        let disk: Vec<shiv_core.ConfigEntry> = [
+            shiv_core.ConfigEntry { path: ["ConVars", "r_ssao"], value: .Some("0") },
+            shiv_core.ConfigEntry { path: ["ConVars", "r_shadows"], value: .Some("1") },
+            shiv_core.ConfigEntry { path: ["ConVars", "r_particle_max_detail_level"], value: .Some("2") },
+            shiv_core.ConfigEntry { path: ["ConVars", "r_drawmodeldecals"], value: .Some("1") },
+            shiv_core.ConfigEntry { path: ["ConVars", "r_low_latency"], value: .Some("2") },
+            shiv_core.ConfigEntry { path: ["ConVars", "fps_max"], value: .Some("240") },
+            shiv_core.ConfigEntry { path: ["ConVars", "rate"], value: .Some("1000000") },
+            shiv_core.ConfigEntry { path: ["ConVars", "citadel_unit_status_use_new"], value: .Some("true") },
+        ]
+        config_apply_perf_catalog(mut s, cat, disk.view_of())
+        // Stage one sample edit so the sticky pending footer is showcased cleanly.
+        for i in 0u64..s.convars.len() {
+            if s.convars[i].key == "r_shadows" {
+                s.convars[i].pending_value = "0"
+            }
+        }
+        s.selected_convar = .Some("r_low_latency")
+        config_rebuild_pending(mut s)
+    } else {
+        s.convars = sample_convar_rows()
+        s.selected_convar = .Some("r_low_latency")
+    }
     s.autoexec_presets = shiv_core.autoexec_preset_commands()
-    s.autoexec_text = "fps_max 240\nr_low_latency 2\nrate 1000000\ncitadel_unit_status_use_new true\nminimap_update_rate_hz 60"
+    s.autoexec_commands = [
+        "fps_max 240",
+        "r_low_latency 2",
+        "rate 1000000",
+        "citadel_unit_status_use_new true",
+        "minimap_update_rate_hz 60",
+    ]
+    sync_autoexec_text_from_commands(mut s)
+    s.manual_commands = [
+        "bind f1 \"say glhf\"",
+        "sensitivity 1.45",
+    ]
+    s.autoexec_exists = true
     s.autoexec_dirty = false
-    s.launch_options = "-novid -high -condebug"
-    s.launch_saved = "-novid -high -condebug"
+    s.autoexec_search = ""
+    s.custom_cmd_input = ""
+    s.autoexec_clear_confirm = false
+    s.autoexec_copied = false
+    s.launch_options = "-novid -high +exec autoexec -condebug"
+    s.launch_saved = "-novid -high +exec autoexec -condebug"
+    s.launch_in_steam = .Some("-novid -high +exec autoexec -condebug")
+    s.launch_in_sync = true
+    s.launch_steam_running = false
+    s.launch_steam_found = true
+    s.launch_writing = false
     s.launch_steam_account = .Some(48192014u32)
     s.vanilla_active = false
     s.can_launch_vanilla = true
     s.notice = .None
+}
+
+priv fn toggle_token(opts: str, tok: str) -> str {
+    let trimmed = opts.trim()
+    if trimmed.contains(tok) {
+        let parts = trimmed.split(" ")
+        let kept: Vec<str> = []
+        for i in 0u64..parts.len() {
+            let p = parts[i].trim()
+            if !p.is_empty() && p != tok {
+                kept.push(p)
+            }
+        }
+        std.text.join(kept, " ")
+    } else if trimmed.is_empty() {
+        tok.clone()
+    } else {
+        "$trimmed $tok"
+    }
+}
+
+priv fn toggle_exec_autoexec(opts: str) -> str {
+    let needle = "+exec autoexec"
+    let trimmed = opts.trim()
+    if trimmed.contains(needle) {
+        trimmed.replace(needle, "").replace("  ", " ").trim()
+    } else if trimmed.is_empty() {
+        needle
+    } else {
+        "$trimmed $needle"
+    }
 }
 
 /// Handle a `ConfigMsg`.
@@ -161,14 +484,16 @@ pub fn update_config(
         .SetTab { tab } => { s.active_tab = tab }
         .SetSearch { text } => { s.search = text }
         .SetCategory { category } => { s.active_category = category }
+        .SelectConvar { key } => { s.selected_convar = .Some(key) }
         .SelectPresetTier { tier } => {
             config_apply_tier(mut s, tier)
-            s.notice = .Some("Previewing ${tier.label()} preset — click Apply changes to write gameinfo.gi.")
         }
         .ToggleBoolConvar { key } => {
             for i in 0u64..s.convars.len() {
                 if s.convars[i].key == key {
+                    if s.convars[i].denied_reason.is_some() || s.convars[i].status is .Blocked { return }
                     let cur = s.convars[i].pending_value
+                    s.convars[i].pending_commented = false
                     s.convars[i].pending_value = if cur == "1" {
                         "0"
                     } else if cur == "0" {
@@ -180,73 +505,171 @@ pub fn update_config(
                     }
                 }
             }
+            config_rebuild_pending(mut s)
         }
         .SetConvarValue { key, value } => {
             for i in 0u64..s.convars.len() {
                 if s.convars[i].key == key {
+                    if s.convars[i].denied_reason.is_some() || s.convars[i].status is .Blocked { return }
+                    s.convars[i].pending_commented = false
                     s.convars[i].pending_value = value.clone()
                 }
             }
+            config_rebuild_pending(mut s)
         }
-        .ToggleDiffPreview => { s.show_diff = !s.show_diff }
-        .ApplyGameInfo => {
-            let changed: u64 = 0u64
+        .CommentOutConvar { key } => {
             for i in 0u64..s.convars.len() {
-                if s.convars[i].value != s.convars[i].pending_value {
-                    s.convars[i].value = s.convars[i].pending_value.clone()
-                    changed += 1u64
+                if s.convars[i].key == key {
+                    if s.convars[i].denied_reason.is_some() || s.convars[i].status is .Blocked { return }
+                    s.convars[i].pending_commented = !s.convars[i].pending_commented
                 }
             }
-            s.notice = .Some("Wrote ${count_noun(changed, "ConVar change", "ConVar changes")} to ${s.gameinfo_path} (backup preserved).")
+            config_rebuild_pending(mut s)
+        }
+        .UndoConvar { key } => {
+            for i in 0u64..s.convars.len() {
+                if s.convars[i].key == key {
+                    s.convars[i].pending_value = s.convars[i].value.clone()
+                    s.convars[i].pending_commented = false
+                }
+            }
+            config_rebuild_pending(mut s)
+        }
+        .ToggleDiffPreview => { s.show_diff = !s.show_diff }
+        .ToggleReview => { s.review_open = !s.review_open }
+        .ApplyGameInfo => {
+            for i in 0u64..s.convars.len() {
+                if s.convars[i].pending_commented {
+                    s.convars[i].value = ""
+                    s.convars[i].pending_value = ""
+                    s.convars[i].pending_commented = false
+                    s.convars[i].on_disk_unset = true
+                } else if s.convars[i].value != s.convars[i].pending_value {
+                    s.convars[i].value = s.convars[i].pending_value.clone()
+                    s.convars[i].on_disk_unset = false
+                }
+            }
+            s.review_open = false
+            config_rebuild_pending(mut s)
         }
         .RevertGameInfo => {
+            // Purely discards in-memory pending edits without touching on-disk backup!
             for r in mut s.convars {
                 r.pending_value = r.value.clone()
+                r.pending_commented = false
             }
-            s.notice = .Some("Reverted unsaved ConVar edits.")
+            s.pending = []
+            s.review_open = false
+        }
+        .RestoreOriginalGameInfo => {
+            for r in mut s.convars {
+                r.value = r.default_value.clone()
+                r.pending_value = r.default_value.clone()
+                r.pending_commented = false
+            }
+            s.pending = []
+            s.review_open = false
         }
         .SetAutoexecText { text } => {
             s.autoexec_text = text
+            sync_autoexec_commands_from_text(mut s)
             s.autoexec_dirty = true
+            s.autoexec_copied = false
+        }
+        .SetAutoexecSearch { text } => {
+            s.autoexec_search = text
+        }
+        .SetCustomCmdInput { text } => {
+            s.custom_cmd_input = text
+        }
+        .AddCustomCommand => {
+            let cmd = s.custom_cmd_input.trim()
+            if cmd.is_empty() { return }
+            if !s.autoexec_commands.contains(cmd) {
+                s.autoexec_commands.push(cmd)
+                sync_autoexec_text_from_commands(mut s)
+                s.autoexec_dirty = true
+                s.autoexec_copied = false
+            }
+            s.custom_cmd_input = ""
         }
         .AppendAutoexecPreset { command } => {
-            if !s.autoexec_text.contains(command) {
-                if !s.autoexec_text.is_empty() && !s.autoexec_text.ends_with("\n") {
-                    s.autoexec_text.push("\n")
-                }
-                s.autoexec_text.push(command)
+            let cmd = command.trim()
+            if !cmd.is_empty() && !s.autoexec_commands.contains(cmd) {
+                s.autoexec_commands.push(cmd)
+                sync_autoexec_text_from_commands(mut s)
                 s.autoexec_dirty = true
-                s.notice = .Some("Added '$command' to autoexec.cfg buffer.")
+                s.autoexec_copied = false
             }
+        }
+        .RemoveAutoexecCommand { idx } => {
+            if idx < s.autoexec_commands.len() {
+                let next: Vec<str> = []
+                for i in 0u64..s.autoexec_commands.len() {
+                    if i != idx { next.push(s.autoexec_commands[i].clone()) }
+                }
+                s.autoexec_commands = next
+                sync_autoexec_text_from_commands(mut s)
+                s.autoexec_dirty = true
+                s.autoexec_copied = false
+            }
+        }
+        .RequestClearAutoexec => {
+            if !s.autoexec_commands.is_empty() {
+                s.autoexec_clear_confirm = true
+            }
+        }
+        .CancelClearAutoexec => {
+            s.autoexec_clear_confirm = false
+        }
+        .ConfirmClearAutoexec => {
+            s.autoexec_clear_confirm = false
+            s.autoexec_commands = []
+            s.autoexec_text = ""
+            s.autoexec_dirty = true
+            s.autoexec_copied = false
+        }
+        .CopyAutoexec => {
+            s.autoexec_copied = true
+        }
+        .ReloadAutoexec => {
+            s.autoexec_copied = false
         }
         .SaveAutoexec => {
             s.autoexec_dirty = false
-            s.notice = .Some("Saved managed block to game/citadel/cfg/autoexec.cfg.")
+            s.autoexec_exists = true
         }
         .SetLaunchOptions { text } => {
             s.launch_options = text
+            let disk = s.launch_in_steam ?? ""
+            s.launch_in_sync = s.launch_options.trim() == disk.trim()
         }
         .ToggleCondebug => {
-            s.launch_options = if shiv_core.provides_condebug(s.launch_options) {
-                s.launch_options.replace("-condebug", "").trim()
-            } else {
-                shiv_core.ensure_condebug(s.launch_options)
-            }
+            s.launch_options = toggle_token(s.launch_options, "-condebug")
+            let disk = s.launch_in_steam ?? ""
+            s.launch_in_sync = s.launch_options.trim() == disk.trim()
+        }
+        .ToggleExecAutoexec => {
+            s.launch_options = toggle_exec_autoexec(s.launch_options)
+            let disk = s.launch_in_steam ?? ""
+            s.launch_in_sync = s.launch_options.trim() == disk.trim()
         }
         .SaveLaunchOptions => {
             s.launch_saved = s.launch_options.clone()
-            s.notice = .Some("Updated Steam localconfig.vdf LaunchOptions.")
+            let disk = s.launch_in_steam ?? ""
+            s.launch_in_sync = s.launch_saved.trim() == disk.trim()
         }
+        .WriteLaunchOptionsNow => {
+            if !s.launch_steam_running && s.launch_steam_found {
+                s.launch_saved = s.launch_options.clone()
+                s.launch_in_steam = .Some(s.launch_options.clone())
+                s.launch_in_sync = true
+            }
+        }
+        .ReloadLaunchOptions => {}
         .ToggleVanilla => {
             s.vanilla_active = !s.vanilla_active
-            s.notice = .Some(if s.vanilla_active {
-                "Vanilla mode active: modded mounts temporarily bypassed."
-            } else {
-                "Modded mounts restored."
-            })
         }
-        .LaunchVanilla => {
-            s.notice = .Some("Launching Deadlock in vanilla mode...")
-        }
+        .LaunchVanilla => {}
     }
 }
