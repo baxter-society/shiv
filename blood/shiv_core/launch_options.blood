@@ -2,12 +2,20 @@
 namespace shiv_core
 
 pub const LAUNCH_DEADLOCK_APP_ID: str = "1422450"
+priv const MAX_LOCALCONFIG_BYTES: u64 = 33_554_432u64
 
 @derive(Eq, Show)
 pub struct LaunchOptionsLookup {
     pub config_path: str
     pub account_id: u32
     pub current_value: Option<str>
+}
+
+/// Snapshot of Steam `localconfig.vdf` lookup state plus whether Steam is currently running.
+@derive(Eq, Show)
+pub struct LaunchOptionsStatus {
+    pub lookup: Option<LaunchOptionsLookup> = .None
+    pub steam_running: bool = false
 }
 
 @derive(Eq, Show)
@@ -218,4 +226,157 @@ pub fn patch_launch_options_vdf(text: str, new_value: str) -> str fails { Launch
     }
     let joined = std.text.join(out, "\n")
     if text.ends_with("\n") { "$joined\n" } else { joined }
+}
+
+/// True when any running process name belongs to the Steam client.
+pub fn any_steam_process(names: [str]) -> bool {
+    for i in 0u64..names.len() {
+        let n = names[i]
+        if eq_ascii_ci(n, "steam")
+            || eq_ascii_ci(n, "steam.exe")
+            || eq_ascii_ci(n, "steamwebhelper")
+            || eq_ascii_ci(n, "steamwebhelper.exe")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a Steam client process is currently running on this host.
+pub fn is_steam_running() -> bool needs { std.sys.Fs } {
+    let names = process_names()
+    any_steam_process(names.view_of())
+}
+
+/// Locate `<steam_dir>/userdata/<account_id>/config/localconfig.vdf` across `steam_dirs`.
+pub fn find_localconfig_in_dirs(
+    steam_dirs: [str],
+    preferred_account_id: Option<u32>,
+) -> Option<(str, u32)> needs { std.sys.Fs } {
+    for si in 0u64..steam_dirs.len() {
+        let sdir = steam_dirs[si]
+        let userdata = std.path.join(sdir, "userdata")
+        if !is_dir_path(userdata) { continue }
+        if preferred_account_id is .Some(pref) && pref > 0u32 {
+            let p = std.path.join(std.path.join(std.path.join(userdata, "$pref"), "config"), "localconfig.vdf")
+            if is_regular_file(p) {
+                return .Some((p, pref))
+            }
+        }
+        // Prefer the top-ranked account from loginusers.vdf that has a localconfig.vdf.
+        let login_path = std.path.join(std.path.join(sdir, "config"), "loginusers.vdf")
+        if (try read_regular_string_limited(login_path, 1_048_576u64)) is .Ok(vdf_text) {
+            let accts = parse_loginusers_vdf(vdf_text)
+            for ai in 0u64..accts.len() {
+                let aid = accts[ai].account_id
+                let p = std.path.join(std.path.join(std.path.join(userdata, "$aid"), "config"), "localconfig.vdf")
+                if is_regular_file(p) {
+                    return .Some((p, aid))
+                }
+            }
+        }
+        // Fallback: scan numeric account directories in userdata.
+        let entries = std.sys.Fs.list(userdata) catch { std.sys.IoError { .. } => continue }
+        let ids: Vec<u32> = []
+        for ei in 0u64..entries.len() {
+            let name = entries[ei].name
+            if name.is_empty() || !is_all_ascii_digits(name) { continue }
+            let parsed = std.num.parse_u64(name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+            if parsed == 0u64 || parsed > std.u32.MAX.to_u64() { continue }
+            let aid = parsed.to_u32()
+            let p = std.path.join(std.path.join(std.path.join(userdata, "$aid"), "config"), "localconfig.vdf")
+            if is_regular_file(p) {
+                ids.push(aid)
+            }
+        }
+        if !ids.is_empty() {
+            ids.sort()
+            let aid = ids[0u64]
+            let p = std.path.join(std.path.join(std.path.join(userdata, "$aid"), "config"), "localconfig.vdf")
+            return .Some((p, aid))
+        }
+    }
+    .None
+}
+
+/// Inspect Steam `LaunchOptions` inside explicit `steam_dirs` with an explicit `steam_running` flag.
+pub fn launch_options_status_in_dirs(
+    steam_dirs: [str],
+    account_id: Option<u32>,
+    steam_running: bool,
+) -> LaunchOptionsStatus needs { std.sys.Fs } {
+    let .Some((config_path, aid)) = find_localconfig_in_dirs(steam_dirs, account_id) else {
+        return LaunchOptionsStatus { lookup: .None, steam_running }
+    }
+    let current_value: Option<str> = match (try read_regular_string_limited(config_path, MAX_LOCALCONFIG_BYTES)) {
+        .Ok(text) => read_launch_options_vdf(text)
+        .Err(_) => .None
+    }
+    LaunchOptionsStatus {
+        lookup: .Some(LaunchOptionsLookup {
+            config_path
+            account_id: aid
+            current_value
+        })
+        steam_running
+    }
+}
+
+/// Inspect Steam's on-disk `localconfig.vdf` LaunchOptions for `account_id` (or auto-detected account).
+pub fn launch_options_status(account_id: Option<u32>) -> LaunchOptionsStatus needs { std.sys.Env, std.sys.Fs } {
+    let dirs = default_steam_dirs()
+    let steam_running = is_steam_running()
+    launch_options_status_in_dirs(dirs.view_of(), account_id, steam_running)
+}
+
+/// Patch `config_path` in place, writing a one-time `<config_path>.shiv.bak` backup first.
+pub fn launch_options_write_to_path(
+    config_path: str,
+    opts: str,
+) -> () needs { std.sys.Fs } fails { LaunchOptionsError } {
+    let text = read_regular_string_limited(config_path, MAX_LOCALCONFIG_BYTES) catch {
+        e => fail .Io { detail: e.message() },
+    }
+    let updated = patch_launch_options_vdf(text, opts)?
+    let backup = "$config_path.shiv.bak"
+    if !path_exists(backup) {
+        write_atomic(backup, std.bytes.of_str(text).view_of()) catch {
+            e => fail .Io { detail: e.message() },
+        }
+    }
+    write_atomic(config_path, std.bytes.of_str(updated).view_of()) catch {
+        e => fail .Io { detail: e.message() },
+    }
+}
+
+/// Testable Steam `LaunchOptions` writer against explicit `steam_dirs` and `steam_running` state.
+pub fn launch_options_write_in_dirs(
+    steam_dirs: [str],
+    opts: str,
+    account_id: Option<u32>,
+    steam_running: bool,
+) -> LaunchOptionsLookup needs { std.sys.Fs } fails { LaunchOptionsError } {
+    if steam_running {
+        fail .SteamRunning
+    }
+    let .Some((config_path, aid)) = find_localconfig_in_dirs(steam_dirs, account_id) else {
+        fail .ConfigNotFound
+    }
+    launch_options_write_to_path(config_path, opts)?
+    LaunchOptionsLookup {
+        config_path
+        account_id: aid
+        current_value: .Some(opts.clone())
+    }
+}
+
+/// Write `opts` into Steam's `localconfig.vdf` for `account_id` (refuses while Steam is running).
+pub fn launch_options_write(
+    opts: str,
+    account_id: Option<u32>,
+) -> LaunchOptionsLookup needs { std.sys.Env, std.sys.Fs } fails { LaunchOptionsError } {
+    let dirs = default_steam_dirs()
+    let steam_running = is_steam_running()
+    launch_options_write_in_dirs(dirs.view_of(), opts, account_id, steam_running)?
 }
