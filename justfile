@@ -1,82 +1,66 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set positional-arguments := true
 
-# Run all local CI checks
-ci: scripts fmt clippy test
+pkgs := "kv_parser vpk_parser source2 shiv_platform shiv_api shiv_core shiv_repair shiv_app shiv_ui shiv_tool"
 
-# Run Python script unit tests and repository guards
-scripts:
-    python3 -m unittest discover -s scripts -p 'test_*.py'
-    python3 scripts/check_dep_budget.py
-    python3 scripts/check_pak_occupancy.py
-    python3 scripts/check_guards.py
+# Run full Blood CI checks (run inside `nix develop`)
+ci: check lint test guards
 
-# Check formatting
-fmt:
-    cargo fmt --all --check
+# Type-check all first-party Blood packages
+check:
+    blood check {{pkgs}}
 
-# Apply formatting
-fmt-fix:
-    cargo fmt --all
+# Lint all first-party Blood packages (blood-lint.json allowlist stays empty)
+lint:
+    blood lint {{pkgs}}
 
-# Lint with Clippy (defaults to --workspace; pass e.g. `-p shiv-core` to scope)
-clippy *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ "$#" -eq 0 ]; then
-        cargo clippy --locked --workspace --all-targets -- -D warnings
-    else
-        cargo clippy --locked "$@" --all-targets -- -D warnings
-    fi
-
-# Run tests (uses cargo-nextest when installed; defaults to --workspace)
+# Run all first-party Blood test suites
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
     if [ "$#" -eq 0 ]; then
-        if command -v cargo-nextest >/dev/null 2>&1; then
-            cargo nextest run --locked --workspace --no-tests=pass
-            cargo test --locked --workspace --doc
-        else
-            cargo test --locked --workspace
-        fi
+        blood test {{pkgs}}
     else
-        if command -v cargo-nextest >/dev/null 2>&1; then
-            cargo nextest run --locked --no-tests=pass "$@"
-        else
-            cargo test --locked "$@"
-        fi
+        blood test "$@"
     fi
 
-# Refresh canonical Brass Noir showcase screenshots (pass `--all-themes` for local theme variants)
-screenshots *args:
-    cargo build --locked --profile dev-fast -p shiv-rune
-    python3 scripts/capture_screenshots.py --bin target/dev-fast/shiv {{args}}
+# Build and run the Blood-native repository guardrails CLI
+guards *args:
+    mkdir -p target
+    blood build shiv_tool.main -o target/shiv-tool
+    ./target/shiv-tool guards . {{args}}
 
-# Render an automated feature demo video into target/demos/ (requires uv + ffmpeg)
-demo *args:
-    cargo build --locked --profile dev-fast -p shiv-rune
-    LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${NIX_LD_LIBRARY_PATH:-}" uv run scripts/record_demos.py --bin target/dev-fast/shiv {{args}}
+# Build the release desktop/CLI binary
+build out="target/shiv":
+    mkdir -p "$(dirname "{{out}}")"
+    blood build shiv_ui.main --release -o "{{out}}"
 
-# Capture seekable 2x HiDPI raw clips for the fframes showcase into showcase/media/
-capture-clips *args:
-    cargo build --locked --profile dev-fast -p shiv-rune
-    python3 scripts/capture_demo_clips.py --bin target/dev-fast/shiv {{args}}
+# Run Shiv in release mode
+run *args: build
+    ./target/shiv {{args}}
 
-# Render the full 3D/Skia launch showcase (target/demos/shiv-showcase.mp4 + .webm)
-showcase *args:
+# Render all 8 canonical Brass Noir headless GPU screenshots (1440x810)
+screenshots out="docs/assets": build
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ ! -f showcase/media/manifest.json ]; then
-        just capture-clips
-    fi
-    mkdir -p target/demos
-    nix-shell showcase/shell.nix --run "cargo run --release --manifest-path showcase/Cargo.toml -- render -o target/demos/shiv-showcase.mp4 {{args}}"
-    ffmpeg -hide_banner -loglevel error -y -i target/demos/shiv-showcase.mp4 \
-        -c:v libvpx-vp9 -crf 26 -b:v 0 -row-mt 1 -deadline good -cpu-used 2 \
-        -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 \
-        target/demos/shiv-showcase.webm
+    mkdir -p "{{out}}" target/shots
+    scenes=(
+        "shiv-complock:complock-brass"
+        "shiv-browse:browse-brass"
+        "shiv-installed:installed"
+        "shiv-profiles:profiles"
+        "shiv-profiles-share:profiles-share"
+        "shiv-performance:gameinfo"
+        "shiv-crosshair:crosshair"
+        "shiv-settings:settings-theme-picker"
+    )
+    for pair in "${scenes[@]}"; do
+        name="${pair%%:*}"
+        scene="${pair##*:}"
+        ./target/shiv --scene "$scene" --size 1440x810 --headless-render "target/shots/${name}.png" --frames 4
+        cwebp -quiet -q 88 -m 6 "target/shots/${name}.png" -o "{{out}}/${name}.webp"
+    done
 
-# Run the desktop app in release mode
-run *args:
-    cargo run --release -p shiv-rune -- {{args}}
+# Hermetic Nix package build
+nix-build:
+    nix build .#shiv

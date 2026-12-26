@@ -32,11 +32,29 @@
         version = "0.1.0";
         src = ./.;
         entry = "shiv_ui.main";
-        extraTestFlags = ["shiv_ui"];
+        release = true;
+        extraTestFlags = [
+          "kv_parser"
+          "vpk_parser"
+          "source2"
+          "shiv_platform"
+          "shiv_api"
+          "shiv_core"
+          "shiv_repair"
+          "shiv_app"
+          "shiv_ui"
+          "shiv_tool"
+        ];
         buildInputs = runtimeDeps pkgs;
         nativeBuildInputs = nixpkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.pkg-config
         ];
+        postInstall = nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+          if [ -f ${./packaging/flatpak/io.github.baxter_society.shiv.128.png} ]; then
+            install -Dm644 ${./packaging/flatpak/io.github.baxter_society.shiv.128.png} \
+              "$out/share/icons/hicolor/128x128/apps/io.github.baxter_society.shiv.png"
+          fi
+        '';
         meta = with pkgs.lib; {
           description = "Native Deadlock mod manager written in Blood";
           homepage = "https://github.com/baxter-society/shiv";
