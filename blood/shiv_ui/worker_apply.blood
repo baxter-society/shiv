@@ -1,0 +1,590 @@
+/// Pure UI-side effect translation, `WorkerEvent` application, and live window runner.
+/// `emit_effects_for_msg` and `apply_worker_event` perform zero blocking I/O.
+namespace shiv_ui
+
+/// Translate a user `ShellMsg` into zero or more non-blocking `WorkerCmd` effects.
+/// Call with the `ShellState` snapshot from the same dispatch turn so IDs and dirty fields match.
+pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd>) {
+    match msg {
+        .LaunchGame => {
+            out.push(.LaunchDeadlock { vanilla: s.config.vanilla_active })
+        }
+        .FilesDropped { paths } => {
+            for i in 0u64..paths.len() {
+                out.push(.InstallLocalPath { path: paths[i].clone() })
+            }
+        }
+        .Browse { msg: bmsg } => {
+            match bmsg {
+                .RetryLoad => out.push(.RefreshCatalog { force: true })
+                .OpenDetail { mod_id } => out.push(.FetchModDetails { mod_id: mod_id.clone() })
+                .InstallOrUpdateMod { mod_id } => {
+                    if browse_find_mod(s.browse, mod_id) is .Some(dto) {
+                        if dto.remote_url is .Some(url) && url.starts_with("https://") {
+                            out.push(.InstallCatalogMod {
+                                mod_id: dto.id.clone()
+                                url: url.clone()
+                                file_name: "${dto.id}.vpk"
+                            })
+                        } else {
+                            out.push(.FetchModDetails { mod_id: dto.id.clone() })
+                        }
+                    }
+                }
+                .AddRegistry => {
+                    let url = s.browse.registry_url_input.trim()
+                    if url.starts_with("https://") {
+                        out.push(.AddRegistry { url })
+                    }
+                }
+                .RemoveRegistry { idx } => {
+                    if idx < s.browse.registries.len() {
+                        out.push(.RemoveRegistry { id: s.browse.registries[idx].source_id.clone() })
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Installed { msg: imsg } => {
+            match imsg {
+                .ToggleEnabled { mod_id } => {
+                    let next_enabled = true
+                    for i in 0u64..s.installed.entries.len() {
+                        if s.installed.entries[i].mod_id == mod_id {
+                            next_enabled = !s.installed.entries[i].enabled
+                            break
+                        }
+                    }
+                    out.push(.SetModEnabled { mod_id: mod_id.clone(), enabled: next_enabled })
+                }
+                .RemoveMod { mod_id } => out.push(.UninstallMod { mod_id: mod_id.clone() })
+                .CheckUpdates => out.push(.CheckModUpdates)
+                .UpdateAll => out.push(.UpdateAllMods)
+                .UpdateOne { mod_id } => out.push(.FetchModDetails { mod_id: mod_id.clone() })
+                .SubmitInstall => {
+                    let trimmed = s.installed.install_modal.input.trim()
+                    if !trimmed.is_empty() {
+                        if s.installed.install_modal.mode_url {
+                            out.push(.InstallCatalogMod {
+                                mod_id: "url-install"
+                                url: trimmed.clone()
+                                file_name: shiv_core.path_basename(trimmed)
+                            })
+                        } else {
+                            out.push(.InstallLocalPath { path: trimmed })
+                        }
+                    }
+                }
+                .MoveUp { idx } => {
+                    if idx > 0u64 && idx < s.installed.entries.len() {
+                        let ids = ordered_mod_ids_after_swap(s.installed.entries.view_of(), idx, idx - 1u64)
+                        out.push(.ReorderMods { ordered_ids: ids })
+                    }
+                }
+                .MoveDown { idx } => {
+                    if idx + 1u64 < s.installed.entries.len() {
+                        let ids = ordered_mod_ids_after_swap(s.installed.entries.view_of(), idx, idx + 1u64)
+                        out.push(.ReorderMods { ordered_ids: ids })
+                    }
+                }
+                .DragEnd => {
+                    if s.installed.drag.dragging_idx is .Some(from_idx) {
+                        if s.installed.drag.hover_idx is .Some(to_idx) && from_idx != to_idx {
+                            let ids = ordered_mod_ids_after_swap(s.installed.entries.view_of(), from_idx, to_idx)
+                            out.push(.ReorderMods { ordered_ids: ids })
+                        }
+                    }
+                }
+                .OpenConflicts { mod_id } => out.push(.ScanConflicts { mod_id: mod_id.clone() })
+                .RevealMod { mod_id } => out.push(.RevealPath { path: mod_id.clone() })
+                _ => {}
+            }
+        }
+        .CompLock { msg: cmsg } => {
+            match cmsg {
+                .StageChanges => {
+                    let opts: Vec<str> = []
+                    for i in 0u64..s.complock.options.len() {
+                        if s.complock.options[i].enabled {
+                            opts.push(s.complock.options[i].id.clone())
+                        }
+                    }
+                    out.push(.StageCompLock { fov: s.complock.fov_value.clone(), options: opts })
+                }
+                .ApplyStaged => out.push(.ApplyCompLock)
+                .UpdatePack => out.push(.UpdateCompLockPack)
+                .RestoreBackup => out.push(.RestoreCompLockBackup)
+                .OpenBuilderModal { kind } => out.push(.StartBuilderBridge { kind })
+                .CloseBuilderModal => out.push(.StopBuilderBridge)
+                .DiscardBuilderUpload => out.push(.StopBuilderBridge)
+                .AcceptBuilderUpload => {
+                    if s.complock.pending_upload is .Some(u) {
+                        out.push(.AcceptBuilderUpload { staged_path: u.staged_path.clone() })
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Config { msg: gmsg } => {
+            match gmsg {
+                .ApplyGameInfo => {
+                    let edits: Vec<(str, str)> = []
+                    for i in 0u64..s.config.convars.len() {
+                        let r = s.config.convars[i]
+                        if r.pending_value != r.value {
+                            edits.push((r.key.clone(), r.pending_value.clone()))
+                        }
+                    }
+                    if !edits.is_empty() {
+                        out.push(.ApplyGameInfo { edits })
+                    }
+                }
+                .RevertGameInfo => out.push(.RestoreGameInfo)
+                .SaveAutoexec => out.push(.SaveAutoexec { content: s.config.autoexec_text.clone() })
+                .SaveLaunchOptions => out.push(.SaveLaunchOptions { options: s.config.launch_options.clone() })
+                .ToggleVanilla => out.push(.SetVanillaMode { enabled: !s.config.vanilla_active })
+                .LaunchVanilla => out.push(.LaunchDeadlock { vanilla: true })
+                _ => {}
+            }
+        }
+        .Crosshair { msg: xmsg } => {
+            match xmsg {
+                .WriteToConfig => out.push(.ApplyCrosshair { cfg: s.crosshair.config })
+                .SavePreset => {
+                    let name = s.crosshair.preset_name_input.trim()
+                    if !name.is_empty() {
+                        out.push(.SaveCrosshairPreset { name, cfg: s.crosshair.config })
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Repair { msg: rmsg } => {
+            match rmsg {
+                .RunScan => out.push(.ScanRepair)
+                .ApplyFixes => {
+                    let opted_out: Vec<str> = []
+                    let items = s.repair.opted_out.items_view()
+                    for i in 0u64..items.len() {
+                        opted_out.push(items[i].clone())
+                    }
+                    out.push(.ApplyRepair { opted_out })
+                }
+                .RestoreLastBackup => out.push(.RestoreRepairBackup)
+                _ => {}
+            }
+        }
+        .Profiles { msg: pmsg } => {
+            match pmsg {
+                .Switch { id } => out.push(.SwitchProfile { id: id.clone() })
+                .Clone { id } => out.push(.DuplicateProfile { id: id.clone() })
+                .ConfirmCreate => {
+                    if s.profiles.modal is .CreateNew { name } {
+                        let clean = name.trim()
+                        if !clean.is_empty() {
+                            out.push(.CreateProfile { name: clean })
+                        }
+                    }
+                }
+                .ConfirmRename => {
+                    if s.profiles.modal is .Rename { id, name } {
+                        let clean = name.trim()
+                        if !clean.is_empty() {
+                            out.push(.RenameProfile { id: id.clone(), name: clean })
+                        }
+                    }
+                }
+                .ConfirmDelete => {
+                    if s.profiles.modal is .ConfirmDelete { id, .. } {
+                        out.push(.DeleteProfile { id: id.clone() })
+                    }
+                }
+                .OpenExportCode { id, .. } => {
+                    out.push(.ExportProfileCode { id: id.clone(), include_gameinfo: true, include_crosshair: false })
+                }
+                .OpenExportFile { id, .. } => {
+                    out.push(.ExportProfileFile { id: id.clone(), include_gameinfo: true, include_crosshair: false })
+                }
+                .OpenInterchange { id } => {
+                    out.push(.ExportInterchange { id: id.clone() })
+                }
+                .SubmitImport => {
+                    match s.profiles.modal {
+                        .ImportCode { input, target_name } => {
+                            if !input.trim().is_empty() {
+                                out.push(.ImportProfileCode { code: input.trim(), name: target_name.clone() })
+                            }
+                        }
+                        .ImportFile { target_name, .. } => {
+                            out.push(.ImportProfileFile { name: target_name.clone() })
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Settings { msg: smsg } => {
+            match smsg {
+                .SetColorMode { .. }
+                | .SetFont { .. }
+                | .SetLang { .. }
+                | .ToggleSidebarCollapsed
+                | .ToggleBrowseListView
+                | .ThemePickerCommit { .. }
+                | .ThemePickerCommitActive
+                | .ResetPrefs => {
+                    out.push(.SavePrefs { prefs: s.prefs.clone_prefs() })
+                }
+                .ToggleDiscordRpc => {
+                    out.push(.ToggleRpc { enabled: !s.settings.discord_rpc_enabled })
+                }
+                .RequestCheckUpdates => {
+                    out.push(.CheckSelfUpdate)
+                }
+                .ConfirmDeleteMods => {
+                    out.push(.DeleteAllMods)
+                }
+                .ConfirmResetConfigs => {
+                    out.push(.RestoreDangerBackup)
+                }
+                _ => {}
+            }
+        }
+        .Updater { msg: umsg } => {
+            match umsg {
+                .CheckNow => out.push(.CheckSelfUpdate)
+                .ApplyUpdate => out.push(.ApplySelfUpdate)
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ordered_mod_ids_after_swap(entries: [InstalledEntry], from_idx: u64, to_idx: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0u64..entries.len() {
+        ids.push(entries[i].mod_id.clone())
+    }
+    if from_idx < ids.len() && to_idx < ids.len() {
+        let tmp = ids[from_idx].clone()
+        ids[from_idx] = ids[to_idx].clone()
+        ids[to_idx] = tmp
+    }
+    ids
+}
+
+priv fn push_activity(mut s: ShellState, level: ActivityLogLevel, move message: str) {
+    let next_id = s.activity.log.len() + 1u64
+    s.activity.log.push(ActivityLogEntry {
+        id: next_id
+        time_label: "now"
+        level
+        message: move message
+    })
+}
+
+/// Apply one `WorkerEvent` to `ShellState` without blocking I/O.
+pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
+    match move ev {
+        .BootCompleted { game_root, catalog_count, installed_count, profile_count } => {
+            s.boot = .Live
+            if game_root is .Some(r) {
+                s.settings.game_path = r
+                s.settings.game_detected = true
+            }
+            push_activity(mut s, .Ok, "Booted: $catalog_count catalog, $installed_count installed, $profile_count profile(s).")
+        }
+        .CatalogLoaded { mods, etag: _, from_cache: _, notice } => {
+            s.browse.mods = mods
+            s.browse.status = .Ready
+            if notice is .Some(n) {
+                s.browse.notice = .Some(n)
+            }
+            browse_rebuild_index(mut s.browse)
+        }
+        .GameDetected { root, running: _, vanilla, uri_registered: _, steam_label } => {
+            s.settings.game_path = root
+            s.settings.game_detected = true
+            s.settings.steam_account_label = steam_label
+            s.config.vanilla_active = vanilla
+        }
+        .InstalledLoaded { entries, notice } => {
+            s.browse.installed_ids = Set.new()
+            for i in 0u64..entries.len() {
+                s.browse.installed_ids.insert(entries[i].mod_id.clone())
+            }
+            s.installed.entries = entries
+            s.installed.load_order_rev += 1u64
+            if notice is .Some(n) {
+                s.installed.notice = .Some(n)
+            }
+        }
+        .ProfilesLoaded { profiles, active_id: _, notice } => {
+            s.profiles.profiles = profiles
+            if notice is .Some(n) {
+                s.profiles.status_banner = n
+            }
+        }
+        .ProfileExported { id, code, path, notice } => {
+            s.profiles.status_banner = notice
+            if code is .Some(c) {
+                let inc_gi = true
+                let inc_xh = false
+                let name = id.clone()
+                if s.profiles.modal is .ExportCode { name: mn, include_gameinfo, include_crosshair, .. } {
+                    name = mn.clone()
+                    inc_gi = include_gameinfo
+                    inc_xh = include_crosshair
+                }
+                s.profiles.modal = .ExportCode {
+                    id
+                    name
+                    include_gameinfo: inc_gi
+                    include_crosshair: inc_xh
+                    code: c
+                }
+            } else if path is .Some(p) {
+                s.profiles.modal = .ExportFile {
+                    id: id.clone()
+                    name: id
+                    path: p
+                    include_gameinfo: true
+                    include_crosshair: false
+                }
+            }
+        }
+        .CompLockLoaded { version, latest, can_restore, diff, notice } => {
+            s.complock.installed_version = .Some(version)
+            s.complock.latest_version = latest
+            s.complock.can_restore = can_restore
+            s.complock.staged_diff = diff
+            s.complock.stage_status = if s.complock.staged_diff.is_empty() { .Clean } else { .Staged }
+            if notice is .Some(n) {
+                s.complock.notice = .Some(n)
+            }
+        }
+        .ConfigLoaded { gameinfo_path, autoexec, launch_options, vanilla, convars } => {
+            s.config.gameinfo_path = gameinfo_path
+            s.config.autoexec_text = autoexec
+            s.config.autoexec_dirty = false
+            s.config.launch_options = launch_options.clone()
+            s.config.launch_saved = launch_options.clone()
+            s.config.vanilla_active = vanilla
+            s.settings.launch_options = launch_options
+            for i in 0u64..convars.len() {
+                let (k, val) = convars[i]
+                for j in 0u64..s.config.convars.len() {
+                    if s.config.convars[j].key == k {
+                        s.config.convars[j].value = val.clone()
+                        s.config.convars[j].pending_value = val.clone()
+                    }
+                }
+            }
+        }
+        .CrosshairLoaded { cfg, presets } => {
+            s.crosshair.config = cfg
+            s.crosshair.presets = presets
+            s.crosshair.dirty = false
+            crosshair_refresh_code(mut s.crosshair)
+        }
+        .RepairScanned { game_build, overlay_state, mods, overlaps, can_undo, backup_count } => {
+            s.repair.game_build = game_build
+            s.repair.overlay_state = overlay_state
+            s.repair.mods = mods
+            s.repair.overlaps = overlaps
+            s.repair.can_undo = can_undo
+            s.repair.backup_count = backup_count
+            s.repair.phase = .Ready
+            s.repair.preview_diff = repair_build_diff(s.repair)
+        }
+        .RepairDone { fixed_count: _, restored, notice, can_undo } => {
+            s.repair.phase = .Ready
+            s.repair.can_undo = can_undo
+            s.repair.notice = .Some(notice)
+            if restored {
+                s.repair.overlay_state = .Stale
+            } else {
+                s.repair.overlay_state = .Current
+            }
+        }
+        .ConflictsFound { mod_id, target_name, items } => {
+            s.installed.conflict_modal = .Some(ConflictInspectorState {
+                target_mod_id: mod_id
+                target_name
+                items
+            })
+        }
+        .ThumbDecoded { url, rgba, w, h } => {
+            let img = shiv_app.RgbaImage { width: w, height: h, rgba }
+            s.browse.thumb_cache.insert(url, img)
+            s.browse.row_rev += 1u64
+        }
+        .QueueProgress { id, title, subtitle, progress, status, error_detail } => {
+            let found = for i in 0u64..s.activity.queue.len() {
+                if s.activity.queue[i].id == id {
+                    s.activity.queue[i].title = title.clone()
+                    s.activity.queue[i].subtitle = subtitle.clone()
+                    s.activity.queue[i].progress = progress
+                    s.activity.queue[i].status = status
+                    s.activity.queue[i].error_detail = error_detail.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                s.activity.queue.push(QueueItem { id, title, subtitle, progress, status, error_detail })
+            }
+        }
+        .ActivityAdded { level, message } => {
+            push_activity(mut s, level, message)
+        }
+        .UpdateCheckResult { updates, notice } => {
+            s.installed.checking_updates = false
+            s.installed.notice = .Some(notice)
+            s.browse.update_ids = Set.new()
+            for i in 0u64..updates.len() {
+                let (mid, latest) = updates[i]
+                s.browse.update_ids.insert(mid.clone())
+                for j in 0u64..s.installed.entries.len() {
+                    if s.installed.entries[j].mod_id == mid {
+                        s.installed.entries[j].has_update = true
+                        s.installed.entries[j].latest_version = .Some(latest.clone())
+                    }
+                }
+            }
+            s.installed.load_order_rev += 1u64
+        }
+        .SelfUpdateReady { version, notes, ready_to_restart, up_to_date, error } => {
+            if error is .Some(msg) {
+                s.updater.phase = .Failed { message: msg }
+                s.updater.toast_dismissed = false
+            } else if ready_to_restart {
+                s.updater.phase = .ReadyToRestart { version: version ?? s.updater.current_version.clone() }
+                s.updater.toast_dismissed = false
+            } else if up_to_date {
+                s.updater.phase = .UpToDate
+            } else if version is .Some(ver) {
+                s.updater.phase = .Available { version: ver, notes }
+                s.updater.toast_dismissed = false
+            }
+        }
+        .OmarchyUpdated { system_dark, theme_name: _ } => {
+            s.system_dark = system_dark
+        }
+        .PrefsSaved { ok: _, path: _, notice } => {
+            s.settings.status_note = notice
+        }
+        .Notice { message } => {
+            s.settings.status_note = message.clone()
+            push_activity(mut s, .Info, message)
+        }
+        .ErrorToast { context, detail } => {
+            let line = "$context: $detail"
+            s.settings.status_note = line.clone()
+            push_activity(mut s, .Error, line)
+        }
+        .RpcStatusChanged { status: _, detail } => {
+            s.settings.status_note = detail
+        }
+    }
+}
+
+priv struct LiveApp {
+    pub shell: ShellState
+    pub pending: EffectQueue
+}
+
+priv fn draw_live_shell(s: LiveApp, mut v: ui.View<ShellMsg>) {
+    draw_shell(s.shell, mut v)
+}
+
+priv fn on_live_shell(
+    mut s: LiveApp,
+    move msg: ShellMsg,
+    move cmds: ui.Cmds<ShellMsg>,
+) -> ui.Cmds<ShellMsg> {
+    emit_effects_for_msg(s.shell, msg, mut s.pending.items)
+    update_shell(mut s.shell, move msg)
+    move cmds
+}
+
+/// Run the live desktop GPU window backed by the worker command dispatcher.
+/// Parks when idle (`wait_ms = 250` with zero unbounded frame timers) and closes cleanly.
+///
+/// NOTE (Blood 0.0.23): `shiv_platform.PlatformSys` is not yet marked `shareable extern service`,
+/// so `run_live_window` pumps commands cooperatively outside `fork`. Once `PlatformSys` is audited
+/// thread-safe and marked `shareable`, swap the queue pump for `fork { run_worker_loop(...) }`.
+pub fn run_live_window(
+    move initial: ShellState,
+    vw: f32,
+    vh: f32,
+    ctx: WorkerContext = WorkerContext.default_live(),
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, ui.WindowHost, shiv_platform.PlatformSys } {
+    let p = initial.palette()
+    let sh = ui.Window.open(vw, vh, "Shiv", tokens_theme_for(p), .Standard)
+    if !sh.is_open() { return 2u8 }
+    defer { sh.close() }
+    let scene = ui.Scene.open<ShellMsg>(512, vw, vh)
+    let text_sys = ui.OutlineText {}
+    let app = LiveApp { shell: initial, pending: EffectQueue.new() }
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+
+    let worker_ctx = ctx.clone()
+    let worker_state = WorkerState.new()
+    defer { worker_state.close() }
+    let cmd_queue = EffectQueue.new()
+    cmd_queue.push(.BootLoad { api_url: worker_ctx.api_url.clone() })
+    let ev_queue: Vec<WorkerEvent> = []
+
+    let running = true
+    while running {
+        let pending_drops = shiv_platform.drain_dropped_files()
+        if !pending_drops.is_empty() {
+            emit_effects_for_msg(app.shell, .FilesDropped { paths: pending_drops.clone() }, mut app.pending.items)
+            update_shell(mut app.shell, .FilesDropped { paths: pending_drops })
+            scene.invalidate()
+        }
+        let staged = app.pending.take_all()
+        for cmd in move staged {
+            cmd_queue.push(move cmd)
+        }
+        // Pump at most one queued command per frame so input remains responsive.
+        if !cmd_queue.is_empty() {
+            let batch = cmd_queue.take_all()
+            let first_taken = false
+            for cmd in move batch {
+                if !first_taken {
+                    first_taken = true
+                    let keep = execute_worker_cmd(move cmd, mut worker_ctx, mut worker_state) { move ev =>
+                        ev_queue.push(move ev)
+                    }
+                    if !keep { running = false }
+                } else {
+                    cmd_queue.push(move cmd)
+                }
+            }
+        }
+        if !ev_queue.is_empty() {
+            let evs = std.mem.replace(mut ev_queue, [])
+            for ev in move evs {
+                apply_worker_event(mut app.shell, move ev)
+            }
+            scene.invalidate()
+        }
+        let kind = scene.step_host_with(app, mut sh, draw_live_shell)
+        let _ = sh.present(mut scene, kind, false)
+        let wait_ms: u64 = if !cmd_queue.is_empty() || scene.wants_frame_now() { 16u64 } else { 250u64 }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+        if !sh.poll_inputs_with(wait_ms, mut into, mut scene, mut app, text_sys, draw_live_shell, on_live_shell) {
+            running = false
+        }
+        if scene.quit {
+            running = false
+        }
+    }
+    0u8
+}
