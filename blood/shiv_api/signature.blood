@@ -170,7 +170,8 @@ pub fn verify_release_signature_bytes(
 }
 
 /// Verify that the file at `path` carries a valid Minisign signature made by `public_key`.
-/// Prehashed (`ED`) signatures stream through BLAKE2b-512 with bounded memory.
+/// Rejects symlinks/non-regular files and bounds size before reading; prehashed (`ED`)
+/// signatures stream through BLAKE2b-512 with bounded memory.
 pub fn verify_release_signature(
     public_key: str,
     signature_text: str,
@@ -183,12 +184,19 @@ pub fn verify_release_signature(
             fail .Signature { detail: "signature key id does not match public key" }
         }
     }
+    let st: std.sys.Stat = std.sys.Fs.lstat(path) catch {
+        _ => fail .Io { detail: "cannot stat $path" },
+    }
+    if st.kind == .Symlink || st.kind != .File {
+        fail .Signature { detail: "release file must be a regular non-symlink file" }
+    }
+    let max_prehashed_bytes: u64 = 512u64 * 1024u64 * 1024u64
     if !ms.prehashed {
-        let data: Vec<u8> = std.sys.Fs.read(path) catch {
-            e => fail .Io { detail: "cannot read $path" },
-        }
-        if data.len() > MAX_LEGACY_FILE_BYTES {
+        if st.len > MAX_LEGACY_FILE_BYTES {
             fail .Signature { detail: "legacy un-prehashed file exceeds limit" }
+        }
+        let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_LEGACY_FILE_BYTES) catch {
+            _ => fail .Io { detail: "cannot read $path" },
         }
         let sig_vec: Vec<u8> = Vec.with_capacity<u8>(64u64)
         for i in 0u64..64u64 { sig_vec.push(ms.sig[i]) }
@@ -197,15 +205,31 @@ pub fn verify_release_signature(
         }
         return check_key_id_and_global(pk, ms)?
     }
-    let data: Vec<u8> = std.sys.Fs.read(path) catch {
-        e => fail .Io { detail: "cannot read $path" },
+    if st.len > max_prehashed_bytes {
+        fail .Signature { detail: "release file exceeds maximum verification size" }
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        _ => fail .Io { detail: "cannot open $path" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fst: std.sys.Stat = std.sys.Fs.stat_fd(fd) catch {
+        _ => fail .Io { detail: "cannot stat opened $path" },
+    }
+    if fst.kind != .File {
+        fail .Signature { detail: "release file must be a regular file" }
+    }
+    if fst.len > max_prehashed_bytes {
+        fail .Signature { detail: "release file exceeds maximum verification size" }
     }
     let hasher: std.crypto.Blake2b = std.crypto.Blake2b.new()
     let off: u64 = 0u64
-    while off < data.len() {
-        let end: u64 = std.num.min<u64>(off + STREAM_CHUNK_BYTES, data.len())
-        hasher.update(data.view_of()[off..end])
-        off = end
+    while off < fst.len {
+        let want: u64 = std.num.min<u64>(STREAM_CHUNK_BYTES, fst.len - off)
+        let chunk: Vec<u8> = std.sys.Fs.read_exact_at(fd, off, want) catch {
+            _ => fail .Io { detail: "cannot read $path" },
+        }
+        hasher.update(chunk.view_of())
+        off += want
     }
     let digest: [u8; 64] = hasher.finish()
     let dig_vec: Vec<u8> = Vec.with_capacity<u8>(64u64)

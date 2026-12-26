@@ -160,10 +160,12 @@ static bool fc_find(const char *object, const char *name, int weight, bool exact
         if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file &&
             (!exact || name_matches(m, object, name))) {
             if (FcPatternGetInteger(m, FC_INDEX, 0, &index) != FcResultMatch) index = 0;
-            snprintf(out->path, sizeof(out->path), "%s", (const char *)file);
-            out->index = index;
-            out->set = true;
-            ok = true;
+            int nw = snprintf(out->path, sizeof(out->path), "%s", (const char *)file);
+            if (nw > 0 && (size_t)nw < sizeof(out->path)) {
+                out->index = index;
+                out->set = true;
+                ok = true;
+            }
         }
         FcPatternDestroy(m);
     }
@@ -172,7 +174,10 @@ static bool fc_find(const char *object, const char *name, int weight, bool exact
 }
 
 // Finds a scalable grayscale outline font covering `codepoint` via Fontconfig.
-static bool fc_find_for_char(uint32_t codepoint, FaceFile *out) {
+// Exported (hidden visibility) so wgpu_linux.c's direct HarfBuzz measurer uses the exact same fallback chain.
+__attribute__((visibility("hidden")))
+bool blood_linux_fc_find_for_char(uint32_t codepoint, char *out_path, size_t out_path_cap, int *out_index) {
+    if (!out_path || out_path_cap == 0u || !out_index) return false;
     if (codepoint == 0u || codepoint > 0x10FFFFu) return false;
     FcCharSet *cs = FcCharSetCreate();
     if (!cs) return false;
@@ -202,10 +207,9 @@ static bool fc_find_for_char(uint32_t codepoint, FaceFile *out) {
             FcCharSetHasChar(mcs, (FcChar32)codepoint) &&
             FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file && file[0] != '\0') {
             if (FcPatternGetInteger(m, FC_INDEX, 0, &index) != FcResultMatch) index = 0;
-            int nw = snprintf(out->path, sizeof(out->path), "%s", (const char *)file);
-            if (nw > 0 && (size_t)nw < sizeof(out->path)) {
-                out->index = index;
-                out->set = true;
+            int nw = snprintf(out_path, out_path_cap, "%s", (const char *)file);
+            if (nw > 0 && (size_t)nw < out_path_cap) {
+                *out_index = index;
                 ok = true;
             }
         }
@@ -214,6 +218,14 @@ static bool fc_find_for_char(uint32_t codepoint, FaceFile *out) {
     FcPatternDestroy(pat);
     FcCharSetDestroy(cs);
     return ok;
+}
+
+static bool fc_find_for_char(uint32_t codepoint, FaceFile *out) {
+    if (!blood_linux_fc_find_for_char(codepoint, out->path, sizeof(out->path), &out->index)) {
+        return false;
+    }
+    out->set = true;
+    return true;
 }
 
 static void forget_glyphs(UiText *t) {
@@ -544,16 +556,17 @@ static uint32_t shape(UiText *t, SizedFont *f, uint16_t size_milli, const uint8_
         *out_glyphs = t->shaped;
         return 0u;
     }
+    uint32_t primary_key = f->key;
     uint32_t fb_count_before = t->fallback_count;
     uint32_t fb_key = fb_count_before;
     bool cacheable = len <= SHAPE_CACHE_MAX_BYTES;
     uint64_t key_hash = 0uLL;
     ShapeEntry *victim = NULL;
     if (cacheable) {
-        key_hash = hash_shape_key(f->key, fb_key, s, len);
+        key_hash = hash_shape_key(primary_key, fb_key, s, len);
         ShapeEntry *set = &t->shapes[(key_hash & (SHAPE_CACHE_SETS - 1u)) * SHAPE_CACHE_WAYS];
         for (uint32_t way = 0; way < SHAPE_CACHE_WAYS; way++) {
-            if (set[way].used && set[way].hash == key_hash && set[way].font_key == f->key &&
+            if (set[way].used && set[way].hash == key_hash && set[way].font_key == primary_key &&
                 set[way].fb_key == fb_key && set[way].byte_len == len &&
                 memcmp(shape_entry_bytes(&set[way]), s, (size_t)len) == 0) {
                 set[way].last_use = ++t->clock;
@@ -609,7 +622,7 @@ static uint32_t shape(UiText *t, SizedFont *f, uint16_t size_milli, const uint8_
             free(victim->buf);
             *victim = (ShapeEntry){
                 .hash = key_hash, .last_use = ++t->clock,
-                .font_key = f->key, .fb_key = fb_key,
+                .font_key = primary_key, .fb_key = fb_key,
                 .byte_len = len, .glyph_count = n, .width_px = w,
                 .buf = raw, .used = true,
             };

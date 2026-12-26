@@ -2225,6 +2225,10 @@ typedef struct {
     bool       used;
 } MeasureSizedFont;
 
+extern bool blood_linux_fc_find_for_char(uint32_t codepoint, char *out_path, size_t out_path_cap, int *out_index);
+
+#define MEASURE_FB_CAP 8u
+
 typedef struct {
     bool              inited;
     bool              failed;
@@ -2232,6 +2236,8 @@ typedef struct {
     hb_buffer_t      *buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
     MeasureFaceFile   fallback;
+    MeasureFaceFile   fb_chain[MEASURE_FB_CAP];
+    uint32_t          fb_count;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
@@ -2471,6 +2477,42 @@ static void ui_measure_forget_text(const UiText *t) {
 }
 #endif
 
+static bool ui_measure_fallback_advance_locked(uint32_t codepoint, uint32_t px_q4, double *out_adv_px) {
+    if (codepoint == 0u || codepoint > 0x10FFFFu) return false;
+    for (uint32_t k = 0u; k < g_measure.fb_count; k++) {
+        MeasureSizedFont *ff = ui_measure_get_sized_locked(&g_measure.fb_chain[k], px_q4);
+        if (!ff || !ff->used) continue;
+        FT_UInt fg = FT_Get_Char_Index(ff->ft, codepoint);
+        if (fg != 0u && FT_Load_Glyph(ff->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+            *out_adv_px = (double)ff->ft->glyph->advance.x / 64.0;
+            return true;
+        }
+    }
+    if (g_measure.fb_count >= MEASURE_FB_CAP) return false;
+    MeasureFaceFile found = { 0 };
+    if (!blood_linux_fc_find_for_char(codepoint, found.path, sizeof(found.path), &found.face_ix)) {
+        return false;
+    }
+    found.path_hash = ui_measure_fnv1a((const uint8_t *)found.path, strlen(found.path));
+    found.set = true;
+    for (uint32_t k = 0u; k < g_measure.fb_count; k++) {
+        if (g_measure.fb_chain[k].face_ix == found.face_ix &&
+            strcmp(g_measure.fb_chain[k].path, found.path) == 0) {
+            return false;
+        }
+    }
+    uint32_t slot = g_measure.fb_count++;
+    g_measure.fb_chain[slot] = found;
+    MeasureSizedFont *ff = ui_measure_get_sized_locked(&g_measure.fb_chain[slot], px_q4);
+    if (!ff || !ff->used) return false;
+    FT_UInt fg = FT_Get_Char_Index(ff->ft, codepoint);
+    if (fg != 0u && FT_Load_Glyph(ff->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+        *out_adv_px = (double)ff->ft->glyph->advance.x / 64.0;
+        return true;
+    }
+    return false;
+}
+
 // Single-pass non-rasterizing HarfBuzz width measurement: never calls ui_text_shape or
 // ui_text_begin_frame, so it never writes to or wipes the live glyph atlas.
 float ui_text_measure(
@@ -2559,10 +2601,18 @@ float ui_text_measure(
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
     double w_px = 0.0;
     for (unsigned int i = 0; i < count; i++) {
-        if (info[i].codepoint == 0u && fb && fb->used) {
-            FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster));
-            if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-                w_px += (double)fb->ft->glyph->advance.x / 64.0;
+        if (info[i].codepoint == 0u) {
+            uint32_t cp = ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster);
+            if (fb && fb->used) {
+                FT_UInt fg = FT_Get_Char_Index(fb->ft, cp);
+                if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+                    w_px += (double)fb->ft->glyph->advance.x / 64.0;
+                    continue;
+                }
+            }
+            double fb_adv = 0.0;
+            if (ui_measure_fallback_advance_locked(cp, px_q4, &fb_adv)) {
+                w_px += fb_adv;
                 continue;
             }
         }
