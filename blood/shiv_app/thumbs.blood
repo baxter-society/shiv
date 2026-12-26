@@ -1,0 +1,501 @@
+/// Bounded LRU thumbnail cache with `pkg/image` decoding, triangle-filtered
+/// cover-crop/fit resampling, raw-or-obscured NSFW blur residency, and
+/// active/rest/hidden memory-tier eviction helpers.
+namespace shiv_app
+
+/// Display dimensions of a list thumbnail.
+pub const THUMB_DISPLAY_W: u32 = 240u32
+pub const THUMB_DISPLAY_H: u32 = 135u32
+
+/// Grid dimensions pixels are averaged down to for NSFW obscuring (16x9).
+pub const THUMB_OBSCURE_W: u32 = 16u32
+pub const THUMB_OBSCURE_H: u32 = 9u32
+
+/// Output dimensions of an obscured list thumbnail (half display size).
+pub const THUMB_OBSCURED_W: u32 = THUMB_DISPLAY_W / 2u32
+pub const THUMB_OBSCURED_H: u32 = THUMB_DISPLAY_H / 2u32
+
+/// Hard cap on downloaded encoded image bytes (10 MiB).
+pub const THUMB_MAX_DOWNLOAD_BYTES: u64 = 10u64 * 1024u64 * 1024u64
+/// Hard cap on remembered failed URLs before pruning.
+pub const THUMB_MAX_FAILED: u64 = 4096u64
+/// Cooldown before retrying a failed URL (30 seconds).
+pub const THUMB_FAILED_COOLDOWN_NS: u64 = 30_000_000_000u64
+/// Maximum decoded dimension accepted (8K).
+pub const THUMB_MAX_DIMENSION: u32 = 8192u32
+
+priv const GAMEBANANA_SS: str = "https://images.gamebanana.com/img/ss/mods/"
+
+/// How decoded images are sized.
+@derive(std.Eq, std.Show, Copy)
+pub enum ThumbShape {
+    /// Scaled and center-cropped to exactly `(w, h)`.
+    Fill { w: u32, h: u32 },
+    /// Scaled down to fit inside `(w, h)`, preserving aspect; never upscaled.
+    Fit { w: u32, h: u32 },
+}
+
+/// Decoded tightly packed RGBA8 image buffer.
+@derive(std.Eq)
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Resident pixel buffer size in bytes.
+pub fn RgbaImage.byte_len(img: RgbaImage) -> u64 {
+    img.rgba.len()
+}
+
+/// True when `url`'s path does not point at a vector SVG file.
+pub fn is_raster_image_url(url: str) -> bool {
+    let path: str = strip_query_fragment(url)
+    !ends_with_ci(path, ".svg")
+}
+
+/// Rewrite a GameBanana screenshot URL to its compact `530-90_` thumbnail variant.
+pub fn small_variant(raw: str) -> str {
+    if strip_prefix_str(raw, GAMEBANANA_SS) is .Some(file) {
+        if !file.is_empty() && !file.contains("/") && !file.contains("-90_") {
+            return "${GAMEBANANA_SS}530-90_$file"
+        }
+    }
+    raw.clone()
+}
+
+/// Reverse `small_variant` back to the full GameBanana screenshot URL.
+pub fn original_gamebanana_url(raw: str) -> Option<str> {
+    let .Some(file) = strip_prefix_str(raw, GAMEBANANA_SS) else { return .None }
+    let .Some(orig) = strip_prefix_str(file, "530-90_") else { return .None }
+    if orig.is_empty() || orig.contains("/") { .None } else { .Some("$GAMEBANANA_SS$orig") }
+}
+
+/// Preferred raster thumbnail URL for `m` (rewriting GameBanana screenshots to 530 px).
+pub fn thumb_url(m: shiv_api.ModDto) -> Option<str> {
+    if m.effective_thumbnail_url() is .Some(t) {
+        if is_raster_image_url(t) {
+            return .Some(small_variant(t))
+        }
+    }
+    for i in 0u64..m.images.len() {
+        let img: str = m.images[i]
+        if !img.is_empty() && is_raster_image_url(img) {
+            return .Some(small_variant(img))
+        }
+    }
+    .None
+}
+
+/// Resolve a redirect target from `current` to `location`; refuses HTTPS->HTTP downgrades
+/// and non-HTTP schemes (`file:`, `ftp:`, `data:`).
+pub fn redirect_target(current: str, location: str) -> Option<str> {
+    let loc: str = location.trim()
+    let from_scheme: str = if starts_with_ci(current, "https://") {
+        "https"
+    } else if starts_with_ci(current, "http://") {
+        "http"
+    } else {
+        return .None
+    }
+    let target: str = if starts_with_ci(loc, "https://") || starts_with_ci(loc, "http://") {
+        loc
+    } else if strip_prefix_str(loc, "//") is .Some(rest) {
+        "$from_scheme://$rest"
+    } else {
+        let after: u64 = from_scheme.len() + 3u64
+        let rest_cur: str = current[after..current.len()].clone()
+        let auth_rel: u64 = rest_cur.len()
+        let rb: Vec<u8> = std.bytes.of_str(rest_cur)
+        for i in 0u64..rb.len() {
+            if rb[i] == 47u8 || rb[i] == 63u8 || rb[i] == 35u8 {
+                auth_rel = i
+                break
+            }
+        }
+        let origin: str = current[0u64..after + auth_rel].clone()
+        if loc.starts_with("/") {
+            "$origin$loc"
+        } else {
+            let first_seg: str = strip_query_fragment(match split_once_byte(loc, 47u8) {
+                .Some((s, _)) => s,
+                .None => loc.clone(),
+            })
+            if first_seg.contains(":") { return .None }
+            let path: str = strip_query_fragment(current[after + auth_rel..current.len()].clone())
+            let dir: str = match rsplit_once_byte(path, 47u8) {
+                .Some((d, _)) => "$d/",
+                .None => "/",
+            }
+            "$origin$dir$loc"
+        }
+    }
+    let to_scheme: str = if starts_with_ci(target, "https://") {
+        "https"
+    } else if starts_with_ci(target, "http://") {
+        "http"
+    } else {
+        return .None
+    }
+    if from_scheme == "https" && to_scheme != "https" {
+        return .None
+    }
+    .Some(target)
+}
+
+/// Compute aspect-preserving dimensions fitting inside `(max_w, max_h)`.
+pub fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let wr: f64 = max_w.to_f64() / src_w.to_f64()
+    let hr: f64 = max_h.to_f64() / src_h.to_f64()
+    let ratio: f64 = std.num.min(wr, hr)
+    let dw: u32 = std.num.clamp(std.f64.round(src_w.to_f64() * ratio).to_u64(), 1u64, max_w.to_u64()).to_u32()
+    let dh: u32 = std.num.clamp(std.f64.round(src_h.to_f64() * ratio).to_u64(), 1u64, max_h.to_u64()).to_u32()
+    (dw, dh)
+}
+
+/// Compute centered cover-crop rectangle `(x, y, w, h)` matching `(dst_w, dst_h)` aspect.
+pub fn fill_crop_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32, u32, u32) {
+    let lhs: u64 = src_w.to_u64() * dst_h.to_u64()
+    let rhs: u64 = dst_w.to_u64() * src_h.to_u64()
+    if lhs > rhs {
+        let cw: u32 = std.num.max((src_h.to_u64() * dst_w.to_u64()) / dst_h.to_u64(), 1u64).to_u32()
+        let cx: u32 = (src_w - cw) / 2u32
+        (cx, 0u32, cw, src_h)
+    } else {
+        let ch: u32 = std.num.max((src_w.to_u64() * dst_h.to_u64()) / dst_w.to_u64(), 1u64).to_u32()
+        let cy: u32 = (src_h - ch) / 2u32
+        (0u32, cy, src_w, ch)
+    }
+}
+
+@derive(Copy)
+priv struct AxisTap {
+    start: u32,
+    count: u32,
+    offset: u64,
+}
+
+priv fn build_triangle_taps(src_len: u32, dst_len: u32) -> (Vec<AxisTap>, Vec<f64>) {
+    let scale: f64 = src_len.to_f64() / dst_len.to_f64()
+    let radius: f64 = if scale > 1.0 { scale } else { 1.0 }
+    let inv_r: f64 = 1.0 / radius
+    let max_idx: u32 = if src_len > 0u32 { src_len - 1u32 } else { 0u32 }
+
+    let taps: Vec<AxisTap> = Vec.with_capacity<AxisTap>(dst_len.to_u64())
+    let weights: Vec<f64> = []
+    for d in 0u32..dst_len {
+        let center: f64 = (d.to_f64() + 0.5) * scale - 0.5
+        let lo_f: f64 = std.f64.floor(center - radius)
+        let left: u32 = std.num.min(if lo_f > 0.0 { lo_f.to_u32() } else { 0u32 }, max_idx)
+        let hi_f: f64 = std.f64.ceil(center + radius)
+        let hi_clamp: f64 = std.num.min(hi_f, max_idx.to_f64())
+        let right: u32 = std.num.min(if hi_clamp > 0.0 { hi_clamp.to_u32() } else { 0u32 }, max_idx)
+        let start_off: u64 = weights.len()
+        let sum: f64 = 0.0
+        for s in left..=right {
+            let dist: f64 = abs_f64(s.to_f64() - center) * inv_r
+            let w: f64 = if dist < 1.0 { 1.0 - dist } else { 0.0 }
+            weights.push(w)
+            sum += w
+        }
+        if sum > 0.0 {
+            let inv_sum: f64 = 1.0 / sum
+            for k in start_off..weights.len() {
+                weights[k] = weights[k] * inv_sum
+            }
+        }
+        taps.push(AxisTap { start: left, count: right - left + 1u32, offset: start_off })
+    }
+    (taps, weights)
+}
+
+/// Separable triangle-filter RGBA8 region resize.
+pub fn resize_rgba_region(
+    src: [u8],
+    src_stride_px: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let out_w: u64 = dst_w.to_u64()
+    let out_h: u64 = dst_h.to_u64()
+    let stride_bytes: u64 = src_stride_px.to_u64() * 4u64
+    let (hx_taps, hx_w) = build_triangle_taps(crop_w, dst_w)
+    let (vy_taps, vy_w) = build_triangle_taps(crop_h, dst_h)
+
+    // Precompute horizontally filtered rows for the cropped vertical span.
+    let horiz: Vec<f64> = Vec.filled<f64>(crop_h.to_u64() * out_w * 4u64, 0.0)
+    for sy in 0u32..crop_h {
+        let srow_base: u64 = (crop_y.to_u64() + sy.to_u64()) * stride_bytes + crop_x.to_u64() * 4u64
+        let hrow_base: u64 = sy.to_u64() * out_w * 4u64
+        for dx in 0u64..out_w {
+            let tap: AxisTap = hx_taps[dx]
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            let a: f64 = 0.0
+            for k in 0u64..tap.count.to_u64() {
+                let w: f64 = hx_w[tap.offset + k]
+                let px: u64 = srow_base + (tap.start.to_u64() + k) * 4u64
+                r += src[px].to_f64() * w
+                g += src[px + 1u64].to_f64() * w
+                b += src[px + 2u64].to_f64() * w
+                a += src[px + 3u64].to_f64() * w
+            }
+            let d: u64 = hrow_base + dx * 4u64
+            horiz[d] = r
+            horiz[d + 1u64] = g
+            horiz[d + 2u64] = b
+            horiz[d + 3u64] = a
+        }
+    }
+
+    let out: Vec<u8> = Vec.filled<u8>(out_w * out_h * 4u64, 0u8)
+    for dy in 0u64..out_h {
+        let tap: AxisTap = vy_taps[dy]
+        let orow_base: u64 = dy * out_w * 4u64
+        for dx in 0u64..out_w {
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            let a: f64 = 0.0
+            for k in 0u64..tap.count.to_u64() {
+                let vw: f64 = vy_w[tap.offset + k]
+                let hpx: u64 = (tap.start.to_u64() + k) * out_w * 4u64 + dx * 4u64
+                r += horiz[hpx] * vw
+                g += horiz[hpx + 1u64] * vw
+                b += horiz[hpx + 2u64] * vw
+                a += horiz[hpx + 3u64] * vw
+            }
+            let d: u64 = orow_base + dx * 4u64
+            out[d] = std.num.clamp(r + 0.5, 0.0, 255.0).to_u8()
+            out[d + 1u64] = std.num.clamp(g + 0.5, 0.0, 255.0).to_u8()
+            out[d + 2u64] = std.num.clamp(b + 0.5, 0.0, 255.0).to_u8()
+            out[d + 3u64] = std.num.clamp(a + 0.5, 0.0, 255.0).to_u8()
+        }
+    }
+    out
+}
+
+priv fn obscure_rgba(width: u32, height: u32, rgba: [u8], grid_w: u32, grid_h: u32, out_w: u32, out_h: u32) -> Option<RgbaImage> {
+    if width == 0u32 || height == 0u32 || grid_w == 0u32 || grid_h == 0u32 || out_w == 0u32 || out_h == 0u32 {
+        return .None
+    }
+    let needed: u64 = width.to_u64() * height.to_u64() * 4u64
+    if rgba.len() < needed { return .None }
+    let small: Vec<u8> = resize_rgba_region(rgba, width, 0u32, 0u32, width, height, grid_w, grid_h)
+    let big: Vec<u8> = resize_rgba_region(small.view_of(), grid_w, 0u32, 0u32, grid_w, grid_h, out_w, out_h)
+    .Some(RgbaImage { width: out_w, height: out_h, rgba: big })
+}
+
+/// Produce a heavily blurred NSFW-safe thumbnail by averaging down to 16x9 and smoothing up.
+pub fn obscured(img: RgbaImage) -> Option<RgbaImage> {
+    obscure_rgba(img.width, img.height, img.rgba.view_of(), THUMB_OBSCURE_W, THUMB_OBSCURE_H, THUMB_OBSCURED_W, THUMB_OBSCURED_H)
+}
+
+/// Produce a heavily blurred NSFW-safe copy preserving aspect ratio for any image size.
+pub fn obscured_any(img: RgbaImage) -> Option<RgbaImage> {
+    let long: u32 = std.num.max(std.num.max(img.width, img.height), 1u32)
+    let gw: u32 = std.num.max((img.width.to_u64() * THUMB_OBSCURE_W.to_u64() + long.to_u64() - 1u64) / long.to_u64(), 1u64).to_u32()
+    let gh: u32 = std.num.max((img.height.to_u64() * THUMB_OBSCURE_W.to_u64() + long.to_u64() - 1u64) / long.to_u64(), 1u64).to_u32()
+    let ow: u32 = std.num.max(img.width / 4u32, 1u32)
+    let oh: u32 = std.num.max(img.height / 4u32, 1u32)
+    obscure_rgba(img.width, img.height, img.rgba.view_of(), gw, gh, ow, oh)
+}
+
+/// Decode encoded image bytes (PNG/JPEG/WebP/GIF/BMP) via `pkg/image` and resize to `shape`.
+pub fn decode_thumbnail(bytes: [u8], shape: ThumbShape) -> Option<RgbaImage> {
+    let caps: image.Caps = image.Caps.default()
+    let decoded: image.Image = image.decode(bytes, caps) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    let src_w: u32 = decoded.w
+    let src_h: u32 = decoded.h
+    if src_w == 0u32 || src_h == 0u32 || src_w > THUMB_MAX_DIMENSION || src_h > THUMB_MAX_DIMENSION {
+        return .None
+    }
+    match shape {
+        .Fill { w, h } => {
+            if w == 0u32 || h == 0u32 || (src_w == w && src_h == h) {
+                return .Some(RgbaImage { width: src_w, height: src_h, rgba: decoded.pixels })
+            }
+            let (cx, cy, cw, ch) = fill_crop_rect(src_w, src_h, w, h)
+            let out: Vec<u8> = resize_rgba_region(decoded.pixels.view_of(), src_w, cx, cy, cw, ch, w, h)
+            .Some(RgbaImage { width: w, height: h, rgba: out })
+        },
+        .Fit { w, h } => {
+            if w > 0u32 && h > 0u32 && (src_w > w || src_h > h) {
+                let (dw, dh) = fit_dimensions(src_w, src_h, w, h)
+                let out: Vec<u8> = resize_rgba_region(decoded.pixels.view_of(), src_w, 0u32, 0u32, src_w, src_h, dw, dh)
+                .Some(RgbaImage { width: dw, height: dh, rgba: out })
+            } else {
+                .Some(RgbaImage { width: src_w, height: src_h, rgba: decoded.pixels })
+            }
+        },
+    }
+}
+
+priv struct ThumbEntry {
+    image: RgbaImage,
+    last_used: u64,
+}
+
+/// Bounded LRU decoded-thumbnail cache with cooldown tracking and memory-tier trimming.
+pub struct ThumbCache {
+    max_bytes: u64,
+    used_bytes: u64 = 0u64,
+    clock: u64 = 0u64,
+    shape: ThumbShape,
+    entries: Map<str, ThumbEntry>,
+    failed: Map<str, u64>,
+}
+
+/// Create a thumbnail cache bounded to `max_bytes`, cover-cropped to `shape`.
+pub fn ThumbCache.new(max_bytes: u64, shape: ThumbShape = .Fill { w: THUMB_DISPLAY_W, h: THUMB_DISPLAY_H }) -> ThumbCache {
+    ThumbCache {
+        max_bytes: max_bytes,
+        shape: shape,
+        entries: Map.new<str, ThumbEntry>(),
+        failed: Map.new<str, u64>(),
+    }
+}
+
+/// Current `(bytes_used, entry_count)` of resident decoded images.
+pub fn ThumbCache.usage(c: ThumbCache) -> (u64, u64) {
+    (c.used_bytes, c.entries.len())
+}
+
+/// Look up a cached image, updating its LRU recency.
+pub fn ThumbCache.get(mut c: ThumbCache, url: str) -> Option<RgbaImage> {
+    let .Some(entry) = c.entries.lookup(url) else { return .None }
+    c.clock += 1u64
+    let updated: ThumbEntry = ThumbEntry { image: entry.image.clone(), last_used: c.clock }
+    c.entries.insert(url.clone(), updated)
+    .Some(entry.image)
+}
+
+/// Insert a decoded image, evicting least-recently-used entries until within `max_bytes`.
+pub fn ThumbCache.insert(mut c: ThumbCache, url: str, image: RgbaImage) {
+    let size: u64 = image.byte_len()
+    if size > c.max_bytes { return }
+    c.clock += 1u64
+    c.failed.remove(url)
+    if c.entries.remove(url) is .Some(old) {
+        c.used_bytes -= old.image.byte_len()
+    }
+    c.entries.insert(url.clone(), ThumbEntry { image: image.clone(), last_used: c.clock })
+    c.used_bytes += size
+    c.evict_to_budget(c.max_bytes, .Some(url.clone()))
+}
+
+/// Evict LRU entries until `used_bytes <= target_bytes` (preserving `keep_url` when set).
+pub fn ThumbCache.evict_to_budget(mut c: ThumbCache, target_bytes: u64, keep_url: Option<str> = .None) {
+    while c.used_bytes > target_bytes {
+        let lru_key: Option<str> = .None
+        let lru_tick: u64 = std.u64.MAX
+        let keys: [str] = c.entries.keys_view()
+        for i in 0u64..keys.len() {
+            let k: str = keys[i]
+            if keep_url == .Some(k.clone()) { continue }
+            let .Some(e) = c.entries.lookup(k) else { continue }
+            if e.last_used < lru_tick {
+                lru_tick = e.last_used
+                lru_key = .Some(k.clone())
+            }
+        }
+        let .Some(victim) = lru_key else { break }
+        if c.entries.remove(victim) is .Some(removed) {
+            c.used_bytes -= removed.image.byte_len()
+        }
+    }
+}
+
+/// Rune active-trim memory tier: trim to half budget.
+pub fn ThumbCache.trim_for_active(mut c: ThumbCache) {
+    c.evict_to_budget(c.max_bytes / 2u64)
+}
+
+/// Rune rest memory tier (10 s idle): trim to quarter budget.
+pub fn ThumbCache.trim_for_rest(mut c: ThumbCache) {
+    c.evict_to_budget(c.max_bytes / 4u64)
+}
+
+/// Rune hidden/memory-warning tier: drop all resident decoded thumbnails.
+pub fn ThumbCache.trim_for_hidden(mut c: ThumbCache) {
+    c.clear()
+}
+
+/// Remove a single cached image by URL.
+pub fn ThumbCache.remove(mut c: ThumbCache, url: str) {
+    if c.entries.remove(url) is .Some(old) {
+        c.used_bytes -= old.image.byte_len()
+    }
+}
+
+/// Drop every cached image and failure timestamp.
+pub fn ThumbCache.clear(mut c: ThumbCache) {
+    c.entries = Map.new<str, ThumbEntry>()
+    c.used_bytes = 0u64
+    c.failed = Map.new<str, u64>()
+}
+
+/// True when `url` failed within `THUMB_FAILED_COOLDOWN_NS` of `now_ns`.
+pub fn ThumbCache.has_failed(mut c: ThumbCache, url: str, now_ns: u64) -> bool {
+    let .Some(at) = c.failed.lookup(url) else { return false }
+    if now_ns >= at && (now_ns - at) < THUMB_FAILED_COOLDOWN_NS {
+        true
+    } else {
+        c.failed.remove(url)
+        false
+    }
+}
+
+/// Record a fetch/decode failure timestamp, pruning expired entries past `THUMB_MAX_FAILED`.
+pub fn ThumbCache.record_failure(mut c: ThumbCache, url: str, now_ns: u64) {
+    if c.failed.len() >= THUMB_MAX_FAILED {
+        let expired: Vec<str> = []
+        {
+            let keys: [str] = c.failed.keys_view()
+            for i in 0u64..keys.len() {
+                let k: str = keys[i]
+                let .Some(at) = c.failed.lookup(k) else { continue }
+                if now_ns >= at && (now_ns - at) >= THUMB_FAILED_COOLDOWN_NS {
+                    expired.push(k.clone())
+                }
+            }
+        }
+        for i in 0u64..expired.len() {
+            c.failed.remove(expired[i])
+        }
+        if c.failed.len() >= THUMB_MAX_FAILED {
+            c.failed = Map.new<str, u64>()
+        }
+    }
+    c.failed.insert(url.clone(), now_ns)
+}
+
+/// Forget all remembered failures (used on manual Retry).
+pub fn ThumbCache.clear_failed(mut c: ThumbCache) {
+    c.failed = Map.new<str, u64>()
+}
+
+/// Decode `raw_bytes` and cache under `url`, optionally storing an NSFW-obscured copy.
+/// Raw pixels are NOT retained when `obscure_nsfw` is true!
+pub fn ThumbCache.store_encoded(mut c: ThumbCache, url: str, raw_bytes: [u8], obscure_nsfw: bool, now_ns: u64) -> Option<RgbaImage> {
+    let .Some(decoded) = decode_thumbnail(raw_bytes, c.shape) else {
+        c.record_failure(url, now_ns)
+        return .None
+    }
+    let resident: RgbaImage = if obscure_nsfw {
+        let .Some(blur) = obscured(decoded) else {
+            c.record_failure(url, now_ns)
+            return .None
+        }
+        blur
+    } else {
+        decoded
+    }
+    c.insert(url, resident)
+    .Some(resident)
+}

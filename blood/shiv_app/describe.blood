@@ -1,0 +1,553 @@
+/// Mod descriptions to readable plain text (HTML, BBCode, entity decoding,
+/// Unicode format-character stripping, linear-time bounded scanning).
+namespace shiv_app
+
+/// Longest description shown, in characters.
+pub const DESCRIBE_MAX_CHARS: u64 = 12_000u64
+
+priv const BB_VALUE_MAX: u64 = 256u64
+priv const BB_WINDOW: u64 = 1u64 + 1u64 + 8u64 + 1u64 + BB_VALUE_MAX + 1u64
+priv const ENTITY_WINDOW: u64 = 12u64
+
+priv fn is_skip_content_tag(name: str) -> bool {
+    eq_ascii_ci(name, "script") || eq_ascii_ci(name, "style") || eq_ascii_ci(name, "iframe")
+        || eq_ascii_ci(name, "noscript") || eq_ascii_ci(name, "template") || eq_ascii_ci(name, "head")
+        || eq_ascii_ci(name, "title") || eq_ascii_ci(name, "object") || eq_ascii_ci(name, "svg")
+}
+
+priv fn is_line_break_tag(name: str) -> bool {
+    eq_ascii_ci(name, "div") || eq_ascii_ci(name, "tr") || eq_ascii_ci(name, "dd")
+        || eq_ascii_ci(name, "dt") || eq_ascii_ci(name, "pre") || eq_ascii_ci(name, "table")
+        || eq_ascii_ci(name, "section") || eq_ascii_ci(name, "article") || eq_ascii_ci(name, "ul")
+        || eq_ascii_ci(name, "ol") || eq_ascii_ci(name, "dl")
+}
+
+priv fn is_paragraph_tag(name: str) -> bool {
+    eq_ascii_ci(name, "p") || eq_ascii_ci(name, "h1") || eq_ascii_ci(name, "h2")
+        || eq_ascii_ci(name, "h3") || eq_ascii_ci(name, "h4") || eq_ascii_ci(name, "h5")
+        || eq_ascii_ci(name, "h6") || eq_ascii_ci(name, "blockquote") || eq_ascii_ci(name, "hr")
+}
+
+priv fn is_bbcode_tag(name: str) -> bool {
+    let low: str = ascii_lower_str(name)
+    match low {
+        "b" | "i" | "u" | "s" | "url" | "img" | "list" | "*" | "quote"
+        | "size" | "color" | "center" | "left" | "right" | "spoiler" | "code" | "font" => true,
+        _ => false,
+    }
+}
+
+priv fn is_bbcode_line_break(name: str) -> bool {
+    eq_ascii_ci(name, "list") || eq_ascii_ci(name, "quote") || eq_ascii_ci(name, "center")
+        || eq_ascii_ci(name, "left") || eq_ascii_ci(name, "right") || eq_ascii_ci(name, "code")
+}
+
+priv fn is_unicode_ws(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32
+        || c == 0x00A0u32 || c == 0x2007u32 || c == 0x202Fu32
+}
+
+priv fn is_control_char(c: u32) -> bool {
+    c < 32u32 || (c >= 0x7Fu32 && c <= 0x9Fu32)
+}
+
+priv fn is_format_char(c: u32) -> bool {
+    c == 0x00ADu32
+        || (c >= 0x0600u32 && c <= 0x0605u32)
+        || c == 0x061Cu32
+        || c == 0x06DDu32
+        || c == 0x070Fu32
+        || c == 0x180Eu32
+        || c == 0x200Bu32
+        || (c >= 0x202Au32 && c <= 0x202Eu32)
+        || (c >= 0x2060u32 && c <= 0x2064u32)
+        || (c >= 0x2066u32 && c <= 0x206Fu32)
+        || c == 0xFEFFu32
+        || (c >= 0xFFF9u32 && c <= 0xFFFBu32)
+        || c == 0x110BDu32
+        || (c >= 0x1D173u32 && c <= 0x1D17Au32)
+        || c == 0xE0001u32
+}
+
+priv fn looks_like_html(raw: str) -> bool {
+    let b: Vec<u8> = std.bytes.of_str(raw)
+    if b.len() < 2u64 { return false }
+    let i: u64 = 0u64
+    while i + 1u64 < b.len() {
+        if b[i] == 60u8 {
+            let next: u8 = b[i + 1u64]
+            if is_ascii_alpha(next) { return true }
+            if next == 47u8 && i + 2u64 < b.len() && is_ascii_alpha(b[i + 2u64]) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv struct DescOut {
+    buf: Vec<u8>,
+    chars: u64 = 0u64,
+    max_chars: u64,
+    pending_space: bool = false,
+    single_line: bool,
+}
+
+fn DescOut.new(max_chars: u64, raw_len: u64, single_line: bool) -> DescOut {
+    let cap: u64 = std.num.min(std.num.min(raw_len, max_chars), 256u64)
+    DescOut {
+        buf: Vec.with_capacity<u8>(cap),
+        chars: 0u64,
+        max_chars: max_chars,
+        pending_space: false,
+        single_line: single_line,
+    }
+}
+
+fn DescOut.ends_with_nl(o: DescOut) -> bool {
+    o.buf.len() > 0u64 && o.buf[o.buf.len() - 1u64] == 10u8
+}
+
+fn DescOut.trailing_newlines(o: DescOut) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = o.buf.len()
+    while i > 0u64 {
+        i -= 1u64
+        if o.buf[i] == 10u8 { n += 1u64 } else { break }
+    }
+    n
+}
+
+fn DescOut.flush_space(mut o: DescOut) {
+    if o.pending_space && !o.buf.is_empty() && !o.ends_with_nl() {
+        o.buf.push(32u8)
+        o.chars += 1u64
+    }
+    o.pending_space = false
+}
+
+fn DescOut.push_ascii_run(mut o: DescOut, run: [u8]) {
+    o.flush_space()
+    for i in 0u64..run.len() {
+        o.buf.push(run[i])
+    }
+    o.chars += run.len()
+}
+
+fn DescOut.push_char(mut o: DescOut, c: u32) {
+    o.flush_space()
+    if c < 0x80u32 {
+        o.buf.push(c.to_u8())
+    } else if c < 0x800u32 {
+        o.buf.push((0xC0u32 | (c >> 6u32)).to_u8())
+        o.buf.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c < 0x10000u32 {
+        o.buf.push((0xE0u32 | (c >> 12u32)).to_u8())
+        o.buf.push((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        o.buf.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c <= 0x10FFFFu32 {
+        o.buf.push((0xF0u32 | (c >> 18u32)).to_u8())
+        o.buf.push((0x80u32 | ((c >> 12u32) & 0x3Fu32)).to_u8())
+        o.buf.push((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        o.buf.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else {
+        return
+    }
+    o.chars += 1u64
+}
+
+fn DescOut.line_break(mut o: DescOut) {
+    if o.single_line {
+        o.pending_space = true
+        return
+    }
+    o.pending_space = false
+    if !o.buf.is_empty() && o.trailing_newlines() < 2u64 {
+        o.buf.push(10u8)
+        o.chars += 1u64
+    }
+}
+
+fn DescOut.end_line(mut o: DescOut) {
+    if o.single_line {
+        o.pending_space = true
+        return
+    }
+    if o.trailing_newlines() == 0u64 {
+        o.line_break()
+    }
+    o.pending_space = false
+}
+
+fn DescOut.paragraph(mut o: DescOut) {
+    if o.single_line {
+        o.pending_space = true
+        return
+    }
+    while !o.buf.is_empty() && o.trailing_newlines() < 2u64 {
+        o.line_break()
+    }
+    o.pending_space = false
+}
+
+fn DescOut.bullet(mut o: DescOut) {
+    if o.single_line {
+        o.pending_space = true
+    } else {
+        o.end_line()
+    }
+    o.push_char(0x2022u32)
+    o.pending_space = true
+}
+
+fn DescOut.text_char(mut o: DescOut, c: u32, html: bool) {
+    if c == 10u32 && !html && !o.single_line {
+        o.line_break()
+    } else if is_unicode_ws(c) {
+        o.pending_space = true
+    } else if is_control_char(c) || is_format_char(c) {
+        ()
+    } else {
+        o.push_char(c)
+    }
+}
+
+fn DescOut.finish(move o: DescOut) -> str {
+    let s: str = std.text.from_utf8_slice(o.buf.view_of()) catch { std.Malformed { .. } => "\u{2026}" }
+    let trimmed: str = trim_end_ascii_ws(s)
+    if o.chars <= o.max_chars {
+        return trimmed
+    }
+    let cut: u64 = trimmed.len()
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < trimmed.len() {
+        if count == o.max_chars {
+            cut = pos
+            break
+        }
+        let d: std.text.Decoded = std.text.decode_char(trimmed, pos)
+        pos += d.len
+        count += 1u64
+    }
+    let head: str = trimmed[0u64..cut].clone()
+    let window: u64 = if o.single_line {
+        std.num.clamp(o.max_chars / 3u64, 16u64, 200u64)
+    } else {
+        200u64
+    }
+    let hb: Vec<u8> = std.bytes.of_str(head)
+    let ws_pos: Option<u64> = .None
+    let k: u64 = hb.len()
+    while k > 0u64 {
+        k -= 1u64
+        if is_ascii_ws(hb[k]) || hb[k] == 10u8 {
+            ws_pos = .Some(k)
+            break
+        }
+    }
+    let truncated: str = match ws_pos {
+        .Some(ws) => if ws > 0u64 && (cut - ws) < window {
+            trim_end_ascii_ws(head[0u64..ws].clone())
+        } else {
+            trim_end_ascii_ws(head)
+        },
+        .None => trim_end_ascii_ws(head),
+    }
+    "${truncated}\u{2026}"
+}
+
+priv fn tag_end(raw: str, start: u64) -> Option<u64> {
+    let b: Vec<u8> = std.bytes.of_str(raw)
+    let quote: u8 = 0u8
+    let after_eq: bool = false
+    let i: u64 = start
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch < 0x80u8 {
+            if quote == 0u8 {
+                if (ch == 34u8 || ch == 39u8) && after_eq {
+                    quote = ch
+                } else if ch == 62u8 {
+                    return .Some(i + 1u64 - start)
+                } else if ch == 61u8 {
+                    after_eq = true
+                } else if !is_ascii_ws(ch) {
+                    after_eq = false
+                }
+            } else if ch == quote {
+                quote = 0u8
+            }
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(raw, i)
+            if quote == 0u8 && !is_unicode_ws(d.c) {
+                after_eq = false
+            }
+            i += d.len
+        }
+    }
+    .None
+}
+
+priv fn html_tag(raw: str, i: u64, mut out: DescOut) -> Option<u64> {
+    let b: Vec<u8> = std.bytes.of_str(raw)
+    if i + 4u64 <= b.len() && b[i + 1u64] == 33u8 && b[i + 2u64] == 45u8 && b[i + 3u64] == 45u8 {
+        let rest: str = raw[i..b.len()].clone()
+        let end: u64 = rest.find("-->") catch { NotFound { .. } => return .Some(b.len()) }
+        return .Some(i + end + 3u64)
+    }
+    let closing: bool = false
+    let name_at: u64 = i + 1u64
+    if i + 1u64 < b.len() {
+        let n1: u8 = b[i + 1u64]
+        if n1 == 47u8 {
+            closing = true
+            name_at = i + 2u64
+        } else if n1 == 33u8 || n1 == 63u8 {
+            for k in (i + 1u64)..b.len() {
+                if b[k] == 62u8 { return .Some(k + 1u64) }
+            }
+            return .Some(b.len())
+        }
+    }
+    if name_at >= b.len() || !is_ascii_alpha(b[name_at]) {
+        return .None
+    }
+    let .Some(tlen) = tag_end(raw, i) else { return .Some(b.len()) }
+    let end: u64 = i + tlen
+    let name_end: u64 = name_at
+    while name_end < b.len() && is_ascii_alnum(b[name_end]) {
+        name_end += 1u64
+    }
+    let name: str = raw[name_at..name_end].clone()
+    if !closing && is_skip_content_tag(name) {
+        let close_needle: str = "</${ascii_lower_str(name)}"
+        let .Some(rel) = find_ascii_ci(raw[end..b.len()], close_needle) else {
+            return .Some(b.len())
+        }
+        let close_at: u64 = end + rel
+        let .Some(clen) = tag_end(raw, close_at) else { return .Some(b.len()) }
+        return .Some(close_at + clen)
+    }
+    if eq_ascii_ci(name, "br") {
+        out.line_break()
+    } else if eq_ascii_ci(name, "li") {
+        if closing { out.end_line() } else { out.bullet() }
+    } else if is_paragraph_tag(name) {
+        out.paragraph()
+    } else if is_line_break_tag(name) {
+        out.end_line()
+    } else if closing && (eq_ascii_ci(name, "td") || eq_ascii_ci(name, "th")) {
+        out.pending_space = true
+    }
+    .Some(end)
+}
+
+priv fn bbcode_tag(raw: str, i: u64, mut out: DescOut) -> Option<u64> {
+    let b: Vec<u8> = std.bytes.of_str(raw)
+    let win_end: u64 = std.num.min(b.len(), i + BB_WINDOW)
+    let close_pos: Option<u64> = .None
+    for k in (i + 1u64)..win_end {
+        if b[k] == 93u8 {
+            close_pos = .Some(k)
+            break
+        }
+    }
+    let name: str = ""
+    let closing: bool = false
+    let end: u64 = 0u64
+    match close_pos {
+        .Some(close) => {
+            let inner: str = raw[i + 1u64..close].clone()
+            let (is_c, body): (bool, str) = match strip_prefix_str(inner, "/") {
+                .Some(s) => (true, s),
+                .None => (false, inner),
+            }
+            let tag_name: str = match split_once_byte(body, 61u8) {
+                .Some((n, _)) => n,
+                .None => body,
+            }
+            if !is_bbcode_tag(tag_name) || (is_c && body.contains("=")) {
+                return .None
+            }
+            name = tag_name
+            closing = is_c
+            end = close + 1u64
+        },
+        .None => {
+            let name_end: u64 = i + 1u64
+            while name_end < b.len() && is_ascii_alpha(b[name_end]) {
+                name_end += 1u64
+            }
+            if name_end == i + 1u64 { return .None }
+            let tag_name: str = raw[i + 1u64..name_end].clone()
+            if !is_bbcode_tag(tag_name) || name_end >= b.len() || b[name_end] != 61u8 {
+                return .None
+            }
+            let val_start: u64 = name_end + 1u64
+            let stop: u64 = b.len()
+            for k in val_start..b.len() {
+                if b[k] == 93u8 || is_ascii_ws(b[k]) {
+                    stop = k
+                    break
+                }
+            }
+            if (stop - val_start) <= BB_VALUE_MAX {
+                return .None
+            }
+            let closed: u64 = if stop < b.len() && b[stop] == 93u8 { 1u64 } else { 0u64 }
+            name = tag_name
+            closing = false
+            end = stop + closed
+        },
+    }
+    if eq_ascii_ci(name, "img") && !closing {
+        let .Some(rel) = find_ascii_ci(raw[end..b.len()], "[/img]") else {
+            return .Some(b.len())
+        }
+        return .Some(end + rel + 6u64)
+    }
+    if name == "*" {
+        out.bullet()
+    } else if is_bbcode_line_break(name) {
+        out.end_line()
+    }
+    .Some(end)
+}
+
+priv fn decode_entity(raw: str, i: u64) -> Option<(Option<u32>, u64)> {
+    let b: Vec<u8> = std.bytes.of_str(raw)
+    let win_end: u64 = std.num.min(b.len(), i + ENTITY_WINDOW)
+    let semi: Option<u64> = .None
+    for k in (i + 1u64)..win_end {
+        if b[k] == 59u8 {
+            semi = .Some(k)
+            break
+        }
+    }
+    let .Some(semi_pos) = semi else { return .None }
+    let body: str = raw[i + 1u64..semi_pos].clone()
+    let len: u64 = semi_pos + 1u64 - i
+    if strip_prefix_str(body, "#") is .Some(num) {
+        let code_opt: Option<u32> = if strip_prefix_str(num, "x") is .Some(hex) {
+            parse_hex_u32(hex)
+        } else if strip_prefix_str(num, "X") is .Some(hex) {
+            parse_hex_u32(hex)
+        } else {
+            let v: u64 = std.num.parse_u64(num) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+            if v > 0x10FFFFu64 { .None } else { .Some(v.to_u32()) }
+        }
+        let .Some(code) = code_opt else { return .None }
+        if code == 0u32 || (code >= 0xD800u32 && code <= 0xDFFFu32) || code > 0x10FFFFu32 {
+            return .Some((.None, len))
+        }
+        return .Some((.Some(code), len))
+    }
+    let ch: u32 = match body {
+        "amp" => 38u32,
+        "lt" => 60u32,
+        "gt" => 62u32,
+        "quot" => 34u32,
+        "apos" => 39u32,
+        "nbsp" | "ensp" | "emsp" | "thinsp" => 32u32,
+        "middot" => 0x00B7u32,
+        "bull" => 0x2022u32,
+        "hellip" => 0x2026u32,
+        "mdash" => 0x2014u32,
+        "ndash" => 0x2013u32,
+        "lsquo" => 0x2018u32,
+        "rsquo" => 0x2019u32,
+        "ldquo" => 0x201Cu32,
+        "rdquo" => 0x201Du32,
+        "laquo" => 0x00ABu32,
+        "raquo" => 0x00BBu32,
+        "rarr" => 0x2192u32,
+        "larr" => 0x2190u32,
+        "copy" => 0x00A9u32,
+        "reg" => 0x00AEu32,
+        "trade" => 0x2122u32,
+        "deg" => 0x00B0u32,
+        "times" => 0x00D7u32,
+        _ => return .None,
+    }
+    .Some((.Some(ch), len))
+}
+
+priv fn parse_plain(raw: str, max_chars: u64, single_line: bool) -> str {
+    if raw.is_empty() || max_chars == 0u64 {
+        return ""
+    }
+    let html: bool = !single_line && looks_like_html(raw)
+    let out: DescOut = DescOut.new(max_chars, raw.len(), single_line)
+    let b: Vec<u8> = std.bytes.of_str(raw)
+    let i: u64 = 0u64
+    while i < b.len() && out.chars <= max_chars {
+        let ch_byte: u8 = b[i]
+        if is_ascii_graphic(ch_byte) && ch_byte != 60u8 && ch_byte != 91u8 && ch_byte != 38u8 {
+            let max_take: u64 = if max_chars + 1u64 > out.chars { (max_chars + 1u64) - out.chars } else { 0u64 }
+            let run: u64 = 1u64
+            while run < max_take && i + run < b.len() {
+                let nb: u8 = b[i + run]
+                if !is_ascii_graphic(nb) || nb == 60u8 || nb == 91u8 || nb == 38u8 {
+                    break
+                }
+                run += 1u64
+            }
+            out.push_ascii_run(b[i..i + run])
+            i += run
+            continue
+        }
+        if ch_byte == 60u8 {
+            if html_tag(raw, i, mut out) is .Some(next) {
+                i = next
+                continue
+            }
+            out.push_char(60u32)
+            i += 1u64
+            continue
+        }
+        if ch_byte == 91u8 {
+            if bbcode_tag(raw, i, mut out) is .Some(next) {
+                i = next
+                continue
+            }
+            out.push_char(91u32)
+            i += 1u64
+            continue
+        }
+        if ch_byte == 38u8 {
+            if decode_entity(raw, i) is .Some((decoded, len)) {
+                if decoded is .Some(d) {
+                    out.text_char(d, html)
+                }
+                i += len
+                continue
+            }
+            out.push_char(38u32)
+            i += 1u64
+            continue
+        }
+        let d: std.text.Decoded = std.text.decode_char(raw, i)
+        out.text_char(d.c, html)
+        i += d.len
+    }
+    DescOut.finish(move out)
+}
+
+/// Convert HTML/BBCode/plain mod description to readable plain text (capped at `DESCRIBE_MAX_CHARS`).
+pub fn to_plain_text(raw: str) -> str {
+    parse_plain(raw, DESCRIBE_MAX_CHARS, false)
+}
+
+/// Convert description to plain text bounded to at most `max_chars` characters (plus ellipsis).
+pub fn to_plain_text_limited(raw: str, max_chars: u64) -> str {
+    parse_plain(raw, max_chars, false)
+}
+
+/// Single-line whitespace-collapsed blurb capped at `max_chars`, or `.None` when empty.
+pub fn compact_blurb(raw: str, max_chars: u64) -> Option<str> {
+    let text: str = parse_plain(raw, max_chars, true)
+    if text.is_empty() { .None } else { .Some(text) }
+}

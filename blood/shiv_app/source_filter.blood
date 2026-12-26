@@ -1,0 +1,171 @@
+/// Browse source filter: narrow the catalog list to GameBanana or one added source.
+namespace shiv_app
+
+/// Minimal added-source descriptor consumed by the source filter (seam for `shiv_core.registry.AddedSource`).
+@derive(std.Eq, std.Show)
+pub struct AddedSourceRef {
+    pub origin: str,
+    pub source_id: str,
+    pub name: str,
+}
+
+/// Selected Browse source filter key.
+@derive(std.Eq, std.Show)
+pub enum SourceKey {
+    All,
+    Catalog,
+    Added { origin: str, source_id: str },
+}
+
+/// Key identifying `source`.
+pub fn SourceKey.of(source: AddedSourceRef) -> SourceKey {
+    .Added { origin: source.origin.clone(), source_id: source.source_id.clone() }
+}
+
+/// Whether items from the GameBanana catalog are included.
+pub fn SourceKey.shows_catalog(k: SourceKey) -> bool {
+    match k {
+        .All => true,
+        .Catalog => true,
+        .Added { .. } => false,
+    }
+}
+
+/// Whether items from `source` are included.
+pub fn SourceKey.shows_source(k: SourceKey, source: AddedSourceRef) -> bool {
+    match k {
+        .All => true,
+        .Catalog => false,
+        .Added { origin, source_id } => origin == source.origin && source_id == source.source_id,
+    }
+}
+
+/// Encode to tab-separated persistence format.
+pub fn SourceKey.encode(k: SourceKey) -> str {
+    match k {
+        .All => "all",
+        .Catalog => "catalog",
+        .Added { origin, source_id } => "source\t$origin\t$source_id",
+    }
+}
+
+/// Decode from persistence format; malformed input falls back to `.All`.
+pub fn SourceKey.decode(text: str) -> SourceKey {
+    let trimmed: str = trim_end_char(trim_end_char(text, 10u8), 13u8)
+    let parts: Vec<str> = trimmed.split("\t")
+    if parts.len() == 1u64 && parts[0u64] == "catalog" {
+        return .Catalog
+    }
+    if parts.len() == 3u64 && parts[0u64] == "source"
+        && !parts[1u64].is_empty() && !parts[2u64].is_empty()
+    {
+        return .Added { origin: parts[1u64].clone(), source_id: parts[2u64].clone() }
+    }
+    .All
+}
+
+/// Index-aligned dropdown options for the Browse source filter.
+pub struct SourceOptions {
+    pub keys: Vec<SourceKey>,
+    pub labels: Vec<str>,
+}
+
+/// Build source dropdown options with counts; keeps a remembered source even if not yet loaded.
+pub fn SourceOptions.new(
+    catalog: u64,
+    sources: [(AddedSourceRef, u64)],
+    current: SourceKey,
+    gamebanana_enabled: bool,
+) -> SourceOptions {
+    let shown_catalog: u64 = if gamebanana_enabled { catalog } else { 0u64 }
+    let total: u64 = shown_catalog
+    for i in 0u64..sources.len() {
+        let (_, n) = sources[i]
+        total += n
+    }
+    let keys: Vec<SourceKey> = [.All]
+    let labels: Vec<str> = ["All sources (${fmt_count(total)})"]
+    if gamebanana_enabled {
+        keys.push(.Catalog)
+        labels.push("GameBanana (${fmt_count(catalog)})")
+    }
+    for i in 0u64..sources.len() {
+        let (src, n) = sources[i]
+        let key: SourceKey = SourceKey.of(src)
+        if keys.contains(key) { continue }
+        labels.push("${src.name} (${fmt_count(n)})")
+        keys.push(key)
+    }
+    if current is .Added { source_id, .. } {
+        if !keys.contains(current) {
+            labels.push("$source_id (not loaded)")
+            keys.push(current.clone())
+        }
+    }
+    SourceOptions { keys: keys, labels: labels }
+}
+
+/// Position of `key` in this option list, falling back to `0` (`.All`).
+pub fn SourceOptions.index_of(opts: SourceOptions, key: SourceKey) -> u64 {
+    for i in 0u64..opts.keys.len() {
+        if opts.keys[i] == key { return i }
+    }
+    0u64
+}
+
+/// Load saved `SourceKey` from `file`; returns `.All` if missing or unreadable.
+pub fn source_filter_load_from(file: str) -> SourceKey needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .All }
+    SourceKey.decode(text)
+}
+
+/// Atomically persist `key` to `file` (best-effort directory creation).
+pub fn source_filter_save_to(file: str, key: SourceKey) -> bool needs { shiv_platform.PlatformSys, std.sys.Fs } {
+    if path_parent_str(file) is .Some(dir) {
+        let mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir)? }
+        if mk is .Err(_) { return false }
+    }
+    let content: str = "${key.encode()}\n"
+    let wr: Result<(), shiv_platform.Error> = try {
+        shiv_platform.write_atomic(file, std.bytes.of_str(content).view_of())?
+    }
+    wr.is_ok()
+}
+
+/// Read the GameBanana enabled flag from `file`; defaults to `true`.
+pub fn gamebanana_enabled_load_from(file: str) -> bool needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } | std.Malformed { .. } => return true }
+    let trimmed: str = text.trim()
+    !eq_ascii_ci(trimmed, "false") && trimmed != "0"
+}
+
+/// Atomically persist the GameBanana enabled flag to `file`.
+pub fn gamebanana_enabled_save_to(file: str, enabled: bool) -> bool needs { shiv_platform.PlatformSys, std.sys.Fs } {
+    if path_parent_str(file) is .Some(dir) {
+        let mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir)? }
+        if mk is .Err(_) { return false }
+    }
+    let content: str = if enabled { "true\n" } else { "false\n" }
+    let wr: Result<(), shiv_platform.Error> = try {
+        shiv_platform.write_atomic(file, std.bytes.of_str(content).view_of())?
+    }
+    wr.is_ok()
+}
+
+/// Pure-`std.sys.Fs` atomic persistence helper for hermetic tests and non-FFI callers.
+pub fn source_filter_save_fs(file: str, key: SourceKey) -> bool needs { std.sys.Fs } {
+    let content: str = "${key.encode()}\n"
+    let wr: Result<(), std.sys.IoError> = try {
+        write_atomic_fs(file, std.bytes.of_str(content).view_of())?
+    }
+    wr.is_ok()
+}
+
+/// Pure-`std.sys.Fs` atomic flag writer for hermetic tests and non-FFI callers.
+pub fn gamebanana_enabled_save_fs(file: str, enabled: bool) -> bool needs { std.sys.Fs } {
+    let content: str = if enabled { "true\n" } else { "false\n" }
+    let wr: Result<(), std.sys.IoError> = try {
+        write_atomic_fs(file, std.bytes.of_str(content).view_of())?
+    }
+    wr.is_ok()
+}

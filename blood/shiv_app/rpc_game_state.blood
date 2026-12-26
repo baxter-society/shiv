@@ -1,0 +1,451 @@
+/// Deadlock gameplay phase, mode, hero, party, and Discord activity builder.
+namespace shiv_app
+
+pub const RPC_FALLBACK_LARGE_IMAGE: str = "deadlock_logo"
+pub const RPC_FALLBACK_LARGE_TOOLTIP: str = "Deadlock"
+pub const RPC_CORNER_IMAGE: str = "deadlock_logo"
+pub const RPC_CORNER_TOOLTIP: str = "Deadlock"
+pub const RPC_MAX_PARTY_SIZE: u8 = 6u8
+
+/// Hero portrait artwork styles selectable in Settings -> Integrations -> Discord RPC.
+@derive(std.Eq, std.Show, Copy)
+pub enum HeroPortraitStyle {
+    Normal,
+    Gloat,
+    Critical,
+    Icon,
+    FullBody,
+}
+
+/// Supported Deadlock stats tracker sites for Discord profile buttons.
+@derive(std.Eq, std.Show, Copy)
+pub enum TrackerSite {
+    DeadlockLabs,
+    Deadchaps,
+    Statlocker,
+    DeadlockApi,
+}
+
+/// Human-readable Discord Rich Presence button label.
+pub fn TrackerSite.rpc_button_label(site: TrackerSite) -> str {
+    match site {
+        .DeadlockLabs => "View on Deadlock Labs",
+        .Deadchaps => "View on Deadchaps",
+        .Statlocker => "View on Statlocker",
+        .DeadlockApi => "View on Deadlock API",
+    }
+}
+
+/// Build the HTTPS tracker profile URL for a Steam3 account ID.
+pub fn TrackerSite.profile_url(site: TrackerSite, account_id: u32) -> Option<str> {
+    if account_id == 0u32 { return .None }
+    let url: str = match site {
+        .DeadlockLabs => "https://deadlocklabs.gg/players/$account_id",
+        .Deadchaps => "https://www.deadchaps.gg/player/$account_id",
+        .Statlocker => "https://statlocker.gg/profile/$account_id",
+        .DeadlockApi => "https://deadlock-api.com/players/$account_id",
+    }
+    .Some(url)
+}
+
+/// User configuration for Discord Rich Presence (seam for `shiv_core.settings.DiscordRpcSettings`).
+@derive(std.Eq, std.Show, Copy)
+pub struct DiscordRpcSettings {
+    pub enabled: bool = false,
+    pub show_hero_image: bool = true,
+    pub show_match_timer: bool = true,
+    pub hero_portrait_style: HeroPortraitStyle = .Normal,
+    pub profile_button_site: Option<TrackerSite> = .None,
+}
+
+/// Detected Deadlock match mode.
+@derive(std.Eq, std.Show, Copy)
+pub enum MatchMode {
+    Unknown,
+    Standard,
+    Ranked,
+    StreetBrawl,
+    BotMatch,
+    TrainingRange,
+    HeroLabs,
+    Explore,
+}
+
+/// Display string shown on Discord activity state/details.
+pub fn MatchMode.display(m: MatchMode) -> str {
+    match m {
+        .Unknown => "In Match",
+        .Standard => "Standard Match",
+        .Ranked => "Ranked Match",
+        .StreetBrawl => "Street Brawl",
+        .BotMatch => "Bot Match",
+        .TrainingRange => "Sandbox Mode",
+        .HeroLabs => "Hero Labs",
+        .Explore => "Exploring NYC",
+    }
+}
+
+/// Current high-level Deadlock game phase inferred from `console.log`.
+@derive(std.Eq, std.Show, Copy)
+pub enum GamePhase {
+    NotRunning,
+    MainMenu,
+    Hideout,
+    InQueue,
+    MatchIntro,
+    InMatch,
+    PostMatch,
+    Spectating,
+}
+
+/// True when the active hero portrait and name should be displayed.
+pub fn GamePhase.shows_hero(p: GamePhase) -> bool {
+    match p {
+        .NotRunning | .MainMenu | .PostMatch | .Spectating => false,
+        _ => true,
+    }
+}
+
+/// Format elapsed match duration in seconds as `MM:SS` or `H:MM:SS`.
+pub fn format_match_elapsed_secs(total_secs: u64) -> str {
+    let hours: u64 = total_secs / 3600u64
+    let mins: u64 = (total_secs % 3600u64) / 60u64
+    let secs: u64 = total_secs % 60u64
+    let m2: str = if mins < 10u64 { "0$mins" } else { "$mins" }
+    let s2: str = if secs < 10u64 { "0$secs" } else { "$secs" }
+    if hours > 0u64 {
+        "$hours:$m2:$s2"
+    } else {
+        "$m2:$s2"
+    }
+}
+
+/// Mutable state machine driven by `console.log` events.
+pub struct GameState {
+    pub phase: GamePhase = .NotRunning,
+    pub match_mode: MatchMode = .Unknown,
+    pub hero_key: Option<str> = .None,
+    pub map_name: Option<str> = .None,
+    pub party_size: u8 = 1u8,
+    pub match_started_ns: Option<u64> = .None,
+    pub local_account_id: Option<u32> = .None,
+
+    hero_window_open: bool = true,
+    hideout_loaded: bool = false,
+    party_id: Option<u64> = .None,
+    party_members: Set<u64>,
+    party_unknown_members: u8 = 0u8,
+    pending_player_count: u32 = 0u32,
+    local_server: bool = false,
+    bot_match_pending: bool = false,
+}
+
+/// Create a fresh `NotRunning` game state.
+pub fn GameState.new() -> GameState {
+    GameState {
+        party_members: Set.new<u64>(),
+    }
+}
+
+/// Reset to `NotRunning`.
+pub fn GameState.reset(mut gs: GameState) {
+    gs.phase = .NotRunning
+    gs.match_mode = .Unknown
+    gs.hero_key = .None
+    gs.map_name = .None
+    gs.party_size = 1u8
+    gs.match_started_ns = .None
+    gs.local_account_id = .None
+    gs.hero_window_open = true
+    gs.hideout_loaded = false
+    gs.party_id = .None
+    gs.party_members = Set.new<u64>()
+    gs.party_unknown_members = 0u8
+    gs.pending_player_count = 0u32
+    gs.local_server = false
+    gs.bot_match_pending = false
+}
+
+pub fn GameState.enter_main_menu(mut gs: GameState) {
+    gs.phase = .MainMenu
+    gs.match_started_ns = .None
+}
+
+pub fn GameState.enter_hideout(mut gs: GameState) {
+    gs.phase = .Hideout
+    gs.match_started_ns = .None
+    gs.hero_key = .None
+    gs.hero_window_open = true
+    gs.hideout_loaded = false
+    gs.bot_match_pending = false
+}
+
+pub fn GameState.enter_queue(mut gs: GameState) {
+    gs.phase = .InQueue
+    gs.match_started_ns = .None
+}
+
+pub fn GameState.leave_queue(mut gs: GameState) {
+    gs.phase = .Hideout
+}
+
+pub fn GameState.enter_match_intro(mut gs: GameState) {
+    gs.phase = .MatchIntro
+    gs.match_started_ns = .None
+    gs.match_mode = .Unknown
+    gs.hero_key = .None
+    gs.hero_window_open = true
+    gs.pending_player_count = 0u32
+}
+
+pub fn GameState.start_match(mut gs: GameState, now_ns: u64 = 1u64) {
+    if gs.phase != .InMatch || gs.match_started_ns.is_none() {
+        gs.match_started_ns = .Some(now_ns)
+    }
+    gs.phase = .InMatch
+}
+
+pub fn GameState.enter_match(mut gs: GameState, now_ns: u64 = 1u64) {
+    if gs.match_started_ns.is_none() {
+        gs.match_started_ns = .Some(now_ns)
+    }
+    gs.phase = .InMatch
+    gs.prepare_match_hero_tracking()
+    gs.hideout_loaded = false
+}
+
+pub fn GameState.end_match(mut gs: GameState) {
+    gs.phase = .PostMatch
+    gs.match_started_ns = .None
+}
+
+pub fn GameState.enter_spectating(mut gs: GameState) {
+    gs.phase = .Spectating
+    gs.match_started_ns = .None
+}
+
+pub fn GameState.prepare_match_hero_tracking(mut gs: GameState) {
+    gs.hero_key = .None
+    gs.hero_window_open = true
+}
+
+/// Elapsed match duration in seconds relative to `now_ns`, if currently `InMatch`.
+pub fn GameState.match_elapsed_secs(gs: GameState, now_ns: u64) -> Option<u64> {
+    if gs.phase != .InMatch { return .None }
+    let .Some(started) = gs.match_started_ns else { return .None }
+    if now_ns >= started {
+        .Some((now_ns - started) / 1_000_000_000u64)
+    } else {
+        .Some(0u64)
+    }
+}
+
+pub fn GameState.clear_party(mut gs: GameState) {
+    gs.party_id = .None
+    gs.party_members = Set.new<u64>()
+    gs.party_unknown_members = 0u8
+    gs.party_size = 1u8
+}
+
+fn GameState.recompute_party_size(mut gs: GameState) {
+    let max_u64: u64 = RPC_MAX_PARTY_SIZE.to_u64()
+    let known: u8 = std.num.min(gs.party_members.len(), max_u64).to_u8()
+    let sum: u64 = std.num.clamp(known.to_u64() + gs.party_unknown_members.to_u64(), 1u64, max_u64)
+    gs.party_size = sum.to_u8()
+}
+
+pub fn GameState.apply_hideout_player_count(mut gs: GameState, count: u32) {
+    let max_u64: u64 = RPC_MAX_PARTY_SIZE.to_u64()
+    let clamped: u64 = std.num.min(count.to_u64(), max_u64)
+    let known: u64 = std.num.min(gs.party_members.len(), max_u64)
+    gs.party_unknown_members = if clamped > known { (clamped - known).to_u8() } else { 0u8 }
+    gs.recompute_party_size()
+}
+
+pub fn GameState.apply_party_event(mut gs: GameState, party_id: u64, event_name: str, account_id: u64) {
+    let ev: str = ascii_lower_str(event_name)
+    let local: u64 = match gs.local_account_id {
+        .Some(id) => id.to_u64(),
+        .None => std.u64.MAX,
+    }
+    if ev.contains("joinedparty") {
+        if account_id == local {
+            gs.party_id = .Some(party_id)
+            gs.party_members = Set.new<u64>()
+            gs.party_members.insert(account_id)
+            gs.party_unknown_members = 1u8
+        } else {
+            if gs.party_id != .Some(party_id) {
+                gs.party_id = .Some(party_id)
+                gs.party_members = Set.new<u64>()
+                gs.party_unknown_members = 0u8
+                if gs.local_account_id.is_some() {
+                    gs.party_members.insert(local)
+                }
+            }
+            gs.party_members.insert(account_id)
+        }
+        gs.recompute_party_size()
+    } else if ev.contains("leftparty") || ev.contains("removedfromparty") || ev.contains("kickedfromparty") {
+        if account_id == local {
+            gs.clear_party()
+        } else {
+            if !gs.party_members.remove(account_id) {
+                if gs.party_unknown_members > 0u8 {
+                    gs.party_unknown_members -= 1u8
+                }
+            }
+            gs.recompute_party_size()
+        }
+    } else if ev.contains("disband") {
+        gs.clear_party()
+    }
+}
+
+pub fn GameState.apply_hero_signal(mut gs: GameState, hero_key: str) {
+    if gs.phase == .Spectating { return }
+    match gs.phase {
+        .MatchIntro | .InMatch => {
+            let free_swap: bool = gs.match_mode == .TrainingRange || gs.match_mode == .HeroLabs
+            if !free_swap {
+                if gs.hero_key is .Some(cur) {
+                    if hero_key != cur { return }
+                } else if !gs.hero_window_open {
+                    return
+                }
+            }
+            gs.hero_key = .Some(hero_key.clone())
+            gs.hero_window_open = false
+        },
+        .MainMenu | .PostMatch => (),
+        _ => gs.hero_key = .Some(hero_key.clone()),
+    }
+}
+
+/// Select the Discord `large_image` value for `hero_key` according to `style`.
+pub fn resolve_hero_image(
+    hero_key: str,
+    asset: shiv_api.HeroAsset,
+    style: HeroPortraitStyle,
+) -> Option<str> {
+    match style {
+        .Normal => asset.icon_hero_card.clone(),
+        .Gloat => opt_or(asset.hero_card_gloat, asset.icon_hero_card),
+        .Critical => opt_or(asset.hero_card_critical, asset.icon_hero_card),
+        .Icon => opt_or(asset.icon_image_small, asset.icon_hero_card),
+        .FullBody => .Some(hero_key.clone()),
+    }
+}
+
+/// Build the Discord Rich Presence payload for the current game snapshot and settings.
+pub fn build_activity(
+    game: GameState,
+    hero_asset: Option<shiv_api.HeroAsset>,
+    settings: DiscordRpcSettings,
+    session_start_epoch: i64,
+    profile_account_id: Option<u32>,
+    elapsed_secs_override: Option<u64> = .None,
+) -> ActivityPayload {
+    let show_hero: bool = settings.show_hero_image && game.phase.shows_hero()
+    let eff_asset: Option<shiv_api.HeroAsset> = if show_hero { hero_asset } else { .None }
+    let hero_key: Option<str> = if show_hero { game.hero_key.clone() } else { .None }
+
+    let hero_name: Option<str> = match eff_asset {
+        .Some(a) => .Some(a.name.clone()),
+        .None => .None,
+    }
+    let hideout_text: Option<str> = match eff_asset {
+        .Some(a) => if a.hideout_text.is_empty() { .None } else { .Some(a.hideout_text.clone()) },
+        .None => .None,
+    }
+    let timer_text: Option<str> = if settings.show_match_timer {
+        match elapsed_secs_override {
+            .Some(s) => .Some(format_match_elapsed_secs(s)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let hideout_line: str = hideout_text ?? "In the Hideout"
+    let show_party: bool = game.phase == .Hideout && game.party_size > 1u8
+
+    let (details, state): (str, Option<str>) = match game.phase {
+        .NotRunning => ("Not Running", .None),
+        .MainMenu => ("Browsing the Main Menu", .None),
+        .Hideout => (hideout_line, if show_party { .Some("In a Party") } else { .None }),
+        .InQueue => (hideout_line, .Some("Searching for a Match...")),
+        .MatchIntro => {
+            let line: str = if game.match_mode == .Unknown {
+                "Loading into Match"
+            } else {
+                "${game.match_mode.display()} - Loading into Match"
+            }
+            (line, .None)
+        },
+        .InMatch => {
+            let mode_line: str = match timer_text {
+                .Some(clock) => "${game.match_mode.display()} - $clock",
+                .None => game.match_mode.display(),
+            }
+            match hero_name {
+                .Some(name) => ("Playing as $name", .Some(mode_line)),
+                .None => (mode_line, .None),
+            }
+        },
+        .PostMatch => ("Reviewing Match Results", .None),
+        .Spectating => ("Spectating a Match", .None),
+    }
+
+    let large_image: str = match (hero_key, eff_asset) {
+        (.Some(k), .Some(a)) => resolve_hero_image(k, a, settings.hero_portrait_style) ?? RPC_FALLBACK_LARGE_IMAGE,
+        _ => RPC_FALLBACK_LARGE_IMAGE,
+    }
+    let large_text: str = hero_name ?? RPC_FALLBACK_LARGE_TOOLTIP
+    let (small_image, small_text): (Option<str>, Option<str>) = if large_image == RPC_CORNER_IMAGE {
+        (.None, .None)
+    } else {
+        (.Some(RPC_CORNER_IMAGE), .Some(RPC_CORNER_TOOLTIP))
+    }
+
+    let buttons: Vec<ActivityButton> = []
+    match (settings.profile_button_site, profile_account_id) {
+        (.Some(site), .Some(acct)) => {
+            if site.profile_url(acct) is .Some(url) {
+                buttons.push(ActivityButton {
+                    label: site.rpc_button_label(),
+                    url: url,
+                })
+            }
+        },
+        _ => (),
+    }
+
+    ActivityPayload {
+        details: .Some(details),
+        state: state,
+        timestamps: .Some(ActivityTimestamps { start: session_start_epoch }),
+        assets: .Some(ActivityAssets {
+            large_image: large_image,
+            large_text: large_text,
+            small_image: small_image,
+            small_text: small_text,
+        }),
+        party: if show_party {
+            .Some(ActivityParty { current: game.party_size, max: RPC_MAX_PARTY_SIZE })
+        } else {
+            .None
+        },
+        buttons: buttons,
+    }
+}
+
+/// Concise one-line presence summary for Shiv's Settings status indicator.
+pub fn summary_line(activity: ActivityPayload) -> str {
+    match (activity.details, activity.state) {
+        (.Some(d), .Some(s)) => "$d — $s",
+        (.Some(d), .None) => d.clone(),
+        (.None, .Some(s)) => s.clone(),
+        (.None, .None) => "Deadlock",
+    }
+}

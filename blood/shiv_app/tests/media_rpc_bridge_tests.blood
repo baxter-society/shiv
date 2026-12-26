@@ -1,0 +1,256 @@
+/// Hermetic tests for Discord Rich Presence (log parser, game state, activity,
+/// IPC JSON, zero-idle-thread controller), BuilderBridge HTTP validation & bind,
+/// and ThumbCache LRU eviction, NSFW blur, memory-tier trim, and image decode.
+namespace shiv_app
+
+// ---------------------------------------------------------------------------
+// 1. Discord RPC log parser, game state, activity, IPC, controller
+// ---------------------------------------------------------------------------
+
+priv fn replay_log(mut gs: GameState, lines: [str], now_ns: u64 = 10_000_000_000u64) {
+    for i in 0u64..lines.len() {
+        process_line("12/08 18:09:23 ${lines[i]}", mut gs, now_ns)
+    }
+}
+
+priv fn enter_test_hideout() -> GameState {
+    let gs: GameState = GameState.new()
+    gs.enter_main_menu()
+    replay_log(mut gs, [
+        "[Client] CL:  Connected to '127.0.0.1:27015'",
+        "[Client] Map: \"dl_hideout\"",
+        "[Client] Players: 1 (0 bots) / 31 humans",
+        "[HostStateManager] Host activate: Loading (dl_hideout)",
+        "[Client] Created physics for dl_hideout",
+    ])
+    assert gs.phase == .Hideout
+    gs
+}
+
+test "rpc log parser tracks hideout, explore, standard, street brawl, bot, and training" {
+    let explore: GameState = enter_test_hideout()
+    replay_log(mut explore, [
+        "[Client] CL:  Connected to '127.0.0.1:27015'",
+        "[Client] Map: \"dl_midtown\"",
+        "ChangeGameState: GameInProgress (7)",
+        "[Client] Created physics for dl_midtown",
+    ])
+    assert explore.phase == .InMatch
+    assert explore.match_mode == .Explore
+
+    let std_gs: GameState = enter_test_hideout()
+    replay_log(mut std_gs, [
+        "[GCClient] Send msg 9010 (k_EMsgClientToGCStartMatchmaking), 257 bytes",
+        "Lobby 102202411321393878 for Match 151046972 created",
+        "[Client] CL:  Connected to '=[A:1:831046672:52895]'",
+        "[Client] Created physics for dl_midtown",
+        "[Client] Players: 12 (0 bots) / 12 humans",
+    ])
+    assert std_gs.match_mode == .Standard
+
+    let brawl: GameState = enter_test_hideout()
+    replay_log(mut brawl, [
+        "Lobby 102202411321393878 for Match 151046972 created",
+        "[Client] CL:  Connected to '=[A:1:831046672:52895]'",
+        "[Client] Created physics for dl_midtown",
+        "[Client] Players: 6 (0 bots) / 6 humans",
+    ])
+    assert brawl.match_mode == .StreetBrawl
+
+    let tr: GameState = enter_test_hideout()
+    replay_log(mut tr, [
+        "SteamID [U:1:64826869] connected",
+        "CMsgGCToClientPartyEvent: { party_id: 99 event: k_eJoinedParty initiator_account_id: 11111 }",
+        "VMDL Camera Pose Success! models/heroes_staging/shiv_v2/shiv.vmdl",
+    ])
+    assert tr.local_account_id == .Some(64_826_869u32)
+    assert tr.party_size == 2u8
+    assert tr.hero_key == .Some("hero_shiv")
+    assert normalize_hero_key("hero_hornet_v10") == "hero_hornet"
+}
+
+test "rpc build_activity honors portrait styles, match timer, and all 4 tracker buttons" {
+    let gs: GameState = GameState.new()
+    gs.enter_match(1_000_000_000u64)
+    gs.match_mode = .Standard
+    gs.apply_hero_signal("hero_shiv")
+
+    let asset: shiv_api.HeroAsset = shiv_api.HeroAsset {
+        name: "Shiv",
+        hideout_text: "Sharpening knives",
+        icon_hero_card: .Some("https://assets.deadlock-api.com/shiv_card.png"),
+        hero_card_gloat: .Some("https://assets.deadlock-api.com/shiv_gloat.png"),
+        hero_card_critical: .None,
+        icon_image_small: .Some("https://assets.deadlock-api.com/shiv_icon.png"),
+    }
+    assert resolve_hero_image("hero_shiv", asset, .Critical) == .Some("https://assets.deadlock-api.com/shiv_card.png")
+    assert resolve_hero_image("hero_shiv", asset, .FullBody) == .Some("hero_shiv")
+    assert format_match_elapsed_secs(462u64) == "07:42"
+    assert format_match_elapsed_secs(4062u64) == "1:07:42"
+
+    let sites: Vec<TrackerSite> = [.DeadlockLabs, .Deadchaps, .Statlocker, .DeadlockApi]
+    for i in 0u64..sites.len() {
+        let site: TrackerSite = sites[i]
+        let cfg: DiscordRpcSettings = DiscordRpcSettings {
+            enabled: true,
+            show_hero_image: true,
+            show_match_timer: true,
+            hero_portrait_style: .Gloat,
+            profile_button_site: .Some(site),
+        }
+        let act: ActivityPayload = build_activity(gs, .Some(asset.clone()), cfg, 1_700_000_000i64, .Some(64_826_869u32), .Some(462u64))
+        assert act.details == .Some("Playing as Shiv")
+        assert act.state == .Some("Standard Match - 07:42")
+        assert act.buttons.len() == 1u64
+        assert act.buttons[0u64].label == site.rpc_button_label()
+        let json: str = encode_set_activity_json(123u32, "shiv-1", .Some(act))
+        assert json.contains("\"SET_ACTIVITY\"")
+        assert json.contains("Playing as Shiv")
+    }
+    assert encode_handshake_json(DEFAULT_DISCORD_APP_ID).contains(DEFAULT_DISCORD_APP_ID)
+}
+
+test "rpc controller guarantees zero idle threads when disabled or game closed" {
+    let ctrl: RpcController = RpcController.new()
+    assert !ctrl.is_worker_active()
+    let disabled: RpcConfig = RpcConfig {}
+    assert ctrl.sync(true, .Some("/tmp/console.log"), disabled) == .StayStopped { status: .Disabled }
+    assert !ctrl.is_worker_active()
+
+    let enabled: RpcConfig = RpcConfig { settings: DiscordRpcSettings { enabled: true } }
+    assert ctrl.sync(false, .Some("/tmp/console.log"), enabled) == .StayStopped { status: .Idle }
+    assert !ctrl.is_worker_active()
+
+    assert ctrl.sync(true, .Some("/tmp/console.log"), enabled)
+        == .StartWorker { console_log: "/tmp/console.log", generation: 1u64 }
+    assert ctrl.is_worker_active()
+    assert ctrl.sync(true, .Some("/tmp/console.log"), enabled) == .NotifyWorker { generation: 2u64 }
+    assert ctrl.shutdown() == .StopWorker { status: .Disabled }
+    assert !ctrl.is_worker_active()
+}
+
+// ---------------------------------------------------------------------------
+// 2. BuilderBridge HTTP validation, auth, CORS, size bounds, ephemeral bind
+// ---------------------------------------------------------------------------
+
+test "builder_bridge enforces origin, constant-time bearer auth, kind, and 16 MiB cap" {
+    let origin: str = "https://deadlockconfig.com"
+    let tok: str = "0123456789abcdef"
+
+    let bad_orig_req: ParsedHttpHeader = parse_http_header(
+        std.bytes.of_str("OPTIONS /v1/builder-pak HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n").view_of(),
+    )?
+    let (resp403, _) = route_bridge_request(bad_orig_req, origin, tok)
+    assert resp403.starts_with("HTTP/1.1 403")
+    assert !resp403.contains("Access-Control-Allow-Origin")
+
+    let opt_req: ParsedHttpHeader = parse_http_header(
+        std.bytes.of_str("OPTIONS /v1/builder-pak HTTP/1.1\r\nOrigin: https://deadlockconfig.com\r\n\r\n").view_of(),
+    )?
+    let (resp204, _) = route_bridge_request(opt_req, origin, tok)
+    assert resp204.starts_with("HTTP/1.1 204")
+    assert resp204.contains("Access-Control-Allow-Private-Network: true")
+
+    let bad_auth: ParsedHttpHeader = parse_http_header(
+        std.bytes.of_str("GET /v1/health HTTP/1.1\r\nOrigin: https://deadlockconfig.com\r\nAuthorization: Bearer wrong\r\n\r\n").view_of(),
+    )?
+    let (resp401, _) = route_bridge_request(bad_auth, origin, tok)
+    assert resp401.starts_with("HTTP/1.1 401")
+
+    let ok_health: ParsedHttpHeader = parse_http_header(
+        std.bytes.of_str("GET /v1/health HTTP/1.1\r\nOrigin: https://deadlockconfig.com\r\nAuthorization: Bearer 0123456789abcdef\r\n\r\n").view_of(),
+    )?
+    let (resp200, _) = route_bridge_request(ok_health, origin, tok)
+    assert resp200.starts_with("HTTP/1.1 200")
+
+    let oversized_len: u64 = MAX_BUILDER_PAK_BYTES + 1u64
+    let big_post: ParsedHttpHeader = parse_http_header(
+        std.bytes.of_str("POST /v1/builder-pak HTTP/1.1\r\nOrigin: https://deadlockconfig.com\r\nAuthorization: Bearer 0123456789abcdef\r\nX-Shiv-Kind: hpbars\r\nContent-Length: $oversized_len\r\n\r\n").view_of(),
+    )?
+    let (resp413, _) = route_bridge_request(big_post, origin, tok)
+    assert resp413.starts_with("HTTP/1.1 413")
+
+    let ok_post: ParsedHttpHeader = parse_http_header(
+        std.bytes.of_str("POST /v1/builder-pak HTTP/1.1\r\nOrigin: https://deadlockconfig.com\r\nAuthorization: Bearer 0123456789abcdef\r\nX-Shiv-Kind: hitsound\r\nContent-Length: 512\r\n\r\n").view_of(),
+    )?
+    let (_, post_info) = route_bridge_request(ok_post, origin, tok)
+    assert post_info == .Some((.Hitsound, 512u64))
+
+    assert ct_eq(std.bytes.of_str("abc").view_of(), std.bytes.of_str("abc").view_of())
+    assert !ct_eq(std.bytes.of_str("abc").view_of(), std.bytes.of_str("abd").view_of())
+    assert !ct_eq(std.bytes.of_str("ab").view_of(), std.bytes.of_str("abc").view_of())
+
+    // Verify ephemeral loopback bind allocates a live port and CSPRNG token.
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let bridge: BuilderBridge = BuilderBridge.bind(origin)?
+        assert bridge.port() > 0u16
+        assert bridge.token().len() == 64u64
+        assert bridge.builder_url(.HpBars).contains("shiv_port=${bridge.port()}")
+        assert BuilderBridge.close(move bridge)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Thumbs LRU eviction, NSFW blur, memory tiers, and redirect safety
+// ---------------------------------------------------------------------------
+
+priv fn make_checker_image(w: u32, h: u32) -> RgbaImage {
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let bright: u8 = if ((x + y) % 2u32) == 0u32 { 255u8 } else { 0u8 }
+            pixels.push(bright)
+            pixels.push(bright)
+            pixels.push(bright)
+            pixels.push(255u8)
+        }
+    }
+    RgbaImage { width: w, height: h, rgba: pixels }
+}
+
+test "thumbs LRU eviction, memory tiers, NSFW blur, and url helpers" {
+    assert small_variant("https://images.gamebanana.com/img/ss/mods/abc.jpg")
+        == "https://images.gamebanana.com/img/ss/mods/530-90_abc.jpg"
+    assert original_gamebanana_url("https://images.gamebanana.com/img/ss/mods/530-90_abc.jpg")
+        == .Some("https://images.gamebanana.com/img/ss/mods/abc.jpg")
+    assert !is_raster_image_url("https://example.org/icon.svg?v=1")
+    assert is_raster_image_url("https://example.org/shot.png")
+    assert redirect_target("https://a.example/img/1.png", "http://a.example/1.png") == .None
+    assert redirect_target("https://a.example/img/1.png", "/next.png") == .Some("https://a.example/next.png")
+
+    // NSFW blur downscales to 16x9 and upscales to THUMB_OBSCURED_W x THUMB_OBSCURED_H,
+    // collapsing sharp black/white checkerboard contrast into flat gray.
+    let checker: RgbaImage = make_checker_image(THUMB_DISPLAY_W, THUMB_DISPLAY_H)
+    let .Some(blur) = obscured(checker) else { assert false }
+    assert blur.width == THUMB_OBSCURED_W
+    assert blur.height == THUMB_OBSCURED_H
+    let center_r: u8 = blur.rgba[((THUMB_OBSCURED_H / 2u32).to_u64() * THUMB_OBSCURED_W.to_u64() + (THUMB_OBSCURED_W / 2u32).to_u64()) * 4u64]
+    assert center_r > 80u8 && center_r < 180u8
+
+    // Bounded LRU cache eviction & 3 memory tiers.
+    let img_a: RgbaImage = RgbaImage { width: 1u32, height: 1u32, rgba: [10u8, 0u8, 0u8, 255u8] }
+    let img_b: RgbaImage = RgbaImage { width: 1u32, height: 1u32, rgba: [20u8, 0u8, 0u8, 255u8] }
+    let img_c: RgbaImage = RgbaImage { width: 1u32, height: 1u32, rgba: [30u8, 0u8, 0u8, 255u8] }
+    let cache: ThumbCache = ThumbCache.new(8u64)
+    cache.insert("a", img_a)
+    cache.insert("b", img_b)
+    assert cache.usage() == (8u64, 2u64)
+    // Touch "a" so "b" becomes LRU.
+    assert cache.get("a").is_some()
+    cache.insert("c", img_c)
+    assert cache.get("a").is_some()
+    assert cache.get("b").is_none()
+    assert cache.get("c").is_some()
+
+    // Active trim keeps half budget (4B -> 1 entry); hidden clears all.
+    cache.trim_for_active()
+    let (used_after_active, count_after_active) = cache.usage()
+    assert used_after_active <= 4u64 && count_after_active == 1u64
+    cache.trim_for_hidden()
+    assert cache.usage() == (0u64, 0u64)
+
+    // Failure cooldown expires cleanly.
+    cache.record_failure("bad", 1_000_000_000u64)
+    assert cache.has_failed("bad", 5_000_000_000u64)
+    assert !cache.has_failed("bad", 35_000_000_000u64)
+}

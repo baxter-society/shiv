@@ -1,0 +1,518 @@
+/// Link classifier for the install dialog and clipboard auto-detection.
+/// Everything pasted is untrusted: schemes, hosts, ids, slugs, and percent-encoding
+/// are validated here before any resolution or download occurs.
+namespace shiv_app
+
+/// Recognized 1-click mod manager URI schemes.
+pub const MANAGER_SCHEMES_COUNT: u64 = 5u64
+/// Hard byte cap on clipboard strings inspected for URLs.
+pub const MAX_CLIPBOARD_BYTES: u64 = 2048u64
+
+priv const NOT_A_MOD_PAGE: str = "That is a GameBanana page, but not a mod, sound, or WIP page. Paste the submission's page link."
+priv const NOT_A_DEADLOCKER_MOD: str = "That is a deadlocker.net page, but not a mod page. Paste the mod's link."
+priv const NOT_AN_INSTALL_LINK: str = "That Deadlock Mod Manager or Grimoire link does not name a mod to install."
+priv const NOT_A_GAMEBANANA_DOWNLOAD: str = "That install link names a download outside gamebanana.com, which Shiv does not install."
+priv const NOT_A_SOURCE_ADD_LINK: str = "That Deadlock Mod Manager add-source link is missing a valid source URL."
+priv const NOT_A_SOURCE_ADD_URL: str = "That add-source link must point to an https:// (or loopback) descriptor URL."
+priv const NOT_A_SOURCE_INSTALL_LINK: str = "That Deadlock Mod Manager source-install link is missing required parameters."
+
+/// What the install dialog does with pasted text.
+@derive(std.Eq, std.Show)
+pub enum LinkTarget {
+    Download { url: str },
+    GameBananaPage { kind: shiv_api.SubmissionKind, remote_id: str },
+    GameBananaCollection { id: str },
+    DeadlockerPage { slug: str },
+    ManagerInstall { archive_url: str, kind: shiv_api.SubmissionKind, mod_id: Option<str> },
+    RegistryDescriptor { url: str },
+    SourceInstall { url: str, source: str, listing: str, release: Option<str>, artifact: Option<str> },
+}
+
+/// What explicitly pasted clipboard text names.
+@derive(std.Eq, std.Show)
+pub enum ClipboardTarget {
+    GameBananaPage { kind: shiv_api.SubmissionKind, remote_id: str },
+    GameBananaCollection { id: str },
+    GrimoireShareCode { code: str },
+    DeadlockerPage { slug: str },
+    RegistryDescriptor { url: str },
+    DirectDownload { url: str },
+    LocalModFile { path: str },
+    WebUrl { url: str },
+}
+
+priv fn match_manager_scheme(text: str) -> Option<str> {
+    if after_prefix_ci(text, "deadlock-mod-manager:") is .Some(r) { return .Some(r) }
+    if after_prefix_ci(text, "deadlock-modmanager:") is .Some(r) { return .Some(r) }
+    if after_prefix_ci(text, "dlmm:") is .Some(r) { return .Some(r) }
+    if after_prefix_ci(text, "grimoire:") is .Some(r) { return .Some(r) }
+    if after_prefix_ci(text, "gb1click:") is .Some(r) { return .Some(r) }
+    .None
+}
+
+/// True when `raw` begins with a recognized 1-click mod manager URI scheme.
+pub fn is_manager_uri(raw: str) -> bool {
+    match_manager_scheme(raw.trim()).is_some()
+}
+
+/// True when `raw` is a hierarchical (`scheme://...`) 1-click manager URI.
+pub fn is_hierarchical_manager_uri(raw: str) -> bool {
+    let .Some((scheme, _)) = split_once_str(raw.trim(), "://") else { return false }
+    eq_ascii_ci(scheme, "deadlock-mod-manager")
+        || eq_ascii_ci(scheme, "deadlock-modmanager")
+        || eq_ascii_ci(scheme, "dlmm")
+        || eq_ascii_ci(scheme, "grimoire")
+        || eq_ascii_ci(scheme, "gb1click")
+        || eq_ascii_ci(scheme, "shiv")
+}
+
+priv fn strip_query_fragment(s: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        if b[i] == 63u8 || b[i] == 35u8 {
+            return s[0u64..i].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn has_mod_archive_ext(path: str) -> bool {
+    let clean: str = strip_query_fragment(path)
+    ends_with_ci(clean, ".vpk")
+        || ends_with_ci(clean, ".zip")
+        || ends_with_ci(clean, ".7z")
+        || ends_with_ci(clean, ".rar")
+}
+
+priv fn host_and_path(rest: str) -> (str, str) {
+    let b: Vec<u8> = std.bytes.of_str(rest)
+    let cut: u64 = b.len()
+    for i in 0u64..b.len() {
+        if b[i] == 47u8 || b[i] == 63u8 || b[i] == 35u8 {
+            cut = i
+            break
+        }
+    }
+    let host: str = rest[0u64..cut].clone()
+    let tail: str = rest[cut..b.len()].clone()
+    (host, strip_query_fragment(tail))
+}
+
+/// True when `host` equals `domain` or is a subdomain of it (case-insensitive).
+pub fn host_is(host: str, domain: str) -> bool {
+    if eq_ascii_ci(host, domain) { return true }
+    let hb: Vec<u8> = std.bytes.of_str(host)
+    let db: Vec<u8> = std.bytes.of_str(domain)
+    if hb.len() <= db.len() + 1u64 { return false }
+    if hb[hb.len() - db.len() - 1u64] != 46u8 { return false }
+    eq_ascii_ci(host[hb.len() - db.len()..hb.len()], domain)
+}
+
+priv fn path_segment_has_suffix(url: str, suffix: str) -> bool {
+    let .Some(rest) = after_prefix_ci(url, "https://") else {
+        let .Some(rest_h) = after_prefix_ci(url, "http://") else { return false }
+        let (_, path_h) = host_and_path(rest_h)
+        return segment_has_suffix(path_h, suffix)
+    }
+    let (_, path) = host_and_path(rest)
+    segment_has_suffix(path, suffix)
+}
+
+priv fn segment_has_suffix(path: str, suffix: str) -> bool {
+    let seg: str = match rsplit_once_byte(path, 47u8) {
+        .Some((_, tail)) => tail,
+        .None => return false,
+    }
+    seg.len() > suffix.len() && ends_with_ci(seg, suffix)
+}
+
+priv fn is_registry_descriptor_url(url: str) -> bool {
+    path_segment_has_suffix(url, ".json")
+}
+
+priv fn url_has_mod_archive_ext(url: str) -> bool {
+    path_segment_has_suffix(url, ".vpk")
+        || path_segment_has_suffix(url, ".zip")
+        || path_segment_has_suffix(url, ".7z")
+        || path_segment_has_suffix(url, ".rar")
+}
+
+priv fn is_gamebanana_download_url(url: str) -> bool {
+    let rest: str = match after_prefix_ci(url, "https://") {
+        .Some(r) => r,
+        .None => match after_prefix_ci(url, "http://") {
+            .Some(r) => r,
+            .None => return false,
+        },
+    }
+    let (host, path) = host_and_path(rest)
+    host_is(host, "gamebanana.com") && path.starts_with("/dl/")
+}
+
+/// Percent-decode UTF-8 text, rejecting malformed escapes and control characters.
+pub fn percent_decode(raw: str) -> Option<str> {
+    let rb: Vec<u8> = std.bytes.of_str(raw)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rb.len())
+    let i: u64 = 0u64
+    while i < rb.len() {
+        if rb[i] == 37u8 {
+            if i + 2u64 >= rb.len() { return .None }
+            let .Some(hi) = hex_digit_val(rb[i + 1u64]) else { return .None }
+            let .Some(lo) = hex_digit_val(rb[i + 2u64]) else { return .None }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(rb[i])
+            i += 1u64
+        }
+    }
+    let decoded: str = std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => return .None }
+    if has_control_or_nul(decoded) { return .None }
+    .Some(decoded)
+}
+
+/// Parse a `file://` URI into a local filesystem path, rejecting remote hosts and bad escapes.
+pub fn parse_file_uri(raw: str) -> Option<str> {
+    let .Some(rest) = after_prefix_ci(raw, "file://") else { return .None }
+    let raw_path: str = if rest.starts_with("/") {
+        rest
+    } else if starts_with_ci(rest, "localhost/") {
+        rest[9u64..rest.len()].clone()
+    } else {
+        return .None
+    }
+    let clean: str = strip_query_fragment(raw_path)
+    let .Some(decoded) = percent_decode(clean) else { return .None }
+    let db: Vec<u8> = std.bytes.of_str(decoded)
+    if db.len() >= 4u64 && db[0u64] == 47u8 && is_ascii_alpha(db[1u64]) && db[2u64] == 58u8
+        && (db[3u64] == 47u8 || db[3u64] == 92u8)
+    {
+        .Some(decoded[1u64..decoded.len()].clone())
+    } else {
+        .Some(decoded)
+    }
+}
+
+priv fn classify_local_mod_path(text: str) -> Option<str> {
+    let s: str = text.trim()
+    if s.is_empty() || s.len() > MAX_CLIPBOARD_BYTES || has_control_or_nul(s) {
+        return .None
+    }
+    if s.len() >= 2u64 {
+        let sb: Vec<u8> = std.bytes.of_str(s)
+        let first: u8 = sb[0u64]
+        let last: u8 = sb[sb.len() - 1u64]
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            s = s[1u64..s.len() - 1u64].trim()
+        }
+    }
+    let normalized: str = if after_prefix_ci(s, "file://").is_some() {
+        let .Some(p) = parse_file_uri(s) else { return .None }
+        p
+    } else {
+        s
+    }
+    let nb: Vec<u8> = std.bytes.of_str(normalized)
+    let is_win_drive: bool = nb.len() >= 3u64
+        && is_ascii_alpha(nb[0u64])
+        && nb[1u64] == 58u8
+        && (nb[2u64] == 92u8 || nb[2u64] == 47u8)
+    let looks_local: bool = normalized.starts_with("/")
+        || normalized.starts_with("~/")
+        || normalized.starts_with("~\\")
+        || is_win_drive
+    if looks_local && has_mod_archive_ext(normalized) {
+        .Some(normalized)
+    } else {
+        .None
+    }
+}
+
+/// True for a valid GameBanana numeric submission ID (1..=10 ASCII digits).
+pub fn valid_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= 10u64 && all_ascii_digits(id)
+}
+
+/// True for a valid `deadlocker.net` mod slug (1..=64 safe chars, not `.` or `..`).
+pub fn valid_slug(slug: str) -> bool {
+    if slug.is_empty() || slug.len() > 64u64 || slug == "." || slug == ".." {
+        return false
+    }
+    let b: Vec<u8> = std.bytes.of_str(slug)
+    for i in 0u64..b.len() {
+        let c: u8 = b[i]
+        if !(is_ascii_alnum(c) || c == 95u8 || c == 45u8 || c == 46u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Extract a numeric collection ID from a `gamebanana.com/collections/<id>` path.
+pub fn collection_of(path: str) -> Option<str> {
+    let trimmed: str = trim_char(path, 47u8)
+    let .Some((kind, id)) = split_once_byte(trimmed, 47u8) else { return .None }
+    if id.contains("/") { return .None }
+    if kind == "collections" && valid_id(id) { .Some(id) } else { .None }
+}
+
+priv fn submission_of(path: str) -> Option<(shiv_api.SubmissionKind, str)> {
+    let trimmed: str = trim_start_char(path, 47u8)
+    let .Some((kind_seg, id)) = split_once_byte(trimmed, 47u8) else { return .None }
+    if id.contains("/") { return .None }
+    let kind: shiv_api.SubmissionKind = match kind_seg {
+        "mods" => .Mod,
+        "sounds" => .Sound,
+        "wips" => .Wip,
+        _ => return .None,
+    }
+    if valid_id(id) { .Some((kind, id)) } else { .None }
+}
+
+/// Validate a `gamebanana.com` submission URL returned by another site.
+pub fn gamebanana_submission(answer: str) -> Result<(shiv_api.SubmissionKind, str), str> {
+    let t: str = answer.trim()
+    let .Some(rest) = after_prefix_ci(t, "https://") else { return .Err(NOT_A_MOD_PAGE) }
+    let (host, path) = host_and_path(rest)
+    if !host_is(host, "gamebanana.com") {
+        return .Err(NOT_A_MOD_PAGE)
+    }
+    match submission_of(path) {
+        .Some(pair) => .Ok(pair),
+        .None => .Err(NOT_A_MOD_PAGE),
+    }
+}
+
+priv fn validate_source_descriptor_url(raw: str) -> Result<str, str> {
+    let .Some(decoded) = percent_decode(raw) else { return .Err(NOT_A_SOURCE_ADD_LINK) }
+    let url: str = decoded.trim()
+    if url.is_empty()
+        || url.len() > MAX_CLIPBOARD_BYTES
+        || has_control_or_ws(url)
+        || !shiv_api.is_https_or_loopback(url)
+    {
+        return .Err(NOT_A_SOURCE_ADD_URL)
+    }
+    .Ok(url)
+}
+
+priv fn source_add_target(query: Option<str>) -> Result<LinkTarget, str> {
+    let .Some(q) = query else { return .Err(NOT_A_SOURCE_ADD_LINK) }
+    let pairs: Vec<str> = q.split("&")
+    for i in 0u64..pairs.len() {
+        let .Some((k, v)) = split_once_byte(pairs[i], 61u8) else { continue }
+        if eq_ascii_ci(k, "url") {
+            let url: str = validate_source_descriptor_url(v)?
+            return .Ok(.RegistryDescriptor { url: url })
+        }
+    }
+    .Err(NOT_A_SOURCE_ADD_LINK)
+}
+
+priv fn source_install_target(query: Option<str>) -> Result<LinkTarget, str> {
+    let .Some(q) = query else { return .Err(NOT_A_SOURCE_INSTALL_LINK) }
+    let url: Option<str> = .None
+    let source: Option<str> = .None
+    let listing: Option<str> = .None
+    let release: Option<str> = .None
+    let artifact: Option<str> = .None
+    let pairs: Vec<str> = q.split("&")
+    for i in 0u64..pairs.len() {
+        let .Some((k, v)) = split_once_byte(pairs[i], 61u8) else { continue }
+        if eq_ascii_ci(k, "url") {
+            url = .Some(validate_source_descriptor_url(v)?)
+        } else if eq_ascii_ci(k, "source") {
+            let .Some(dec) = percent_decode(v) else { return .Err(NOT_A_SOURCE_INSTALL_LINK) }
+            let t: str = dec.trim()
+            if !t.is_empty() { source = .Some(t) }
+        } else if eq_ascii_ci(k, "listing") {
+            let .Some(dec) = percent_decode(v) else { return .Err(NOT_A_SOURCE_INSTALL_LINK) }
+            let t: str = dec.trim()
+            if !t.is_empty() { listing = .Some(t) }
+        } else if eq_ascii_ci(k, "release") {
+            let .Some(dec) = percent_decode(v) else { return .Err(NOT_A_SOURCE_INSTALL_LINK) }
+            let t: str = dec.trim()
+            if !t.is_empty() { release = .Some(t) }
+        } else if eq_ascii_ci(k, "artifact") {
+            let .Some(dec) = percent_decode(v) else { return .Err(NOT_A_SOURCE_INSTALL_LINK) }
+            let t: str = dec.trim()
+            if !t.is_empty() { artifact = .Some(t) }
+        }
+    }
+    match (url, source, listing) {
+        (.Some(u), .Some(s), .Some(l)) => .Ok(.SourceInstall {
+            url: u,
+            source: s,
+            listing: l,
+            release: release,
+            artifact: artifact,
+        }),
+        _ => .Err(NOT_A_SOURCE_INSTALL_LINK),
+    }
+}
+
+priv fn web_target(url: str, rest: str) -> Result<LinkTarget, str> {
+    let (host, path) = host_and_path(rest)
+    if host_is(host, "gamebanana.com") {
+        if collection_of(path) is .Some(cid) {
+            return .Ok(.GameBananaCollection { id: cid })
+        }
+        return match submission_of(path) {
+            .Some((kind, rid)) => .Ok(.GameBananaPage { kind: kind, remote_id: rid }),
+            .None => {
+                if path.starts_with("/dl/") {
+                    .Ok(.Download { url: url.clone() })
+                } else {
+                    .Err(NOT_A_MOD_PAGE)
+                }
+            },
+        }
+    }
+    if host_is(host, "deadlocker.net") {
+        let trimmed: str = trim_start_char(path, 47u8)
+        let .Some((seg, slug)) = split_once_byte(trimmed, 47u8) else {
+            return .Err(NOT_A_DEADLOCKER_MOD)
+        }
+        if seg == "mod" && !slug.contains("/") && valid_slug(slug) {
+            return .Ok(.DeadlockerPage { slug: slug })
+        }
+        return .Err(NOT_A_DEADLOCKER_MOD)
+    }
+    .Ok(.Download { url: url.clone() })
+}
+
+priv fn manager_target(payload: str) -> Result<LinkTarget, str> {
+    let trimmed: str = payload.trim()
+    let without_slashes: str = strip_prefix_str(trimmed, "//") ?? trimmed.clone()
+    let path_and_query: str = match split_once_byte(without_slashes, 35u8) {
+        .Some((head, _)) => head,
+        .None => without_slashes,
+    }
+    let (path, query): (str, Option<str>) = match split_once_byte(path_and_query, 63u8) {
+        .Some((p, q)) => (p, .Some(q)),
+        .None => (path_and_query, .None),
+    }
+    let norm_path: str = trim_end_char(path, 47u8)
+    if eq_ascii_ci(norm_path, "sources/add") {
+        return source_add_target(query)
+    }
+    if eq_ascii_ci(norm_path, "sources/install") {
+        return source_install_target(query)
+    }
+    let parts: Vec<str> = payload.split(",")
+    if parts.len() > 3u64 {
+        return .Err(NOT_AN_INSTALL_LINK)
+    }
+    if parts.is_empty() {
+        return .Err(NOT_AN_INSTALL_LINK)
+    }
+    let raw_archive: str = parts[0u64].trim()
+    if raw_archive.is_empty() {
+        return .Err(NOT_AN_INSTALL_LINK)
+    }
+    let archive: str = match strip_prefix_str(raw_archive, "//") {
+        .Some(rest) => if after_prefix_ci(rest, "https://").is_some() { rest } else { raw_archive },
+        .None => raw_archive,
+    }
+    let .Some(after_https) = after_prefix_ci(archive, "https://") else {
+        return .Err(NOT_A_GAMEBANANA_DOWNLOAD)
+    }
+    let (host, _) = host_and_path(after_https)
+    if !host_is(host, "gamebanana.com") {
+        return .Err(NOT_A_GAMEBANANA_DOWNLOAD)
+    }
+    let kind: shiv_api.SubmissionKind = if parts.len() >= 2u64 {
+        let kraw: str = parts[1u64].trim()
+        if kraw.is_empty() {
+            .Mod
+        } else {
+            let .Some(k) = shiv_api.SubmissionKind.from_name(kraw) else {
+                return .Err(NOT_AN_INSTALL_LINK)
+            }
+            k
+        }
+    } else {
+        .Mod
+    }
+    let mod_id: Option<str> = if parts.len() >= 3u64 {
+        let idraw: str = parts[2u64].trim()
+        if idraw.is_empty() {
+            .None
+        } else if valid_id(idraw) {
+            .Some(idraw)
+        } else {
+            return .Err(NOT_AN_INSTALL_LINK)
+        }
+    } else {
+        .None
+    }
+    .Ok(.ManagerInstall { archive_url: archive, kind: kind, mod_id: mod_id })
+}
+
+/// Classify text pasted into the install dialog.
+/// Returns `.Ok(.None)` for local paths, `.Err(msg)` for refused links.
+pub fn classify(text: str) -> Result<Option<LinkTarget>, str> {
+    let t: str = text.trim()
+    if after_prefix_ci(t, "https://") is .Some(rest) {
+        let target: LinkTarget = web_target(t, rest)?
+        return .Ok(.Some(target))
+    }
+    if after_prefix_ci(t, "http://") is .Some(rest) {
+        let target: LinkTarget = web_target(t, rest)?
+        return .Ok(.Some(target))
+    }
+    if match_manager_scheme(t) is .Some(rest) {
+        let target: LinkTarget = manager_target(rest)?
+        return .Ok(.Some(target))
+    }
+    .Ok(.None)
+}
+
+/// Classify clipboard text for automatic mod-detail or install opening.
+/// Returns `.None` for empty, oversized, multiline, plain-text, or refused text.
+pub fn classify_clipboard(text: str) -> Option<ClipboardTarget> {
+    if classify_local_mod_path(text) is .Some(path) {
+        return .Some(.LocalModFile { path: path })
+    }
+    let t: str = text.trim()
+    if t.is_empty() || t.len() > MAX_CLIPBOARD_BYTES || has_control_or_ws(t) {
+        return .None
+    }
+    if after_prefix_ci(t, "mp1:") is .Some(rest) {
+        if !rest.is_empty() {
+            return .Some(.GrimoireShareCode { code: t })
+        }
+    }
+    let res: Result<Option<LinkTarget>, str> = classify(t)
+    let .Ok(opt_target) = res else { return .None }
+    let .Some(target) = opt_target else { return .None }
+    match target {
+        .GameBananaPage { kind, remote_id } => .Some(.GameBananaPage { kind: kind, remote_id: remote_id }),
+        .GameBananaCollection { id } => .Some(.GameBananaCollection { id: id }),
+        .DeadlockerPage { slug } => .Some(.DeadlockerPage { slug: slug }),
+        .ManagerInstall { kind, mod_id, .. } => match mod_id {
+            .Some(rid) => .Some(.GameBananaPage { kind: kind, remote_id: rid }),
+            .None => .None,
+        },
+        .RegistryDescriptor { url } => {
+            if shiv_api.is_https_or_loopback(url) {
+                .Some(.RegistryDescriptor { url: url })
+            } else {
+                .None
+            }
+        },
+        .Download { url } => {
+            if !shiv_api.is_https_or_loopback(url) {
+                return .None
+            }
+            if is_registry_descriptor_url(url) {
+                .Some(.RegistryDescriptor { url: url })
+            } else if url_has_mod_archive_ext(url) || is_gamebanana_download_url(url) {
+                .Some(.DirectDownload { url: url })
+            } else {
+                .Some(.WebUrl { url: url })
+            }
+        },
+        .SourceInstall { .. } => .None,
+    }
+}

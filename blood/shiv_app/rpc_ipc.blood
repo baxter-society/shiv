@@ -1,0 +1,193 @@
+/// Native Discord IPC protocol encoding and framed client using `shiv_platform`.
+namespace shiv_app
+
+/// Default Discord Application ID (Deadlock branding & assets).
+pub const DEFAULT_DISCORD_APP_ID: str = "1566683259763429509"
+
+pub const DISCORD_OP_HANDSHAKE: u32 = 0u32
+pub const DISCORD_OP_FRAME: u32 = 1u32
+pub const DISCORD_OP_CLOSE: u32 = 2u32
+pub const DISCORD_OP_PING: u32 = 3u32
+pub const DISCORD_OP_PONG: u32 = 4u32
+
+priv const DISCORD_IPC_TIMEOUT_MS: u32 = 5000u32
+
+/// Session start timestamp (Unix seconds).
+@derive(std.Eq, std.Show, Copy)
+pub struct ActivityTimestamps {
+    pub start: i64,
+}
+
+/// Large and small image asset keys/URLs and tooltips.
+@derive(std.Eq, std.Show)
+pub struct ActivityAssets {
+    pub large_image: str,
+    pub large_text: str,
+    pub small_image: Option<str> = .None,
+    pub small_text: Option<str> = .None,
+}
+
+/// Party size indicator (`[current, max]`).
+@derive(std.Eq, std.Show, Copy)
+pub struct ActivityParty {
+    pub current: u8,
+    pub max: u8,
+}
+
+/// External link button shown on the Discord profile card.
+@derive(std.Eq, std.Show)
+pub struct ActivityButton {
+    pub label: str,
+    pub url: str,
+}
+
+/// Structured Discord Rich Presence activity payload.
+@derive(std.Eq, std.Show)
+pub struct ActivityPayload {
+    pub details: Option<str> = .None,
+    pub state: Option<str> = .None,
+    pub timestamps: Option<ActivityTimestamps> = .None,
+    pub assets: Option<ActivityAssets> = .None,
+    pub party: Option<ActivityParty> = .None,
+    pub buttons: Vec<ActivityButton> = [],
+}
+
+/// Encode Discord IPC v1 handshake JSON payload.
+pub fn encode_handshake_json(app_id: str) -> str {
+    "{\"v\":1,\"client_id\":\"${json_escape_str(app_id)}\"}"
+}
+
+/// Encode an `ActivityPayload` as a JSON object.
+pub fn encode_activity_json(a: ActivityPayload) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    let first: bool = true
+    if a.details is .Some(d) {
+        out.push_str("\"details\":\"${json_escape_str(d)}\"")
+        first = false
+    }
+    if a.state is .Some(s) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"state\":\"${json_escape_str(s)}\"")
+        first = false
+    }
+    if a.timestamps is .Some(ts) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"timestamps\":{\"start\":${ts.start}}")
+        first = false
+    }
+    if a.assets is .Some(ass) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"assets\":{\"large_image\":\"${json_escape_str(ass.large_image)}\",\"large_text\":\"${json_escape_str(ass.large_text)}\"")
+        if ass.small_image is .Some(si) {
+            out.push_str(",\"small_image\":\"${json_escape_str(si)}\"")
+        }
+        if ass.small_text is .Some(st) {
+            out.push_str(",\"small_text\":\"${json_escape_str(st)}\"")
+        }
+        out.push_byte(125u8)
+        first = false
+    }
+    if a.party is .Some(p) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"party\":{\"size\":[${p.current},${p.max}]}")
+        first = false
+    }
+    if !a.buttons.is_empty() {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"buttons\":[")
+        for i in 0u64..a.buttons.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let btn: ActivityButton = a.buttons[i]
+            out.push_str("{\"label\":\"${json_escape_str(btn.label)}\",\"url\":\"${json_escape_str(btn.url)}\"}")
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "{}" }
+}
+
+/// Encode a `SET_ACTIVITY` JSON command frame payload.
+pub fn encode_set_activity_json(pid: u32, nonce: str, activity: Option<ActivityPayload>) -> str {
+    let act_part: str = match activity {
+        .Some(a) => ",\"activity\":${encode_activity_json(a)}",
+        .None => "",
+    }
+    "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":$pid$act_part},\"nonce\":\"${json_escape_str(nonce)}\"}"
+}
+
+/// Connected Discord IPC client wrapping `shiv_platform.UnixStream`.
+pub linear struct DiscordIpcClient {
+    stream: shiv_platform.UnixStream,
+    nonce: u64,
+    pid: u32,
+}
+
+priv fn recv_non_ping(stream: shiv_platform.UnixStream) -> shiv_platform.DiscordFrame needs { shiv_platform.PlatformSys } fails { shiv_platform.Error } {
+    for _i in 0u64..4u64 {
+        let frame: shiv_platform.DiscordFrame = shiv_platform.discord_recv_frame(stream, DISCORD_IPC_TIMEOUT_MS)?
+        if frame.opcode == DISCORD_OP_PING {
+            shiv_platform.discord_send_frame(stream, DISCORD_OP_PONG, frame.payload, DISCORD_IPC_TIMEOUT_MS)?
+            continue
+        }
+        return frame
+    }
+    fail .Failed
+}
+
+/// Connect to the first available local Discord IPC socket and complete v1 handshake.
+pub fn discord_ipc_connect(app_id: str) -> DiscordIpcClient needs { shiv_platform.PlatformSys, std.sys.Env, std.sys.Process } fails { shiv_platform.Error } {
+    let .Some(stream) = shiv_platform.discord_connect_any(DISCORD_IPC_TIMEOUT_MS) else {
+        fail .NotFound
+    }
+    let hs: str = encode_handshake_json(app_id)
+    shiv_platform.discord_send_frame(stream, DISCORD_OP_HANDSHAKE, hs, DISCORD_IPC_TIMEOUT_MS) catch { e => {
+        shiv_platform.UnixStream.close(move stream)
+        fail e
+    } }
+    let reply: shiv_platform.DiscordFrame = recv_non_ping(stream) catch { e => {
+        shiv_platform.UnixStream.close(move stream)
+        fail e
+    } }
+    if reply.opcode == DISCORD_OP_CLOSE || reply.opcode != DISCORD_OP_FRAME || reply.payload.is_empty() {
+        shiv_platform.UnixStream.close(move stream)
+        fail .Failed
+    }
+    DiscordIpcClient {
+        stream: move stream,
+        nonce: 0u64,
+        pid: std.sys.Process.pid(),
+    }
+}
+
+/// Publish `activity` to Discord.
+pub fn DiscordIpcClient.set_activity(mut c: DiscordIpcClient, activity: ActivityPayload) needs { shiv_platform.PlatformSys } fails { shiv_platform.Error } {
+    c.nonce += 1u64
+    let cmd: str = encode_set_activity_json(c.pid, "shiv-${c.nonce}", .Some(activity.clone()))
+    shiv_platform.discord_send_frame(c.stream, DISCORD_OP_FRAME, cmd, DISCORD_IPC_TIMEOUT_MS)?
+    let reply: shiv_platform.DiscordFrame = recv_non_ping(c.stream)?
+    if reply.opcode == DISCORD_OP_CLOSE {
+        fail .Io
+    }
+}
+
+/// Clear any active Rich Presence card for this process.
+pub fn DiscordIpcClient.clear_activity(mut c: DiscordIpcClient) needs { shiv_platform.PlatformSys } fails { shiv_platform.Error } {
+    c.nonce += 1u64
+    let cmd: str = encode_set_activity_json(c.pid, "shiv-${c.nonce}", .None)
+    shiv_platform.discord_send_frame(c.stream, DISCORD_OP_FRAME, cmd, DISCORD_IPC_TIMEOUT_MS)?
+    let reply: shiv_platform.DiscordFrame = recv_non_ping(c.stream)?
+    if reply.opcode == DISCORD_OP_CLOSE {
+        fail .Io
+    }
+}
+
+/// Send a polite `OP_CLOSE` frame and close the underlying Unix socket.
+pub fn DiscordIpcClient.close(move c: DiscordIpcClient) needs { shiv_platform.PlatformSys } {
+    let DiscordIpcClient { stream, .. } = move c
+    let close_frame: Result<(), shiv_platform.Error> = try {
+        shiv_platform.discord_send_frame(stream, DISCORD_OP_CLOSE, "{}", 250u32)?
+    }
+    if close_frame is .Err(_) { () }
+    shiv_platform.UnixStream.close(move stream)
+}

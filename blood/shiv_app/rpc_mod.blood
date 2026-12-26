@@ -1,0 +1,243 @@
+/// Opt-in Discord Rich Presence controller for Deadlock gameplay.
+///
+/// Guarantees **zero idle threads** and zero CPU ticks when disabled or when
+/// Deadlock is not running. When active, a single worker parks on a `CancelSource`
+/// / `WaitFlag` between log reads, tails `game/citadel/console.log`, and publishes
+/// activity updates via `shiv_app.DiscordIpcClient`.
+namespace shiv_app
+
+pub const RPC_LOG_POLL_NS: u64 = 500_000_000u64
+pub const RPC_DISCORD_RETRY_NS: u64 = 10_000_000_000u64
+pub const RPC_TIMER_REFRESH_SECS: u64 = 5u64
+pub const RPC_MATCH_STALE_SECS: u64 = 300u64
+
+/// Current status of the Discord Rich Presence engine for UI display.
+@derive(std.Eq, std.Show)
+pub enum RpcStatus {
+    Disabled,
+    Idle,
+    WaitingForLog,
+    ConnectingDiscord { summary: str },
+    Connected { summary: str },
+}
+
+/// Snapshot of user settings and resolved Steam identity consumed by the RPC engine.
+@derive(std.Eq, std.Show, Copy)
+pub struct RpcConfig {
+    pub settings: DiscordRpcSettings = DiscordRpcSettings {},
+    pub account_id_override: Option<u32> = .None,
+    pub detected_account_id: Option<u32> = .None,
+}
+
+/// Resolve Steam3 account ID: manual override wins, then log-detected, then Steam config.
+pub fn RpcConfig.resolve_account_id(cfg: RpcConfig, log_account_id: Option<u32>) -> Option<u32> {
+    match cfg.account_id_override {
+        .Some(id) => .Some(id),
+        .None => match log_account_id {
+            .Some(id) => .Some(id),
+            .None => cfg.detected_account_id,
+        },
+    }
+}
+
+/// Desired worker lifecycle state returned by `RpcController.sync`.
+@derive(std.Eq, std.Show)
+pub enum RpcAction {
+    /// Do nothing; no worker thread should be running.
+    StayStopped { status: RpcStatus },
+    /// Signal the active worker to clear presence and exit.
+    StopWorker { status: RpcStatus },
+    /// Spawn a single worker thread targeting `console_log`.
+    StartWorker { console_log: str, generation: u64 },
+    /// Wake the already-running worker to reload updated config/path.
+    NotifyWorker { generation: u64 },
+}
+
+/// Event-loop-safe controller for the Discord Rich Presence worker.
+/// Spawns zero threads while disabled or while Deadlock is closed.
+pub struct RpcController {
+    worker_active: bool = false,
+    generation: u64 = 0u64,
+    active_log: Option<str> = .None,
+    last_status: RpcStatus = .Disabled,
+}
+
+/// Create an idle controller with no worker thread running.
+pub fn RpcController.new() -> RpcController {
+    RpcController {}
+}
+
+/// True when an RPC worker is currently active.
+pub fn RpcController.is_worker_active(ctrl: RpcController) -> bool {
+    ctrl.worker_active
+}
+
+/// Most recently reported status.
+pub fn RpcController.status(ctrl: RpcController) -> RpcStatus {
+    ctrl.last_status.clone()
+}
+
+/// Pure state-machine transition reconciling desired RPC state with worker state.
+pub fn RpcController.sync(
+    mut ctrl: RpcController,
+    game_running: bool,
+    console_log: Option<str>,
+    config: RpcConfig,
+) -> RpcAction {
+    if !config.settings.enabled {
+        let status: RpcStatus = .Disabled
+        ctrl.last_status = status.clone()
+        ctrl.active_log = .None
+        if ctrl.worker_active {
+            ctrl.worker_active = false
+            return .StopWorker { status: status }
+        }
+        return .StayStopped { status: status }
+    }
+    let .Some(log_path) = console_log else {
+        let status: RpcStatus = .Idle
+        ctrl.last_status = status.clone()
+        ctrl.active_log = .None
+        if ctrl.worker_active {
+            ctrl.worker_active = false
+            return .StopWorker { status: status }
+        }
+        return .StayStopped { status: status }
+    }
+    if !game_running {
+        let status: RpcStatus = .Idle
+        ctrl.last_status = status.clone()
+        ctrl.active_log = .None
+        if ctrl.worker_active {
+            ctrl.worker_active = false
+            return .StopWorker { status: status }
+        }
+        return .StayStopped { status: status }
+    }
+    ctrl.generation += 1u64
+    ctrl.active_log = .Some(log_path.clone())
+    if ctrl.worker_active {
+        .NotifyWorker { generation: ctrl.generation }
+    } else {
+        ctrl.worker_active = true
+        ctrl.last_status = .WaitingForLog
+        .StartWorker { console_log: log_path.clone(), generation: ctrl.generation }
+    }
+}
+
+/// Request shutdown of any active worker.
+pub fn RpcController.shutdown(mut ctrl: RpcController) -> RpcAction {
+    ctrl.active_log = .None
+    ctrl.last_status = .Disabled
+    if ctrl.worker_active {
+        ctrl.worker_active = false
+        .StopWorker { status: .Disabled }
+    } else {
+        .StayStopped { status: .Disabled }
+    }
+}
+
+/// Stateful log tailer and activity snapshot builder for one RPC worker session.
+pub struct RpcSession {
+    pub game: GameState,
+    pub log_initialized: bool = false,
+    pub log_offset: u64 = 0u64,
+    pub last_log_activity_ns: u64 = 0u64,
+    pub session_start_epoch: i64 = 0i64,
+    pub last_sent_activity: Option<ActivityPayload> = .None,
+    pub last_timer_bucket: Option<u64> = .None,
+    pub last_status: Option<RpcStatus> = .None,
+}
+
+/// Start a new RPC session anchored at `session_start_epoch`.
+pub fn RpcSession.new(session_start_epoch: i64) -> RpcSession {
+    RpcSession {
+        game: GameState.new(),
+        session_start_epoch: session_start_epoch,
+    }
+}
+
+/// Incrementally poll `log_path` and advance `GameState`.
+/// Returns `true` when the log file exists and was inspected.
+pub fn RpcSession.poll_log(mut s: RpcSession, log_path: str, now_ns: u64) -> bool needs { shiv_platform.PlatformSys, std.sys.Fs } {
+    let st_res: Result<shiv_platform.PathStat, shiv_platform.Error> = try {
+        shiv_platform.stat_path(log_path, true)?
+    }
+    let .Ok(st) = st_res else {
+        if s.log_initialized {
+            s.game.reset()
+            s.log_initialized = false
+            s.log_offset = 0u64
+        }
+        return false
+    }
+    if st.is_dir { return false }
+    let file_size: u64 = st.size
+
+    if !s.log_initialized {
+        let start: u64 = if file_size > RESYNC_BYTES { file_size - RESYNC_BYTES } else { 0u64 }
+        let (lines, next_off) = read_lines_from(log_path, start, start > 0u64)
+        s.game.enter_main_menu()
+        for i in 0u64..lines.len() {
+            process_line(lines[i], mut s.game, now_ns)
+        }
+        s.log_offset = if next_off > file_size { next_off } else { file_size }
+        s.last_log_activity_ns = now_ns
+        s.log_initialized = true
+        return true
+    }
+    if file_size < s.log_offset {
+        s.game.reset()
+        s.log_initialized = false
+        s.log_offset = 0u64
+        return true
+    }
+    if file_size > s.log_offset {
+        let (lines, next_off) = read_lines_from(log_path, s.log_offset, false)
+        for i in 0u64..lines.len() {
+            process_line(lines[i], mut s.game, now_ns)
+        }
+        s.log_offset = next_off
+        s.last_log_activity_ns = now_ns
+        return true
+    }
+    let in_match: bool = s.game.phase == .InMatch || s.game.phase == .MatchIntro
+    if in_match && now_ns >= s.last_log_activity_ns
+        && (now_ns - s.last_log_activity_ns) > (RPC_MATCH_STALE_SECS * 1_000_000_000u64)
+    {
+        s.game.reset()
+        s.log_initialized = false
+        s.log_offset = 0u64
+        s.last_log_activity_ns = now_ns
+    }
+    true
+}
+
+/// Build the next activity payload and whether it differs from the last sent payload.
+pub fn RpcSession.next_activity(
+    s: RpcSession,
+    config: RpcConfig,
+    hero_asset: Option<shiv_api.HeroAsset>,
+    now_ns: u64,
+) -> (ActivityPayload, bool, Option<u64>) {
+    let elapsed_secs: Option<u64> = s.game.match_elapsed_secs(now_ns)
+    let bucket: Option<u64> = if config.settings.show_match_timer {
+        match elapsed_secs {
+            .Some(secs) => .Some(secs / RPC_TIMER_REFRESH_SECS),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let acct: Option<u32> = config.resolve_account_id(s.game.local_account_id)
+    let act: ActivityPayload = build_activity(
+        s.game,
+        hero_asset,
+        config.settings,
+        s.session_start_epoch,
+        acct,
+        elapsed_secs,
+    )
+    let changed: bool = s.last_sent_activity != .Some(act.clone()) || s.last_timer_bucket != bucket
+    (act, changed, bucket)
+}
