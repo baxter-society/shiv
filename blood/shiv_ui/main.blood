@@ -1,57 +1,136 @@
+/// Entry point for `shiv_ui.main`.
+/// Handles CLI dispatch via `cli_wire.blood`, single-instance forwarding,
+/// `--scene`, `--headless-render <png> [--frames N]`, `--size WxH`, `--scale S`,
+/// `--bench`, and live native GPU window execution with zero unbounded idle timers.
 namespace shiv_ui
 
-@derive(Copy, Eq)
-enum Msg {
-    Noop
-}
+priv const SHIV_VERSION: str = "0.1.0"
 
-@derive(Copy)
-struct State {
-    ready: bool = true
-}
-
-fn draw(s: State, mut v: ui.View<Msg>) {
-    let _ = s.ready
-    let bg = ui.Color.srgb(18, 17, 16, 1.0)
-    let surface = ui.Color.srgb(28, 26, 24, 1.0)
-    let accent = ui.Color.srgb(201, 168, 76, 1.0)
-    let text = ui.Color.srgb(238, 232, 220, 1.0)
-
-    let root = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.all(24.0) })
-    let card = v.style(ui.Style {
-        bg: .Some(surface)
-        radius: 12.0
-        pad: ui.Insets.all(20.0)
-    })
-    let title_style = v.style(ui.Style { color: .Some(accent) })
-    let body_style = v.style(ui.Style { color: .Some(text) })
-
-    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
-        v.col("card", ui.Box { gap: 8.0, style: card }) { mut v =>
-            v.text("title", "Shiv (Blood 0.0.23)", title_style)
-            v.text("body", "Native GPU UI bootstrap ready.", body_style)
+/// Build initial `ShellState` configured for an optional named showcase scene.
+pub fn state_for_scene(scene_name: Option<str>, vw: f32, vh: f32) -> ShellState {
+    let s = ShellState { stage_w: vw, stage_h: vh }
+    let .Some(name) = scene_name else { return s }
+    let low = shiv_core.ascii_lower(name.trim())
+    match low {
+        "settings-brass" | "settings" => {
+            s.screen = .Settings
+            s.boot = .Sample
+            s.prefs.theme = .BrassNoir
+            s.prefs.mode = .Dark
+        }
+        "settings-light" => {
+            s.screen = .Settings
+            s.boot = .Sample
+            s.prefs.theme = .BrassNoir
+            s.prefs.mode = .Light
+        }
+        "settings-theme-picker" => {
+            s.screen = .Settings
+            s.boot = .Sample
+            s.prefs.theme = .BrassNoir
+            theme_picker_open(mut s.settings, .BrassNoir)
+        }
+        "profiles" => {
+            s.screen = .Profiles
+            s.boot = .Sample
+            s.profiles.profiles.push(ProfileCard { id: "comp", name: "Competitive", active: false, mod_count: 14u32, enabled_count: 12u32, vault_disk_label: "420 MB" })
+            s.profiles.profiles.push(ProfileCard { id: "skins", name: "Skins Showcase", active: false, mod_count: 38u32, enabled_count: 38u32, vault_disk_label: "1.9 GB" })
+        }
+        "activity" => {
+            s.screen = .Activity
+            s.boot = .Sample
+            s.activity.queue.push(QueueItem { id: 1u64, title: "Brass HUD Pack", subtitle: "Extracting VPK entries...", progress: 0.68, status: .Running })
+            s.activity.queue.push(QueueItem { id: 2u64, title: "Deadlock Sounds", subtitle: "Network timeout", progress: 0.25, status: .Failed, error_detail: "TLS handshake failed" })
+            s.activity.log.push(ActivityLogEntry { id: 1u64, time_label: "12:04", level: .Ok, message: "Switched to Default profile." })
+        }
+        "topbar" => {
+            s.screen = .Settings
+            s.boot = .Sample
+            s.settings.nav_layout = .Topbar
+        }
+        _ => {
+            s.boot = .Sample
         }
     }
+    s
 }
 
-fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    let _ = s.ready
-    match msg {
-        .Noop => {}
-    }
+priv fn on_shell(mut s: ShellState, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -> ui.Cmds<ShellMsg> {
+    update_shell(mut s, msg)
     move cmds
 }
 
-pub fn main() -> u8 {
-    provide { ui.WindowHost, shiv_platform.PlatformSys } {
-        ui.run("Shiv", 1440.0, 810.0, State {}, draw, on)
+priv fn run_headless_render(
+    s: ShellState,
+    out_path: str,
+    vw: f32,
+    vh: f32,
+    scale: f64,
+    frames: u64,
+) -> u8 needs { ui.WindowHost } {
+    let p = s.palette()
+    let mode: ui.SurfaceMode = if scale >= 1.5 { .Headless { scale: .Retina2x } } else { .Headless { scale: .Scale1x } }
+    let sh = ui.Window.open(vw, vh, "Shiv", tokens_theme_for(p), mode)
+    defer sh.close()
+    let sc = ui.Scene.open<ShellMsg>(512, vw, vh)
+    sc.prefer(.Instant)
+    let n = if frames == 0u64 { 2u64 } else { frames }
+    for _ in 0u64..n {
+        let _ = sc.step_host_with(s, mut sh, draw_shell)
     }
+    let ok = sh.screenshot(out_path)
+    if ok { 0u8 } else { 1u8 }
 }
 
-test "bootstrap scene renders headlessly" {
-    let s = State {}
-    let w = ui.Scene.open<Msg>(64, 1440.0, 810.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    assert s.ready
+priv fn try_forward_single_instance(uri: Option<str>) -> bool needs { shiv_platform.PlatformSys, std.sys.Env } {
+    let .Some(link) = uri else { return false }
+    if !shiv_platform.validate_deep_link(link) { return false }
+    let sock = shiv_platform.single_instance_socket_path()
+    let r = try { shiv_platform.forward_deep_link(sock, link, 500u32)?; true }
+    r.is_ok()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, shiv_platform.PlatformSys } {
+        let raw_args = std.os.args()
+        let parsed = shiv_app.parse_cli(raw_args.view_of(), SHIV_VERSION)
+        match parsed {
+            .Print(txt) => {
+                std.sys.Stdio.write_out(std.bytes.of_str("$txt\n")) catch { std.sys.IoError => return 1u8 }
+                0u8
+            }
+            .Fail(err) => {
+                std.sys.Stdio.eprintln(err)
+                2u8
+            }
+            .Command(cmd) => {
+                let out = run_cli_command(cmd)
+                if !out.stdout.is_empty() {
+                    std.sys.Stdio.write_out(std.bytes.of_str(out.stdout)) catch { std.sys.IoError => return 1u8 }
+                }
+                if !out.stderr.is_empty() {
+                    std.sys.Stdio.eprintln(out.stderr)
+                }
+                out.exit_code
+            }
+            .Run { uri, ui: opts } => {
+                if opts.bench {
+                    std.sys.Stdio.write_out(std.bytes.of_str("shiv bench: use Wave 4 perf-bench harness.\n")) catch { std.sys.IoError => return 1u8 }
+                    return 0u8
+                }
+                if !opts.is_headless_or_scene() && try_forward_single_instance(uri) {
+                    return 0u8
+                }
+                let (w_u32, h_u32) = opts.size ?? (1280u32, 800u32)
+                let vw = w_u32.to_f32()
+                let vh = h_u32.to_f32()
+                let scale = opts.scale ?? 1.0
+                let s = state_for_scene(opts.scene, vw, vh)
+                if opts.headless_render is .Some(png_path) {
+                    return run_headless_render(s, png_path, vw, vh, scale, opts.frames)
+                }
+                ui.run("Shiv", vw, vh, s, draw_shell, on_shell)
+            }
+        }
+    }
 }
