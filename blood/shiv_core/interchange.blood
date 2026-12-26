@@ -1,0 +1,1419 @@
+/// Deadlock Mod Interchange v1 bundle reader/writer.
+///
+/// An export is a folder holding `mod-interchange.json` and VPKs under `files/`.
+/// A bundle is treated as untrusted input: file paths must stay inside the bundle
+/// with no symlinks, checksums and sizes are verified, and a ledger at
+/// `<addons>/.shiv/interchange.json` prevents duplicate re-imports.
+namespace shiv_core
+
+pub const INTERCHANGE_MANIFEST: str = "mod-interchange.json"
+pub const INTERCHANGE_FORMAT: str = "deadlock-mod-interchange"
+pub const INTERCHANGE_VERSION: u32 = 1u32
+pub const INTERCHANGE_EXPORT_PREFIX: str = "deadlock-mods-export-"
+priv const MAX_MANIFEST_BYTES: u64 = 16_777_216u64 // 16 MiB
+
+/// Errors returned while inspecting, exporting, or importing Interchange v1 bundles.
+@derive(Eq, Show)
+pub enum InterchangeError {
+    NotABundle { path: str }
+    Version { version: u32 }
+    WrongFormat { format: str }
+    Io { path: str, detail: str }
+    Parse { path: str, detail: str }
+    DestinationExists { path: str }
+    GameRunning
+    Install { err: InstallError }
+    Sidecar { err: SidecarError }
+}
+
+pub fn InterchangeError.message(e: InterchangeError) -> str {
+    match e {
+        .NotABundle { path } => "$path is not an interchange bundle: expected a folder or mod-interchange.json"
+        .Version { version } => "the bundle is version $version; Shiv reads version 1"
+        .WrongFormat { format } => "the manifest says format '$format', not '$INTERCHANGE_FORMAT'"
+        .Io { path, detail } => "io error on $path: $detail"
+        .Parse { path, detail } => "could not read $path: $detail"
+        .DestinationExists { path } => "$path already holds a bundle"
+        .GameRunning => "cannot import while Deadlock is running"
+        .Install { err } => err.message()
+        .Sidecar { err } => err.message()
+    }
+}
+
+@derive(Eq, Show)
+pub struct InterchangeSourceInfo {
+    pub manager: str
+    pub manager_version: Option<str> = .None
+    pub profile_name: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct InterchangeOrigin {
+    pub provider: str
+    pub submission_type: Option<str> = .None
+    pub submission_id: Option<str> = .None
+    pub file_id: Option<i64> = .None
+    pub file_name: Option<str> = .None
+    pub local_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct InterchangeFile {
+    pub name: str
+    pub path: str
+    pub sha256: Option<str> = .None
+    pub size: Option<u64> = .None
+    pub selected: bool = true
+}
+
+@derive(Eq, Show)
+pub struct InterchangeMod {
+    pub key: str
+    pub name: str
+    pub enabled: bool = false
+    pub order: i64 = 0i64
+    pub origin: Option<InterchangeOrigin> = .None
+    pub author: Option<str> = .None
+    pub description: Option<str> = .None
+    pub category: Option<str> = .None
+    pub hero: Option<str> = .None
+    pub thumbnail_url: Option<str> = .None
+    pub link: Option<str> = .None
+    pub nsfw: Option<bool> = .None
+    pub files: Vec<InterchangeFile> = []
+    pub extensions_json: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct InterchangeProfileEntry {
+    pub mod_key: str
+    pub enabled: bool = false
+    pub order: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub struct InterchangeProfile {
+    pub key: str
+    pub name: str
+    pub active: bool = false
+    pub description: Option<str> = .None
+    pub mods: Vec<InterchangeProfileEntry> = []
+    pub crosshair_key: Option<str> = .None
+    pub autoexec: Option<Vec<str>> = .None
+}
+
+@derive(Eq, Show)
+pub struct InterchangeCrosshair {
+    pub key: str
+    pub name: str
+    pub active: bool = false
+    pub convars: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct InterchangeDocument {
+    pub format: str
+    pub version: u32
+    pub created_at: Option<str> = .None
+    pub source: Option<InterchangeSourceInfo> = .None
+    pub contents: Option<Vec<str>> = .None
+    pub mods: Vec<InterchangeMod> = []
+    pub profiles: Vec<InterchangeProfile> = []
+    pub crosshairs: Vec<InterchangeCrosshair> = []
+    pub warnings: Vec<str> = []
+}
+
+/// Result of `interchange_read_manifest`.
+@derive(Eq, Show)
+pub struct LoadedManifest {
+    pub dir: str
+    pub doc: InterchangeDocument
+}
+
+/// A `GameBanana` reference supplied by the caller when exporting a catalog mod.
+@derive(Eq, Show)
+pub struct RemoteRef {
+    pub submission_id: str
+    pub is_audio: bool
+}
+
+/// Report item pairing `(mod_name, reason)`.
+@derive(Eq, Show)
+pub struct SkippedEntry {
+    pub name: str
+    pub reason: str
+}
+
+/// Result of an Interchange bundle export.
+@derive(Eq, Show)
+pub struct ExportReport {
+    pub root: str
+    pub exported: Vec<str> = []
+    pub skipped: Vec<SkippedEntry> = []
+}
+
+/// Preview summary of an Interchange bundle manifest before importing.
+@derive(Eq, Show)
+pub struct BundlePreview {
+    pub root: str
+    pub manager: str
+    pub profile_name: Option<str> = .None
+    pub mod_count: u64 = 0u64
+    pub enabled_count: u64 = 0u64
+    pub profile_count: u64 = 0u64
+    pub crosshair_count: u64 = 0u64
+    pub warnings: Vec<str> = []
+}
+
+/// Result of an Interchange bundle import.
+@derive(Eq, Show)
+pub struct ImportReport {
+    pub installed: Vec<str> = []
+    pub adopted: Vec<str> = []
+    pub skipped: Vec<SkippedEntry> = []
+}
+
+// ============================================================================
+// Bundle path validation & manifest I/O
+// ============================================================================
+
+/// Resolve the folder holding `mod-interchange.json` from a bundle dir or manifest path.
+pub fn interchange_bundle_dir(path: str) -> str needs { std.sys.Fs } fails { InterchangeError } {
+    if is_file_path(path) {
+        if path_basename(path) == INTERCHANGE_MANIFEST {
+            if (path_parent(path)) is .Some(par) {
+                return par
+            }
+        }
+        fail .NotABundle { path: path.clone() }
+    }
+    if is_file_path(std.path.join(path, INTERCHANGE_MANIFEST)) {
+        return path.clone()
+    }
+    fail .NotABundle { path: path.clone() }
+}
+
+/// Resolve a relative manifest file path against `dir`, refusing absolute paths,
+/// backslashes, empty/`.`/`..` segments, control characters, and symlinks below `dir`.
+pub fn interchange_bundle_file(dir: str, rel_path: str) -> Option<str> needs { std.sys.Fs } {
+    if rel_path.is_empty() || rel_path.contains("\\") || rel_path.starts_with("/") {
+        return .None
+    }
+    for i in 0u64..rel_path.len() {
+        let b = rel_path.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return .None }
+    }
+    let segs = rel_path.split("/")
+    let cur = dir.clone()
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .None
+        }
+        cur = std.path.join(cur, seg)
+        if ((try std.sys.Fs.lstat(cur))) is .Ok(st) {
+            if st.kind == .Symlink { return .None }
+        }
+    }
+    if path_exists(cur) {
+        if ((try std.sys.Fs.resolve(dir))) is .Ok(real_root) {
+            if ((try std.sys.Fs.resolve(cur))) is .Ok(real_target) {
+                let norm_root = trim_end_slashes(real_root)
+                if real_target != norm_root && !real_target.starts_with("$norm_root/") {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some(cur)
+}
+
+// ============================================================================
+// JSON helpers (camelCase wire format)
+// ============================================================================
+
+priv fn ic_push_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+priv fn ic_push_key(mut out: std.bytes.Bytes, mut first: bool, key: str) {
+    if !first { out.push_byte(44u8) } else { first = false }
+    ic_push_str(mut out, key)
+    out.push_byte(58u8)
+}
+
+priv fn ic_push_opt_str(mut out: std.bytes.Bytes, mut first: bool, key: str, val: Option<str>) {
+    if val is .Some(s) {
+        ic_push_key(mut out, mut first, key)
+        ic_push_str(mut out, s)
+    }
+}
+
+priv fn ic_push_opt_bool(mut out: std.bytes.Bytes, mut first: bool, key: str, val: Option<bool>) {
+    if val is .Some(b) {
+        ic_push_key(mut out, mut first, key)
+        out.push_str(if b { "true" } else { "false" })
+    }
+}
+
+priv fn ic_push_opt_u64(mut out: std.bytes.Bytes, mut first: bool, key: str, val: Option<u64>) {
+    if val is .Some(n) {
+        ic_push_key(mut out, mut first, key)
+        out.push_u64(n)
+    }
+}
+
+priv fn ic_push_opt_i64(mut out: std.bytes.Bytes, mut first: bool, key: str, val: Option<i64>) {
+    if val is .Some(n) {
+        ic_push_key(mut out, mut first, key)
+        out.push_i64(n)
+    }
+}
+
+priv fn ic_push_str_vec(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte(91u8)
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        ic_push_str(mut out, items[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn encode_interchange_doc(doc: InterchangeDocument) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    ic_push_key(mut out, mut first, "format")
+    ic_push_str(mut out, doc.format)
+    ic_push_key(mut out, mut first, "version")
+    out.push_u64(doc.version.to_u64())
+    ic_push_opt_str(mut out, mut first, "createdAt", doc.created_at)
+    if (doc.source) is .Some(src) {
+        ic_push_key(mut out, mut first, "source")
+        out.push_byte(123u8)
+        let sf = true
+        ic_push_key(mut out, mut sf, "manager")
+        ic_push_str(mut out, src.manager)
+        ic_push_opt_str(mut out, mut sf, "managerVersion", src.manager_version)
+        ic_push_opt_str(mut out, mut sf, "profileName", src.profile_name)
+        out.push_byte(125u8)
+    }
+    if (doc.contents) is .Some(cnt) {
+        ic_push_key(mut out, mut first, "contents")
+        ic_push_str_vec(mut out, cnt.view_of())
+    }
+    ic_push_key(mut out, mut first, "mods")
+    out.push_byte(91u8)
+    for i in 0u64..doc.mods.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m = doc.mods[i]
+        out.push_byte(123u8)
+        let mf = true
+        ic_push_key(mut out, mut mf, "key")
+        ic_push_str(mut out, m.key)
+        ic_push_key(mut out, mut mf, "name")
+        ic_push_str(mut out, m.name)
+        ic_push_key(mut out, mut mf, "enabled")
+        out.push_str(if m.enabled { "true" } else { "false" })
+        ic_push_key(mut out, mut mf, "order")
+        out.push_i64(m.order)
+        if (m.origin) is .Some(o) {
+            ic_push_key(mut out, mut mf, "origin")
+            out.push_byte(123u8)
+            let of = true
+            ic_push_key(mut out, mut of, "provider")
+            ic_push_str(mut out, o.provider)
+            ic_push_opt_str(mut out, mut of, "submissionType", o.submission_type)
+            ic_push_opt_str(mut out, mut of, "submissionId", o.submission_id)
+            ic_push_opt_i64(mut out, mut of, "fileId", o.file_id)
+            ic_push_opt_str(mut out, mut of, "fileName", o.file_name)
+            ic_push_opt_str(mut out, mut of, "localId", o.local_id)
+            out.push_byte(125u8)
+        }
+        ic_push_opt_str(mut out, mut mf, "author", m.author)
+        ic_push_opt_str(mut out, mut mf, "description", m.description)
+        ic_push_opt_str(mut out, mut mf, "category", m.category)
+        ic_push_opt_str(mut out, mut mf, "hero", m.hero)
+        ic_push_opt_str(mut out, mut mf, "thumbnailUrl", m.thumbnail_url)
+        ic_push_opt_str(mut out, mut mf, "link", m.link)
+        ic_push_opt_bool(mut out, mut mf, "nsfw", m.nsfw)
+        ic_push_key(mut out, mut mf, "files")
+        out.push_byte(91u8)
+        for j in 0u64..m.files.len() {
+            if j > 0u64 { out.push_byte(44u8) }
+            let f = m.files[j]
+            out.push_byte(123u8)
+            let ff = true
+            ic_push_key(mut out, mut ff, "name")
+            ic_push_str(mut out, f.name)
+            ic_push_key(mut out, mut ff, "path")
+            ic_push_str(mut out, f.path)
+            ic_push_opt_str(mut out, mut ff, "sha256", f.sha256)
+            ic_push_opt_u64(mut out, mut ff, "size", f.size)
+            ic_push_key(mut out, mut ff, "selected")
+            out.push_str(if f.selected { "true" } else { "false" })
+            out.push_byte(125u8)
+        }
+        out.push_byte(93u8)
+        if (m.extensions_json) is .Some(ej) {
+            ic_push_key(mut out, mut mf, "extensions")
+            out.push_str(ej)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+
+    if !doc.profiles.is_empty() {
+        ic_push_key(mut out, mut first, "profiles")
+        out.push_byte(91u8)
+        for i in 0u64..doc.profiles.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let p = doc.profiles[i]
+            out.push_byte(123u8)
+            let pf = true
+            ic_push_key(mut out, mut pf, "key")
+            ic_push_str(mut out, p.key)
+            ic_push_key(mut out, mut pf, "name")
+            ic_push_str(mut out, p.name)
+            ic_push_key(mut out, mut pf, "active")
+            out.push_str(if p.active { "true" } else { "false" })
+            ic_push_opt_str(mut out, mut pf, "description", p.description)
+            ic_push_key(mut out, mut pf, "mods")
+            out.push_byte(91u8)
+            for j in 0u64..p.mods.len() {
+                if j > 0u64 { out.push_byte(44u8) }
+                let pe = p.mods[j]
+                out.push_byte(123u8)
+                let pef = true
+                ic_push_key(mut out, mut pef, "modKey")
+                ic_push_str(mut out, pe.mod_key)
+                ic_push_key(mut out, mut pef, "enabled")
+                out.push_str(if pe.enabled { "true" } else { "false" })
+                ic_push_key(mut out, mut pef, "order")
+                out.push_i64(pe.order)
+                out.push_byte(125u8)
+            }
+            out.push_byte(93u8)
+            ic_push_opt_str(mut out, mut pf, "crosshairKey", p.crosshair_key)
+            if (p.autoexec) is .Some(ax) {
+                ic_push_key(mut out, mut pf, "autoexec")
+                ic_push_str_vec(mut out, ax.view_of())
+            }
+            out.push_byte(125u8)
+        }
+        out.push_byte(93u8)
+    }
+
+    if !doc.crosshairs.is_empty() {
+        ic_push_key(mut out, mut first, "crosshairs")
+        out.push_byte(91u8)
+        for i in 0u64..doc.crosshairs.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let ch = doc.crosshairs[i]
+            out.push_byte(123u8)
+            let cf = true
+            ic_push_key(mut out, mut cf, "key")
+            ic_push_str(mut out, ch.key)
+            ic_push_key(mut out, mut cf, "name")
+            ic_push_str(mut out, ch.name)
+            ic_push_key(mut out, mut cf, "active")
+            out.push_str(if ch.active { "true" } else { "false" })
+            ic_push_key(mut out, mut cf, "convars")
+            out.push_byte(123u8)
+            let raw_keys = ch.convars.keys_view()
+            let sk: Vec<str> = []
+            for k in 0u64..raw_keys.len() { sk.push(raw_keys[k].clone()) }
+            sk.sort()
+            for k in 0u64..sk.len() {
+                if k > 0u64 { out.push_byte(44u8) }
+                ic_push_str(mut out, sk[k])
+                out.push_byte(58u8)
+                ic_push_str(mut out, ch.convars.lookup(sk[k]) ?? "")
+            }
+            out.push_str("}}")
+        }
+        out.push_byte(93u8)
+    }
+
+    if !doc.warnings.is_empty() {
+        ic_push_key(mut out, mut first, "warnings")
+        ic_push_str_vec(mut out, doc.warnings.view_of())
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+priv fn ic_opt_str(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) { .Some(x) => x.as_str(), .None => .None }
+}
+
+priv fn ic_parse_doc(bytes: [u8], manifest: str) -> InterchangeDocument fails { InterchangeError } {
+    let root = std.json.Value.parse_bytes(bytes) catch {
+        e => fail .Parse { path: manifest.clone(), detail: e.format() },
+    }
+    let .Some(format) = ic_opt_str(root, "format") else {
+        fail .Parse { path: manifest.clone(), detail: "missing format field" }
+    }
+    let ver_opt: Option<u64> = match root.get_view("version") { .Some(x) => x.as_u64(), .None => Option.None }
+    let .Some(ver_u64) = ver_opt else {
+        fail .Parse { path: manifest.clone(), detail: "missing version field" }
+    }
+    let created_at = ic_opt_str(root, "createdAt")
+    let source: Option<InterchangeSourceInfo> = match root.get_view("source") {
+        .Some(.Null) => .None
+        .Some(sv) => {
+            let .Some(mgr) = ic_opt_str(sv, "manager") else {
+                fail .Parse { path: manifest.clone(), detail: "source.manager must be a string" }
+            }
+            .Some(InterchangeSourceInfo {
+                manager: mgr
+                manager_version: ic_opt_str(sv, "managerVersion")
+                profile_name: ic_opt_str(sv, "profileName")
+            })
+        }
+        .None => .None
+    }
+    let contents: Option<Vec<str>> = match root.get_view("contents") {
+        .Some(.List { items }) => {
+            let cs: Vec<str> = []
+            for i in 0u64..items.len() {
+                if (items[i].as_str()) is .Some(s) { cs.push(s) }
+            }
+            .Some(cs)
+        }
+        _ => .None
+    }
+
+    let mods: Vec<InterchangeMod> = []
+    if (root.get_view("mods")) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let mv = items[i]
+            let .Some(key) = ic_opt_str(mv, "key") else {
+                fail .Parse { path: manifest.clone(), detail: "mod.key must be a string" }
+            }
+            let .Some(name) = ic_opt_str(mv, "name") else {
+                fail .Parse { path: manifest.clone(), detail: "mod.name must be a string" }
+            }
+            let enabled = match mv.get_view("enabled") { .Some(x) => x.as_bool() ?? false, .None => false }
+            let order = match mv.get_view("order") { .Some(x) => x.as_i64() ?? 0i64, .None => 0i64 }
+            let origin: Option<InterchangeOrigin> = match mv.get_view("origin") {
+                .Some(.Null) => .None
+                .Some(ov) => match ic_opt_str(ov, "provider") {
+                    .Some(provider) => .Some(InterchangeOrigin {
+                        provider
+                        submission_type: ic_opt_str(ov, "submissionType")
+                        submission_id: ic_opt_str(ov, "submissionId")
+                        file_id: match ov.get_view("fileId") { .Some(x) => x.as_i64(), .None => .None }
+                        file_name: ic_opt_str(ov, "fileName")
+                        local_id: ic_opt_str(ov, "localId")
+                    })
+                    .None => .None
+                }
+                .None => .None
+            }
+            let files: Vec<InterchangeFile> = []
+            if (mv.get_view("files")) is .Some(.List { items: fitems }) {
+                for j in 0u64..fitems.len() {
+                    let fv = fitems[j]
+                    let .Some(fname) = ic_opt_str(fv, "name") else { continue }
+                    let .Some(fpath) = ic_opt_str(fv, "path") else { continue }
+                    files.push(InterchangeFile {
+                        name: fname
+                        path: fpath
+                        sha256: ic_opt_str(fv, "sha256")
+                        size: match fv.get_view("size") { .Some(x) => x.as_u64(), .None => .None }
+                        selected: match fv.get_view("selected") { .Some(x) => x.as_bool() ?? true, .None => true }
+                    })
+                }
+            }
+            let extensions_json: Option<str> = match mv.get_view("extensions") {
+                .Some(.Null) => Option.None
+                .Some(ev) => Option.Some(ev.encode())
+                .None => Option.None
+            }
+            mods.push(InterchangeMod {
+                key
+                name
+                enabled
+                order
+                origin
+                author: ic_opt_str(mv, "author")
+                description: ic_opt_str(mv, "description")
+                category: ic_opt_str(mv, "category")
+                hero: ic_opt_str(mv, "hero")
+                thumbnail_url: ic_opt_str(mv, "thumbnailUrl")
+                link: ic_opt_str(mv, "link")
+                nsfw: match mv.get_view("nsfw") { .Some(x) => x.as_bool(), .None => .None }
+                files: files.clone()
+                extensions_json
+            })
+        }
+    } else {
+        fail .Parse { path: manifest.clone(), detail: "missing mods array" }
+    }
+
+    let profiles: Vec<InterchangeProfile> = []
+    if (root.get_view("profiles")) is .Some(.List { items: pitems }) {
+        for i in 0u64..pitems.len() {
+            let pv = pitems[i]
+            let .Some(pkey) = ic_opt_str(pv, "key") else { continue }
+            let .Some(pname) = ic_opt_str(pv, "name") else { continue }
+            let pmods: Vec<InterchangeProfileEntry> = []
+            if (pv.get_view("mods")) is .Some(.List { items: pmitems }) {
+                for j in 0u64..pmitems.len() {
+                    let pmv = pmitems[j]
+                    let .Some(mkey) = ic_opt_str(pmv, "modKey") else { continue }
+                    pmods.push(InterchangeProfileEntry {
+                        mod_key: mkey
+                        enabled: match pmv.get_view("enabled") { .Some(x) => x.as_bool() ?? false, .None => false }
+                        order: match pmv.get_view("order") { .Some(x) => x.as_i64() ?? 0i64, .None => 0i64 }
+                    })
+                }
+            }
+            let autoexec: Option<Vec<str>> = match pv.get_view("autoexec") {
+                .Some(.List { items: aitems }) => {
+                    let ax: Vec<str> = []
+                    for j in 0u64..aitems.len() {
+                        if (aitems[j].as_str()) is .Some(s) { ax.push(s) }
+                    }
+                    .Some(ax)
+                }
+                _ => .None
+            }
+            profiles.push(InterchangeProfile {
+                key: pkey
+                name: pname
+                active: match pv.get_view("active") { .Some(x) => x.as_bool() ?? false, .None => false }
+                description: ic_opt_str(pv, "description")
+                mods: pmods
+                crosshair_key: ic_opt_str(pv, "crosshairKey")
+                autoexec
+            })
+        }
+    }
+
+    let crosshairs: Vec<InterchangeCrosshair> = []
+    if (root.get_view("crosshairs")) is .Some(.List { items: citems }) {
+        for i in 0u64..citems.len() {
+            let cv = citems[i]
+            let .Some(ckey) = ic_opt_str(cv, "key") else { continue }
+            let .Some(cname) = ic_opt_str(cv, "name") else { continue }
+            let convars: Map<str, str> = Map.new()
+            if (cv.get_view("convars")) is .Some(.Object { keys, values }) {
+                for j in 0u64..keys.len() {
+                    if (values[j].as_str()) is .Some(vs) {
+                        convars.insert(keys[j].clone(), vs)
+                    }
+                }
+            }
+            crosshairs.push(InterchangeCrosshair {
+                key: ckey
+                name: cname
+                active: match cv.get_view("active") { .Some(x) => x.as_bool() ?? false, .None => false }
+                convars
+            })
+        }
+    }
+
+    let warnings: Vec<str> = []
+    if (root.get_view("warnings")) is .Some(.List { items: witems }) {
+        for i in 0u64..witems.len() {
+            if (witems[i].as_str()) is .Some(s) { warnings.push(s) }
+        }
+    }
+
+    InterchangeDocument {
+        format
+        version: ver_u64.to_u32()
+        created_at
+        source
+        contents
+        mods
+        profiles
+        crosshairs: crosshairs.clone()
+        warnings
+    }
+}
+
+/// Read and validate the manifest of the bundle at `path`.
+pub fn interchange_read_manifest(path: str) -> LoadedManifest needs { std.sys.Fs } fails { InterchangeError } {
+    let dir = interchange_bundle_dir(path)?
+    let manifest = std.path.join(dir, INTERCHANGE_MANIFEST)
+    let bytes = read_regular_bytes_limited(manifest, MAX_MANIFEST_BYTES) catch {
+        e => fail .Io { path: manifest, detail: e.message() },
+    }
+    let doc = ic_parse_doc(bytes.view_of(), manifest)?
+    if doc.format != INTERCHANGE_FORMAT {
+        fail .WrongFormat { format: doc.format }
+    }
+    if doc.version != INTERCHANGE_VERSION {
+        fail .Version { version: doc.version }
+    }
+    LoadedManifest { dir, doc }
+}
+
+/// Read the manifest of `path` and summarize its contents without hashing or copying VPKs.
+pub fn interchange_inspect(path: str) -> BundlePreview needs { std.sys.Fs } fails { InterchangeError } {
+    let loaded = interchange_read_manifest(path)?
+    let manager = ""
+    let profile_name: Option<str> = .None
+    if (loaded.doc.source) is .Some(s) {
+        manager = s.manager.clone()
+        if (s.profile_name) is .Some(pn) {
+            let t = pn.trim()
+            if !t.is_empty() { profile_name = .Some(t) }
+        }
+    }
+    let enabled_count: u64 = 0u64
+    for i in 0u64..loaded.doc.mods.len() {
+        if loaded.doc.mods[i].enabled { enabled_count += 1u64 }
+    }
+    BundlePreview {
+        root: loaded.dir
+        manager
+        profile_name
+        mod_count: loaded.doc.mods.len()
+        enabled_count
+        profile_count: loaded.doc.profiles.len()
+        crosshair_count: loaded.doc.crosshairs.len()
+        warnings: loaded.doc.warnings
+    }
+}
+
+// ============================================================================
+// Export
+// ============================================================================
+
+priv fn ic_slug(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let is_alnum = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        if is_alnum {
+            out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+            dash = false
+        } else if !dash && out.len() > 0u64 {
+            out.push_byte(45u8)
+            dash = true
+        }
+    }
+    let s = out.to_str() ?? "mod"
+    while s.ends_with("-") {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    if s.is_empty() { "mod" } else { s }
+}
+
+priv fn ic_unique_folder(root: str) -> str needs { std.sys.Fs } {
+    if !path_exists(root) { return root.clone() }
+    let parent = path_parent(root) ?? ""
+    let stem = path_basename(root)
+    for bump in 1u64..1000u64 {
+        let candidate = std.path.join(parent, "$stem-$bump")
+        if !path_exists(candidate) { return candidate }
+    }
+    root.clone()
+}
+
+priv fn ic_sha256_file(path: str) -> str needs { std.sys.Fs } fails { InterchangeError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail .Io { path: path.clone(), detail: e.kind.message() },
+    }
+    shiv_api.sha256_hex(bytes.view_of())
+}
+
+priv fn ic_copy_and_hash(src: str, dst: str) -> (str, u64) needs { std.sys.Fs } fails { InterchangeError } {
+    let data = std.sys.Fs.read(src) catch {
+        e => fail .Io { path: src.clone(), detail: e.kind.message() },
+    }
+    let sha = shiv_api.sha256_hex(data.view_of())
+    let size = data.len()
+    write_atomic(dst, data.view_of()) catch {
+        e => fail .Io { path: dst.clone(), detail: e.message() },
+    }
+    (sha, size)
+}
+
+priv fn ic_relative_slash(file: str, root: str) -> str {
+    let nf = slash_normalize(file)
+    let nr = trim_end_slashes(slash_normalize(root))
+    if nf.starts_with("$nr/") {
+        nf[(nr.len() + 1u64)..nf.len()].clone()
+    } else {
+        nf
+    }
+}
+
+priv fn ic_export_mod_files(
+    m: InstalledMod,
+    dir: str,
+    root: str,
+) -> Vec<InterchangeFile> needs { std.sys.Fs } fails { InterchangeError } {
+    let files: Vec<InterchangeFile> = []
+    for i in 0u64..m.vpks.len() {
+        let vpk = m.vpks[i]
+        let sources: Vec<str> = [vpk.file.clone()]
+        for c in 0u64..vpk.chunks.len() {
+            sources.push(vpk.chunks[c].clone())
+        }
+        for s in 0u64..sources.len() {
+            let src = sources[s].clone()
+            let raw = path_basename(src)
+            if raw.is_empty() {
+                fail .Io { path: src, detail: "a file has no readable name" }
+            }
+            let file_name = if raw.ends_with(DISABLED_EXT) {
+                raw[0u64..(raw.len() - DISABLED_EXT.len())].clone()
+            } else {
+                raw
+            }
+            let target = std.path.join(dir, file_name)
+            let (sha, size) = ic_copy_and_hash(src, target)?
+            files.push(InterchangeFile {
+                name: file_name
+                path: ic_relative_slash(target, root)
+                sha256: .Some(sha)
+                size: .Some(size)
+                selected: true
+            })
+        }
+    }
+    files
+}
+
+priv fn build_shiv_mod_ext_json(sc: Sidecar) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"shiv\":{\"modId\":")
+    ic_push_str(mut out, sc.mod_id)
+    if (sc.version) is .Some(v) {
+        out.push_str(",\"version\":")
+        ic_push_str(mut out, v)
+    }
+    if (sc.version_label) is .Some(vl) {
+        out.push_str(",\"versionLabel\":")
+        ic_push_str(mut out, vl)
+    }
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+priv fn build_export_entry(
+    m: InstalledMod,
+    name: str,
+    order: i64,
+    remote: Option<RemoteRef>,
+    files: Vec<InterchangeFile>,
+) -> InterchangeMod {
+    let primary_hash: Option<str> = if !files.is_empty() {
+        files[0u64].sha256.clone()
+    } else {
+        .None
+    }
+    let key = match (remote, primary_hash) {
+        (.Some(r), _) => {
+            let kind = if r.is_audio { "sound" } else { "mod" }
+            "gamebanana:$kind:${r.submission_id}"
+        }
+        (.None, .Some(h)) => "local:sha256:$h"
+        (.None, .None) => "local:"
+    }
+    let origin: Option<InterchangeOrigin> = match remote {
+        .Some(r) => .Some(InterchangeOrigin {
+            provider: "gamebanana"
+            submission_type: .Some(if r.is_audio { "sound" } else { "mod" })
+            submission_id: .Some(r.submission_id.clone())
+        })
+        .None => .None
+    }
+    match m.sidecar {
+        .Some(sc) => InterchangeMod {
+            key
+            name: name.clone()
+            enabled: m.is_enabled()
+            order
+            origin
+            description: sc.notes.clone()
+            category: sc.category.clone()
+            hero: sc.hero.clone()
+            thumbnail_url: sc.thumbnail_url.clone()
+            nsfw: sc.nsfw
+            files: files.clone()
+            extensions_json: .Some(build_shiv_mod_ext_json(sc))
+        }
+        .None => InterchangeMod {
+            key
+            name: name.clone()
+            enabled: m.is_enabled()
+            order
+            origin
+            files: files.clone()
+        }
+    }
+}
+
+/// Export `addons` into a new timestamped bundle folder inside `dest`.
+pub fn interchange_export(
+    addons: str,
+    dest: str,
+    remote_of: |str| -> Option<RemoteRef>,
+) -> ExportReport needs { std.sys.Clock, std.sys.Fs } fails { InterchangeError } {
+    interchange_export_with_extras(addons, dest, .None, [], [], remote_of)?
+}
+
+/// Export `addons` into a new timestamped bundle folder inside `dest` with optional extras.
+pub fn interchange_export_with_extras(
+    addons: str,
+    dest: str,
+    profile_name: Option<str>,
+    profiles: Vec<InterchangeProfile>,
+    crosshairs: Vec<InterchangeCrosshair>,
+    remote_of: |str| -> Option<RemoteRef>,
+) -> ExportReport needs { std.sys.Clock, std.sys.Fs } fails { InterchangeError } {
+    let stamp = unix_now_secs()
+    let root = ic_unique_folder(std.path.join(dest, "$INTERCHANGE_EXPORT_PREFIX$stamp"))
+    ensure_dir(root) catch {
+        e => fail .Io { path: root, detail: e.message() },
+    }
+    interchange_export_into_with_extras(addons, root, profile_name, profiles, crosshairs, remote_of)?
+}
+
+/// Export `addons` into an existing empty folder `root`.
+pub fn interchange_export_into(
+    addons: str,
+    root: str,
+    remote_of: |str| -> Option<RemoteRef>,
+) -> ExportReport needs { std.sys.Clock, std.sys.Fs } fails { InterchangeError } {
+    interchange_export_into_with_extras(addons, root, .None, [], [], remote_of)?
+}
+
+/// Export `addons` into `root`, optionally including `profiles` and `crosshairs` sections.
+pub fn interchange_export_into_with_extras(
+    addons: str,
+    root: str,
+    profile_name: Option<str>,
+    profiles: Vec<InterchangeProfile>,
+    crosshairs: Vec<InterchangeCrosshair>,
+    remote_of: |str| -> Option<RemoteRef>,
+) -> ExportReport needs { std.sys.Clock, std.sys.Fs } fails { InterchangeError } {
+    let manifest_path = std.path.join(root, INTERCHANGE_MANIFEST)
+    if path_exists(manifest_path) {
+        fail .DestinationExists { path: root.clone() }
+    }
+    let mods = list_mods_across_shards(addons) catch {
+        e => fail .Sidecar { err: e },
+    }
+    let files_dir = std.path.join(root, "files")
+    ensure_dir(files_dir) catch {
+        e => fail .Io { path: files_dir, detail: e.message() },
+    }
+
+    let exported: Vec<str> = []
+    let skipped: Vec<SkippedEntry> = []
+    let entries: Vec<InterchangeMod> = []
+    let order: i64 = 0i64
+
+    for i in 0u64..mods.len() {
+        let m = mods[i]
+        let name = match m.sidecar {
+            .Some(sc) => if sc.name.is_empty() { sc.mod_id.clone() } else { sc.name.clone() }
+            .None => if m.vpks.is_empty() { "" } else { path_basename(m.vpks[0u64].file) }
+        }
+        if m.vpks.is_empty() {
+            skipped.push(SkippedEntry { name, reason: "no VPK files on disk" })
+            continue
+        }
+        let folder = "${pad_u64(entries.len(), 4u64)}-${ic_slug(name)}"
+        let dir = std.path.join(files_dir, folder)
+        ensure_dir(dir) catch {
+            e => fail .Io { path: dir, detail: e.message() },
+        }
+        let files_res = try ic_export_mod_files(m, dir, root)
+        let files = match files_res {
+            .Ok(fs_list) => fs_list
+            .Err(err) => {
+                let _ = try remove_dir_all_readonly(dir)
+                skipped.push(SkippedEntry { name, reason: "could not export it: ${err.message()}" })
+                continue
+            }
+        }
+        if files.is_empty() {
+            let _ = try remove_dir_all_readonly(dir)
+            skipped.push(SkippedEntry { name, reason: "no readable VPK" })
+            continue
+        }
+        let remote: Option<RemoteRef> = match m.sidecar {
+            .Some(sc) => remote_of(sc.mod_id)
+            .None => .None
+        }
+        let entry = build_export_entry(m, name, order, remote, files)
+        order += 1i64
+        entries.push(entry)
+        exported.push(name)
+    }
+
+    let built_profiles: Vec<InterchangeProfile> = []
+    for i in 0u64..profiles.len() {
+        let prof = profiles[i].clone()
+        if prof.mods.is_empty() && !entries.is_empty() {
+            let pmods: Vec<InterchangeProfileEntry> = []
+            for j in 0u64..entries.len() {
+                pmods.push(InterchangeProfileEntry {
+                    mod_key: entries[j].key.clone()
+                    enabled: entries[j].enabled
+                    order: entries[j].order
+                })
+            }
+            prof.mods = pmods
+        }
+        built_profiles.push(prof)
+    }
+
+    let contents: Vec<str> = ["mods"]
+    if !built_profiles.is_empty() { contents.push("profiles") }
+    if !crosshairs.is_empty() { contents.push("crosshairs") }
+
+    let warnings: Vec<str> = []
+    for i in 0u64..skipped.len() {
+        warnings.push("${skipped[i].name}: ${skipped[i].reason}")
+    }
+
+    let clean_pn: Option<str> = match profile_name {
+        .Some(pn) => {
+            let t = pn.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None
+    }
+
+    let doc = InterchangeDocument {
+        format: INTERCHANGE_FORMAT
+        version: INTERCHANGE_VERSION
+        created_at: .Some(iso8601_utc(unix_now_secs()))
+        source: .Some(InterchangeSourceInfo {
+            manager: "shiv"
+            manager_version: .Some("0.1.0")
+            profile_name: clean_pn
+        })
+        contents: .Some(contents)
+        mods: entries
+        profiles: built_profiles
+        crosshairs: crosshairs.clone()
+        warnings
+    }
+
+    let compact = encode_interchange_doc(doc)
+    let opts = std.json.PrettyOptions { indent: 2u64, max_output: MAX_MANIFEST_BYTES }
+    let pretty = std.json.format_pretty_with(compact, opts) catch { std.json.Bad { .. } => compact }
+    write_atomic(manifest_path, std.bytes.of_str(pretty).view_of()) catch {
+        e => fail .Io { path: manifest_path, detail: e.message() },
+    }
+    ExportReport { root: root.clone(), exported, skipped }
+}
+
+// ============================================================================
+// Import
+// ============================================================================
+
+priv fn ic_ledger_path(addons: str) -> str {
+    std.path.join(std.path.join(addons, SIDECAR_DIR), "interchange.json")
+}
+
+priv fn ic_read_ledger(addons: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let .Ok(text) = (try read_regular_string_limited(ic_ledger_path(addons), 4_194_304u64)) else {
+        return out
+    }
+    let .Ok(val) = (try std.json.Value.parse(text)) else { return out }
+    if val is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if (values[i].as_str()) is .Some(s) {
+                out.insert(keys[i].clone(), s)
+            }
+        }
+    }
+    out
+}
+
+priv fn ic_write_ledger(addons: str, ledger: Map<str, str>) -> () needs { std.sys.Fs } fails { InterchangeError } {
+    let dir = std.path.join(addons, SIDECAR_DIR)
+    ensure_dir(dir) catch {
+        e => fail .Io { path: dir, detail: e.message() },
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let raw_keys = ledger.keys_view()
+    let sk: Vec<str> = []
+    for i in 0u64..raw_keys.len() { sk.push(raw_keys[i].clone()) }
+    sk.sort()
+    for i in 0u64..sk.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        ic_push_str(mut out, sk[i])
+        out.push_byte(58u8)
+        ic_push_str(mut out, ledger.lookup(sk[i]) ?? "")
+    }
+    out.push_byte(125u8)
+    let lp = ic_ledger_path(addons)
+    write_atomic(lp, out.view_of()) catch {
+        e => fail .Io { path: lp, detail: e.message() },
+    }
+}
+
+priv struct ValidatedBundleFile {
+    path: str
+    sha256: Option<str>
+}
+
+priv fn validate_bundle_files(
+    dir: str,
+    selected: [InterchangeFile],
+) -> Vec<ValidatedBundleFile> needs { std.sys.Fs } fails { InterchangeError } {
+    let out: Vec<ValidatedBundleFile> = []
+    for i in 0u64..selected.len() {
+        let f = selected[i]
+        let .Some(p) = interchange_bundle_file(dir, f.path) else {
+            fail .Parse { path: f.path.clone(), detail: "does not stay inside the bundle" }
+        }
+        if !is_file_path(p) {
+            fail .Io { path: f.path.clone(), detail: "missing from the bundle" }
+        }
+        if (f.size) is .Some(expected_size) {
+            let st = std.sys.Fs.lstat(p) catch {
+                e => fail .Io { path: f.path.clone(), detail: e.kind.message() },
+            }
+            if st.len != expected_size {
+                fail .Parse { path: f.path.clone(), detail: "size mismatch: got ${st.len}, declared $expected_size" }
+            }
+        }
+        let checked_hash: Option<str> = match f.sha256 {
+            .Some(expected_sha) => {
+                let actual = ic_sha256_file(p)?
+                if !eq_ascii_ci(actual, expected_sha.trim()) {
+                    fail .Parse { path: f.path.clone(), detail: "checksum mismatch" }
+                }
+                .Some(actual)
+            }
+            .None => .None
+        }
+        out.push(ValidatedBundleFile { path: p, sha256: checked_hash })
+    }
+    out
+}
+
+priv fn ic_ext_str(ext_json: Option<str>, key: str) -> Option<str> {
+    let .Some(ej) = ext_json else { return .None }
+    let .Ok(val) = (try std.json.Value.parse(ej)) else { return .None }
+    let shiv = val.get_view("shiv")?
+    let s = shiv.get_view(key)?.as_str()?
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv fn install_bundle_files(
+    addons: str,
+    m: InterchangeMod,
+    name: str,
+    preferred_id: Option<str>,
+    files: [ValidatedBundleFile],
+    permit: InstallPermit,
+) -> Sidecar needs { std.sys.Clock, std.sys.Fs } fails { InterchangeError } {
+    let mod_id = match preferred_id {
+        .Some(id) => id.clone()
+        .None => new_local_id(addons)
+    }
+    let dir_files: Vec<str> = []
+    for i in 0u64..files.len() {
+        dir_files.push(files[i].path.clone())
+    }
+    let alloc = pak_slot_allocate_shard_slots(addons, dir_files.len(), permit) catch {
+        e => fail .Install { err: .Addons { err: e } },
+    }
+    ensure_dir(alloc.dir) catch {
+        e => fail .Io { path: alloc.dir, detail: e.message() },
+    }
+    let placed_names: Vec<str> = []
+    for i in 0u64..dir_files.len() {
+        let slot = alloc.slots[i]
+        let enabled_name = "pak${pad_u64(slot.to_u64(), 2u64)}_dir.vpk"
+        let disk_name = if m.enabled { enabled_name.clone() } else { "$enabled_name$DISABLED_EXT" }
+        let dst = std.path.join(alloc.dir, disk_name)
+        copy_file_atomic(dir_files[i], dst) catch {
+            e => fail .Io { path: dst, detail: e.message() },
+        }
+        placed_names.push(enabled_name)
+    }
+    let sc = Sidecar {
+        mod_id
+        name: name.clone()
+        version: ic_ext_str(m.extensions_json, "version")
+        version_label: ic_ext_str(m.extensions_json, "versionLabel")
+        thumbnail_url: match m.thumbnail_url {
+            .Some(u) => if u.is_empty() { .None } else { .Some(u.clone()) }
+            .None => .None
+        }
+        vpks: placed_names
+        nsfw: .Some(m.nsfw ?? false)
+        hero: m.hero.clone()
+        category: m.category.clone()
+        notes: match m.description {
+            .Some(d) => if d.trim().is_empty() { .None } else { .Some(d.clone()) }
+            .None => .None
+        }
+    }
+    sidecar_write(alloc.dir, sc.clone()) catch {
+        e => fail .Sidecar { err: e },
+    }
+    sc
+}
+
+priv struct UnmanagedFileRef {
+    vpk_idx: u64
+    path: str
+}
+
+/// Import the bundle at `path` into `paths.addons`.
+pub fn interchange_import(
+    path: str,
+    paths: GamePaths,
+    game_running: bool,
+    known: |str| -> Option<str>,
+) -> ImportReport needs { std.sys.Clock, std.sys.Fs } fails { InterchangeError } {
+    interchange_import_into(path, paths.addons, game_running, known)?
+}
+
+/// Import the bundle at `path` into a target `addons` directory.
+pub fn interchange_import_into(
+    path: str,
+    addons: str,
+    game_running: bool,
+    known: |str| -> Option<str>,
+) -> ImportReport needs { std.sys.Clock, std.sys.Fs } fails { InterchangeError } {
+    let loaded = interchange_read_manifest(path)?
+    if game_running {
+        fail .GameRunning
+    }
+    let guard = InstallGuard.acquire(addons) catch {
+        e => fail .Install { err: e },
+    }
+    let permit = guard.permit()
+    let ledger = ic_read_ledger(addons)
+    let installed: Vec<str> = []
+    let adopted: Vec<str> = []
+    let skipped: Vec<SkippedEntry> = []
+
+    let mods = loaded.doc.mods
+    mods.sort_by { a, b => a.order.cmp(b.order) }
+
+    // Snapshot unmanaged VPKs for in-place byte-exact adoption.
+    let unmanaged_vpks: Vec<InstalledVpk> = []
+    let pool_files: Vec<UnmanagedFileRef> = []
+    let pool_used: Vec<bool> = []
+    let pool_hashes: Vec<Option<str>> = []
+    let existing = list_mods(addons) catch {
+        e => {
+            guard.release()
+            fail .Sidecar { err: e }
+        }
+    }
+    for i in 0u64..existing.len() {
+        if existing[i].sidecar.is_none() {
+            for j in 0u64..existing[i].vpks.len() {
+                let v = existing[i].vpks[j]
+                let vidx = unmanaged_vpks.len()
+                unmanaged_vpks.push(v.clone())
+                pool_files.push(UnmanagedFileRef { vpk_idx: vidx, path: v.file.clone() })
+                pool_used.push(false)
+                pool_hashes.push(.None)
+                for c in 0u64..v.chunks.len() {
+                    pool_files.push(UnmanagedFileRef { vpk_idx: vidx, path: v.chunks[c].clone() })
+                    pool_used.push(false)
+                    pool_hashes.push(.None)
+                }
+            }
+        }
+    }
+
+    for i in 0u64..mods.len() {
+        let m = mods[i]
+        let name = if m.name.trim().is_empty() { "Unnamed mod" } else { m.name.trim() }
+        let selected: Vec<InterchangeFile> = []
+        for f in 0u64..m.files.len() {
+            if m.files[f].selected {
+                selected.push(m.files[f].clone())
+            }
+        }
+        if selected.is_empty() {
+            skipped.push(SkippedEntry { name, reason: "no selected VPK files in the bundle" })
+            continue
+        }
+
+        let mine_raw = ic_ext_str(m.extensions_json, "modId")
+        let mine: Option<str> = match mine_raw {
+            .Some(id) => {
+                if !is_local_mod_id(id) {
+                    .Some(id)
+                } else {
+                    match (try sidecar_read(addons, id)) {
+                        .Ok(.Some(sc)) => if sc.name == name { .Some(id) } else { .None }
+                        _ => .None
+                    }
+                }
+            }
+            .None => .None
+        }
+        let known_id = known(m.key)
+        let existing_id: Option<str> = match known_id {
+            .Some(id) => .Some(id.clone())
+            .None => match ledger.lookup(m.key) {
+                .Some(id) => .Some(id)
+                .None => mine.clone()
+            }
+        }
+        let already = match existing_id {
+            .Some(id) => match (try sidecar_read(addons, id)) {
+                .Ok(.Some(_)) => true
+                _ => false
+            }
+            .None => false
+        }
+        if already {
+            skipped.push(SkippedEntry { name, reason: "already installed" })
+            continue
+        }
+
+        let vres = try validate_bundle_files(loaded.dir, selected.view_of())
+        let vfiles = match vres {
+            .Ok(vf) => vf
+            .Err(err) => {
+                skipped.push(SkippedEntry { name, reason: err.message() })
+                continue
+            }
+        }
+
+        // Try byte-identical in-place adoption across unmanaged VPKs.
+        let matched_pool: Vec<u64> = []
+        let all_matched = true
+        for f in 0u64..vfiles.len() {
+            let vf = vfiles[f]
+            let .Ok(st) = (try std.sys.Fs.lstat(vf.path)) else {
+                all_matched = false
+                break
+            }
+            let want_sha = match vf.sha256 {
+                .Some(h) => h.clone()
+                .None => match (try ic_sha256_file(vf.path)) {
+                    .Ok(h) => h
+                    .Err(_) => {
+                        all_matched = false
+                        break
+                    }
+                }
+            }
+            let found_idx: Option<u64> = .None
+            for p in 0u64..pool_files.len() {
+                if pool_used[p] || matched_pool.contains(p) { continue }
+                let .Ok(pst) = (try std.sys.Fs.lstat(pool_files[p].path)) else { continue }
+                if pst.len != st.len { continue }
+                let ph = match pool_hashes[p] {
+                    .Some(h) => h.clone()
+                    .None => match (try ic_sha256_file(pool_files[p].path)) {
+                        .Ok(h) => {
+                            pool_hashes[p] = .Some(h.clone())
+                            h
+                        }
+                        .Err(_) => continue
+                    }
+                }
+                if eq_ascii_ci(want_sha, ph) {
+                    found_idx = .Some(p)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(idx) => matched_pool.push(idx)
+                .None => {
+                    all_matched = false
+                    break
+                }
+            }
+        }
+
+        if all_matched && !matched_pool.is_empty() {
+            let matched_vpks: Vec<u64> = []
+            for p in 0u64..matched_pool.len() {
+                let vi = pool_files[matched_pool[p]].vpk_idx
+                if !matched_vpks.contains(vi) { matched_vpks.push(vi) }
+            }
+            let full_chunks = true
+            for v in 0u64..matched_vpks.len() {
+                let vi = matched_vpks[v]
+                let expect = 1u64 + unmanaged_vpks[vi].chunks.len()
+                let got: u64 = 0u64
+                for p in 0u64..matched_pool.len() {
+                    if pool_files[matched_pool[p]].vpk_idx == vi { got += 1u64 }
+                }
+                if got != expect {
+                    full_chunks = false
+                    break
+                }
+            }
+            if full_chunks {
+                let adopt_vpks: Vec<InstalledVpk> = []
+                for v in 0u64..matched_vpks.len() {
+                    adopt_vpks.push(unmanaged_vpks[matched_vpks[v]].clone())
+                }
+                let grp = InstalledMod { sidecar: .None, vpks: adopt_vpks }
+                if ((try sidecar_adopt(addons, grp, name, m.description.clone()))) is .Ok(sc) {
+                    for p in 0u64..matched_pool.len() {
+                        pool_used[matched_pool[p]] = true
+                    }
+                    for v in 0u64..grp.vpks.len() {
+                        if grp.vpks[v].enabled != m.enabled {
+                            let _ = try set_enabled(grp.vpks[v], m.enabled)
+                        }
+                    }
+                    ledger.insert(m.key.clone(), sc.mod_id)
+                    adopted.push(name)
+                    continue
+                }
+            }
+        }
+
+        let preferred_id: Option<str> = match known_id {
+            .Some(id) => if !is_local_mod_id(id) && is_plain_filename(id) && !id.starts_with(".") { .Some(id) } else { .None }
+            .None => match mine {
+                .Some(id) => if !is_local_mod_id(id) && is_plain_filename(id) && !id.starts_with(".") { .Some(id) } else { .None }
+                .None => .None
+            }
+        }
+        match (try install_bundle_files(addons, m, name, preferred_id, vfiles.view_of(), permit)) {
+            .Ok(sc) => {
+                ledger.insert(m.key.clone(), sc.mod_id)
+                installed.push(name)
+            }
+            .Err(err) => skipped.push(SkippedEntry { name, reason: err.message() })
+        }
+    }
+
+    let write_res = try ic_write_ledger(addons, ledger)
+    guard.release()
+    let _ = write_res?
+    ImportReport { installed, adopted, skipped }
+}
+
+/// Extract the active (or first) crosshair convar map from an interchange bundle.
+pub fn interchange_import_crosshair(path: str) -> Option<Map<str, str>> needs { std.sys.Fs } fails { InterchangeError } {
+    let loaded = interchange_read_manifest(path)?
+    if loaded.doc.crosshairs.is_empty() {
+        return .None
+    }
+    for i in 0u64..loaded.doc.crosshairs.len() {
+        if loaded.doc.crosshairs[i].active {
+            return .Some(loaded.doc.crosshairs[i].convars.clone())
+        }
+    }
+    .Some(loaded.doc.crosshairs[0u64].convars.clone())
+}

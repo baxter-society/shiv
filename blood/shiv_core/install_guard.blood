@@ -1,0 +1,89 @@
+/// Single-writer `InstallGuard` and unforgeable `InstallPermit` capability token.
+///
+/// INVARIANT: `InstallPermit` has a private field and NO public constructor outside
+/// `InstallGuard.permit()`. Every pak rename or slot allocation requires an `InstallPermit`.
+namespace shiv_core
+
+/// Common install error type shared by `install_guard`, `install`, `install_archive`,
+/// `install_place`, and `install_replace`.
+@derive(Eq, Show)
+pub enum InstallError {
+    AlreadyInstalling
+    Cancelled
+    Io { path: str, detail: str }
+    Archive { detail: str }
+    InvalidArchive { detail: str }
+    NoVpks
+    UnsupportedFormat { name: str }
+    Addons { err: AddonsError }
+    Sidecar { err: SidecarError }
+    NotInstalled { mod_id: str }
+    PathTraversal { path: str }
+    TooLarge { limit: u64 }
+}
+
+pub fn InstallError.message(e: InstallError) -> str {
+    match e {
+        .AlreadyInstalling => "another install is already in progress"
+        .Cancelled => "install was cancelled"
+        .Io { path, detail } => "io error on $path: $detail"
+        .Archive { detail } => "archive error: $detail"
+        .InvalidArchive { detail } => "invalid archive: $detail"
+        .NoVpks => "no VPK files found in source"
+        .UnsupportedFormat { name } => "unsupported format: $name"
+        .Addons { err } => err.message()
+        .Sidecar { err } => err.message()
+        .NotInstalled { mod_id } => "mod $mod_id is not installed"
+        .PathTraversal { path } => "refused unsafe archive entry path: $path"
+        .TooLarge { limit } => "archive exceeds byte limit ($limit)"
+    }
+}
+
+/// Unforgeable proof that an `InstallGuard` is held.
+///
+/// Copyable within one guard's scope so every pak change shares the guard;
+/// cannot be forged by external crates because `_seal` is `priv`.
+@derive(Copy, Eq, Show)
+pub struct InstallPermit {
+    priv _seal: u64
+}
+
+/// Holds an exclusive cross-process file lock on `<addons>/.shiv/lock` until released.
+pub linear struct InstallGuard {
+    priv lock: std.sys.Fs.Lock
+    priv addons: str
+    priv seal: u64
+}
+
+/// Acquire the exclusive install lock on `<addons>/.shiv/lock`.
+/// Fails with `.AlreadyInstalling` if another process currently holds it.
+pub fn InstallGuard.acquire(addons: str) -> InstallGuard needs { std.sys.Fs } fails { InstallError } {
+    let shiv_dir = std.path.join(addons, SIDECAR_DIR)
+    std.sys.Fs.make_dir_all(shiv_dir) catch {
+        e => fail .Io { path: shiv_dir, detail: e.kind.message() },
+    }
+    let lock_path = std.path.join(shiv_dir, "lock")
+    let maybe_lock = std.sys.Fs.try_lock_path(lock_path, .Exclusive) catch {
+        e => fail .Io { path: lock_path, detail: e.kind.message() },
+    }
+    let .Some(lock) = maybe_lock else {
+        fail .AlreadyInstalling
+    }
+    InstallGuard { lock, addons: addons.clone(), seal: 1u64 }
+}
+
+/// Mint the `InstallPermit` proof bound to this guard.
+pub fn InstallGuard.permit(g: InstallGuard) -> InstallPermit {
+    InstallPermit { _seal: g.seal }
+}
+
+/// Path to the guarded `addons` directory.
+pub fn InstallGuard.addons_dir(g: InstallGuard) -> str {
+    g.addons.clone()
+}
+
+/// Release the exclusive install lock.
+pub fn InstallGuard.release(move g: InstallGuard) needs { std.sys.Fs } {
+    let InstallGuard { lock, addons: _, seal: _ } = move g
+    lock.release()
+}

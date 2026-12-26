@@ -1,0 +1,335 @@
+/// Hermetic tests covering CompLock (types, unpack, Ed25519, patch/watch),
+/// drift detection, perf presets & gameinfo editing/snapshots, autoexec,
+/// hero_settings, and crosshair geometry/presets/local share codes.
+namespace shiv_core
+
+// --- Drift tests ---
+
+test "drift precedence and file stamps" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shiv-drift-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+
+        let vpk_path = std.path.join(dir.path(), "pak01_dir.vpk")
+        let data: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8, 1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write(vpk_path, data)?
+
+        let vpk = InstalledVpk { file: vpk_path.clone(), pak: .Some(1u32), enabled: true, chunks: [] }
+        let stamp_res = try Stamp.of_vpk(vpk)
+        let .Ok(stamp) = stamp_res else {
+            assert(false)
+            return
+        }
+        let sc = Sidecar {
+            mod_id: "mod-1"
+            name: "Test"
+            version: .Some("v1")
+            vpks: ["pak01_dir.vpk"]
+            stamps: .Some([stamp])
+        }
+        let m = InstalledMod { sidecar: .Some(sc), vpks: [vpk] }
+
+        let cur_v1 = published_current(["v1"])
+        let cur_v2 = published_current(["v2"])
+        assert(drift(m, cur_v1) == .Pristine)
+        assert(drift(m, cur_v2) == .UpdateAvailable)
+        assert(drift(m, .Gone) == .Retired)
+        assert(drift(m, .Unknown) == .Pristine)
+
+        // Modify file on disk -> Modified wins over UpdateAvailable, loses to Gone.
+        let changed: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8, 9u8, 9u8, 9u8, 9u8, 9u8]
+        std.sys.Fs.write(vpk_path, changed)?
+        assert(drift(m, cur_v1) == .Modified)
+        assert(drift(m, cur_v2) == .Modified)
+        assert(drift(m, .Gone) == .Retired)
+
+        // No stamps -> Untracked unless Gone.
+        let m_untracked = InstalledMod {
+            sidecar: .Some(Sidecar { mod_id: "mod-2", name: "NoStamp", vpks: ["pak01_dir.vpk"] })
+            vpks: []
+        }
+        assert(drift(m_untracked, cur_v1) == .Untracked)
+        assert(drift(m_untracked, .Gone) == .Retired)
+    }
+}
+
+// --- Autoexec tests ---
+
+test "autoexec parse build and atomic save" {
+    provide { std.sys.Host } {
+        assert(executable_line("// full comment") == "")
+        assert(executable_line("   // indented") == "")
+        assert(executable_line("fps_max 0 // uncap") == "fps_max 0")
+        assert(executable_line("echo https://deadlock.wiki // site") == "echo https://deadlock.wiki")
+
+        let sample = "// My manual header\nbind f1 \"say glhf\" // hi\ncitadel_crosshair_pip_gap -2\n// === AUTOEXEC COMMANDS (Mod Manager) ===\nfps_max 0\n// inner comment\nrate 1000000\n// === END COMMANDS ===\necho https://example.com\n"
+        let parsed = autoexec_parse(sample)
+        assert(parsed.commands.len() == 2u64)
+        assert(parsed.commands[0u64] == "fps_max 0")
+        assert(parsed.commands[1u64] == "rate 1000000")
+        assert(parsed.crosshair == .Some("citadel_crosshair_pip_gap -2"))
+        let manual = autoexec_manual_commands(parsed)
+        assert(manual.len() == 2u64)
+        assert(manual[1u64] == "echo https://example.com")
+
+        let rebuilt = autoexec_build(parsed)
+        let reparsed = autoexec_parse(rebuilt)
+        assert(reparsed == parsed)
+
+        let presets = autoexec_preset_commands()
+        assert(presets.len() == 22u64)
+
+        let dir = std.r#test.TempDir.with_prefix("shiv-autoexec-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let paths = GamePaths.from_root(dir.path())
+
+        let missing = autoexec_read(paths) catch { _ => { assert(false); return } }
+        assert(!missing.status.exists)
+
+        let saved = autoexec_save_commands(paths, [" fps_max 0 ", "", "rate 1000000", "fps_max 0"]) catch { _ => { assert(false); return } }
+        assert(saved.status.exists)
+        assert(saved.data.commands.len() == 2u64)
+
+        let bad = try autoexec_save_commands(paths, ["fps_max 0\nsay injected"])
+        assert(bad.is_err())
+    }
+}
+
+// --- Hero settings tests ---
+
+test "hero_settings span preserving edit and rejection" {
+    let hs = HeroSettings.parse(EMPTY_HERO_SETTINGS) catch { _ => { assert(false); return } }
+    let changes: std.OrderedMap<str, str> = std.OrderedMap.new()
+    changes.insert("crosshair_pip_gap", "\"2\"")
+    let out = hs.update(changes) catch { _ => { assert(false); return } }
+    assert(out.contains("\tbase = {\n\t\tcrosshair_pip_gap = \"2\"\n\t}\n\theroes = {}"))
+    let again = HeroSettings.parse(out) catch { _ => { assert(false); return } }
+    let gap_opt: Option<Option<str>> = try again.get("crosshair_pip_gap")
+        assert(gap_opt == .Some(.Some("\"2\"")))
+
+    // Rejects invalid header, duplicate keys, and bad values.
+    assert((try HeroSettings.parse("{ base = {} }")).is_err())
+    let dup = EMPTY_HERO_SETTINGS.replace("base = {}", "base = { a = 1 a = 2 }")
+    assert((try HeroSettings.parse(dup)).is_err())
+    let bad_changes: std.OrderedMap<str, str> = std.OrderedMap.new()
+    bad_changes.insert("crosshair_x", "{")
+    assert((try hs.update(bad_changes)).is_err())
+}
+
+// --- Crosshair geometry, presets, convar map, and local share code tests ---
+
+test "crosshair geometry layout and rgba rasterizer" {
+    let scale_1440: f32 = 1440.0 / 1080.0
+    let cfg = CrosshairConfig { width: 1.0, height: 6.0, pip_outline_gap: 0.0, pip_outline_border: 1.0 }
+    let layout = crosshair_compute_layout(cfg, scale_1440)
+    assert(layout.pips.len() == 4u64)
+    assert(layout.pips[0u64].w == 1.0)
+    assert(layout.pip_outlines[0u64].w == 4.0)
+
+    let trunc_cfg = CrosshairConfig { dot_size: 8.301266 }
+    assert(crosshair_compute_layout(trunc_cfg, 1.0).dot_size == 8.0)
+
+    let hidden_cfg = CrosshairConfig { width: 0.9, height: 16.0 }
+    assert(crosshair_compute_layout(hidden_cfg, 1.0).pips.is_empty())
+
+    let render_cfg = CrosshairConfig {
+        color: Rgb { r: 5u8, g: 254u8, b: 254u8 }
+        width: 1.0
+        height: 6.0
+        gap: 4.0
+        pip_opacity: 1.0
+        pip_outline_border: 0.0
+        pip_outline_opacity: 0.0
+        dot_opacity: 0.0
+        dot_outline_opacity: 0.0
+    }
+    let img = crosshair_render_rgba(render_cfg, 64u32, scale_1440, 1.0, 1.0)
+    assert(img.width == 64u32 && img.height == 64u32)
+    let row = 20u64
+    let idx_left = (row * 64u64 + 31u64) * 4u64
+    let idx_mid = (row * 64u64 + 32u64) * 4u64
+    let idx_right = (row * 64u64 + 33u64) * 4u64
+    assert(img.rgba[idx_left + 3u64] == 0u8)
+    assert(img.rgba[idx_mid] == 5u8 && img.rgba[idx_mid + 1u64] == 254u8 && img.rgba[idx_mid + 2u64] == 254u8 && img.rgba[idx_mid + 3u64] == 255u8)
+    assert(img.rgba[idx_right + 3u64] == 0u8)
+}
+
+test "crosshair convars share codes presets and hero settings" {
+    provide { std.sys.Host } {
+        let cfg = CrosshairConfig {
+            color: Rgb { r: 12u8, g: 220u8, b: 90u8 }
+            gap: -3.0
+            width: 6.0
+            height: 14.0
+            pip_opacity: 0.75
+            pip_outline_border: 2.0
+            disable_hero_specific_crosshairs: true
+        }
+        let map = crosshair_to_convar_map(cfg)
+        let .Some(back) = crosshair_from_convar_map(map) else { assert(false); return }
+        assert(crosshair_config_eq(back, cfg))
+
+        let code = crosshair_encode_local(cfg)
+        assert(code.starts_with("DL1."))
+        let base = CrosshairConfig { disable_hero_specific_crosshairs: true }
+        let decoded = crosshair_decode_local(code, base) catch { _ => { assert(false); return } }
+        assert(decoded.width == 6.0 && decoded.gap == -3.0 && decoded.color.g == 220u8)
+        assert(decoded.disable_hero_specific_crosshairs)
+
+        assert(crosshair_is_share_code("DL.AQC_x1mcAQK4NAKEAgIOAQWik5vGAgIF"))
+        assert(!crosshair_is_share_code("DL.short"))
+
+        let vcfg = "\"convars\" { \"citadel_crosshair_dot_size\" \"8.301266\" \"citadel_crosshair_pip_border\" \"false\" }"
+        let .Some(parsed) = crosshair_parse_machine_convars(vcfg) else { assert(false); return }
+        assert(parsed.dot_size == 8.3 && parsed.pip_outline_border == 0.0)
+
+        let dir = std.r#test.TempDir.with_prefix("shiv-ch-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let pfile = std.path.join(dir.path(), "crosshair-presets.json")
+        assert(crosshair_load_presets_from(pfile).presets.is_empty())
+        let store = CrosshairPresetStore {
+            presets: [CrosshairPreset { id: "p1", name: "Neon", config: cfg, created_at: "2026-12-26T00:00:00Z" }]
+        }
+        crosshair_save_presets_to(pfile, store) catch { _ => { assert(false); return } }
+        let loaded = crosshair_load_presets_from(pfile)
+        assert(loaded.presets.len() == 1u64 && loaded.presets[0u64].name == "Neon")
+
+        // Apply & reload hero settings.
+        let paths = GamePaths.from_root(std.path.join(dir.path(), "Deadlock"))
+        let udir = std.path.join(dir.path(), "Steam/userdata/1234/1422450")
+        crosshair_apply(paths, udir, cfg) catch { _ => { assert(false); return } }
+        let state = crosshair_load_state(paths, udir) catch { _ => { assert(false); return } }
+        assert(!state.themed_enabled)
+        let .Some(loaded_cfg) = state.config else { assert(false); return }
+        assert(loaded_cfg.color == cfg.color && loaded_cfg.gap == cfg.gap)
+    }
+}
+
+// --- Perf catalog, presets, edit, and snapshot tests ---
+
+test "perf catalog presets and gameinfo roundtrip" {
+    provide { std.sys.Host } {
+        let cat_json = """
+{
+  "schemaVersion": 1,
+  "version": "2026.12.26-1",
+  "categories": [{"id": "shadows", "label": "Shadows", "weight": 1.0}],
+  "convars": [
+    {"name": "r_shadows", "kind": "bool", "category": "shadows", "status": "active"},
+    {"name": "blocked_var", "kind": "int", "category": "shadows", "status": "blocked"}
+  ],
+  "presets": [
+    {
+      "id": "potato-1",
+      "name": "Potato",
+      "author": "Shiv",
+      "tier": "potato",
+      "blurb": "Max FPS",
+      "recommended": true,
+      "entries": [
+        {"path": ["ConVars", "r_shadows"], "value": "0"},
+        {"path": ["ConVars", "blocked_var"], "value": "1"},
+        {"path": ["SceneSystem", "VolumetricFog"], "value": "0"}
+      ]
+    },
+    {
+      "id": "retired-tier",
+      "name": "Lean",
+      "author": "Old",
+      "tier": "lean",
+      "blurb": "Skipped",
+      "entries": []
+    }
+  ],
+  "rules": {
+    "excludedSections": ["FileSystem"],
+    "guardedSections": ["SceneSystem"],
+    "denied": []
+  }
+}
+"""
+        let cat = PerfCatalog.parse(cat_json) catch { _ => { assert(false); return } }
+        assert(cat.version == "2026.12.26-1")
+        assert(perf_all_tiers().len() == 4u64)
+        let potato = cat.preset(.Potato)
+        assert(potato.len() == 1u64)
+        assert(potato[0u64].path[1u64] == "r_shadows")
+        assert(perf_values_equal("true", "1"))
+        assert(perf_values_equal("0.0", "-0"))
+
+        let dir = std.r#test.TempDir.with_prefix("shiv-perf-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let paths = GamePaths.from_root(dir.path())
+        ensure_dir(path_parent(paths.gameinfo) ?? dir.path()) catch { _ => { assert(false); return } }
+        ensure_dir(paths.addons) catch { _ => { assert(false); return } }
+        let stock = "\"GameInfo\"\r\n{\r\n\tFileSystem\r\n\t{\r\n\t\tSearchPaths\r\n\t\t{\r\n\t\t\tGame\t\t\t\tcitadel/addons\r\n\t\t\tGame\t\t\t\tcitadel\r\n\t\t}\r\n\t}\r\n\tConVars\r\n\t{\r\n\t\tr_shadows\t\t1\r\n\t\tfps_max\t\t400\r\n\t}\r\n}\r\n"
+        std.sys.write_text(paths.gameinfo, stock)?
+
+        let edits: Vec<ConfigEntry> = [
+            ConfigEntry { path: ["ConVars", "r_shadows"], value: .Some("0") },
+            ConfigEntry { path: ["ConVars", "fps_max"], value: .None },
+        ]
+        perf_apply(paths, edits.view_of()) catch { _ => { assert(false); return } }
+        let diff = perf_diff_from_original(paths) catch { _ => { assert(false); return } }
+        assert(diff.len() == 2u64)
+
+        // Restore stock via apply_from_original([]).
+        perf_apply_from_original(paths, []) catch { _ => { assert(false); return } }
+        let after_restore = perf_diff_from_original(paths) catch { _ => { assert(false); return } }
+        assert(after_restore.is_empty())
+        let cur = perf_read_current(paths) catch { _ => { assert(false); return } }
+        assert(cur.len() == 2u64)
+    }
+}
+
+// --- CompLock tests (URL validation, Ed25519 verification, watch, meta) ---
+
+test "complock urls ed25519 and watch validation" {
+    assert(complock_part_url("/dl/pack/hud.abcdef0123.z") == .Some("https://github.com/baxter-society/complock/releases/latest/download/hud.abcdef0123.z"))
+    assert(complock_part_url_for_tag("/dl/pack/hud.abcdef0123.z", .Some("v1.2.3")) == .Some("https://github.com/baxter-society/complock/releases/download/v1.2.3/hud.abcdef0123.z"))
+    assert(complock_part_url("/dl/pack/../evil.z").is_none())
+    assert(complock_part_url("http://evil.example/a.z").is_none())
+    assert(complock_part_url("http://127.0.0.1:8080/a.z").is_some())
+    assert(complock_slot_of("pak01_dir.vpk") == .Some(1u32))
+    assert(complock_slot_of("pak20_dir.vpk") == .Some(20u32))
+    assert(complock_slot_of("pak1_dir.vpk").is_none())
+
+    // RFC 8032 TV1 Ed25519 verification via shiv_api.
+    let pk_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let sig_hex = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    let empty: Vec<u8> = []
+    assert(verify_pack_signature_hex(empty.view_of(), sig_hex, pk_hex))
+    let tampered: Vec<u8> = [1u8]
+    assert(!verify_pack_signature_hex(tampered.view_of(), sig_hex, pk_hex))
+
+    // Bad base64 signature rejected cleanly.
+    assert(!verify_pack_signature(empty.view_of(), "not-a-valid-sig"))
+
+    // Watch check detects missing pak and unmapped gameinfo changes.
+    let gi_a = "\"GameInfo\" { \"SceneSystem\" { \"VolumetricFog\" \"1\" \"Foo\" \"1\" } \"ConVars\" { \"r_shadows\" \"1\" } }"
+    let gi_b = "\"GameInfo\" { \"SceneSystem\" { \"VolumetricFog\" \"0\" \"Foo\" \"2\" } \"ConVars\" { \"r_shadows\" \"0\" } }"
+    let changes = complock_check_gameinfo_unmapped_changes(gi_b, gi_a)
+    assert(changes.len() == 1u64)
+
+    let pack_bad = "{\"option\":[{\"id\":\"opt1\",\"pak\":\"missing_pak\"}],\"files\":{}}"
+    let problems = complock_check_pack(pack_bad, gi_a, pack_bad)
+    let saw_missing = false
+    for i in 0u64..problems.len() {
+        if problems[i] is .MissingPak { .. } { saw_missing = true }
+    }
+    assert(saw_missing)
+}
+
+// --- CompLock raw-DEFLATE inflate via shiv_platform.inflate_raw ---
+
+test "complock assemble crc32 and verify_decompressed" {
+    let part_a: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8]
+    let part_b: Vec<u8> = [10u8, 20u8, 30u8, 40u8]
+    let joined = complock_assemble([part_a, part_b])
+    assert(joined.len() == 8u64)
+    assert(joined[0u64] == 0x34u8 && joined[3u64] == 0x55u8 && joined[7u64] == 40u8)
+    let crc = complock_crc32(joined.view_of())
+    assert(complock_verify_decompressed(joined.view_of(), crc, 8u64))
+    assert(!complock_verify_decompressed(joined.view_of(), crc, 7u64))
+    assert(!complock_verify_decompressed(joined.view_of(), crc + 1u32, 8u64))
+}

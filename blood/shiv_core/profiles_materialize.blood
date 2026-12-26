@@ -1,0 +1,862 @@
+/// Live addons capture and idempotent Vault-backed profile materialization.
+///
+/// Materializes strictly plain directories (`citadel/addons` and overflow shards
+/// `addons2..=addons10`) with zero symlinks required. Blobs are materialized from
+/// `citadel/.shiv/blobs/` via reflink/hardlink/copy (`vault_materialize_blob`).
+namespace shiv_core
+
+priv const SHARD_ARRAY_LEN: u64 = 11u64
+
+/// How `ingest_shards_into_records` brings VPK files into the Vault.
+@derive(Copy, Eq, Show)
+pub enum IngestMode {
+    Copy,
+    Move,
+}
+
+/// A `(shard_index, path)` pair referencing one directory to ingest.
+@derive(Eq, Show)
+pub struct ShardInput {
+    pub shard: u32
+    pub path: str
+}
+
+priv fn load_or_new_profile_doc(
+    paths: GamePaths,
+    id: str,
+) -> ModProfileDoc needs { std.sys.Clock, std.sys.Fs } fails { ProfileError } {
+    store_read_profile_doc(paths, id) catch {
+        e => match e {
+            .Unknown => ModProfileDoc.new(if id == DEFAULT_PROFILE_ID { "Default" } else { id.clone() })
+            _ => fail e.clone()
+        }
+    }
+}
+
+/// Capture the current live state of `citadel/addons` (and overflow shards)
+/// plus `gameinfo.gi` overrides into profile `id`.
+pub fn capture_live_into_profile(
+    paths: GamePaths,
+    id: str,
+    permit: InstallPermit,
+) -> ModProfileDoc needs { std.sys.Clock, std.sys.Fs } fails { ProfileError } {
+    let _p = permit
+    if store_profile_file(paths, id).is_none() {
+        fail .Unknown
+    }
+    let citadel = profile_citadel_dir(paths)?
+    ensure_plain_shard_dirs(paths.addons)?
+
+    let doc = load_or_new_profile_doc(paths, id)?
+
+    let known = collect_known_blobs(citadel, doc)
+    let shards = existing_shards(paths.addons)
+    let shard_inputs: Vec<ShardInput> = []
+    for i in 0u64..shards.len() {
+        shard_inputs.push(ShardInput { shard: shards[i].shard, path: shards[i].path.clone() })
+    }
+    let captured_mods = ingest_shards_with_known(citadel, shard_inputs.view_of(), .Copy, known.view_of())?
+
+    let ext = doc.shiv_extension() ?? ShivExtension.empty()
+    let local_id = id.clone()
+    let created_at: Option<str> = Option.Some<str>(rfc3339_utc_now())
+    let last_used: Option<str> = Option.None<str>
+    if (ext.local) is .Some(prev) {
+        if !prev.id.is_empty() { local_id = prev.id.clone() }
+        created_at = prev.created_at.clone()
+        last_used = prev.last_used.clone()
+    }
+    ext.local = .Some(LocalProfileState {
+        id: local_id
+        created_at
+        last_used
+        mods: captured_mods
+    })
+    doc.set_shiv_extension(ext.clone()) catch {
+        e => fail .ModProfile { err: e },
+    }
+    store_write_profile_doc(paths, id, doc.clone())?
+
+    if ((try save_profile_gameinfo_for(paths, id, .None))) is .Ok(.Some(gi)) {
+        ext.gameinfo = .Some(gi)
+        let _ = try doc.set_shiv_extension(ext)
+    }
+    doc
+}
+
+/// Idempotently materialize profile `id`'s mods, sidecars, overflow shards,
+/// and `gameinfo.gi` overrides into plain `citadel/addons`.
+pub fn materialize_profile(
+    paths: GamePaths,
+    id: str,
+    permit: InstallPermit,
+) -> () needs { std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let _p = permit
+    let citadel = profile_citadel_dir(paths)?
+    ensure_plain_shard_dirs(paths.addons)?
+
+    let doc = store_read_profile_doc(paths, id)?
+    let local_mods: Vec<LocalModRecord> = match doc.shiv_extension() {
+        .Some(ext) => match ext.local {
+            .Some(l) => l.mods
+            .None => []
+        }
+        .None => []
+    }
+
+    validate_profile_blobs(citadel, local_mods.view_of())?
+    let plan = build_materialization_plan(paths.addons, local_mods.view_of())?
+
+    let pdir = store_profiles_dir(paths)
+    ensure_dir(pdir) catch {
+        e => fail .Io { path: pdir, detail: e.message() },
+    }
+    let sentinel = store_switching_sentinel(paths)
+    write_atomic(sentinel, std.bytes.of_str(id).view_of()) catch {
+        e => fail .Io { path: sentinel, detail: e.message() },
+    }
+
+    ensure_dir(paths.addons) catch {
+        e => fail .Io { path: paths.addons.clone(), detail: e.message() },
+    }
+    prune_all_shards(paths.addons, plan)?
+    materialize_planned_mods(citadel, paths.addons, local_mods.view_of(), plan)?
+    remove_empty_overflow_shards(paths.addons)
+
+    let _ = try apply_target_gameinfo(paths, id)
+
+    remove_file_if_exists(sentinel) catch {
+        e => fail .Io { path: sentinel, detail: e.message() },
+    }
+}
+
+/// Materialize a profile document into a fresh temporary folder for inactive Interchange export.
+/// Caller is responsible for removing the returned directory via `remove_dir_all_readonly`.
+pub fn materialize_doc_into_temp(
+    citadel: str,
+    doc: ModProfileDoc,
+) -> str needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let base = std.path.join(std.path.join(citadel, SIDECAR_DIR), "export-tmp")
+    ensure_dir(base) catch {
+        e => fail .Io { path: base, detail: e.message() },
+    }
+    let secs = unix_now_secs()
+    let out_dir = ""
+    let found = false
+    for n in 0u64..128u64 {
+        let candidate = std.path.join(base, "exp-$secs-$n")
+        if !path_exists(candidate) {
+            ensure_dir(candidate) catch {
+                e => fail .Io { path: candidate, detail: e.message() },
+            }
+            out_dir = candidate
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail .Io { path: base, detail: "could not allocate unique export staging directory" }
+    }
+    let local_mods: Vec<LocalModRecord> = match doc.shiv_extension() {
+        .Some(ext) => match ext.local {
+            .Some(l) => l.mods
+            .None => []
+        }
+        .None => []
+    }
+    if local_mods.is_empty() {
+        return out_dir
+    }
+    validate_profile_blobs(citadel, local_mods.view_of())?
+    let plan = build_materialization_plan(out_dir, local_mods.view_of())?
+    materialize_planned_mods(citadel, out_dir, local_mods.view_of(), plan)?
+    out_dir
+}
+
+/// Parent `citadel` directory of `paths.addons`.
+pub fn profile_citadel_dir(paths: GamePaths) -> str fails { ProfileError } {
+    match path_parent(paths.addons) {
+        .Some(p) => p
+        .None => fail .Io { path: paths.addons.clone(), detail: "addons path has no parent directory" }
+    }
+}
+
+priv fn ensure_plain_shard_dirs(addons: str) -> () needs { std.sys.Fs } fails { ProfileError } {
+    for shard in 1u32..=MAX_SHARDS {
+        let .Some(dir) = shard_dir(addons, shard) else { continue }
+        match (try std.sys.Fs.lstat(dir)) {
+            .Ok(st) => {
+                if st.kind == .Symlink || st.kind != .Dir {
+                    fail .ForeignLink { path: dir }
+                }
+            }
+            .Err(e) => {
+                if e.kind != .NotFound {
+                    fail .Io { path: dir, detail: e.kind.message() }
+                }
+            }
+        }
+    }
+}
+
+priv fn is_plain_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return false }
+    st.kind == .Dir
+}
+
+priv fn is_unmanaged_id(mod_id: str) -> bool {
+    mod_id.starts_with("file:")
+}
+
+priv fn is_complock_id(mod_id: str) -> bool {
+    mod_id.starts_with(COMPLOCK_MOD_PREFIX)
+}
+
+priv fn is_valid_sidecar_id(mod_id: str) -> bool {
+    match (try validate_mod_id(mod_id)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn is_reserved_shiv_json(stem: str) -> bool {
+    eq_ascii_ci(stem, "gameinfo")
+        || eq_ascii_ci(stem, "interchange")
+        || eq_ascii_ci(stem, "repair-prefs")
+        || eq_ascii_ci(stem, "repair-resolutions")
+}
+
+priv fn shard_idx(shard: u32) -> Option<u64> {
+    if shard >= 1u32 && shard <= MAX_SHARDS {
+        .Some(shard.to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn pak_dir_name(pak_number: u32) -> str {
+    "pak${pad_u64(pak_number.to_u64(), 2u64)}_dir.vpk"
+}
+
+priv fn pak_chunk_name(pak_number: u32, chunk_idx: u64) -> str {
+    "pak${pad_u64(pak_number.to_u64(), 2u64)}_${pad_u64(chunk_idx, 3u64)}.vpk"
+}
+
+priv fn disk_filename(enabled_name: str, enabled: bool) -> str {
+    if enabled { enabled_name.clone() } else { "$enabled_name$DISABLED_EXT" }
+}
+
+/// Ingest all VPKs across `shards` into the Vault and return `LocalModRecord` entries.
+pub fn ingest_shards_into_records(
+    citadel: str,
+    shards: [ShardInput],
+    mode: IngestMode,
+) -> Vec<LocalModRecord> needs { std.sys.Fs } fails { ProfileError } {
+    ingest_shards_with_known(citadel, shards, mode, [])?
+}
+
+priv fn collect_known_blobs(citadel: str, doc: ModProfileDoc) -> Vec<KnownVaultBlob> needs { std.sys.Fs } {
+    let out: Vec<KnownVaultBlob> = []
+    let .Some(ext) = doc.shiv_extension() else { return out }
+    let .Some(local) = ext.local else { return out }
+    for i in 0u64..local.mods.len() {
+        let rec = local.mods[i]
+        for j in 0u64..rec.blobs.len() {
+            let b = rec.blobs[j]
+            if (vault_blob_path(citadel, b.dir_blob)) is .Some(dp) {
+                if ((try std.sys.Fs.lstat(dp))) is .Ok(st) {
+                    out.push(KnownVaultBlob { path: dp, sha256: b.dir_blob.clone(), size_bytes: st.len })
+                }
+            }
+            for k in 0u64..b.chunk_blobs.len() {
+                let csha = b.chunk_blobs[k]
+                if (vault_blob_path(citadel, csha)) is .Some(cp) {
+                    if ((try std.sys.Fs.lstat(cp))) is .Ok(cst) {
+                        out.push(KnownVaultBlob { path: cp, sha256: csha.clone(), size_bytes: cst.len })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn ingest_blob(
+    citadel: str,
+    src: str,
+    mode: IngestMode,
+    known: [KnownVaultBlob],
+) -> BlobMeta needs { std.sys.Fs } fails { ProfileError } {
+    let res = match mode {
+        .Copy => try vault_ingest_copy_with_known(citadel, src, known)
+        .Move => try vault_ingest_move(citadel, src)
+    }
+    match res {
+        .Ok(meta) => meta
+        .Err(err) => fail .Io { path: src.clone(), detail: err.message() }
+    }
+}
+
+priv fn ingest_shards_with_known(
+    citadel: str,
+    shards: [ShardInput],
+    mode: IngestMode,
+    known: [KnownVaultBlob],
+) -> Vec<LocalModRecord> needs { std.sys.Fs } fails { ProfileError } {
+    let records: Vec<LocalModRecord> = []
+    let managed_index: Map<str, u64> = Map.new()
+
+    for s in 0u64..shards.len() {
+        let shard = shards[s].shard
+        let mods = list_mods(shards[s].path) catch {
+            e => fail .Io { path: shards[s].path.clone(), detail: e.message() },
+        }
+        for i in 0u64..mods.len() {
+            let installed = mods[i]
+            let blobs: Vec<LocalBlobRef> = []
+            for j in 0u64..installed.vpks.len() {
+                let vpk = installed.vpks[j]
+                let dir_meta = ingest_blob(citadel, vpk.file, mode, known)?
+                let chunk_blobs: Vec<str> = []
+                let size_bytes = dir_meta.size_bytes
+                for c in 0u64..vpk.chunks.len() {
+                    let cm = ingest_blob(citadel, vpk.chunks[c], mode, known)?
+                    size_bytes += cm.size_bytes
+                    chunk_blobs.push(cm.sha256)
+                }
+                blobs.push(LocalBlobRef {
+                    dir_blob: dir_meta.sha256
+                    chunk_blobs
+                    pak_number: vpk.pak ?? 0u32
+                    shard
+                    size_bytes
+                })
+            }
+
+            if (installed.sidecar) is .Some(sc) {
+                if is_valid_sidecar_id(sc.mod_id) && !is_reserved_shiv_json(sc.mod_id) {
+                    if (managed_index.lookup(sc.mod_id)) is .Some(idx) {
+                        let rec = records[idx].clone()
+                        rec.enabled = rec.enabled && installed.is_enabled()
+                        for b in 0u64..blobs.len() { rec.blobs.push(blobs[b].clone()) }
+                        records[idx] = rec
+                        continue
+                    }
+                    managed_index.insert(sc.mod_id.clone(), records.len())
+                    records.push(LocalModRecord {
+                        mod_id: sc.mod_id.clone()
+                        name: sc.name.clone()
+                        enabled: installed.is_enabled()
+                        version: sc.version.clone()
+                        version_label: sc.version_label.clone()
+                        thumbnail_url: sc.thumbnail_url.clone()
+                        nsfw: sc.nsfw
+                        hero: sc.hero.clone()
+                        category: sc.category.clone()
+                        notes: sc.notes.clone()
+                        source: sc.source.clone()
+                        unverified: sc.unverified
+                        files: sc.files.clone()
+                        position_locked: sc.position_locked
+                        blobs
+                    })
+                    continue
+                }
+            }
+
+            if installed.vpks.is_empty() { continue }
+            let first_name = path_basename(installed.vpks[0u64].file)
+            let stem = if first_name.ends_with(DISABLED_EXT) {
+                first_name[0u64..(first_name.len() - DISABLED_EXT.len())].clone()
+            } else {
+                first_name
+            }
+            records.push(LocalModRecord {
+                mod_id: "file:$stem"
+                name: stem
+                enabled: installed.is_enabled()
+                blobs
+            })
+        }
+    }
+    records
+}
+
+priv fn validate_vault_blob(citadel: str, sha: str) -> str needs { std.sys.Fs } fails { ProfileError } {
+    let .Some(p) = vault_blob_path(citadel, sha) else {
+        fail .Io { path: sha.clone(), detail: "invalid vault blob digest" }
+    }
+    let st = std.sys.Fs.lstat(p) catch {
+        e => fail .Io { path: p, detail: e.kind.message() },
+    }
+    if st.kind != .File {
+        fail .Io { path: p, detail: "vault blob is not a regular file" }
+    }
+    p
+}
+
+priv fn validate_profile_blobs(citadel: str, mods: [LocalModRecord]) -> () needs { std.sys.Fs } fails { ProfileError } {
+    for i in 0u64..mods.len() {
+        let rec = mods[i]
+        if !is_unmanaged_id(rec.mod_id)
+            && (!is_valid_sidecar_id(rec.mod_id) || is_reserved_shiv_json(rec.mod_id))
+        {
+            fail .ModProfile { err: .InvalidModRef { detail: "invalid or reserved mod id '${rec.mod_id}'" } }
+        }
+        for j in 0u64..rec.blobs.len() {
+            let b = rec.blobs[j]
+            let _ = validate_vault_blob(citadel, b.dir_blob)?
+            for k in 0u64..b.chunk_blobs.len() {
+                let _ = validate_vault_blob(citadel, b.chunk_blobs[k])?
+            }
+        }
+    }
+}
+
+priv fn unmanaged_non_pak_filename(mod_id: str) -> Option<str> {
+    if !mod_id.starts_with("file:") { return .None }
+    let name = mod_id[5u64..mod_id.len()].clone()
+    if !is_plain_filename(name) { return .None }
+    let .Some(sp) = split_vpk_name(name) else { return .None }
+    if !sp.enabled { return .None }
+    if (parse_pak(sp.stem)) is .Some(pp) {
+        if pp.kind == .Dir { return .None }
+    }
+    .Some(name.clone())
+}
+
+priv enum BlobTarget {
+    PreSlottedPak { shard: u32, pak_number: u32 }
+    PreSlottedNonPak { shard: u32, file_name: str }
+    NeedsSlot { preferred_shard: u32 }
+}
+
+priv struct PlannedBlob {
+    mod_idx: u64
+    blob_idx: u64
+    dir_blob: str
+    chunk_blobs: Vec<str>
+    enabled: bool
+    target: BlobTarget
+}
+
+priv struct MaterializationPlan {
+    items: Vec<PlannedBlob>
+    mod_has_unslotted: Vec<bool>
+    keep_vpks: Vec<Set<str>>
+    expected_sidecars: Vec<Map<str, Vec<str>>>
+}
+
+priv struct PlacedBlob {
+    shard: u32
+    enabled_dir_name: str
+    files: Vec<str>
+}
+
+priv fn chunk_conflicts_with_pak(name: str, reserved_paks: Set<u32>) -> bool {
+    if (parse_pak(name)) is .Some(pp) {
+        match pp.kind {
+            .Chunk { .. } => reserved_paks.contains(pp.number)
+            .Dir => false
+        }
+    } else {
+        false
+    }
+}
+
+priv fn pak_conflicts_with_chunk(pak_number: u32, reserved_non_pak: Set<str>) -> bool {
+    let items = reserved_non_pak.items_view()
+    for i in 0u64..items.len() {
+        if (parse_pak(items[i])) is .Some(pp) {
+            match pp.kind {
+                .Chunk { .. } => {
+                    if pp.number == pak_number { return true }
+                }
+                .Dir => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn shard_search_order(preferred: u32) -> Vec<u32> {
+    let start = if preferred >= 1u32 && preferred <= MAX_SHARDS { preferred } else { 1u32 }
+    let out: Vec<u32> = []
+    for s in start..=MAX_SHARDS { out.push(s) }
+    for s in 1u32..start { out.push(s) }
+    out
+}
+
+priv fn build_materialization_plan(
+    addons: str,
+    mods: [LocalModRecord],
+) -> MaterializationPlan fails { ProfileError } {
+    let reserved_paks: Vec<Set<u32>> = []
+    let reserved_non_pak: Vec<Set<str>> = []
+    let keep_vpks: Vec<Set<str>> = []
+    let expected_sidecars: Vec<Map<str, Vec<str>>> = []
+    for _ in 0u64..SHARD_ARRAY_LEN {
+        reserved_paks.push(Set.new())
+        reserved_non_pak.push(Set.new())
+        keep_vpks.push(Set.new())
+        expected_sidecars.push(Map.new())
+    }
+
+    let mod_has_unslotted: Vec<bool> = Vec.filled<bool>(mods.len(), false)
+    let items: Vec<PlannedBlob> = []
+
+    for mod_idx in 0u64..mods.len() {
+        let rec = mods[mod_idx]
+        for blob_idx in 0u64..rec.blobs.len() {
+            let b = rec.blobs[blob_idx]
+            let pref_shard = if shard_idx(b.shard).is_some() { b.shard } else { 1u32 }
+            let s_idx = shard_idx(pref_shard) ?? 1u64
+            let target: BlobTarget = .NeedsSlot { preferred_shard: pref_shard }
+
+            if b.pak_number == 0u32 && b.chunk_blobs.is_empty() {
+                if (unmanaged_non_pak_filename(rec.mod_id)) is .Some(fname) {
+                    let lc = ascii_lower(fname)
+                    if !chunk_conflicts_with_pak(fname, reserved_paks[s_idx]) && !reserved_non_pak[s_idx].contains(lc) {
+                        let _ = reserved_non_pak[s_idx].insert(lc)
+                        let _ = keep_vpks[s_idx].insert(disk_filename(fname, rec.enabled))
+                        target = .PreSlottedNonPak { shard: pref_shard, file_name: fname }
+                    }
+                }
+            }
+            if target is .NeedsSlot { .. } {
+                if (shard_idx(b.shard)) is .Some(b_idx) {
+                    if b.pak_number >= 1u32
+                        && b.pak_number <= PAK_CAPACITY
+                        && !reserved_paks[b_idx].contains(b.pak_number)
+                        && !pak_conflicts_with_chunk(b.pak_number, reserved_non_pak[b_idx])
+                    {
+                        let _ = reserved_paks[b_idx].insert(b.pak_number)
+                        let _ = keep_vpks[b_idx].insert(disk_filename(pak_dir_name(b.pak_number), rec.enabled))
+                        for ci in 0u64..b.chunk_blobs.len() {
+                            let _ = keep_vpks[b_idx].insert(disk_filename(pak_chunk_name(b.pak_number, ci), rec.enabled))
+                        }
+                        target = .PreSlottedPak { shard: b.shard, pak_number: b.pak_number }
+                    }
+                }
+            }
+            if target is .NeedsSlot { .. } {
+                mod_has_unslotted[mod_idx] = true
+            }
+            items.push(PlannedBlob {
+                mod_idx
+                blob_idx
+                dir_blob: b.dir_blob.clone()
+                chunk_blobs: b.chunk_blobs.clone()
+                enabled: rec.enabled
+                target
+            })
+        }
+    }
+
+    // Verify capacity across all shards before mutating disk.
+    let counts: Vec<u64> = []
+    for i in 0u64..SHARD_ARRAY_LEN { counts.push(reserved_paks[i].len()) }
+    for i in 0u64..items.len() {
+        if (items[i].target) is .NeedsSlot { preferred_shard } {
+            let order = shard_search_order(preferred_shard)
+            let placed = false
+            for k in 0u64..order.len() {
+                let s_idx = shard_idx(order[k]) ?? 1u64
+                if counts[s_idx] < PAK_CAPACITY.to_u64() {
+                    counts[s_idx] += 1u64
+                    placed = true
+                    break
+                }
+            }
+            if !placed {
+                fail .Addons { err: .Full { dir: addons.clone() } }
+            }
+        }
+    }
+
+    for i in 0u64..items.len() {
+        let it = items[i]
+        if mod_has_unslotted[it.mod_idx] { continue }
+        let rec = mods[it.mod_idx]
+        if is_unmanaged_id(rec.mod_id) { continue }
+        if (it.target) is .PreSlottedPak { shard, pak_number } {
+            let s_idx = shard_idx(shard) ?? 1u64
+            let vpks_list: Vec<str> = expected_sidecars[s_idx].lookup(rec.mod_id) ?? []
+            vpks_list.push(pak_dir_name(pak_number))
+            expected_sidecars[s_idx].insert(rec.mod_id.clone(), vpks_list)
+        }
+    }
+
+    MaterializationPlan { items, mod_has_unslotted, keep_vpks, expected_sidecars }
+}
+
+priv fn prune_all_shards(addons: str, plan: MaterializationPlan) -> () needs { std.sys.Fs } fails { ProfileError } {
+    for shard in 1u32..=MAX_SHARDS {
+        let .Some(s_idx) = shard_idx(shard) else { continue }
+        let .Some(dir) = shard_dir(addons, shard) else { continue }
+        if is_plain_real_dir(dir) {
+            prune_shard_dir(dir, plan.keep_vpks[s_idx], plan.expected_sidecars[s_idx])?
+        }
+    }
+}
+
+priv fn prune_shard_dir(
+    dir: str,
+    keep_vpks: Set<str>,
+    expected_sidecars: Map<str, Vec<str>>,
+) -> () needs { std.sys.Fs } fails { ProfileError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        e => fail .Io { path: dir.clone(), detail: e.kind.message() },
+    }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.kind != .File { continue }
+        if split_vpk_name(e.name).is_some() && !keep_vpks.contains(e.name) {
+            remove_file_if_exists(std.path.join(dir, e.name)) catch {
+                fe => fail .Io { path: std.path.join(dir, e.name), detail: fe.message() },
+            }
+        }
+    }
+    let shiv_dir = std.path.join(dir, SIDECAR_DIR)
+    if !is_plain_real_dir(shiv_dir) { return () }
+    let sc_entries = std.sys.Fs.list(shiv_dir) catch {
+        e => fail .Io { path: shiv_dir, detail: e.kind.message() },
+    }
+    for i in 0u64..sc_entries.len() {
+        let se = sc_entries[i]
+        if se.kind != .File || !se.name.ends_with(".json") { continue }
+        let stem = se.name[0u64..(se.name.len() - 5u64)].clone()
+        if !is_valid_sidecar_id(stem) || is_reserved_shiv_json(stem) { continue }
+        if ((try sidecar_read(dir, stem))) is .Ok(.Some(sc)) {
+            if sc.mod_id == stem {
+                let keep = match expected_sidecars.lookup(stem) {
+                    .Some(want) => want == sc.vpks
+                    .None => false
+                }
+                if !keep {
+                    let p = std.path.join(shiv_dir, se.name)
+                    remove_file_if_exists(p) catch {
+                        fe => fail .Io { path: p, detail: fe.message() },
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ensure_blob_at(
+    citadel: str,
+    sha: str,
+    dest: str,
+) -> () needs { std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let blob = validate_vault_blob(citadel, sha)?
+    if same_file_identity(blob, dest) { return () }
+    let _ = vault_materialize_blob(citadel, sha, dest) catch {
+        e => fail .Io { path: dest.clone(), detail: e.message() },
+    }
+}
+
+priv fn resolve_shard_dir_creating(addons: str, shard: u32) -> str needs { std.sys.Fs } fails { ProfileError } {
+    let .Some(dir) = shard_dir(addons, shard) else {
+        fail .Addons { err: .Full { dir: addons.clone() } }
+    }
+    if shard > 1u32 {
+        ensure_dir(dir) catch {
+            e => fail .Io { path: dir, detail: e.message() },
+        }
+    }
+    dir
+}
+
+priv fn materialize_pak_entry(
+    citadel: str,
+    dir: str,
+    shard: u32,
+    pak_number: u32,
+    dir_blob: str,
+    chunk_blobs: [str],
+    enabled: bool,
+) -> PlacedBlob needs { std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let enabled_dir_name = pak_dir_name(pak_number)
+    let dir_dest = std.path.join(dir, disk_filename(enabled_dir_name, enabled))
+    ensure_blob_at(citadel, dir_blob, dir_dest)?
+    let files: Vec<str> = [dir_dest]
+    for ci in 0u64..chunk_blobs.len() {
+        let cname = disk_filename(pak_chunk_name(pak_number, ci), enabled)
+        let cdest = std.path.join(dir, cname)
+        ensure_blob_at(citadel, chunk_blobs[ci], cdest)?
+        files.push(cdest)
+    }
+    PlacedBlob { shard, enabled_dir_name, files }
+}
+
+priv fn materialize_planned_mods(
+    citadel: str,
+    addons: str,
+    local_mods: [LocalModRecord],
+    plan: MaterializationPlan,
+) -> () needs { std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let placed_slots: Vec<Vec<Option<PlacedBlob>>> = []
+    for i in 0u64..local_mods.len() {
+        let row: Vec<Option<PlacedBlob>> = []
+        for _ in 0u64..local_mods[i].blobs.len() {
+            row.push(.None)
+        }
+        placed_slots.push(row)
+    }
+
+    // Pass 1: pre-slotted entries.
+    for i in 0u64..plan.items.len() {
+        let it = plan.items[i]
+        match it.target {
+            .PreSlottedPak { shard, pak_number } => {
+                let sdir = resolve_shard_dir_creating(addons, shard)?
+                let pb = materialize_pak_entry(citadel, sdir, shard, pak_number, it.dir_blob, it.chunk_blobs.view_of(), it.enabled)?
+                placed_slots[it.mod_idx][it.blob_idx] = .Some(pb)
+            }
+            .PreSlottedNonPak { shard, file_name } => {
+                let sdir = resolve_shard_dir_creating(addons, shard)?
+                let dest = std.path.join(sdir, disk_filename(file_name, it.enabled))
+                ensure_blob_at(citadel, it.dir_blob, dest)?
+                placed_slots[it.mod_idx][it.blob_idx] = .Some(PlacedBlob {
+                    shard
+                    enabled_dir_name: file_name.clone()
+                    files: [dest]
+                })
+            }
+            .NeedsSlot { .. } => ()
+        }
+    }
+
+    for mod_idx in 0u64..local_mods.len() {
+        if plan.mod_has_unslotted[mod_idx] || is_unmanaged_id(local_mods[mod_idx].mod_id) {
+            continue
+        }
+        write_mod_sidecars(addons, local_mods[mod_idx], placed_slots[mod_idx].view_of())?
+    }
+
+    // Pass 2: CompLock unslotted mods first so `pak_slot_free_slots` sees `.shiv/complock-*.json`.
+    materialize_unslotted_pass(citadel, addons, local_mods, plan, mut placed_slots, true)?
+    // Pass 3: remaining unslotted mods.
+    materialize_unslotted_pass(citadel, addons, local_mods, plan, mut placed_slots, false)?
+}
+
+priv fn materialize_unslotted_pass(
+    citadel: str,
+    addons: str,
+    local_mods: [LocalModRecord],
+    plan: MaterializationPlan,
+    mut placed_slots: Vec<Vec<Option<PlacedBlob>>>,
+    only_complock: bool,
+) -> () needs { std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    for i in 0u64..plan.items.len() {
+        let it = plan.items[i]
+        let .NeedsSlot { preferred_shard } = it.target else { continue }
+        let rec = local_mods[it.mod_idx]
+        if is_complock_id(rec.mod_id) != only_complock { continue }
+
+        let order = shard_search_order(preferred_shard)
+        let placed: Option<PlacedBlob> = .None
+        for k in 0u64..order.len() {
+            let shard = order[k]
+            let .Some(sdir) = shard_dir(addons, shard) else { continue }
+            let slot = match (try pak_slot_free_slots(sdir, 1u64)) {
+                .Ok(slots) => {
+                    if slots.is_empty() { continue }
+                    slots[0u64]
+                }
+                .Err(.Full { .. }) => continue
+                .Err(err) => fail .Addons { err }
+            }
+            if shard > 1u32 {
+                ensure_dir(sdir) catch {
+                    e => fail .Io { path: sdir, detail: e.message() },
+                }
+            }
+            placed = .Some(materialize_pak_entry(citadel, sdir, shard, slot, it.dir_blob, it.chunk_blobs.view_of(), it.enabled)?)
+            break
+        }
+        let .Some(done) = placed else {
+            fail .Addons { err: .Full { dir: addons.clone() } }
+        }
+        placed_slots[it.mod_idx][it.blob_idx] = .Some(done)
+
+        if !is_unmanaged_id(rec.mod_id) {
+            let all_placed = true
+            for b in 0u64..placed_slots[it.mod_idx].len() {
+                if placed_slots[it.mod_idx][b].is_none() {
+                    all_placed = false
+                    break
+                }
+            }
+            if all_placed {
+                write_mod_sidecars(addons, rec, placed_slots[it.mod_idx].view_of())?
+            }
+        }
+    }
+}
+
+priv fn write_mod_sidecars(
+    addons: str,
+    rec: LocalModRecord,
+    slots: [Option<PlacedBlob>],
+) -> () needs { std.sys.Fs } fails { ProfileError } {
+    let by_shard: Map<u32, Vec<PlacedBlob>> = Map.new()
+    for i in 0u64..slots.len() {
+        if (slots[i]) is .Some(pb) {
+            let list: Vec<PlacedBlob> = by_shard.lookup(pb.shard) ?? []
+            list.push(pb.clone())
+            by_shard.insert(pb.shard, list)
+        }
+    }
+    let shard_keys = by_shard.keys_view()
+    for k in 0u64..shard_keys.len() {
+        let shard = shard_keys[k]
+        let entries = by_shard.lookup(shard) ?? []
+        let sdir = resolve_shard_dir_creating(addons, shard)?
+        let vpks: Vec<str> = []
+        let stamps: Vec<Stamp> = []
+        for i in 0u64..entries.len() {
+            let st = Stamp.of_files(entries[i].files.view_of()) catch {
+                e => fail .Install { err: .Sidecar { err: e } },
+            }
+            vpks.push(entries[i].enabled_dir_name.clone())
+            stamps.push(st)
+        }
+        let desired = Sidecar {
+            mod_id: rec.mod_id.clone()
+            name: rec.name.clone()
+            version: rec.version.clone()
+            version_label: rec.version_label.clone()
+            thumbnail_url: rec.thumbnail_url.clone()
+            vpks
+            nsfw: rec.nsfw
+            hero: rec.hero.clone()
+            category: rec.category.clone()
+            notes: rec.notes.clone()
+            source: rec.source.clone()
+            stamps: .Some(stamps)
+            unverified: rec.unverified
+            files: rec.files.clone()
+            position_locked: rec.position_locked
+        }
+        if ((try sidecar_read(sdir, rec.mod_id))) is .Ok(.Some(existing)) {
+            if existing == desired { continue }
+        }
+        sidecar_write(sdir, desired) catch {
+            e => fail .Install { err: .Sidecar { err: e } },
+        }
+    }
+}
+
+priv fn remove_empty_overflow_shards(addons: str) needs { std.sys.Fs } {
+    for shard in 2u32..=MAX_SHARDS {
+        let .Some(dir) = shard_dir(addons, shard) else { continue }
+        if !is_plain_real_dir(dir) { continue }
+        let shiv_dir = std.path.join(dir, SIDECAR_DIR)
+        if is_plain_real_dir(shiv_dir) {
+            let _ = try std.sys.Fs.remove(shiv_dir)
+        }
+        let _ = try std.sys.Fs.remove(dir)
+    }
+}

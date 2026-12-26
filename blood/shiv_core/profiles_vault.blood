@@ -1,0 +1,345 @@
+/// Content-addressed immutable blob vault under `citadel/.shiv/blobs/`.
+///
+/// Blobs are stored once at `citadel/.shiv/blobs/<p2>/<sha256>.blob` so
+/// reflinked/hardlinked copies in `citadel/addons/` remain copy-on-write safe
+/// under atomic replacement.
+namespace shiv_core
+
+/// Metadata returned when a file is ingested into the vault.
+@derive(Eq, Show)
+pub struct BlobMeta {
+    pub sha256: str
+    pub size_bytes: u64
+}
+
+/// Known hardlinked blob candidate for O(1) inode-based dedup during capture.
+@derive(Eq, Show)
+pub struct KnownVaultBlob {
+    pub path: str
+    pub sha256: str
+    pub size_bytes: u64
+}
+
+/// Summary of unreferenced blobs reclaimed by `vault_gc_report`.
+@derive(Copy, Eq, Show)
+pub struct GcReport {
+    pub removed_blobs: u64
+    pub freed_bytes: u64
+}
+
+/// Errors returned by vault ingest, materialization, verification, or GC.
+@derive(Eq, Show)
+pub enum VaultError {
+    InvalidDigest { digest: str }
+    NotFound { path: str }
+    NotRegularFile { path: str }
+    SymlinkRefused { path: str }
+    IntegrityMismatch { sha256: str }
+    Io { path: str, detail: str }
+}
+
+pub fn VaultError.message(e: VaultError) -> str {
+    match e {
+        .InvalidDigest { digest } => "invalid vault blob sha256: '$digest'"
+        .NotFound { path } => "vault path not found: $path"
+        .NotRegularFile { path } => "vault path is not a regular file: $path"
+        .SymlinkRefused { path } => "refusing symlink in vault operation: $path"
+        .IntegrityMismatch { sha256 } => "vault blob integrity mismatch for $sha256"
+        .Io { path, detail } => "vault io error on $path: $detail"
+    }
+}
+
+priv fn vault_err_from_fs(err: FsError) -> VaultError {
+    match err {
+        .NotFound { path } => .NotFound { path: path.clone() }
+        .InvalidInput { path, detail } => {
+            if detail.contains("symlink") {
+                .SymlinkRefused { path: path.clone() }
+            } else {
+                .NotRegularFile { path: path.clone() }
+            }
+        }
+        .TooLarge { path, limit } => .Io { path: path.clone(), detail: "exceeds limit ($limit)" }
+        .Io { path, detail } => .Io { path: path.clone(), detail: detail.clone() }
+    }
+}
+
+/// Root directory holding content-addressed blobs: `<citadel>/.shiv/blobs`.
+pub fn vault_blobs_root(citadel: str) -> str {
+    std.path.join(std.path.join(citadel, SIDECAR_DIR), "blobs")
+}
+
+/// True when `s` is an exact 64-character lowercase ASCII hexadecimal SHA-256 digest.
+pub fn is_valid_sha256(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Resolve `<citadel>/.shiv/blobs/<p2>/<sha256>.blob`, or `.None` if invalid digest.
+pub fn vault_blob_path(citadel: str, sha256: str) -> Option<str> {
+    if !is_valid_sha256(sha256) { return .None }
+    let prefix = sha256[0u64..2u64].clone()
+    let dir = std.path.join(vault_blobs_root(citadel), prefix)
+    .Some(std.path.join(dir, "$sha256.blob"))
+}
+
+priv fn resolve_blob_path(citadel: str, sha256: str) -> str fails { VaultError } {
+    match vault_blob_path(citadel, sha256) {
+        .Some(p) => p
+        .None => fail .InvalidDigest { digest: sha256.clone() }
+    }
+}
+
+priv fn is_temp_blob_name(name: str) -> bool {
+    if !name.starts_with(".") || !name.contains(".shiv-") {
+        return false
+    }
+    match path_ext(name) {
+        .Some(ext) => eq_ascii_ci(ext, "tmp")
+        .None => false
+    }
+}
+
+priv fn parse_blob_sha256_name(name: str) -> Option<str> {
+    if !name.ends_with(".blob") { return .None }
+    let sha = name[0u64..(name.len() - 5u64)]
+    if is_valid_sha256(sha) { .Some(sha.clone()) } else { .None }
+}
+
+priv fn existing_blob_matches_size(dest: str, size_bytes: u64) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.lstat(dest)) else { return false }
+    st.kind == .File && st.len == size_bytes
+}
+
+priv fn read_regular_all_nofollow(src: str) -> Vec<u8> needs { std.sys.Fs } fails { VaultError } {
+    let st = std.sys.Fs.lstat(src) catch {
+        e => {
+            if e.kind == .NotFound {
+                fail .NotFound { path: src.clone() }
+            }
+            fail .Io { path: src.clone(), detail: e.kind.message() }
+        }
+    }
+    if st.kind == .Symlink {
+        fail .SymlinkRefused { path: src.clone() }
+    }
+    if st.kind != .File {
+        fail .NotRegularFile { path: src.clone() }
+    }
+    let buf = std.sys.Fs.read_regular_bounded_nofollow(src, std.u64.MAX) catch {
+        e => fail .Io { path: src.clone(), detail: e.kind.message() },
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Copy `src` into `<citadel>/.shiv/blobs/<p2>/<sha256>.blob`, deduplicating
+/// identical content. Rejects symlinks and non-regular files.
+pub fn vault_ingest_copy(citadel: str, src: str) -> BlobMeta needs { std.sys.Fs } fails { VaultError } {
+    let data = read_regular_all_nofollow(src)?
+    let size_bytes = data.len()
+    let sha256 = shiv_api.sha256_hex(data.view_of())
+    let dest = resolve_blob_path(citadel, sha256)?
+    if existing_blob_matches_size(dest, size_bytes) {
+        return BlobMeta { sha256, size_bytes }
+    }
+    write_atomic(dest, data.view_of()) catch {
+        e => fail vault_err_from_fs(e),
+    }
+    BlobMeta { sha256, size_bytes }
+}
+
+/// Like `vault_ingest_copy`, reusing a matching known hardlinked Vault blob in O(1)
+/// without re-reading or re-hashing unchanged files.
+pub fn vault_ingest_copy_with_known(
+    citadel: str,
+    src: str,
+    known: [KnownVaultBlob],
+) -> BlobMeta needs { std.sys.Fs } fails { VaultError } {
+    if known.len() > 0u64 {
+        if ((try std.sys.Fs.lstat(src))) is .Ok(st) {
+            if st.kind == .File {
+                let src_len = st.len
+                for i in 0u64..known.len() {
+                    let k = known[i]
+                    if k.size_bytes == src_len
+                        && same_file_identity(src, k.path)
+                        && existing_blob_matches_size(k.path, k.size_bytes)
+                    {
+                        return BlobMeta { sha256: k.sha256.clone(), size_bytes: k.size_bytes }
+                    }
+                }
+            }
+        }
+    }
+    vault_ingest_copy(citadel, src)?
+}
+
+/// Move `src` into the vault, deduplicating if an identical blob already exists.
+/// Removes `src` once stored in the vault.
+pub fn vault_ingest_move(citadel: str, src: str) -> BlobMeta needs { std.sys.Fs } fails { VaultError } {
+    let data = read_regular_all_nofollow(src)?
+    let size_bytes = data.len()
+    let sha256 = shiv_api.sha256_hex(data.view_of())
+    let dest = resolve_blob_path(citadel, sha256)?
+    if existing_blob_matches_size(dest, size_bytes) {
+        remove_file_if_exists(src) catch {
+            e => fail vault_err_from_fs(e),
+        }
+        return BlobMeta { sha256, size_bytes }
+    }
+    if (path_parent(dest)) is .Some(par) {
+        ensure_dir(par) catch {
+            e => fail vault_err_from_fs(e),
+        }
+    }
+    let renamed = try std.sys.Fs.rename(src, dest)
+    if renamed is .Err(_) {
+        write_atomic(dest, data.view_of()) catch {
+            e => fail vault_err_from_fs(e),
+        }
+        remove_file_if_exists(src) catch {
+            e => fail vault_err_from_fs(e),
+        }
+    }
+    BlobMeta { sha256, size_bytes }
+}
+
+/// Materialize the vault blob identified by `sha256` at `dest` using reflink
+/// (`FICLONE`), hardlink, or copy fallback via `shiv_platform.reflink_or_copy`.
+pub fn vault_materialize_blob(
+    citadel: str,
+    sha256: str,
+    dest: str,
+) -> LinkStrategy needs { std.sys.Fs, shiv_platform.PlatformSys } fails { VaultError } {
+    let blob = resolve_blob_path(citadel, sha256)?
+    let st = std.sys.Fs.lstat(blob) catch {
+        e => {
+            if e.kind == .NotFound {
+                fail .NotFound { path: blob }
+            }
+            fail .Io { path: blob, detail: e.kind.message() }
+        }
+    }
+    if st.kind == .Symlink {
+        fail .SymlinkRefused { path: blob }
+    }
+    if st.kind != .File {
+        fail .NotRegularFile { path: blob }
+    }
+    clone_or_link(blob, dest) catch {
+        e => fail vault_err_from_fs(e),
+    }
+}
+
+/// Verify that the blob at `sha256` exists as a regular file and its SHA-256 matches.
+pub fn vault_verify_blob(citadel: str, sha256: str) -> bool needs { std.sys.Fs } fails { VaultError } {
+    let blob = resolve_blob_path(citadel, sha256)?
+    let data = read_regular_all_nofollow(blob)?
+    let actual = shiv_api.sha256_hex(data.view_of())
+    actual == sha256
+}
+
+priv fn gc_impl(
+    citadel: str,
+    referenced: Set<str>,
+) -> GcReport needs { std.sys.Fs } fails { VaultError } {
+    let root = vault_blobs_root(citadel)
+    let .Ok(root_st) = (try std.sys.Fs.lstat(root)) else {
+        return GcReport { removed_blobs: 0u64, freed_bytes: 0u64 }
+    }
+    if root_st.kind != .Dir {
+        return GcReport { removed_blobs: 0u64, freed_bytes: 0u64 }
+    }
+
+    let prefixes = std.sys.Fs.list(root) catch {
+        e => fail .Io { path: root, detail: e.kind.message() },
+    }
+    let removed_blobs: u64 = 0u64
+    let freed_bytes: u64 = 0u64
+    for i in 0u64..prefixes.len() {
+        let pe = prefixes[i]
+        let p_path = std.path.join(root, pe.name)
+        if pe.kind == .File {
+            if is_temp_blob_name(pe.name) {
+                let _ = try std.sys.Fs.remove(p_path)
+            }
+            continue
+        }
+        if pe.kind != .Dir { continue }
+        let entries = std.sys.Fs.list(p_path) catch {
+            e => fail .Io { path: p_path, detail: e.kind.message() },
+        }
+        let remaining: u64 = 0u64
+        for j in 0u64..entries.len() {
+            let be = entries[j]
+            if be.kind != .File {
+                remaining += 1u64
+                continue
+            }
+            let b_path = std.path.join(p_path, be.name)
+            if is_temp_blob_name(be.name) {
+                let _ = try std.sys.Fs.remove(b_path)
+                continue
+            }
+            let .Some(sha) = parse_blob_sha256_name(be.name) else {
+                remaining += 1u64
+                continue
+            }
+            if referenced.contains(sha) {
+                remaining += 1u64
+                continue
+            }
+            let len: u64 = match (try std.sys.Fs.lstat(b_path)) {
+                .Ok(st) => st.len
+                .Err(_) => 0u64
+            }
+            std.sys.Fs.remove(b_path) catch {
+                e => fail .Io { path: b_path, detail: e.kind.message() },
+            }
+            removed_blobs += 1u64
+            freed_bytes += len
+        }
+        if remaining == 0u64 {
+            let _ = try std.sys.Fs.remove(p_path)
+        }
+    }
+    GcReport { removed_blobs, freed_bytes }
+}
+
+/// Delete every vault blob whose SHA-256 is absent from `referenced`.
+pub fn vault_gc(citadel: str, referenced: Set<str>) -> () needs { std.sys.Fs } fails { VaultError } {
+    let _ = gc_impl(citadel, referenced)?
+}
+
+/// Delete unreferenced vault blobs and return removed count and freed bytes.
+pub fn vault_gc_report(citadel: str, referenced: Set<str>) -> GcReport needs { std.sys.Fs } fails { VaultError } {
+    gc_impl(citadel, referenced)?
+}
+
+/// Return the total byte size of all valid blobs stored in `<citadel>/.shiv/blobs/`.
+pub fn vault_disk_usage(citadel: str) -> u64 needs { std.sys.Fs } {
+    let root = vault_blobs_root(citadel)
+    let .Ok(prefixes) = (try std.sys.Fs.list(root)) else { return 0u64 }
+    let total: u64 = 0u64
+    for i in 0u64..prefixes.len() {
+        let pe = prefixes[i]
+        if pe.kind != .Dir { continue }
+        let p_path = std.path.join(root, pe.name)
+        let .Ok(blobs) = (try std.sys.Fs.list(p_path)) else { continue }
+        for j in 0u64..blobs.len() {
+            let be = blobs[j]
+            if be.kind != .File { continue }
+            if parse_blob_sha256_name(be.name).is_none() { continue }
+            let b_path = std.path.join(p_path, be.name)
+            if ((try std.sys.Fs.lstat(b_path))) is .Ok(st) {
+                total += st.len
+            }
+        }
+    }
+    total
+}

@@ -1,0 +1,994 @@
+/// Performance configs: ConVar catalog, FPS presets (`Pretty`, `Balanced`, `Sweaty`, `Potato`),
+/// disk cache, and source-preserving line edits for `gameinfo.gi`.
+namespace shiv_core
+
+/// The catalog schema version this build understands.
+pub const PERF_SCHEMA_VERSION: u32 = 1u32
+/// Rolling backup suffix beside `gameinfo.gi`.
+pub const PERF_BACKUP_SUFFIX: str = ".bak"
+/// First-backup suffix beside `gameinfo.gi` (preserved across applies, reset on game update).
+pub const PERF_ORIGINAL_SUFFIX: str = ".shiv-orig"
+/// Record filename inside `<addons>/.shiv/`.
+pub const PERF_GAMEINFO_RECORD: str = "gameinfo.json"
+/// Prefix of a line Shiv commented out (`value: .None`).
+pub const PERF_OFF_TAG: str = "// shiv off: "
+priv const PERF_CACHE_FILE: str = "perf-catalog.json"
+priv const PERF_ETAG_FILE: str = "perf-catalog.etag"
+priv const MAX_PERF_CATALOG_BYTES: u64 = 8_388_608u64
+priv const MAX_PERF_ETAG_BYTES: u64 = 256u64
+
+/// Errors returned by perf catalog parsing and `gameinfo.gi` editing.
+@derive(Eq, Show)
+pub enum PerfError {
+    InvalidCatalog { detail: str }
+    SchemaVersion { found: u32, expected: u32 }
+    VanillaActive
+    ReadOnly { path: str }
+    NotText { path: str }
+    Unparsable { path: str, reason: str }
+    Entry { setting: str, reason: str }
+    Io { action: str, path: str, detail: str }
+}
+
+pub fn PerfError.message(e: PerfError) -> str {
+    match e {
+        .InvalidCatalog { detail } => "the performance catalog is not valid: $detail"
+        .SchemaVersion { found, expected } => "the performance catalog uses schema version $found, expected $expected"
+        .VanillaActive => "vanilla mode is on; turn it off before changing gameinfo.gi"
+        .ReadOnly { path } => "$path is read-only, so Shiv left it unchanged"
+        .NotText { path } => "$path is not plain text, so Shiv left it unchanged"
+        .Unparsable { path, reason } => "$path could not be read as a game config ($reason)"
+        .Entry { setting, reason } => "$setting can't be changed: $reason"
+        .Io { action, path, detail } => "could not $action $path: $detail"
+    }
+}
+
+/// Result of `PerfCatalog.admitted`.
+@derive(Eq, Show)
+pub struct Admission {
+    pub entries: Vec<ConfigEntry>
+    pub skipped: u64
+}
+
+/// Performance preset tier ordered prettiest to fastest.
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    Pretty
+    Balanced
+    Sweaty
+    Potato
+}
+
+/// All 4 tiers in order: prettiest to fastest.
+pub fn perf_all_tiers() -> Vec<Tier> {
+    [.Pretty, .Balanced, .Sweaty, .Potato]
+}
+
+pub fn Tier.label(t: Tier) -> str {
+    match t {
+        .Pretty => "Pretty"
+        .Balanced => "Balanced"
+        .Sweaty => "Sweaty"
+        .Potato => "Potato"
+    }
+}
+
+pub fn Tier.from_str(s: str) -> Option<Tier> {
+    let low = ascii_lower(s.trim())
+    if low == "pretty" { .Some(.Pretty) }
+    else if low == "balanced" { .Some(.Balanced) }
+    else if low == "sweaty" { .Some(.Sweaty) }
+    else if low == "potato" { .Some(.Potato) }
+    else { .None }
+}
+
+/// ConVar value kind.
+@derive(Copy, Eq, Show)
+pub enum ConvarKind {
+    Bool
+    Int
+    Float
+    String
+    Enum
+    Color
+    Vector
+}
+
+pub fn ConvarKind.from_str(s: str) -> Option<ConvarKind> {
+    let low = ascii_lower(s.trim())
+    if low == "bool" { .Some(.Bool) }
+    else if low == "int" { .Some(.Int) }
+    else if low == "float" { .Some(.Float) }
+    else if low == "string" { .Some(.String) }
+    else if low == "enum" { .Some(.Enum) }
+    else if low == "color" { .Some(.Color) }
+    else if low == "vector" { .Some(.Vector) }
+    else { .None }
+}
+
+/// Engine status of a ConVar.
+@derive(Copy, Eq, Show)
+pub enum ConvarStatus {
+    Active
+    Blocked
+    Removed
+    NotConvar
+}
+
+pub fn ConvarStatus.from_str(s: str) -> ConvarStatus {
+    let low = ascii_lower(s.trim())
+    if low == "blocked" { .Blocked }
+    else if low == "removed" { .Removed }
+    else if low == "notconvar" { .NotConvar }
+    else { .Active }
+}
+
+@derive(Eq, Show)
+pub struct EnumValue {
+    pub value: str
+    pub label: str
+}
+
+@derive(Show)
+pub struct ConvarMeta {
+    pub name: str
+    pub kind: ConvarKind
+    pub default_val: Option<str> = .None
+    pub min: Option<f64> = .None
+    pub max: Option<f64> = .None
+    pub step: Option<f64> = .None
+    pub enum_values: Vec<EnumValue> = []
+    pub help: Option<str> = .None
+    pub label: Option<str> = .None
+    pub description: Option<str> = .None
+    pub category: str
+    pub side_effects: Option<str> = .None
+    pub status: ConvarStatus = .Active
+}
+
+pub fn ConvarMeta.help_text(m: ConvarMeta) -> Option<str> {
+    if (m.help) is .Some(h) {
+        if !h.trim().is_empty() { return .Some(h.clone()) }
+    }
+    if (m.description) is .Some(d) {
+        if !d.trim().is_empty() { return .Some(d.clone()) }
+    }
+    .None
+}
+
+@derive(Show)
+pub struct PerfCategory {
+    pub id: str
+    pub label: str
+    pub weight: f64
+}
+
+@derive(Eq, Show)
+pub struct PerfPreset {
+    pub id: str
+    pub name: str
+    pub author: str
+    pub tier: Tier
+    pub blurb: str
+    pub highlights: Vec<str> = []
+    pub recommended: bool = false
+    pub entries: Vec<ConfigEntry> = []
+}
+
+@derive(Eq, Show)
+pub struct DeniedRule {
+    pub path: Option<Vec<str>> = .None
+    pub pattern: Option<str> = .None
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub struct PerfRules {
+    pub excluded_sections: Vec<str> = []
+    pub guarded_sections: Vec<str> = []
+    pub denied: Vec<DeniedRule> = []
+}
+
+/// Parsed performance catalog with lowercase lookup index.
+@derive(Show)
+pub struct PerfCatalog {
+    pub version: str
+    pub generated_at: str
+    pub categories: Vec<PerfCategory>
+    pub convars: Vec<ConvarMeta>
+    pub presets: Vec<PerfPreset>
+    pub rules: PerfRules
+    index: Map<str, u64>
+}
+
+pub fn config_path_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !eq_ascii_ci(a[i], b[i]) { return false }
+    }
+    true
+}
+
+pub fn config_path_key(path: [str]) -> str {
+    let parts: Vec<str> = []
+    for i in 0u64..path.len() {
+        parts.push(ascii_lower(path[i]))
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn config_has_prefix(path: [str], prefix: str) -> bool {
+    let raw_parts = prefix.split("/")
+    let parts: Vec<str> = []
+    for i in 0u64..raw_parts.len() {
+        if !raw_parts[i].is_empty() { parts.push(raw_parts[i].clone()) }
+    }
+    if parts.is_empty() || parts.len() > path.len() { return false }
+    for i in 0u64..parts.len() {
+        if !eq_ascii_ci(parts[i], path[i]) { return false }
+    }
+    true
+}
+
+priv fn perf_normalize_value(value: str) -> str {
+    let v = value.trim()
+    if eq_ascii_ci(v, "true") { return "1" }
+    if eq_ascii_ci(v, "false") { return "0" }
+    if ((try std.num.parse_f64(v))) is .Ok(n) {
+        if n == n && n != 1.0 / 0.0 && n != -1.0 / 0.0 {
+            let norm = if n == 0.0 { 0.0 } else { n }
+            if norm >= -9007199254740992.0 && norm <= 9007199254740992.0 {
+                let i = norm.to_i64()
+                if norm == i.to_f64() {
+                    return "$i"
+                }
+            }
+            return "$norm"
+        }
+    }
+    v
+}
+
+/// Whether two ConVar values read the same to Source 2 (`true` == `1`, numeric equality).
+pub fn perf_values_equal(a: str, b: str) -> bool {
+    perf_normalize_value(a) == perf_normalize_value(b)
+}
+
+priv fn parse_config_entries_json(arr: view std.json.Value) -> Option<Vec<ConfigEntry>> {
+    if !arr.is_array() { return .None }
+    let out: Vec<ConfigEntry> = []
+    for i in 0u64..arr.len() {
+        let .Some(item) = arr.at_view(i) else { return .None }
+        let .Some(p_arr) = item.get_view("path") else { return .None }
+        if !p_arr.is_array() { return .None }
+        let path: Vec<str> = []
+        for j in 0u64..p_arr.len() {
+            let .Some(pv) = p_arr.at_view(j) else { return .None }
+            let .Some(ps) = pv.as_str() else { return .None }
+            path.push(ps)
+        }
+        let val: Option<str> = match item.get_view("value") {
+            .Some(v) => {
+                if v.is_null() {
+                    .None
+                } else {
+                    let .Some(vs) = v.as_str() else { return .None }
+                    .Some(vs)
+                }
+            }
+            .None => .None
+        }
+        out.push(ConfigEntry { path, value: val })
+    }
+    .Some(out)
+}
+
+/// Parse a perf catalog JSON document, validating `schemaVersion == PERF_SCHEMA_VERSION`.
+pub fn PerfCatalog.parse(text: str) -> PerfCatalog fails { PerfError } {
+    let root = std.json.Value.parse(text) catch {
+        e => fail .InvalidCatalog { detail: std.text.show(e) },
+    }
+    let sv = match root.get_view("schemaVersion") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => fail .InvalidCatalog { detail: "missing schemaVersion" },
+    }
+    if sv.to_u32() != PERF_SCHEMA_VERSION {
+        fail .SchemaVersion { found: sv.to_u32(), expected: PERF_SCHEMA_VERSION }
+    }
+    let version = match root.get_view("version") {
+        .Some(v) => v.as_str() ?? ""
+        .None => fail .InvalidCatalog { detail: "missing version" },
+    }
+    let generated_at = match root.get_view("generatedAt") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let categories: Vec<PerfCategory> = []
+    if (root.get_view("categories")) is .Some(carr) {
+        if carr.is_array() {
+            for i in 0u64..carr.len() {
+                if (carr.at_view(i)) is .Some(c) {
+                    let cid = match c.get_view("id") { .Some(x) => x.as_str() ?? "", .None => "" }
+                    let label = match c.get_view("label") { .Some(x) => x.as_str() ?? "", .None => "" }
+                    let weight = match c.get_view("weight") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
+                    if !cid.is_empty() {
+                        categories.push(PerfCategory { id: cid, label, weight })
+                    }
+                }
+            }
+        }
+    }
+    let convars: Vec<ConvarMeta> = []
+    let index: Map<str, u64> = Map.new()
+    if (root.get_view("convars")) is .Some(varr) {
+        if varr.is_array() {
+            for i in 0u64..varr.len() {
+                let .Some(cv) = varr.at_view(i) else { continue }
+                let name = match cv.get_view("name") { .Some(x) => x.as_str() ?? "", .None => "" }
+                let kind_str = match cv.get_view("kind") { .Some(x) => x.as_str() ?? "string", .None => "string" }
+                let kind = ConvarKind.from_str(kind_str) ?? .String
+                let category = match cv.get_view("category") { .Some(x) => x.as_str() ?? "", .None => "" }
+                let status_str = match cv.get_view("status") { .Some(x) => x.as_str() ?? "active", .None => "active" }
+                let enum_vals: Vec<EnumValue> = []
+                if (cv.get_view("enumValues")) is .Some(ea) {
+                    if ea.is_array() {
+                        for j in 0u64..ea.len() {
+                            if (ea.at_view(j)) is .Some(ev) {
+                                let v_s = match ev.get_view("value") { .Some(x) => x.as_str() ?? "", .None => "" }
+                                let l_s = match ev.get_view("label") { .Some(x) => x.as_str() ?? "", .None => "" }
+                                enum_vals.push(EnumValue { value: v_s, label: l_s })
+                            }
+                        }
+                    }
+                }
+                if !name.is_empty() {
+                    index.insert(ascii_lower(name), convars.len())
+                    convars.push(ConvarMeta {
+                        name
+                        kind
+                        default_val: match cv.get_view("default") { .Some(x) => x.as_str(), .None => .None }
+                        min: match cv.get_view("min") { .Some(x) => x.as_f64(), .None => .None }
+                        max: match cv.get_view("max") { .Some(x) => x.as_f64(), .None => .None }
+                        step: match cv.get_view("step") { .Some(x) => x.as_f64(), .None => .None }
+                        enum_values: enum_vals
+                        help: match cv.get_view("help") { .Some(x) => x.as_str(), .None => .None }
+                        label: match cv.get_view("label") { .Some(x) => x.as_str(), .None => .None }
+                        description: match cv.get_view("description") { .Some(x) => x.as_str(), .None => .None }
+                        category
+                        side_effects: match cv.get_view("sideEffects") { .Some(x) => x.as_str(), .None => .None }
+                        status: ConvarStatus.from_str(status_str)
+                    })
+                }
+            }
+        }
+    }
+    let presets: Vec<PerfPreset> = []
+    if (root.get_view("presets")) is .Some(parr) {
+        if parr.is_array() {
+            for i in 0u64..parr.len() {
+                let .Some(pv) = parr.at_view(i) else { continue }
+                // Skip presets for retired/unknown tiers cleanly.
+                let tier_str = match pv.get_view("tier") { .Some(x) => x.as_str() ?? "", .None => "" }
+                let .Some(tier) = Tier.from_str(tier_str) else { continue }
+                let pid = match pv.get_view("id") { .Some(x) => x.as_str() ?? "", .None => "" }
+                let pname = match pv.get_view("name") { .Some(x) => x.as_str() ?? "", .None => "" }
+                let author = match pv.get_view("author") { .Some(x) => x.as_str() ?? "", .None => "" }
+                let blurb = match pv.get_view("blurb") { .Some(x) => x.as_str() ?? "", .None => "" }
+                let rec = match pv.get_view("recommended") { .Some(x) => x.as_bool() ?? false, .None => false }
+                let highlights: Vec<str> = []
+                if (pv.get_view("highlights")) is .Some(ha) {
+                    if ha.is_array() {
+                        for j in 0u64..ha.len() {
+                            if (ha.at_view(j)) is .Some(hi) {
+                                if (hi.as_str()) is .Some(s) { highlights.push(s) }
+                            }
+                        }
+                    }
+                }
+                let entries = match pv.get_view("entries") {
+                    .Some(ea) => parse_config_entries_json(ea) ?? fail .InvalidCatalog { detail: "invalid preset entries" }
+                    .None => []
+                }
+                presets.push(PerfPreset { id: pid, name: pname, author, tier, blurb, highlights, recommended: rec, entries })
+            }
+        }
+    }
+    let excluded: Vec<str> = []
+    let guarded: Vec<str> = []
+    let denied: Vec<DeniedRule> = []
+    if (root.get_view("rules")) is .Some(rv) {
+        if (rv.get_view("excludedSections")) is .Some(ea) {
+            if ea.is_array() {
+                for i in 0u64..ea.len() {
+                    if (ea.at_view(i)) is .Some(item) {
+                        if (item.as_str()) is .Some(s) { excluded.push(s) }
+                    }
+                }
+            }
+        }
+        if (rv.get_view("guardedSections")) is .Some(ga) {
+            if ga.is_array() {
+                for i in 0u64..ga.len() {
+                    if (ga.at_view(i)) is .Some(item) {
+                        if (item.as_str()) is .Some(s) { guarded.push(s) }
+                    }
+                }
+            }
+        }
+        if (rv.get_view("denied")) is .Some(da) {
+            if da.is_array() {
+                for i in 0u64..da.len() {
+                    if (da.at_view(i)) is .Some(dv) {
+                        let dpath: Option<Vec<str>> = match dv.get_view("path") {
+                            .Some(pa) => {
+                                if pa.is_array() {
+                                    let ps: Vec<str> = []
+                                    for j in 0u64..pa.len() {
+                                        if (pa.at_view(j)) is .Some(pi) {
+                                            if (pi.as_str()) is .Some(s) { ps.push(s) }
+                                        }
+                                    }
+                                    .Some(ps)
+                                } else { .None }
+                            }
+                            .None => .None
+                        }
+                        let pat: Option<str> = match dv.get_view("pattern") { .Some(x) => x.as_str(), .None => .None }
+                        let reason = match dv.get_view("reason") { .Some(x) => x.as_str() ?? "", .None => "" }
+                        denied.push(DeniedRule { path: dpath, pattern: pat, reason })
+                    }
+                }
+            }
+        }
+    }
+    PerfCatalog {
+        version
+        generated_at
+        categories
+        convars
+        presets
+        rules: PerfRules { excluded_sections: excluded, guarded_sections: guarded, denied }
+        index
+    }
+}
+
+pub fn PerfCatalog.convar(cat: PerfCatalog, name: str) -> Option<ConvarMeta> {
+    let idx = cat.index.lookup(ascii_lower(name))?
+    cat.convars.get_cloned(idx)
+}
+
+pub fn PerfCatalog.category_label(cat: PerfCatalog, id: str) -> str {
+    for i in 0u64..cat.categories.len() {
+        if cat.categories[i].id == id {
+            return cat.categories[i].label.clone()
+        }
+    }
+    id.clone()
+}
+
+pub fn PerfCatalog.preset_info(cat: PerfCatalog, tier: Tier) -> Option<PerfPreset> {
+    let first: Option<PerfPreset> = .None
+    for i in 0u64..cat.presets.len() {
+        let p = cat.presets[i]
+        if p.tier == tier {
+            if p.recommended { return .Some(p.clone()) }
+            if first.is_none() { first = .Some(p.clone()) }
+        }
+    }
+    first
+}
+
+pub fn PerfCatalog.denied_reason(cat: PerfCatalog, path: [str]) -> Option<str> {
+    for i in 0u64..cat.rules.denied.len() {
+        let rule = cat.rules.denied[i]
+        if (rule.path) is .Some(rp) {
+            if config_path_eq(rp.view_of(), path) {
+                return .Some(rule.reason.clone())
+            }
+        }
+        // Simple substring/wildcard fallback for pattern rules.
+        if (rule.pattern) is .Some(pat) {
+            if path.len() == 2u64 && eq_ascii_ci(path[0u64], "ConVars") {
+                if denied_pattern_matches(pat, path[1u64]) {
+                    return .Some(rule.reason.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn denied_pattern_matches(pattern: str, key: str) -> bool {
+    let p = ascii_lower(pattern)
+    let k = ascii_lower(key)
+    let trimmed = p.clone()
+    let anchored_start = trimmed.starts_with("^")
+    if anchored_start { trimmed = trimmed[1u64..trimmed.len()].clone() }
+    let anchored_end = trimmed.ends_with("$")
+    if anchored_end { trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone() }
+    if trimmed.is_empty() { return false }
+    if anchored_start && anchored_end { return k == trimmed }
+    if anchored_start { return k.starts_with(trimmed) }
+    if anchored_end { return k.ends_with(trimmed) }
+    k.contains(trimmed)
+}
+
+pub fn PerfCatalog.writable(cat: PerfCatalog, path: [str]) -> () fails { PerfError } {
+    for i in 0u64..cat.rules.excluded_sections.len() {
+        let sec = cat.rules.excluded_sections[i]
+        if config_has_prefix(path, sec) {
+            fail .Entry { setting: std.text.join(path_to_vec(path), "/"), reason: "$sec is never edited" }
+        }
+    }
+    if (cat.denied_reason(path)) is .Some(reason) {
+        fail .Entry { setting: std.text.join(path_to_vec(path), "/"), reason }
+    }
+}
+
+priv fn path_to_vec(path: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..path.len() { out.push(path[i].clone()) }
+    out
+}
+
+/// Filter `entries` to writable `ConVars` edits only (last entry per path wins).
+pub fn PerfCatalog.admitted(cat: PerfCatalog, entries: [ConfigEntry]) -> Admission {
+    let out: Vec<ConfigEntry> = []
+    let skipped: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        let is_cvar = entry.path.len() == 2u64 && eq_ascii_ci(entry.path[0u64], "ConVars")
+        let blocked = if is_cvar {
+            match cat.convar(entry.path[1u64]) {
+                .Some(m) => m.status == .Blocked
+                .None => false
+            }
+        } else {
+            false
+        }
+        let ok_write = (try cat.writable(entry.path.view_of())).is_ok()
+        if !is_cvar || blocked || !ok_write {
+            skipped += 1u64
+            continue
+        }
+        let updated = false
+        for j in 0u64..out.len() {
+            if config_path_eq(out[j].path.view_of(), entry.path.view_of()) {
+                out[j].value = entry.value.clone()
+                updated = true
+                break
+            }
+        }
+        if !updated { out.push(entry.clone()) }
+    }
+    Admission { entries: out, skipped }
+}
+
+/// Filtered preset entries for `tier`.
+pub fn PerfCatalog.preset(cat: PerfCatalog, tier: Tier) -> Vec<ConfigEntry> {
+    let .Some(p) = cat.preset_info(tier) else { return [] }
+    cat.admitted(p.entries.view_of()).entries
+}
+
+/// Disk cache for the perf catalog and its ETag.
+@derive(Eq, Show)
+pub struct PerfCatalogCache {
+    pub dir: str
+}
+
+pub fn PerfCatalogCache.load(c: PerfCatalogCache) -> Option<(Option<str>, PerfCatalog)> needs { std.sys.Fs } {
+    let text = read_regular_string_limited(std.path.join(c.dir, PERF_CACHE_FILE), MAX_PERF_CATALOG_BYTES) catch { FsError.NotFound { .. } => return .None, FsError.InvalidInput { .. } => return .None, FsError.TooLarge { .. } => return .None, FsError.Io { .. } => return .None }
+    let cat = PerfCatalog.parse(text) catch { err => { let _ = err; return .None } }
+    let etag: Option<str> = match (try read_regular_string_limited(std.path.join(c.dir, PERF_ETAG_FILE), MAX_PERF_ETAG_BYTES)) {
+        .Ok(t) => {
+            let tr = t.trim()
+            if tr.is_empty() { .None } else { .Some(tr) }
+        }
+        .Err(_) => .None
+    }
+    .Some((etag, cat))
+}
+
+pub fn PerfCatalogCache.save(c: PerfCatalogCache, etag: str, text: str) -> () needs { std.sys.Fs } fails { PerfError } {
+    ensure_dir(c.dir) catch {
+        e => fail .Io { action: "create", path: c.dir.clone(), detail: e.message() },
+    }
+    let etag_path = std.path.join(c.dir, PERF_ETAG_FILE)
+    remove_file_if_exists(etag_path) catch {
+        e => fail .Io { action: "remove", path: etag_path, detail: e.message() },
+    }
+    let cat_path = std.path.join(c.dir, PERF_CACHE_FILE)
+    write_atomic(cat_path, std.bytes.of_str(text).view_of()) catch {
+        e => fail .Io { action: "replace", path: cat_path, detail: e.message() },
+    }
+    if !etag.is_empty() {
+        write_atomic(etag_path, std.bytes.of_str(etag).view_of()) catch {
+            e => fail .Io { action: "replace", path: etag_path, detail: e.message() },
+        }
+    }
+}
+
+pub fn PerfCatalogCache.store(c: PerfCatalogCache, etag: str, text: str) -> PerfCatalog needs { std.sys.Fs } fails { PerfError } {
+    let cat = PerfCatalog.parse(text)?
+    c.save(etag, text)?
+    cat
+}
+
+// --- Source-preserving `gameinfo.gi` line editor (port of perf/edit.rs) ---
+
+@derive(Eq, Show)
+pub struct GiLine {
+    pub start: u64
+    pub content: str
+    pub eol: str
+}
+
+/// Split `text` into lines preserving each line's exact ending (`\r\n`, `\n`, or `""`).
+pub fn perf_split_lines(text: str) -> Vec<GiLine> {
+    let lines: Vec<GiLine> = []
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        let start = pos
+        while pos < n && text.byte(pos) != 10u8 {
+            pos += 1u64
+        }
+        let end = pos
+        let has_nl = pos < n && text.byte(pos) == 10u8
+        if has_nl { pos += 1u64 }
+        let content_end = if has_nl && end > start && text.byte(end - 1u64) == 13u8 {
+            end - 1u64
+        } else {
+            end
+        }
+        lines.push(GiLine {
+            start
+            content: text[start..content_end].clone()
+            eol: text[content_end..pos].clone()
+        })
+    }
+    lines
+}
+
+priv fn gi_line_index(lines: [GiLine], offset: u64) -> u64 {
+    let idx: u64 = 0u64
+    for i in 0u64..lines.len() {
+        if lines[i].start <= offset {
+            idx = i
+        } else {
+            break
+        }
+    }
+    idx
+}
+
+priv fn gi_indent_of(content: str) -> str {
+    let end: u64 = 0u64
+    while end < content.len() && (content.byte(end) == 32u8 || content.byte(end) == 9u8) {
+        end += 1u64
+    }
+    content[0u64..end].clone()
+}
+
+priv fn gi_read_token(content: str, start: u64) -> Option<(u64, str)> {
+    if start >= content.len() { return .None }
+    let first = content.byte(start)
+    if first == 34u8 {
+        let rest = content[(start + 1u64)..content.len()]
+        let close = rest.find("\"") catch { std.NotFound { .. } => return .None }
+        return .Some((start + close + 2u64, rest[0u64..close].clone()))
+    }
+    if first == 91u8 || first == 35u8 || first == 123u8 || first == 125u8 {
+        return .None
+    }
+    let end = start
+    while end < content.len() {
+        let b = content.byte(end)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 34u8 || b == 123u8 || b == 125u8 {
+            break
+        }
+        if b == 47u8 && end + 1u64 < content.len() {
+            let nb = content.byte(end + 1u64)
+            if nb == 47u8 || nb == 42u8 { break }
+        }
+        end += 1u64
+    }
+    if end > start { .Some((end, content[start..end].clone())) } else { .None }
+}
+
+/// Parse a `key value` line into `(key, value_start, value_end)`.
+pub fn perf_parse_entry_line(content: str) -> Option<(str, u64, u64)> {
+    let key_start = gi_indent_of(content).len()
+    let (key_end, key) = gi_read_token(content, key_start)?
+    let after_key = content[key_end..content.len()]
+    let val_start = key_end + gi_indent_of(after_key).len()
+    let (val_end, _) = gi_read_token(content, val_start)?
+    let rest = content[val_end..content.len()].trim()
+    let alone = rest.is_empty() || rest.starts_with("//") || rest.starts_with("[")
+    if alone { .Some((key, val_start, val_end)) } else { .None }
+}
+
+priv fn is_bare_token(value: str) -> bool {
+    if value.is_empty() || value.starts_with("#") || value.contains("//") || value.contains("/*") {
+        return false
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b <= 32u8 || b == 34u8 || b == 123u8 || b == 125u8 || b == 91u8 || b == 93u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_writable_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8 || b == 46u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_reserved_gi_text(text: str) -> bool {
+    let low = ascii_lower(text)
+    low.contains("citadel/addons") || low.contains("searchpaths")
+}
+
+/// Whether `value` can be written between quotes without altering how `gameinfo.gi` parses.
+pub fn perf_is_writable_value(value: str) -> bool {
+    for c in value.chars() {
+        if c < 0x20u32 || c == 0x7Fu32 || (c >= 0x80u32 && c <= 0x9Fu32) { return false }
+        if c == 34u32 || c == 92u32 || c == 123u32 || c == 125u32 { return false }
+    }
+    !value.contains("//") && !value.contains("/*") && !is_reserved_gi_text(value)
+}
+
+priv fn gi_with_value(line: str, start: u64, end: u64, value: str) -> str {
+    let original = line[start..end]
+    let token = if original.starts_with("\"") || !is_bare_token(value) {
+        "\"$value\""
+    } else {
+        value.clone()
+    }
+    "${line[0u64..start]}$token${line[end..line.len()]}"
+}
+
+priv fn check_perf_entry(entry: ConfigEntry) -> () fails { PerfError } {
+    let setting = std.text.join(entry.path, "/")
+    if entry.path.len() < 2u64 {
+        fail .Entry { setting, reason: "it is not inside a block" }
+    }
+    if eq_ascii_ci(entry.path[0u64], "FileSystem") {
+        fail .Entry { setting, reason: "FileSystem is never edited" }
+    }
+    for i in 0u64..entry.path.len() {
+        if !is_writable_key(entry.path[i]) || is_reserved_gi_text(entry.path[i]) {
+            fail .Entry { setting, reason: "it is not a key gameinfo.gi can hold" }
+        }
+    }
+    if (entry.value) is .Some(v) {
+        if !perf_is_writable_value(v) {
+            fail .Entry { setting, reason: "the value has characters gameinfo.gi can't hold" }
+        }
+    }
+}
+
+priv struct GiObjectSpan {
+    path: Vec<str>
+    open: u64
+    close: u64
+}
+
+/// Apply `entries` to `text` source-preservingly and verify the result parses back cleanly.
+pub fn perf_edit_gameinfo(path: str, text: str, entries: [ConfigEntry]) -> str fails { PerfError } {
+    let doc = kv_parser.SourceDocument.parse(text, complock_kv_options()) catch {
+        e => fail .Unparsable { path: path.clone(), reason: std.text.show(e) },
+    }
+    let lines = perf_split_lines(text)
+    let fallback_eol = if text.contains("\r\n") { "\r\n" } else { "\n" }
+
+    let planned: Vec<ConfigEntry> = []
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        check_perf_entry(entry)?
+        let updated = false
+        for j in 0u64..planned.len() {
+            if config_path_eq(planned[j].path.view_of(), entry.path.view_of()) {
+                planned[j] = entry.clone()
+                updated = true
+                break
+            }
+        }
+        if !updated { planned.push(entry.clone()) }
+    }
+
+    let objects: Vec<GiObjectSpan> = []
+    for i in 0u64..doc.sites.len() {
+        let s = doc.sites[i]
+        match s.kind {
+            .Object { open, close } => {
+                if s.path.len() >= 2u64 {
+                    objects.push(GiObjectSpan { path: s.path.slice(1u64, s.path.len()), open, close })
+                }
+            }
+            .Scalar { .. } => ()
+        }
+    }
+
+    let replaced: Map<u64, str> = Map.new()
+    let inserted: Map<u64, Vec<str>> = Map.new()
+    for i in 0u64..planned.len() {
+        apply_one_entry(planned[i], doc, lines.view_of(), objects.view_of(), mut replaced, mut inserted)?
+    }
+
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64u64 * inserted.len())
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let eol = if line.eol.is_empty() { fallback_eol } else { line.eol }
+        if (inserted.get_cloned(i)) is .Some(new_lines) {
+            for j in 0u64..new_lines.len() {
+                out.push_str(new_lines[j])
+                out.push_str(eol)
+            }
+        }
+        let body = replaced.get_cloned(i) ?? line.content
+        out.push_str(body)
+        out.push_str(line.eol)
+    }
+    let result = out.to_str() catch {
+        _ => fail .Unparsable { path: path.clone(), reason: "non-UTF-8 output" },
+    }
+    verify_perf_edit(path, doc, result, planned.view_of())?
+    result
+}
+
+priv fn apply_one_entry(
+    entry: ConfigEntry,
+    doc: kv_parser.SourceDocument,
+    lines: [GiLine],
+    objects: [GiObjectSpan],
+    mut replaced: Map<u64, str>,
+    mut inserted: Map<u64, Vec<str>>,
+) -> () fails { PerfError } {
+    let setting = std.text.join(entry.path, "/")
+    let matched_scalar = false
+    for i in 0u64..doc.sites.len() {
+        let s = doc.sites[i]
+        if s.path.len() < 2u64 { continue }
+        let rel = s.path.slice(1u64, s.path.len())
+        if !config_path_eq(rel.view_of(), entry.path.view_of()) { continue }
+        match s.kind {
+            .Scalar { value_range, .. } => {
+                matched_scalar = true
+                let li = gi_line_index(lines, s.key_start)
+                let line = lines[li]
+                let local_start = value_range.start - line.start
+                let local_end = value_range.end - line.start
+                let .Some((_, ps, pe)) = perf_parse_entry_line(line.content) else {
+                    fail .Entry { setting, reason: "it shares its line with other settings" }
+                }
+                if ps != local_start || pe != local_end {
+                    fail .Entry { setting, reason: "it shares its line with other settings" }
+                }
+                let new_line = match entry.value {
+                    .Some(v) => gi_with_value(line.content, local_start, local_end, v)
+                    .None => {
+                        let ind = gi_indent_of(line.content)
+                        "$ind$PERF_OFF_TAG${line.content[ind.len()..line.content.len()]}"
+                    }
+                }
+                replaced.insert(li, new_line)
+            }
+            .Object { .. } => ()
+        }
+    }
+    if matched_scalar { return () }
+    let .Some(val) = entry.value else { return () }
+    for i in 0u64..objects.len() {
+        if config_path_eq(objects[i].path.view_of(), entry.path.view_of()) {
+            fail .Entry { setting, reason: "it is a block in gameinfo.gi, not a value" }
+        }
+    }
+    let parent = entry.path.slice(0u64, entry.path.len() - 1u64)
+    let key = entry.path[entry.path.len() - 1u64]
+    let target_obj: Option<GiObjectSpan> = .None
+    for i in 0u64..objects.len() {
+        if config_path_eq(objects[i].path.view_of(), parent.view_of()) {
+            target_obj = .Some(objects[i].clone())
+        }
+    }
+    let .Some(obj) = target_obj else {
+        fail .Entry { setting, reason: "gameinfo.gi has no ${std.text.join(parent, "/")} block" }
+    }
+    let open_line = gi_line_index(lines, obj.open)
+    let close_line = gi_line_index(lines, obj.close)
+    // Restore a previously commented-out `// shiv off:` line when present.
+    let li = open_line + 1u64
+    while li < close_line {
+        let line = lines[li]
+        let inside_nested = false
+        for j in 0u64..objects.len() {
+            let no = objects[j]
+            if no.path.len() == parent.len() + 1u64 && no.open > obj.open && no.close < obj.close {
+                if line.start > no.open && line.start < no.close {
+                    inside_nested = true
+                    break
+                }
+            }
+        }
+        if !inside_nested {
+            let ind = gi_indent_of(line.content)
+            let after_ind = line.content[ind.len()..line.content.len()]
+            if after_ind.starts_with(PERF_OFF_TAG) {
+                let rest = after_ind[PERF_OFF_TAG.len()..after_ind.len()]
+                if (perf_parse_entry_line(rest)) is .Some((k, vs, ve)) {
+                    if eq_ascii_ci(k, key) {
+                        replaced.insert(li, "$ind${gi_with_value(rest, vs, ve, val)}")
+                        return ()
+                    }
+                }
+            }
+        }
+        li += 1u64
+    }
+    let before_close = lines[close_line].content[0u64..(obj.close - lines[close_line].start)]
+    if open_line == close_line || !before_close.trim().is_empty() {
+        fail .Entry { setting, reason: "the ${std.text.join(parent, "/")} block closes on a shared line" }
+    }
+    let indent = "${gi_indent_of(lines[close_line].content)}\t"
+    for i in 0u64..doc.sites.len() {
+        let s = doc.sites[i]
+        if s.key_start > obj.open && s.key_start < obj.close && s.path.len() == parent.len() + 2u64 {
+            indent = gi_indent_of(lines[gi_line_index(lines, s.key_start)].content)
+            break
+        }
+    }
+    let list = inserted.get_cloned(close_line) ?? []
+    list.push("$indent\"$key\"\t\t\"$val\"")
+    inserted.insert(close_line, list)
+}
+
+priv fn verify_perf_edit(
+    path: str,
+    before: kv_parser.SourceDocument,
+    text: str,
+    planned: [ConfigEntry],
+) -> () fails { PerfError } {
+    let after = kv_parser.SourceDocument.parse(text, complock_kv_options()) catch {
+        _ => fail .Unparsable { path: path.clone(), reason: "the edit would not parse back" },
+    }
+    for i in 0u64..planned.len() {
+        let entry = planned[i]
+        let found = false
+        let all_match = true
+        for j in 0u64..after.sites.len() {
+            let s = after.sites[j]
+            if s.path.len() < 2u64 { continue }
+            let rel = s.path.slice(1u64, s.path.len())
+            if !config_path_eq(rel.view_of(), entry.path.view_of()) { continue }
+            match s.kind {
+                .Scalar { value, .. } => {
+                    found = true
+                    match entry.value {
+                        .Some(want) => if value != want { all_match = false }
+                        .None => all_match = false
+                    }
+                }
+                .Object { .. } => ()
+            }
+        }
+        let ok = match entry.value {
+            .Some(_) => found && all_match
+            .None => !found
+        }
+        if !ok {
+            fail .Unparsable { path: path.clone(), reason: "the edit would not set ${std.text.join(entry.path, "/")}" }
+        }
+    }
+    let _ = before
+}

@@ -1,0 +1,142 @@
+/// Pak slot occupancy and allocation across `addons` and overflow shards (`addons2..=addons10`).
+///
+/// INVARIANT: Raw file-only pak listing (`file_pak_numbers`) is strictly private.
+/// New pak numbers MUST come from `pak_slot_occupied` / `pak_slot_free_slots` /
+/// `pak_slot_allocate_shard_slots` so sidecar-reserved slots and CompLock reserved slots
+/// are never clobbered.
+namespace shiv_core
+
+/// CompLock sidecar prefix (shared with `complock_types.blood`).
+pub const COMPLOCK_MOD_PREFIX: str = "complock-"
+
+/// Highest pak slot reserved for CompLock packs when a CompLock sidecar is present.
+pub const COMPLOCK_LAST_SLOT: u32 = 20u32
+
+/// Strictly private: lists pak numbers seen directly as files on disk (ignoring sidecars).
+priv fn file_pak_numbers(addons: str) -> Vec<u32> needs { std.sys.Fs } fails { AddonsError } {
+    let entries = std.sys.Fs.list(addons) catch {
+        e => {
+            if e.kind == .NotFound { return [] }
+            fail .Io { path: addons.clone(), detail: e.kind.message() }
+        }
+    }
+    let used: Vec<u32> = []
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        if entry.kind != .File { continue }
+        if (split_vpk_name(entry.name)) is .Some(sp) {
+            if (parse_pak(sp.stem)) is .Some(pp) {
+                used.push(pp.number)
+            }
+        }
+    }
+    used
+}
+
+priv struct SidecarScan {
+    used: Set<u32>
+    has_complock: bool
+}
+
+priv fn scan_sidecars_for_slots(addons: str) -> SidecarScan needs { std.sys.Fs } fails { AddonsError } {
+    let raw = file_pak_numbers(addons)?
+    let used: Set<u32> = Set.new()
+    for i in 0u64..raw.len() {
+        let _ = used.insert(raw[i])
+    }
+    let sc_dir = std.path.join(addons, SIDECAR_DIR)
+    let entries = std.sys.Fs.list(sc_dir) catch {
+        e => {
+            if e.kind == .NotFound {
+                return SidecarScan { used, has_complock: false }
+            }
+            fail .Io { path: sc_dir, detail: e.kind.message() }
+        }
+    }
+    let has_complock = false
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".json") { continue }
+        let mod_id = name[0u64..(name.len() - 5u64)].clone()
+        if mod_id.starts_with(COMPLOCK_MOD_PREFIX) {
+            has_complock = true
+        }
+        if ((try sidecar_read(addons, mod_id))) is .Ok(.Some(sc)) {
+            for j in 0u64..sc.vpks.len() {
+                if (parse_pak(sc.vpks[j])) is .Some(pp) {
+                    let _ = used.insert(pp.number)
+                }
+            }
+        }
+    }
+    SidecarScan { used, has_complock }
+}
+
+/// Set of all pak numbers occupied by files on disk OR named by any sidecar in `addons`.
+pub fn pak_slot_occupied(addons: str) -> Set<u32> needs { std.sys.Fs } fails { AddonsError } {
+    scan_sidecars_for_slots(addons)?.used
+}
+
+/// Allocate `count` free pak numbers in `addons`, preferring slots above CompLock's
+/// reserved band when CompLock is installed.
+pub fn pak_slot_free_slots(addons: str, count: u64) -> Vec<u32> needs { std.sys.Fs } fails { AddonsError } {
+    let scan = scan_sidecars_for_slots(addons)?
+    let reserved = if scan.has_complock {
+        std.num.min<u32>(COMPLOCK_LAST_SLOT, PAK_CAPACITY)
+    } else {
+        0u32
+    }
+    let free: Vec<u32> = []
+    let n = reserved + 1u32
+    while n <= PAK_CAPACITY && free.len() < count {
+        if !scan.used.contains(n) {
+            free.push(n)
+        }
+        n += 1u32
+    }
+    if reserved > 0u32 && free.len() < count {
+        let r = 1u32
+        while r <= reserved && free.len() < count {
+            if !scan.used.contains(r) {
+                free.push(r)
+            }
+            r += 1u32
+        }
+    }
+    if free.len() < count {
+        fail .Full { dir: addons.clone() }
+    }
+    free.sort()
+    free
+}
+
+/// Allocation result across overflow shards (`addons`, `addons2..=addons10`).
+@derive(Eq, Show)
+pub struct ShardAllocation {
+    pub shard: u32
+    pub dir: str
+    pub slots: Vec<u32>
+}
+
+/// Allocate `count` free pak slots across shards `1..=MAX_SHARDS`, trying `addons` first
+/// and overflowing into `addons2..=addons10`. Requires an `InstallPermit`.
+pub fn pak_slot_allocate_shard_slots(
+    addons: str,
+    count: u64,
+    _permit: InstallPermit,
+) -> ShardAllocation needs { std.sys.Fs } fails { AddonsError } {
+    for shard in 1u32..=MAX_SHARDS {
+        let .Some(dir_raw) = shard_dir(addons, shard) else { continue }
+        let dir = dir_raw.clone()
+        let slots_res = try pak_slot_free_slots(dir, count)
+        match slots_res {
+            .Ok(slots) => {
+                let out_dir = shard_dir(addons, shard) ?? addons.clone()
+                return ShardAllocation { shard, dir: out_dir, slots: slots.clone() }
+            }
+            .Err(.Full { .. }) => ()
+            .Err(err) => fail err
+        }
+    }
+    fail .Full { dir: addons.clone() }
+}

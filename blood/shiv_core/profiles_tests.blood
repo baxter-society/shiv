@@ -1,0 +1,277 @@
+/// Hermetic tests for Vault, declarative profiles, `mp1:` share codes,
+/// Interchange v1 bundles, and legacy DMM / Grimoire migration.
+namespace shiv_core
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _ in 0u64..count { out.push_str(s) }
+    out.to_str() ?? ""
+}
+
+priv fn test_game(tmp: std.r#test.TempDir) -> GamePaths needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gp = GamePaths.from_root(tmp.path())
+    std.sys.Fs.make_dir_all(gp.citadel_dir())?
+    gp
+}
+
+test "vault validates sha256 strictly" {
+    let citadel = "/tmp/citadel"
+    let valid = repeat_str("a", 64u64)
+    assert is_valid_sha256(valid)
+    assert vault_blob_path(citadel, valid).is_some()
+    assert !is_valid_sha256("")
+    assert !is_valid_sha256(repeat_str("a", 63u64))
+    assert !is_valid_sha256(repeat_str("a", 65u64))
+    assert !is_valid_sha256(repeat_str("A", 64u64))
+    assert !is_valid_sha256("g${repeat_str("a", 63u64)}")
+    assert vault_blob_path(citadel, "../${repeat_str("a", 61u64)}").is_none()
+}
+
+test "vault ingest dedup materialize copy gc and integrity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-vault-")?
+        defer tmp.close_quiet()
+        let citadel = std.path.join(tmp.path(), "citadel")
+        let addons = std.path.join(citadel, "addons")
+        std.sys.Fs.make_dir_all(addons)?
+
+        let payload = std.bytes.of_str("vpk payload bytes for deduplication")
+        let src1 = std.path.join(tmp.path(), "a.vpk")
+        let src2 = std.path.join(tmp.path(), "b.vpk")
+        std.sys.Fs.write(src1, payload.clone())?
+        std.sys.Fs.write(src2, payload.clone())?
+
+        let m1 = vault_ingest_copy(citadel, src1)?
+        let m2 = vault_ingest_copy(citadel, src2)?
+        assert m1 == m2
+        assert m1.size_bytes == payload.len()
+        assert vault_disk_usage(citadel) == payload.len()
+        assert vault_verify_blob(citadel, m1.sha256)?
+
+        // Atomic copy materialization & CoW isolation check (pure std.sys.Fs; PlatformSys reflink tested in shiv_platform).
+        let .Some(blob_path) = vault_blob_path(citadel, m1.sha256) else {
+            assert false
+            return ()
+        }
+        let mat_a = std.path.join(addons, "pak01_dir.vpk")
+        let mat_b = std.path.join(addons, "pak02_dir.vpk")
+        copy_file_atomic(blob_path, mat_a)?
+        copy_file_atomic(blob_path, mat_b)?
+        assert !is_symlink_path(mat_a)
+        assert !is_symlink_path(mat_b)
+
+        // Atomic replace of mat_a preserves CoW isolation of mat_b and the vault blob.
+        let repl = std.bytes.of_str("replacement content")
+        write_atomic(mat_a, repl.view_of())?
+        assert std.sys.Fs.read_text(mat_b)? == "vpk payload bytes for deduplication"
+        assert vault_verify_blob(citadel, m1.sha256)?
+
+        // Ingest move deduplicates and deletes source.
+        let mv_src = std.path.join(tmp.path(), "mv.vpk")
+        let mv_bytes = std.bytes.of_str("second blob bytes")
+        std.sys.Fs.write(mv_src, mv_bytes.clone())?
+        let _m3 = vault_ingest_move(citadel, mv_src)?
+        assert !path_exists(mv_src)
+        assert vault_disk_usage(citadel) == payload.len() + mv_bytes.len()
+
+        // GC removes only unreferenced blob.
+        let refs: Set<str> = Set.new()
+        let _ = refs.insert(m1.sha256.clone())
+        let rep = vault_gc_report(citadel, refs)?
+        assert rep.removed_blobs == 1u64
+        assert rep.freed_bytes == mv_bytes.len()
+        assert vault_disk_usage(citadel) == payload.len()
+    }
+}
+
+test "profiles store capture summary diff staging and safety checks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-prof-")?
+        defer tmp.close_quiet()
+        let paths = test_game(tmp)?
+        std.sys.Fs.make_dir_all(paths.addons)?
+        std.sys.Fs.write(std.path.join(paths.addons, "pak01_dir.vpk"), std.bytes.of_str("mod-one-bytes"))?
+        sidecar_write(paths.addons, Sidecar {
+            mod_id: "gb-12345"
+            name: "Clean HUD"
+            vpks: ["pak01_dir.vpk"]
+            category: .Some("HUD")
+        })?
+
+        assert profiles_supported()
+        assert is_safe_profile_id("sweaty-setup")
+        assert !is_safe_profile_id("../escape")
+        assert !is_safe_profile_id("state")
+        assert !is_safe_profile_id(".hidden")
+        assert profile_slug("Sweaty Setup!") == "sweaty-setup"
+
+        let guard = InstallGuard.acquire(paths.addons)?
+        let cap_res = try capture_live_into_profile(paths, DEFAULT_PROFILE_ID, guard.permit())
+        guard.release()
+        let captured = cap_res?
+        assert vault_disk_bytes(paths) > 0u64
+        assert captured.shiv_extension().is_some()
+
+        store_write_state(paths, ProfilesStateFile {
+            version: 1u32
+            active: DEFAULT_PROFILE_ID
+            order: [DEFAULT_PROFILE_ID, "empty"]
+        })?
+        store_write_profile_doc(paths, "empty", ModProfileDoc.new("Empty"))?
+        assert store_list_profile_ids(paths).len() == 2u64
+        assert profile_mod_count(paths, DEFAULT_PROFILE_ID) == 1u64
+        assert profile_mod_count(paths, "empty") == 0u64
+        assert !store_collect_all_referenced_blobs(paths)?.is_empty()
+
+        // Summary and diff via pure `profile_diff_summaries`.
+        let s_def = ProfileSummary {
+            total_mods: 1u64
+            enabled_mods: 1u64
+            total_bytes: 13u64
+            mods: [ProfileModEntry { mod_id: "gb-12345", name: "Clean HUD", enabled: true, pak_numbers: [1u32], size_bytes: 13u64 }]
+        }
+        let s_empty = ProfileSummary { total_mods: 0u64, enabled_mods: 0u64, total_bytes: 0u64, mods: [] }
+        let diff = profile_diff_summaries(s_empty, s_def)
+        assert diff.added.len() == 1u64
+        assert !diff.is_empty()
+
+        // Staging lifecycle.
+        let staged = profiles_staging_dir(paths)?
+        assert is_dir_path(staged)
+        profiles_discard_staged(paths, staged)?
+        assert !path_exists(staged)
+    }
+}
+
+test "modprofile json and mp1 share code roundtrip with trust checks" {
+    provide { std.sys.Host } {
+        let doc = ModProfileDoc.new("Comp Set")
+        doc.mods.push(PortableMod {
+            source: "gamebanana"
+            mod_ref: .GameBanana {
+                submission_id: 555001u64
+                file_id: 888001u64
+                section: .Some("Sound")
+                vpk_index: .Some(0u32)
+                vpk_stem: .Some("announcer_clean")
+            }
+            enabled: false
+            priority: 1u32
+            hint: .Some(ModHint {
+                name: .Some("Clean Announcer")
+                thumbnail_url: .Some("https://evil.example/track.png")
+            })
+        })
+        doc.set_grimoire_extension(GrimoireExtension {
+            crosshair: .Some(GrimoireCrosshair.default())
+            autoexec_commands: ["fps_max 240"]
+        })?
+
+        let code = modprofile_encode_share_code(doc, .Full)?
+        assert code.starts_with(MODPROFILE_SHARE_PREFIX)
+        let decoded = modprofile_decode_share_code(code)?
+        assert decoded.profile.name == "Comp Set"
+        assert decoded.mods.len() == 1u64
+        assert !decoded.mods[0u64].enabled
+        // Non-GameBanana thumbnail URL must be stripped.
+        if (decoded.mods[0u64].hint) is .Some(h) {
+            assert h.thumbnail_url.is_none()
+        }
+        let compact = modprofile_encode_share_code(doc, .Compact)?
+        assert compact.starts_with(MODPROFILE_SHARE_PREFIX)
+        let _ = modprofile_decode_share_code(compact)?
+
+        // Reject wrong game and traversal vpkStem.
+        let bad_game = "{\"format\":\"mod-profile\",\"schemaVersion\":\"1.1\",\"game\":{\"steamAppId\":730},\"profile\":{\"name\":\"CS\"},\"mods\":[]}"
+        assert ((try modprofile_parse_json(std.bytes.of_str(bad_game).view_of()))) is .Err(.WrongGame { .. })
+        let bad_stem = "{\"format\":\"mod-profile\",\"schemaVersion\":\"1.1\",\"game\":{\"steamAppId\":1422450},\"profile\":{\"name\":\"X\"},\"mods\":[{\"source\":\"gamebanana\",\"ref\":{\"submissionId\":1,\"fileId\":2,\"vpkStem\":\"../evil\"},\"enabled\":true,\"priority\":0}]}"
+        assert ((try modprofile_parse_json(std.bytes.of_str(bad_stem).view_of()))) is .Err(.InvalidModRef { .. })
+    }
+}
+
+test "interchange v1 bundle export inspect import and path traversal rejection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-ic-")?
+        defer tmp.close_quiet()
+        let src_addons = std.path.join(tmp.path(), "src-addons")
+        let dst_addons = std.path.join(tmp.path(), "dst-addons")
+        let bundle = std.path.join(tmp.path(), "bundle")
+        std.sys.Fs.make_dir_all(src_addons)?
+        std.sys.Fs.make_dir_all(dst_addons)?
+        std.sys.Fs.make_dir_all(bundle)?
+
+        std.sys.Fs.write(std.path.join(src_addons, "pak01_dir.vpk.disabled"), std.bytes.of_str("disabled-mod-bytes"))?
+        sidecar_write(src_addons, Sidecar {
+            mod_id: "mod-a"
+            name: "Quiet Footsteps"
+            vpks: ["pak01_dir.vpk"]
+        })?
+
+        let exp = interchange_export_into(src_addons, bundle, { _ => .None })?
+        assert exp.exported.len() == 1u64
+        let prev = interchange_inspect(bundle)?
+        assert prev.mod_count == 1u64
+        assert prev.enabled_count == 0u64
+
+        // Bundle path traversal must be refused.
+        assert interchange_bundle_file(bundle, "../escape").is_none()
+        assert interchange_bundle_file(bundle, "/etc/passwd").is_none()
+        assert interchange_bundle_file(bundle, "files\\back.vpk").is_none()
+
+        // First import installs; second import skips via ledger.
+        let r1 = interchange_import_into(bundle, dst_addons, false, { _ => .None })?
+        assert r1.installed.len() == 1u64
+        assert r1.adopted.is_empty()
+        let r2 = interchange_import_into(bundle, dst_addons, false, { _ => .None })?
+        assert r2.installed.is_empty()
+        assert r2.skipped.len() == 1u64
+    }
+}
+
+test "migrate decodes gzip zlib raw deflate mp1 codes and detects managers" {
+    provide { std.sys.Host } {
+        let json = std.bytes.of_str("{\"name\":\"Sweaty Comp\",\"mods\":[{\"id\":12345,\"name\":\"No Hats\"},{\"remoteId\":\"999\",\"type\":\"Sound\",\"enabled\":false}]}")
+        let gz = std.compress.gzip.compress(json.view_of())
+        let gz_code = "mp1:${base64url_nopad_encode(gz.view_of())}"
+        let parsed = migrate_decode_mp1_code(gz_code)?
+        assert parsed.name == .Some("Sweaty Comp")
+        assert parsed.mods.len() == 2u64
+        assert parsed.mods[0u64].remote_id == "12345"
+        assert !parsed.mods[0u64].is_audio
+        assert parsed.mods[1u64].remote_id == "999"
+        assert parsed.mods[1u64].is_audio
+        assert !parsed.mods[1u64].enabled
+
+        let zl = std.compress.deflate.deflate_zlib(json.view_of())
+        let zl_code = "MP1:${base64url_nopad_encode(zl.view_of())}"
+        assert migrate_decode_mp1_code(zl_code)? == parsed
+
+        let df = std.compress.deflate.deflate(json.view_of())
+        let df_code = "mp1:${base64url_nopad_encode(df.view_of())}"
+        assert migrate_decode_mp1_code(df_code)? == parsed
+
+        assert ((try migrate_decode_mp1_code("not-mp1"))) is .Err(.InvalidPrefix)
+        assert ((try migrate_decode_mp1_code("mp1:!!!"))) is .Err(.BadBase64)
+
+        let tmp = std.r#test.TempDir.with_prefix("shiv-mig-")?
+        defer tmp.close_quiet()
+        let dmm = std.path.join(tmp.path(), "dmm")
+        let grimoire = std.path.join(tmp.path(), "grimoire")
+        std.sys.Fs.make_dir_all(dmm)?
+        std.sys.Fs.make_dir_all(grimoire)?
+        std.sys.Fs.write(std.path.join(dmm, "pak01_dir.vpk"), std.bytes.of_str("vpk"))?
+        let mp = std.path.join(grimoire, "comp.modprofile")
+        std.sys.Fs.write(mp, std.bytes.of_str("{\"n\":\"Comp\",\"m\":[{\"m\":\"777\"}]}"))?
+        let prof = migrate_read_modprofile_file(mp)?
+        assert prof.name == .Some("Comp")
+        assert prof.mods.len() == 1u64
+
+        let found = migrate_detect_managers_in([
+            ManagerCandidate { kind: .Dmm, root: dmm }
+            ManagerCandidate { kind: .Grimoire, root: grimoire }
+        ])
+        assert found.len() == 2u64
+        assert found[0u64].kind == .Dmm
+        assert found[1u64].kind == .Grimoire
+    }
+}

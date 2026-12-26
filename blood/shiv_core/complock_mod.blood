@@ -1,0 +1,348 @@
+/// CompLock signed feed verification (Ed25519 via `shiv_api.verify_ed25519_*`),
+/// cache loading, mirror URL constants, and `gameinfo.gi` ConVar extraction.
+namespace shiv_core
+
+/// CompLock upstream site origin.
+pub const COMPLOCK_SITE: str = "https://deadlockconfig.com"
+/// Primary GitHub Pages mirror serving `meta.json`, `pack-data.json`, `enhanced.json`.
+pub const COMPLOCK_MIRROR_SITE: str = "https://baxter-society.github.io/complock"
+/// Primary CompLock metadata (`meta.json`) on GitHub Pages.
+pub const COMPLOCK_MIRROR_META_URL: str = "https://baxter-society.github.io/complock/meta.json"
+/// Primary CompLock pack data (`pack-data.json`) on GitHub Pages.
+pub const COMPLOCK_MIRROR_PACK_URL: str = "https://baxter-society.github.io/complock/pack-data.json"
+/// Primary detached Ed25519 signature (`pack-data.json.sig`) on GitHub Pages.
+pub const COMPLOCK_MIRROR_SIG_URL: str = "https://baxter-society.github.io/complock/pack-data.json.sig"
+/// Fallback artifact metadata (`meta.json`) on GitHub Releases.
+pub const COMPLOCK_ARTIFACT_META_URL: str = "https://github.com/baxter-society/complock/releases/latest/download/meta.json"
+/// Fallback pack data (`pack-data.json`) on GitHub Releases.
+pub const COMPLOCK_ARTIFACT_PACK_URL: str = "https://github.com/baxter-society/complock/releases/latest/download/pack-data.json"
+/// Fallback detached Ed25519 signature (`pack-data.json.sig`) on GitHub Releases.
+pub const COMPLOCK_ARTIFACT_SIG_URL: str = "https://github.com/baxter-society/complock/releases/latest/download/pack-data.json.sig"
+/// Pinned upstream Base64 Ed25519 public key.
+pub const COMPLOCK_UPSTREAM_PUBLIC_KEY_B64: str = "H39tHmpMMh5GnB4Kg0EgEs2BAKlSdC2yOrdskMBzTsU="
+/// Primary Enhanced HUD++ catalog URL on GitHub Pages.
+pub const COMPLOCK_ENHANCED_HUD_URL: str = "https://baxter-society.github.io/complock/enhanced.json"
+/// Fallback Enhanced HUD++ catalog URL on GitHub Releases.
+pub const COMPLOCK_ARTIFACT_ENHANCED_HUD_URL: str = "https://github.com/baxter-society/complock/releases/latest/download/enhanced.json"
+/// Cached filenames inside `<cache>/shiv/`.
+pub const COMPLOCK_PACK_CACHE_FILE: str = "pack-data.json"
+pub const COMPLOCK_PACK_SIG_CACHE_FILE: str = "pack-data.json.sig"
+pub const COMPLOCK_PACK_META_CACHE_FILE: str = "pack-meta.json"
+pub const COMPLOCK_ENHANCED_CACHE_FILE: str = "enhanced.json"
+/// Legacy sidecar ids from removed in-app builders.
+pub const COMPLOCK_LEGACY_HITSOUND_ID: str = "complock-gen-hitsound"
+pub const COMPLOCK_LEGACY_HPBAR_ID: str = "complock-gen-hpbar"
+
+pub fn is_legacy_complock_id(mod_id: str) -> bool {
+    mod_id == COMPLOCK_LEGACY_HITSOUND_ID || mod_id == COMPLOCK_LEGACY_HPBAR_ID
+}
+
+/// Resolve a CompLock relative path or `https://` URL into a validated web link.
+pub fn complock_site_url(path_or_url: str) -> Option<str> {
+    let raw = path_or_url.trim()
+    if raw.is_empty() { return .None }
+    let candidate = if raw.starts_with("/") {
+        "$COMPLOCK_SITE$raw"
+    } else {
+        raw.clone()
+    }
+    if is_web_link(candidate) { .Some(candidate) } else { .None }
+}
+
+/// KV parser options matching Source 2 (`allow_escape_sequences: false`).
+pub fn complock_kv_options() -> kv_parser.ParseOptions {
+    let opts = kv_parser.ParseOptions.default()
+    opts.allow_escape_sequences = false
+    opts
+}
+
+/// True when `path` is a mapped CompLock setting (`ConVars/*` or the 3 `SceneSystem` fog keys).
+pub fn complock_is_mapped_entry(path: [str]) -> bool {
+    if path.len() != 2u64 { return false }
+    if eq_ascii_ci(path[0u64], "ConVars") { return true }
+    if eq_ascii_ci(path[0u64], "SceneSystem") {
+        let key = path[1u64]
+        return eq_ascii_ci(key, "NonTexturedGradientFog")
+            || eq_ascii_ci(key, "CubemapFog")
+            || eq_ascii_ci(key, "VolumetricFog")
+    }
+    false
+}
+
+/// Extract mapped `ConVars` and `SceneSystem` fog entries from a `gameinfo.gi` string.
+pub fn complock_entries_of(gameinfo: str) -> Vec<ConfigEntry> {
+    let doc = kv_parser.SourceDocument.parse(gameinfo, complock_kv_options()) catch { err => { let _ = err; return [] } }
+    let out: Vec<ConfigEntry> = []
+    for i in 0u64..doc.sites.len() {
+        let site = doc.sites[i]
+        match site.kind {
+            .Scalar { value, .. } => {
+                if site.path.len() >= 2u64 {
+                    let rel = site.path.slice(1u64, site.path.len())
+                    if complock_is_mapped_entry(rel.view_of()) {
+                        out.push(ConfigEntry { path: rel, value: .Some(value.clone()) })
+                    }
+                }
+            }
+            .Object { .. } => ()
+        }
+    }
+    out
+}
+
+/// Verify a detached Base64 Ed25519 signature over `pack_bytes` using the pinned upstream key.
+pub fn verify_pack_signature(pack_bytes: [u8], sig_b64: str) -> bool {
+    verify_pack_signature_with_key(pack_bytes, sig_b64, COMPLOCK_UPSTREAM_PUBLIC_KEY_B64)
+}
+
+/// Verify a detached Base64 Ed25519 signature over `pack_bytes` using `public_key_b64`.
+pub fn verify_pack_signature_with_key(
+    pack_bytes: [u8],
+    sig_b64: str,
+    public_key_b64: str,
+) -> bool {
+    if sig_b64.len() > COMPLOCK_MAX_SIG_BYTES { return false }
+    let res = try shiv_api.verify_ed25519_base64(public_key_b64, pack_bytes, sig_b64)
+    res.is_ok()
+}
+
+/// Verify a detached hex Ed25519 signature over `pack_bytes` using `public_key_hex`.
+pub fn verify_pack_signature_hex(
+    pack_bytes: [u8],
+    sig_hex: str,
+    public_key_hex: str,
+) -> bool {
+    if sig_hex.len() > COMPLOCK_MAX_SIG_BYTES { return false }
+    let res = try shiv_api.verify_ed25519_hex(public_key_hex, pack_bytes, sig_hex)
+    res.is_ok()
+}
+
+/// Verify raw 32-byte pubkey + 64-byte Ed25519 signature over `pack_bytes`.
+pub fn verify_pack_signature_raw(
+    pack_bytes: [u8],
+    signature: [u8],
+    public_key: [u8],
+) -> bool {
+    let res = try shiv_api.verify_ed25519_raw(public_key, pack_bytes, signature)
+    res.is_ok()
+}
+
+/// Validate and parse `meta.json` text.
+pub fn parse_artifact_meta(text: str) -> Option<ArtifactMeta> {
+    if text.len() > COMPLOCK_MAX_META_BYTES { return .None }
+    let meta = std.json.decode<ArtifactMeta>(text) catch { std.json.Bad { .. } => return .None }
+    if meta.schema == 0u64 || meta.model == 0u64 || meta.revision == .Some(0u64) {
+        return .None
+    }
+    if meta.game.is_empty() || !is_all_ascii_digits(meta.game) {
+        return .None
+    }
+    if !is_iso_date(meta.fetched) || !is_sha256_hex(meta.source_sha256) {
+        return .None
+    }
+    if !meta.source.is_empty() && !is_web_link(meta.source) {
+        return .None
+    }
+    if (meta.requires_shiv) is .Some(req) {
+        if req.is_empty() { return .None }
+        for i in 0u64..req.len() {
+            if req.byte(i) <= 32u8 || req.byte(i) == 127u8 { return .None }
+        }
+    }
+    if (meta.release_tag) is .Some(tag) {
+        if !is_safe_release_tag(tag) { return .None }
+    }
+    meta.source_sha256 = ascii_lower(meta.source_sha256)
+    .Some(meta)
+}
+
+/// True when `pack_json`'s `app_min` exceeds `COMPLOCK_PACK_APP_VERSION`.
+pub fn complock_app_requires_newer_shiv(pack_json: str) -> bool {
+    let root = std.json.Value.parse(pack_json) catch { std.json.Bad { .. } => return false }
+    let .Some(min_val) = root.get_view("app_min") else { return false }
+    match min_val.as_f64() {
+        .Some(v) => v > COMPLOCK_PACK_APP_VERSION.to_f64()
+        .None => false
+    }
+}
+
+/// Construct a `PackLoad` from validated artifact JSON and `ArtifactMeta`, verifying
+/// that every pak referenced by options/base exists in `files`.
+pub fn complock_build_pack_load(
+    pack_text: str,
+    meta: ArtifactMeta,
+    origin: PackOrigin,
+) -> Option<PackLoad> {
+    let root = std.json.Value.parse(pack_text) catch { std.json.Bad { .. } => return .None }
+    let gi_text = match root.get_view("gameinfo") {
+        .Some(gv) => gv.as_str() ?? ""
+        .None => return .None
+    }
+    let .Some(files_val) = root.get_view("files") else { return .None }
+    let named = collect_named_paks(root)
+    for i in 0u64..named.len() {
+        if files_val.get_view(named[i].1).is_none() {
+            return .None
+        }
+    }
+    let data = parse_complock_pack_data(pack_text)?
+    let entries = complock_entries_of(gi_text)
+    .Some(PackLoad {
+        origin
+        compat: .Adopted
+        game: meta.game.clone()
+        revision: meta.revision
+        fetched: meta.fetched.clone()
+        source_sha256: meta.source_sha256.clone()
+        release_tag: meta.release_tag.clone()
+        gameinfo_text: gi_text
+        data
+        entries
+    })
+}
+
+/// Load a locally cached CompLock pack from `cache_dir`, verifying `source_sha256`
+/// and Ed25519 signature (whenever `revision` is present).
+pub fn complock_load_cached_pack(
+    cache_dir: str,
+    public_key_b64: str,
+) -> Option<(ArtifactMeta, PackLoad)> needs { std.sys.Fs } {
+    let meta_text = read_regular_string_limited(
+        std.path.join(cache_dir, COMPLOCK_PACK_META_CACHE_FILE),
+        COMPLOCK_MAX_META_BYTES,
+    ) catch { FsError.NotFound { .. } => return .None, FsError.InvalidInput { .. } => return .None, FsError.TooLarge { .. } => return .None, FsError.Io { .. } => return .None }
+    let meta = parse_artifact_meta(meta_text)?
+    if meta.schema != COMPLOCK_ARTIFACT_SCHEMA || meta.model > COMPLOCK_MODEL_LEVEL {
+        return .None
+    }
+    let pack_text = read_regular_string_limited(
+        std.path.join(cache_dir, COMPLOCK_PACK_CACHE_FILE),
+        COMPLOCK_MAX_PACK_BYTES,
+    ) catch { FsError.NotFound { .. } => return .None, FsError.InvalidInput { .. } => return .None, FsError.TooLarge { .. } => return .None, FsError.Io { .. } => return .None }
+    let pack_bytes = std.bytes.of_str(pack_text)
+    if shiv_api.sha256_hex(pack_bytes.view_of()) != meta.source_sha256 {
+        return .None
+    }
+    let root = std.json.Value.parse(pack_text) catch { std.json.Bad { .. } => return .None }
+    let pack_rev: Option<u64> = match root.get_view("revision") {
+        .Some(rv) => rv.as_u64()
+        .None => .None
+    }
+    if pack_rev == .Some(0u64) { return .None }
+    let need_sig = meta.revision.is_some() || pack_rev.is_some()
+    if need_sig {
+        let sig_text = read_regular_string_limited(
+            std.path.join(cache_dir, COMPLOCK_PACK_SIG_CACHE_FILE),
+            COMPLOCK_MAX_SIG_BYTES,
+        ) catch { FsError.NotFound { .. } => return .None, FsError.InvalidInput { .. } => return .None, FsError.TooLarge { .. } => return .None, FsError.Io { .. } => return .None }
+        if !verify_pack_signature_with_key(pack_bytes.view_of(), sig_text, public_key_b64) {
+            return .None
+        }
+        if meta.revision.is_some() && pack_rev != meta.revision {
+            return .None
+        }
+        if meta.revision.is_none() {
+            meta.revision = pack_rev
+        }
+    }
+    if complock_app_requires_newer_shiv(pack_text) {
+        return .None
+    }
+    let load = complock_build_pack_load(pack_text, meta.clone(), .Cache)?
+    if ((try read_regular_string_limited(std.path.join(cache_dir, COMPLOCK_ENHANCED_CACHE_FILE), COMPLOCK_MAX_ENHANCED_BYTES))) is .Ok(enh_text) {
+        load.enhanced_hud = EnhancedHud.parse(enh_text)
+    }
+    .Some((meta, load))
+}
+
+/// True when `current` `gameinfo.gi` entries already satisfy all baseline settings
+/// in `pack` (ignoring the FOV convar and allowing option-controlled overrides).
+pub fn complock_gameinfo_matches_pack(current: [ConfigEntry], pack: PackLoad) -> bool {
+    if pack.entries.is_empty() { return true }
+    let fov_cvar: Option<str> = match pack.data.gameinfo {
+        .Some(gi) => match gi.fov { .Some(f) => .Some(f.cvar.clone()), .None => .None }
+        .None => .None
+    }
+    for i in 0u64..pack.entries.len() {
+        let want = pack.entries[i]
+        if want.path.len() == 2u64 && eq_ascii_ci(want.path[0u64], "ConVars") {
+            if fov_cvar is .Some(fc) {
+                if eq_ascii_ci(want.path[1u64], fc) { continue }
+            }
+        }
+        let .Some(want_val) = want.value else { continue }
+        let cur_val: Option<str> = .None
+        for j in 0u64..current.len() {
+            if config_path_eq(current[j].path.view_of(), want.path.view_of()) {
+                cur_val = current[j].value.clone()
+                break
+            }
+        }
+        match cur_val {
+            .None => {
+                if !option_overrides_path(pack, want.path.view_of()) { return false }
+            }
+            .Some(cv) => {
+                if !perf_values_equal(cv, want_val) {
+                    if !option_overrides_path(pack, want.path.view_of())
+                        || !option_value_allowed(pack, want.path.view_of(), cv) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn option_overrides_path(pack: PackLoad, path: [str]) -> bool {
+    for i in 0u64..pack.data.options.len() {
+        let opt = pack.data.options[i]
+        if entries_contain_path(opt.convars.view_of(), path)
+            || entries_contain_path(opt.off_convars.view_of(), path)
+            || entries_contain_path(opt.off_comment_convars.view_of(), path) {
+            return true
+        }
+        for j in 0u64..opt.choices.len() {
+            if entries_contain_path(opt.choices[j].convars.view_of(), path)
+                || entries_contain_path(opt.choices[j].off_convars.view_of(), path) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn option_value_allowed(pack: PackLoad, path: [str], val: str) -> bool {
+    for i in 0u64..pack.data.options.len() {
+        let opt = pack.data.options[i]
+        if entries_allow_value(opt.convars.view_of(), path, val)
+            || entries_allow_value(opt.off_convars.view_of(), path, val) {
+            return true
+        }
+        for j in 0u64..opt.choices.len() {
+            if entries_allow_value(opt.choices[j].convars.view_of(), path, val) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn entries_contain_path(entries: [ConfigEntry], path: [str]) -> bool {
+    for i in 0u64..entries.len() {
+        if config_path_eq(entries[i].path.view_of(), path) { return true }
+    }
+    false
+}
+
+priv fn entries_allow_value(entries: [ConfigEntry], path: [str], val: str) -> bool {
+    for i in 0u64..entries.len() {
+        if config_path_eq(entries[i].path.view_of(), path) {
+            if (entries[i].value) is .Some(v) {
+                if perf_values_equal(val, v) { return true }
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,458 @@
+/// Mod installation, placement, in-place update/replacement, and uninstall.
+///
+/// INVARIANT: Every pak slot allocation and pak rename requires an `InstallPermit`
+/// minted exclusively by `InstallGuard.acquire(addons)`.
+namespace shiv_core
+
+/// Metadata recorded into the sidecar when installing or updating a mod.
+@derive(Eq, Show)
+pub struct InstallMeta {
+    pub mod_id: str
+    pub name: str
+    pub version: Option<str> = .None
+    pub version_label: Option<str> = .None
+    pub thumbnail_url: Option<str> = .None
+    pub nsfw: Option<bool> = .None
+    pub hero: Option<str> = .None
+    pub category: Option<str> = .None
+    pub notes: Option<str> = .None
+    pub source: Option<str> = .None
+    pub unverified: Option<bool> = .None
+    pub files: Option<Vec<str>> = .None
+    pub position_locked: Option<bool> = .None
+}
+
+/// Summary returned after placing/updating a mod in `addons` (or overflow shard).
+@derive(Eq, Show)
+pub struct InstallResult {
+    pub sidecar: Sidecar
+    pub shard: u32
+    pub placed_dir: str
+    pub placed_files: Vec<str>
+    pub conflicts: Vec<Sidecar>
+}
+
+/// Allocate shard slots and place `groups` into `addons` (or `addons2..=10`) under `permit`.
+/// Records on-disk `Stamp`s and writes the sidecar atomically; rolls back on error.
+pub fn place_vpk_groups(
+    addons: str,
+    groups: [ExtractedVpkGroup],
+    meta: InstallMeta,
+    permit: InstallPermit,
+) -> InstallResult needs { shiv_platform.PlatformSys, std.sys.Fs } fails { InstallError } {
+    validate_mod_id(meta.mod_id) catch {
+        e => fail .Sidecar { err: e },
+    }
+    if groups.len() == 0u64 {
+        fail .NoVpks
+    }
+    let alloc = pak_slot_allocate_shard_slots(addons, groups.len(), permit) catch {
+        e => fail .Addons { err: e },
+    }
+    ensure_dir(alloc.dir) catch {
+        e => fail .Io { path: alloc.dir.clone(), detail: e.message() },
+    }
+
+    let placed_files: Vec<str> = []
+    let vpk_names: Vec<str> = []
+    let stamps: Vec<Stamp> = []
+
+    for i in 0u64..groups.len() {
+        let g = groups[i].clone()
+        let slot = alloc.slots[i]
+        let slot_str = pad_u64(slot.to_u64(), 2u64)
+        let dir_name = "pak${slot_str}_dir.vpk"
+        let dst_dir_vpk = std.path.join(alloc.dir, dir_name)
+
+        clone_or_link(g.dir_vpk, dst_dir_vpk) catch {
+            e => {
+                cleanup_placed(placed_files.view_of())
+                fail .Io { path: dst_dir_vpk.clone(), detail: e.message() }
+            }
+        }
+        placed_files.push(dst_dir_vpk.clone())
+        let group_files: Vec<str> = [dst_dir_vpk]
+
+        for j in 0u64..g.chunks.len() {
+            let src_ch = g.chunks[j].clone()
+            let ch_idx = pad_u64(j, 3u64)
+            let dst_ch = std.path.join(alloc.dir, "pak${slot_str}_${ch_idx}.vpk")
+            clone_or_link(src_ch, dst_ch) catch {
+                e => {
+                    cleanup_placed(placed_files.view_of())
+                    fail .Io { path: dst_ch.clone(), detail: e.message() }
+                }
+            }
+            placed_files.push(dst_ch.clone())
+            group_files.push(dst_ch)
+        }
+        let st = Stamp.of_files(group_files.view_of()) catch {
+            e => {
+                cleanup_placed(placed_files.view_of())
+                fail .Sidecar { err: e }
+            }
+        }
+        stamps.push(st)
+        vpk_names.push(dir_name)
+    }
+
+    let sc = Sidecar {
+        mod_id: meta.mod_id.clone()
+        name: meta.name.clone()
+        version: meta.version.clone()
+        version_label: meta.version_label.clone()
+        thumbnail_url: meta.thumbnail_url.clone()
+        vpks: vpk_names
+        nsfw: meta.nsfw
+        hero: meta.hero.clone()
+        category: meta.category.clone()
+        notes: meta.notes.clone()
+        source: meta.source.clone()
+        stamps: .Some(stamps)
+        unverified: meta.unverified
+        files: meta.files.clone()
+        position_locked: meta.position_locked
+    }
+    sidecar_write(alloc.dir, sc.clone()) catch {
+        e => {
+            cleanup_placed(placed_files.view_of())
+            fail .Sidecar { err: e }
+        }
+    }
+
+    let conflicts: Vec<Sidecar> = []
+    if (meta.hero) is .Some(hero) {
+        if (try list_mods_across_shards(addons)) is .Ok(all_mods) {
+            conflicts = sidecar_conflicts(all_mods.view_of(), meta.mod_id, hero, meta.category)
+        }
+    }
+    InstallResult {
+        sidecar: sc
+        shard: alloc.shard
+        placed_dir: alloc.dir
+        placed_files
+        conflicts
+    }
+}
+
+priv fn cleanup_placed(files: [str]) needs { std.sys.Fs } {
+    for i in 0u64..files.len() {
+        let _ = try remove_file_if_exists(files[i])
+    }
+}
+
+/// Install a local `.vpk` or archive (`.zip`/`.7z`/`.rar`/`.rar5`/`.tar`) into `addons`.
+/// Uses a staging directory under `<addons>/.shiv/tmp/` and cleans it up on exit.
+pub fn install_from_path(
+    addons: str,
+    source_path: str,
+    meta: InstallMeta,
+    limits: shiv_platform.ArchiveLimits,
+    permit: InstallPermit,
+) -> InstallResult needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } fails { InstallError } {
+    let stage = std.path.join(
+        std.path.join(std.path.join(addons, SIDECAR_DIR), "tmp"),
+        "stage-${compact_utc_now()}",
+    )
+    ensure_dir(stage) catch {
+        e => fail .Io { path: stage.clone(), detail: e.message() },
+    }
+    let res = try extract_and_place(addons, source_path, stage, meta, limits, permit)
+    let _ = try remove_dir_all_readonly(stage)
+    match res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+priv fn extract_and_place(
+    addons: str,
+    source_path: str,
+    stage: str,
+    meta: InstallMeta,
+    limits: shiv_platform.ArchiveLimits,
+    permit: InstallPermit,
+) -> InstallResult needs { shiv_platform.PlatformSys, std.sys.Fs } fails { InstallError } {
+    let vpk_paths = extract_archive_vpks(source_path, stage, limits)?
+    let groups = group_extracted_vpks(vpk_paths.view_of())
+    place_vpk_groups(addons, groups.view_of(), meta, permit)?
+}
+
+/// Replace an installed mod's VPK files in place (preserving its pak slot numbers when
+/// the file count matches, or allocating fresh slots under `permit` otherwise).
+pub fn replace_installed_mod(
+    addons: str,
+    mod_id: str,
+    source_path: str,
+    meta: InstallMeta,
+    limits: shiv_platform.ArchiveLimits,
+    permit: InstallPermit,
+) -> InstallResult needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } fails { InstallError } {
+    validate_mod_id(mod_id) catch {
+        e => fail .Sidecar { err: e },
+    }
+    let found_dir: Option<str> = .None
+    let found_sc: Option<Sidecar> = .None
+    let found_shard: u32 = 1u32
+    let shards = existing_shards(addons)
+    for i in 0u64..shards.len() {
+        let sd = shards[i].clone()
+        if (try sidecar_read(sd.path, mod_id)) is .Ok(.Some(sc)) {
+            found_dir = .Some(sd.path)
+            found_sc = .Some(sc)
+            found_shard = sd.shard
+            break
+        }
+    }
+    let .Some(target_dir) = found_dir else {
+        fail .NotInstalled { mod_id: mod_id.clone() }
+    }
+    let .Some(old_sc) = found_sc else {
+        fail .NotInstalled { mod_id: mod_id.clone() }
+    }
+
+    let stage = std.path.join(
+        std.path.join(std.path.join(addons, SIDECAR_DIR), "tmp"),
+        "upd-${compact_utc_now()}",
+    )
+    ensure_dir(stage) catch {
+        e => fail .Io { path: stage.clone(), detail: e.message() },
+    }
+    let ext_res = try extract_archive_vpks(source_path, stage, limits)
+    let vpk_paths = match ext_res {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = try remove_dir_all_readonly(stage)
+            fail e
+        }
+    }
+    let groups = group_extracted_vpks(vpk_paths.view_of())
+
+    // Preserve old pak slots when group count matches; otherwise remove old and place fresh.
+    let res = if groups.len() == old_sc.vpks.len() {
+        try replace_in_same_slots(addons, target_dir, found_shard, old_sc, groups.view_of(), meta)
+    } else {
+        let _ = try uninstall_mod(addons, mod_id, permit)
+        try place_vpk_groups(addons, groups.view_of(), meta, permit)
+    }
+    let _ = try remove_dir_all_readonly(stage)
+    res?
+}
+
+priv fn replace_in_same_slots(
+    addons: str,
+    target_dir: str,
+    shard: u32,
+    old_sc: Sidecar,
+    groups: [ExtractedVpkGroup],
+    meta: InstallMeta,
+) -> InstallResult needs { shiv_platform.PlatformSys, std.sys.Fs } fails { InstallError } {
+    let vpks = list_addons(target_dir) catch {
+        e => fail .Addons { err: e },
+    }
+    let placed_files: Vec<str> = []
+    let stamps: Vec<Stamp> = []
+    let vpk_names: Vec<str> = []
+
+    for i in 0u64..groups.len() {
+        let g = groups[i].clone()
+        let old_name = old_sc.vpks[i].clone()
+        let was_enabled = true
+        for j in 0u64..vpks.len() {
+            if vpk_enabled_basename(vpks[j].file) == old_name {
+                was_enabled = vpks[j].enabled
+                break
+            }
+        }
+        let target_name = if was_enabled { old_name.clone() } else { "${old_name}${DISABLED_EXT}" }
+        let dst = std.path.join(target_dir, target_name)
+        clone_or_link(g.dir_vpk, dst) catch {
+            e => fail .Io { path: dst.clone(), detail: e.message() },
+        }
+        placed_files.push(dst.clone())
+        let group_files: Vec<str> = [dst]
+        if (parse_pak(old_name)) is .Some(pp) {
+            let slot_str = pad_u64(pp.number.to_u64(), 2u64)
+            for k in 0u64..g.chunks.len() {
+                let ch_base = "pak${slot_str}_${pad_u64(k, 3u64)}.vpk"
+                let ch_name = if was_enabled { ch_base } else { "${ch_base}${DISABLED_EXT}" }
+                let dst_ch = std.path.join(target_dir, ch_name)
+                clone_or_link(g.chunks[k], dst_ch) catch {
+                    e => fail .Io { path: dst_ch.clone(), detail: e.message() },
+                }
+                placed_files.push(dst_ch.clone())
+                group_files.push(dst_ch)
+            }
+        }
+        let st = Stamp.of_files(group_files.view_of()) catch {
+            e => fail .Sidecar { err: e },
+        }
+        stamps.push(st)
+        vpk_names.push(old_name)
+    }
+
+    let sc = Sidecar {
+        mod_id: meta.mod_id.clone()
+        name: meta.name.clone()
+        version: meta.version.clone()
+        version_label: meta.version_label.clone()
+        thumbnail_url: meta.thumbnail_url.clone()
+        vpks: vpk_names
+        nsfw: meta.nsfw
+        hero: meta.hero.clone()
+        category: meta.category.clone()
+        notes: if meta.notes.is_some() { meta.notes.clone() } else { old_sc.notes.clone() }
+        source: if meta.source.is_some() { meta.source.clone() } else { old_sc.source.clone() }
+        stamps: .Some(stamps)
+        unverified: meta.unverified
+        files: meta.files.clone()
+        position_locked: if meta.position_locked.is_some() { meta.position_locked } else { old_sc.position_locked }
+    }
+    sidecar_write(target_dir, sc.clone()) catch {
+        e => fail .Sidecar { err: e },
+    }
+    let conflicts: Vec<Sidecar> = []
+    if (meta.hero) is .Some(hero) {
+        if (try list_mods_across_shards(addons)) is .Ok(all_mods) {
+            conflicts = sidecar_conflicts(all_mods.view_of(), meta.mod_id, hero, meta.category)
+        }
+    }
+    InstallResult { sidecar: sc, shard, placed_dir: target_dir.clone(), placed_files, conflicts }
+}
+
+/// Pure `std.sys.Fs` variant of `place_vpk_groups` (used when `PlatformSys` is unavailable).
+/// Allocates shard slots under `permit`, copies files atomically, records stamps and sidecar.
+pub fn place_vpk_groups_copy(
+    addons: str,
+    groups: [ExtractedVpkGroup],
+    meta: InstallMeta,
+    permit: InstallPermit,
+) -> InstallResult needs { std.sys.Fs } fails { InstallError } {
+    validate_mod_id(meta.mod_id) catch {
+        e => fail .Sidecar { err: e },
+    }
+    if groups.len() == 0u64 {
+        fail .NoVpks
+    }
+    let alloc = pak_slot_allocate_shard_slots(addons, groups.len(), permit) catch {
+        e => fail .Addons { err: e },
+    }
+    ensure_dir(alloc.dir) catch {
+        e => fail .Io { path: alloc.dir.clone(), detail: e.message() },
+    }
+    let placed_files: Vec<str> = []
+    let vpk_names: Vec<str> = []
+    let stamps: Vec<Stamp> = []
+    for i in 0u64..groups.len() {
+        let g = groups[i].clone()
+        let slot_str = pad_u64(alloc.slots[i].to_u64(), 2u64)
+        let dir_name = "pak${slot_str}_dir.vpk"
+        let dst_dir_vpk = std.path.join(alloc.dir, dir_name)
+        copy_file_atomic(g.dir_vpk, dst_dir_vpk) catch {
+            e => {
+                cleanup_placed(placed_files.view_of())
+                fail .Io { path: dst_dir_vpk.clone(), detail: e.message() }
+            }
+        }
+        placed_files.push(dst_dir_vpk.clone())
+        let group_files: Vec<str> = [dst_dir_vpk]
+        for j in 0u64..g.chunks.len() {
+            let dst_ch = std.path.join(alloc.dir, "pak${slot_str}_${pad_u64(j, 3u64)}.vpk")
+            copy_file_atomic(g.chunks[j], dst_ch) catch {
+                e => {
+                    cleanup_placed(placed_files.view_of())
+                    fail .Io { path: dst_ch.clone(), detail: e.message() }
+                }
+            }
+            placed_files.push(dst_ch.clone())
+            group_files.push(dst_ch)
+        }
+        let st = Stamp.of_files(group_files.view_of()) catch {
+            e => {
+                cleanup_placed(placed_files.view_of())
+                fail .Sidecar { err: e }
+            }
+        }
+        stamps.push(st)
+        vpk_names.push(dir_name)
+    }
+    let sc = Sidecar {
+        mod_id: meta.mod_id.clone()
+        name: meta.name.clone()
+        version: meta.version.clone()
+        version_label: meta.version_label.clone()
+        thumbnail_url: meta.thumbnail_url.clone()
+        vpks: vpk_names
+        nsfw: meta.nsfw
+        hero: meta.hero.clone()
+        category: meta.category.clone()
+        notes: meta.notes.clone()
+        source: meta.source.clone()
+        stamps: .Some(stamps)
+        unverified: meta.unverified
+        files: meta.files.clone()
+        position_locked: meta.position_locked
+    }
+    sidecar_write(alloc.dir, sc.clone()) catch {
+        e => {
+            cleanup_placed(placed_files.view_of())
+            fail .Sidecar { err: e }
+        }
+    }
+    let conflicts: Vec<Sidecar> = []
+    if (meta.hero) is .Some(hero) {
+        if (try list_mods_across_shards(addons)) is .Ok(all_mods) {
+            conflicts = sidecar_conflicts(all_mods.view_of(), meta.mod_id, hero, meta.category)
+        }
+    }
+    InstallResult {
+        sidecar: sc
+        shard: alloc.shard
+        placed_dir: alloc.dir
+        placed_files
+        conflicts
+    }
+}
+
+/// Remove a managed mod (its VPKs, chunk files, and sidecar) across shards under `permit`.
+pub fn uninstall_mod(
+    addons: str,
+    mod_id: str,
+    permit: InstallPermit,
+) -> bool needs { std.sys.Fs } fails { InstallError } {
+    let _p = permit
+    validate_mod_id(mod_id) catch {
+        e => fail .Sidecar { err: e },
+    }
+    let shards = existing_shards(addons)
+    let removed = false
+    for i in 0u64..shards.len() {
+        let dir = shards[i].path.clone()
+        let sc_opt = sidecar_read(dir, mod_id) catch {
+            e => fail .Sidecar { err: e },
+        }
+        let .Some(sc) = sc_opt else { continue }
+        let vpks = list_addons(dir) catch {
+            e => fail .Addons { err: e },
+        }
+        for j in 0u64..vpks.len() {
+            let v = vpks[j].clone()
+            let base = vpk_enabled_basename(v.file)
+            if sc.vpks.contains(base) {
+                remove_file_if_exists(v.file) catch {
+                    e => fail .Io { path: v.file, detail: e.message() },
+                }
+                for k in 0u64..v.chunks.len() {
+                    remove_file_if_exists(v.chunks[k]) catch {
+                        e => fail .Io { path: v.chunks[k].clone(), detail: e.message() },
+                    }
+                }
+            }
+        }
+        sidecar_remove(dir, mod_id) catch {
+            e => fail .Sidecar { err: e },
+        }
+        removed = true
+    }
+    removed
+}

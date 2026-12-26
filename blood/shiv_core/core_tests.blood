@@ -1,0 +1,377 @@
+/// Hermetic tests for core `shiv_core` modules (discovery, pak slots, InstallPermit,
+/// install/replace/uninstall, sidecars, mount/vanilla/health, settings, activity,
+/// steam_user, launch_options, registry, uri_handler, reset/danger).
+namespace shiv_core
+
+priv fn make_test_vpk(path: str, file_name: str, payload: [u8]) needs { std.sys.Env, std.sys.Fs } {
+    let tmp = std.r#test.TempDir.with_prefix("shiv_vpk_src_") catch { std.sys.IoError { .. } => return () }
+    let src_dir = tmp.path()
+    let _ = try ensure_dir(src_dir)
+    let _ = try write_atomic(std.path.join(src_dir, file_name), payload)
+    let _ = try source2.pack_directory(src_dir, path)
+    let _ = try tmp.close()
+}
+
+test "timestamp civil_from_days and sorting" {
+    let day: u64 = 86_400u64
+    let y2k: u64 = 946_684_800u64
+    assert(iso8601_utc(0u64) == "1970-01-01T00:00:00Z")
+    assert(display_utc(0u64) == "1970-01-01 00:00 UTC")
+    assert(iso8601_utc(y2k + 59u64 * day) == "2000-02-29T00:00:00Z")
+    assert(iso8601_utc(y2k + 60u64 * day) == "2000-03-01T00:00:00Z")
+    let a = format_rfc3339_utc(utc_fields(y2k, 100u32))
+    let b = format_rfc3339_utc(utc_fields(y2k + 1u64, 50u32))
+    assert(a < b)
+}
+
+test "link validates https only" {
+    assert(is_web_link("https://gamebanana.com/mods/738243"))
+    assert(!is_web_link("http://gamebanana.com/mods/1"))
+    assert(!is_web_link("file:///etc/passwd"))
+    assert(!is_web_link("steam://run/1422450//"))
+    assert(!is_web_link("https://-flag/"))
+    assert(!is_web_link("https://x.test/a b"))
+}
+
+test "game validate_root normalizes paths and rejects empty" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_game_")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "Deadlock")
+        let citadel = std.path.join(std.path.join(root, "game"), "citadel")
+        let addons = std.path.join(citadel, "addons")
+        ensure_dir(addons)?
+        write_atomic(std.path.join(citadel, "gameinfo.gi"), std.bytes.of_str("\"GameInfo\" {}\n").view_of())?
+
+        assert(validate_root(root)?.root == root)
+        assert(validate_root(std.path.join(root, "game"))?.root == root)
+        assert(validate_root(citadel)?.root == root)
+        assert(validate_root(addons)?.root == root)
+        assert(validate_root(tmp.path())?.root == root)
+        assert((try validate_root("")).is_err())
+    }
+}
+
+test "pak_slot occupancy respects sidecars and complock reserved band" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_slots_")?
+        defer tmp.close_quiet()
+        let addons = std.path.join(tmp.path(), "addons")
+        ensure_dir(addons)?
+        // Empty addons -> slot 1 free.
+        let s0 = pak_slot_free_slots(addons, 1u64)?
+        assert(s0[0u64] == 1u32)
+
+        // File at pak01 + disabled pak02 -> next free is 3.
+        write_atomic(std.path.join(addons, "pak01_dir.vpk"), [1u8])?
+        write_atomic(std.path.join(addons, "pak02_dir.vpk.disabled"), [1u8])?
+        let s1 = pak_slot_free_slots(addons, 1u64)?
+        assert(s1[0u64] == 3u32)
+
+        // Sidecar reserving pak03 even when file is absent -> pak_slot skips 3!
+        let ghost = Sidecar { mod_id: "ghost-mod", name: "Ghost", vpks: ["pak03_dir.vpk"] }
+        sidecar_write(addons, ghost)?
+        let occ = pak_slot_occupied(addons)?
+        assert(occ.contains(3u32))
+        let s2 = pak_slot_free_slots(addons, 1u64)?
+        assert(s2[0u64] == 4u32)
+
+        // CompLock sidecar reserves slots 1..=20 -> normal mod gets >= 21.
+        let cl = Sidecar { mod_id: "complock-core", name: "CompLock", vpks: ["pak05_dir.vpk"] }
+        sidecar_write(addons, cl)?
+        let s3 = pak_slot_free_slots(addons, 1u64)?
+        assert(s3[0u64] > COMPLOCK_LAST_SLOT)
+    }
+}
+
+test "pak_slot overflow shards allocate into addons2 when addons is full" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_shards_")?
+        defer tmp.close_quiet()
+        let addons = std.path.join(tmp.path(), "addons")
+        ensure_dir(addons)?
+        for n in 1u32..=PAK_CAPACITY {
+            let nm = "pak${pad_u64(n.to_u64(), 2u64)}_dir.vpk"
+            write_atomic(std.path.join(addons, nm), [0u8])?
+        }
+        let guard = InstallGuard.acquire(addons)?
+        let permit = guard.permit()
+        let alloc_res = try pak_slot_allocate_shard_slots(addons, 2u64, permit)
+        guard.release()
+        let alloc = alloc_res?
+        assert(alloc.shard == 2u32)
+        assert(alloc.dir.ends_with("addons2"))
+        assert(alloc.slots.len() == 2u64)
+        assert(alloc.slots[0u64] == 1u32)
+        assert(alloc.slots[1u64] == 2u32)
+    }
+}
+
+test "install_guard blocks double lock acquisition" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_guard_")?
+        defer tmp.close_quiet()
+        let addons = std.path.join(tmp.path(), "addons")
+        ensure_dir(addons)?
+        let g1 = InstallGuard.acquire(addons)?
+        let g2: Result<InstallGuard, InstallError> = try InstallGuard.acquire(addons)
+        let blocked = match g2 {
+            .Err(_) => true
+            .Ok(g) => {
+                g.release()
+                false
+            }
+        }
+        assert(blocked)
+        g1.release()
+        let g3 = InstallGuard.acquire(addons)?
+        g3.release()
+    }
+}
+
+test "install place, conflict scan, replace, and uninstall roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_inst_")?
+        defer tmp.close_quiet()
+        let addons = std.path.join(tmp.path(), "addons")
+        ensure_dir(addons)?
+        let vpk_a = std.path.join(tmp.path(), "mod_a.vpk")
+        let vpk_b = std.path.join(tmp.path(), "mod_b.vpk")
+        let vpk_a2 = std.path.join(tmp.path(), "mod_a2.vpk")
+        make_test_vpk(vpk_a, "hero.txt", std.bytes.of_str("v1").view_of())
+        make_test_vpk(vpk_b, "hero.txt", std.bytes.of_str("other").view_of())
+        make_test_vpk(vpk_a2, "hero.txt", std.bytes.of_str("v2").view_of())
+
+        let guard = InstallGuard.acquire(addons)?
+        let permit = guard.permit()
+
+        let res_a_opt = try place_vpk_groups_copy(
+            addons,
+            [ExtractedVpkGroup { dir_vpk: vpk_a, chunks: [] }],
+            InstallMeta { mod_id: "mod-a", name: "Mod A", version: .Some("1.0"), hero: .Some("Abrams"), category: .Some("Skin") },
+            permit,
+        )
+        let res_b_opt = try place_vpk_groups_copy(
+            addons,
+            [ExtractedVpkGroup { dir_vpk: vpk_b, chunks: [] }],
+            InstallMeta { mod_id: "mod-b", name: "Mod B", version: .Some("1.0"), hero: .Some("Abrams"), category: .Some("Skin") },
+            permit,
+        )
+        let report = scan_conflicts(addons)
+        let un_opt = try uninstall_mod(addons, "mod-a", permit)
+        let left_opt = try list_mods(addons)
+        let upd_opt = try place_vpk_groups_copy(
+            addons,
+            [ExtractedVpkGroup { dir_vpk: vpk_a2, chunks: [] }],
+            InstallMeta { mod_id: "mod-a", name: "Mod A", version: .Some("2.0"), hero: .Some("Abrams"), category: .Some("Skin") },
+            permit,
+        )
+        guard.release()
+
+        let res_a = res_a_opt?
+        assert(res_a.shard == 1u32)
+        assert(res_a.sidecar.vpks.len() == 1u64)
+        let res_b = res_b_opt?
+        assert(res_b.conflicts.len() == 1u64)
+        assert(report.scanned_mods == 2u64)
+        assert(report.conflicts.len() == 1u64)
+        assert(report.conflicts[0u64].path == "hero.txt")
+        assert(un_opt?)
+        let left = left_opt?
+        assert(left.len() == 1u64)
+        assert(left[0u64].sidecar == .Some(res_b.sidecar))
+        let upd = upd_opt?
+        assert(upd.sidecar.vpks[0u64] == res_a.sidecar.vpks[0u64])
+        assert(upd.sidecar.version == .Some("2.0"))
+    }
+}
+
+test "sidecar adopt, link, notes, reorder, and set_enabled" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_sc_")?
+        defer tmp.close_quiet()
+        let addons = std.path.join(tmp.path(), "addons")
+        ensure_dir(addons)?
+        write_atomic(std.path.join(addons, "pak01_dir.vpk"), [1u8, 2u8])?
+        write_atomic(std.path.join(addons, "pak02_dir.vpk"), [3u8, 4u8])?
+
+        let mods = list_mods(addons)?
+        assert(mods.len() == 2u64)
+        assert(mods[0u64].sidecar.is_none())
+
+        let adopted = sidecar_adopt(addons, mods[0u64], "My Local", .Some("note"))?
+        assert(is_local_mod_id(adopted.mod_id))
+        let with_note = sidecar_set_notes(addons, adopted.mod_id, .Some("updated"))?
+        assert(with_note.notes == .Some("updated"))
+
+        let mods2 = list_mods(addons)?
+        let linked = sidecar_link(
+            addons,
+            mods2[0u64],
+            LinkTarget { mod_id: "cat-123", name: "Catalog Mod", version: .Some("1.0") },
+        )?
+        assert(linked.mod_id == "cat-123")
+        assert(sidecar_read(addons, adopted.mod_id)?.is_none())
+
+        // Toggle disable and back.
+        let vpks = list_addons(addons)?
+        set_enabled(vpks[0u64], false)?
+        let vpks2 = list_addons(addons)?
+        assert(!vpks2[0u64].enabled)
+        set_enabled(vpks2[0u64], true)?
+
+        // Reorder swaps pak01 <-> pak02 and updates sidecar.
+        let vpks3 = list_addons(addons)?
+        let guard = InstallGuard.acquire(addons)?
+        let reorder_res = try sidecar_reorder(addons, [vpks3[1u64].clone(), vpks3[0u64].clone()], guard.permit())
+        let sc_res = try sidecar_read(addons, "cat-123")
+        guard.release()
+        let _plan = reorder_res?
+        let sc_after = sc_res?
+        assert(sc_after is .Some(s) && s.vpks[0u64] == "pak02_dir.vpk")
+    }
+}
+
+test "mount, vanilla, and health check roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_gi_")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "Deadlock")
+        let citadel = std.path.join(std.path.join(root, "game"), "citadel")
+        let addons = std.path.join(citadel, "addons")
+        ensure_dir(addons)?
+        let gi_stock = "GameInfo\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame\t\t\t\tcitadel\n\t\t\tMod\t\t\t\tcitadel\n\t\t}\n\t}\n}\n"
+        let gp = GamePaths.from_root(root)
+        write_atomic(gp.gameinfo, std.bytes.of_str(gi_stock).view_of())?
+
+        let f0 = health_check(gp)
+        assert(f0.len() == 1u64 && f0[0u64].kind == .MissingSearchPath)
+
+        assert(fix_addons_mount(gp)?)
+        assert(!fix_addons_mount(gp)?)
+        let f1 = health_check(gp)
+        assert(f1.len() == 0u64)
+
+        vanilla_enable(gp)?
+        assert(vanilla_is_active(gp))
+        assert(!has_addons_mount_text(std.sys.Fs.read_text(gp.gameinfo)?))
+        vanilla_restore(gp)?
+        assert(!vanilla_is_active(gp))
+        assert(has_addons_mount_text(std.sys.Fs.read_text(gp.gameinfo)?))
+    }
+}
+
+test "settings and activity json roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_cfg_")?
+        defer tmp.close_quiet()
+        let sp = std.path.join(tmp.path(), "settings.json")
+        let s = AppSettings.default()
+        s.startup_screen = .Profiles
+        s.auto_fix_mods = true
+        s.tracker.player_id_override = .Some("64826869")
+        settings_save_to(sp, s.clone())?
+        let loaded = settings_load_from(sp)
+        assert(loaded.startup_screen == .Profiles)
+        assert(loaded.auto_fix_mods)
+        assert(loaded.resolved_account_id(.None) == .Some(64826869u32))
+
+        let ap = std.path.join(tmp.path(), "activity.json")
+        let entries: Vec<ActivityEntry> = [
+            ActivityEntry {
+                id: "a1"
+                timestamp: 1_700_000_000u64
+                kind: .Installed
+                title: "Cool Mod"
+                detail: "OK"
+            }
+        ]
+        activity_save_to(ap, entries.view_of())?
+        let al = activity_load_from(ap)
+        assert(al.len() == 1u64)
+        assert(al[0u64].kind == .Installed)
+        assert(format_activity_relative(1_700_000_000u64, 1_700_000_120u64) == "2m ago")
+        assert(superseding_key(.Failed, .Some("m1"), "X").is_none())
+    }
+}
+
+test "steam_user parsing and launch_options surgical patch" {
+    assert(parse_steam_account_id("64826869") == .Some(64826869u32))
+    assert(parse_steam_account_id("[U:1:64826869]") == .Some(64826869u32))
+    assert(parse_steam_account_id("76561198025092597") == .Some(64826869u32))
+    assert(parse_steam_account_id("0").is_none())
+
+    let vdf = "\"users\"\n{\n\t\"76561198025092597\"\n\t{\n\t\t\"AccountName\"\t\t\"alice\"\n\t\t\"PersonaName\"\t\t\"Alice\"\n\t\t\"MostRecent\"\t\t\"1\"\n\t\t\"Timestamp\"\t\t\"100\"\n\t}\n}\n"
+    let accts = parse_loginusers_vdf(vdf)
+    assert(accts.len() == 1u64)
+    assert(accts[0u64].account_id == 64826869u32)
+
+    assert(has_condebug("-novid -condebug"))
+    assert(ensure_condebug("-novid") == "-novid -condebug")
+    assert(ensure_condebug("-condebug") == "-condebug")
+
+    let local = "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"1422450\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"-novid\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n"
+    assert(read_launch_options_vdf(local) == .Some("-novid"))
+    let patched = patch_launch_options_vdf(local, "-novid -condebug")?
+    assert(read_launch_options_vdf(patched) == .Some("-novid -condebug"))
+}
+
+test "registry encode/decode and persistence + uri desktop entry" {
+    provide { std.sys.Host } {
+        let raw = "my_source-1.2/foo"
+        let enc = encode_registry_component(raw)
+        assert(decode_registry_component(enc) == .Some(raw))
+
+        let tmp = std.r#test.TempDir.with_prefix("shiv_reg_")?
+        defer tmp.close_quiet()
+        let gp = GamePaths.from_root(tmp.path())
+        ensure_dir(gp.addons)?
+        let reg = Registry.load(gp)?
+        reg.add(AddedSource {
+            descriptor_url: "https://example.com/source.json"
+            origin: "https://example.com"
+            source_id: "main"
+            name: "Example"
+            api_origins: ["https://example.com"]
+            download_origins: ["https://cdn.example.com"]
+        })?
+        reg.save()?
+        let reg2 = Registry.load(gp)?
+        assert(reg2.sources.len() == 1u64)
+
+        let entry = desktop_entry_contents("/usr/bin/shiv")?
+        assert(entry.contains("Exec=\"/usr/bin/shiv\" %u"))
+        assert(entry.contains("x-scheme-handler/deadlock-mod-manager;"))
+        assert((try desktop_entry_contents("bad\npath")).is_err())
+    }
+}
+
+test "reset backup/restore and danger delete_all_mods" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_rst_")?
+        defer tmp.close_quiet()
+        let gp = GamePaths.from_root(tmp.path())
+        ensure_dir(gp.addons)?
+        write_atomic(std.path.join(gp.addons, "pak01_dir.vpk"), [1u8, 2u8, 3u8])?
+        let sc = Sidecar { mod_id: "m-one", name: "Mod One", version: .Some("1.0"), vpks: ["pak01_dir.vpk"] }
+        sidecar_write(gp.addons, sc)?
+
+        let mods = list_mods(gp.addons)?
+        let _bak = backup_mod_aside(gp.addons, mods[0u64])?
+        assert(latest_backup(gp.addons, "m-one").is_some())
+
+        let guard = InstallGuard.acquire(gp.addons)?
+        let restored_res = try restore_previous(gp, "m-one", false, guard.permit())
+        let exists_after_restore = is_file_path(std.path.join(gp.addons, "pak01_dir.vpk"))
+        let preview = danger_peek(gp)
+        let report_res = try delete_all_mods(gp, false, guard.permit())
+        guard.release()
+        let restored = restored_res?
+        assert(restored.mod_id == "m-one")
+        assert(exists_after_restore)
+        assert(preview.installed_mods == 1u64)
+        let report = report_res?
+        assert(report.removed == 1u64)
+        assert(danger_peek(gp).installed_mods == 0u64)
+    }
+}

@@ -1,0 +1,225 @@
+/// User-added native `dmm-source` mod registries and reversible sidecar id encoding.
+namespace shiv_core
+
+pub const REGISTRY_ID_PREFIX: str = "src-"
+priv const MAX_REGISTRY_BYTES: u64 = 1_048_576u64
+
+@derive(Eq, Show)
+pub enum RegistryError {
+    Refused { detail: str }
+    Io { path: str, detail: str }
+    Parse { detail: str }
+    Install { err: InstallError }
+    Sidecar { err: SidecarError }
+}
+
+pub fn RegistryError.message(e: RegistryError) -> str {
+    match e {
+        .Refused { detail } => detail.clone()
+        .Io { path, detail } => "io error on $path: $detail"
+        .Parse { detail } => "could not read source list: $detail"
+        .Install { err } => err.message()
+        .Sidecar { err } => err.message()
+    }
+}
+
+/// Reversible component encoder (`[A-Za-z0-9]` verbatim, `_` -> `__`, else `_xx` hex).
+pub fn encode_registry_component(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        let is_alnum = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        if is_alnum {
+            out.push_byte(b)
+        } else if b == 95u8 {
+            out.push_str("__")
+        } else {
+            let hx = std.enc.hex_str([b])
+            out.push_byte(95u8)
+            out.push_str(hx)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Inverse of `encode_registry_component`. Returns `.None` on malformed input.
+pub fn decode_registry_component(encoded: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(encoded.len())
+    let i: u64 = 0u64
+    while i < encoded.len() {
+        let b = encoded.byte(i)
+        if b == 95u8 {
+            if i + 1u64 >= encoded.len() { return .None }
+            let next = encoded.byte(i + 1u64)
+            if next == 95u8 {
+                out.push_byte(95u8)
+                i += 2u64
+            } else {
+                if i + 2u64 >= encoded.len() { return .None }
+                let hx = encoded[(i + 1u64)..(i + 3u64)]
+                let dec = std.enc.hex_decode_vec(hx) catch { std.Malformed { .. } => return .None }
+                if dec.len() != 1u64 { return .None }
+                out.push_byte(dec[0u64])
+                i += 3u64
+            }
+        } else {
+            let is_alnum = (b >= 48u8 && b <= 57u8)
+                || (b >= 65u8 && b <= 90u8)
+                || (b >= 97u8 && b <= 122u8)
+            if !is_alnum { return .None }
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AddedSource {
+    pub descriptor_url: str
+    pub origin: str
+    pub source_id: str
+    pub name: str
+    pub api_origins: Vec<str> = []
+    pub download_origins: Vec<str> = []
+    pub enabled: bool = true
+}
+
+pub fn AddedSource.predates_origins(s: AddedSource) -> bool {
+    s.api_origins.is_empty() && s.download_origins.is_empty()
+}
+
+pub fn AddedSource.mod_id_of(s: AddedSource, listing_id: str) -> str {
+    "${REGISTRY_ID_PREFIX}${encode_registry_component(s.source_id)}-${encode_registry_component(listing_id)}"
+}
+
+/// Differences between a saved `AddedSource` and a freshly fetched descriptor.
+@derive(Eq, Show)
+pub struct SourceDescriptorUpdate {
+    pub origin: str
+    pub source_id: str
+    pub descriptor_url: str
+    pub previous_name: str
+    pub next_name: str
+    pub added_api_origins: Vec<str>
+    pub added_download_origins: Vec<str>
+}
+
+pub fn SourceDescriptorUpdate.expands_trust(u: SourceDescriptorUpdate) -> bool {
+    !u.added_api_origins.is_empty() || !u.added_download_origins.is_empty()
+}
+
+priv fn newly_added_origins(prev: [str], next: [str]) -> Vec<str> {
+    let added: Vec<str> = []
+    for i in 0u64..next.len() {
+        let cand = next[i].clone()
+        let known = false
+        for j in 0u64..prev.len() {
+            if eq_ascii_ci(prev[j], cand) {
+                known = true
+                break
+            }
+        }
+        if known { continue }
+        let seen = false
+        for j in 0u64..added.len() {
+            if eq_ascii_ci(added[j], cand) {
+                seen = true
+                break
+            }
+        }
+        if !seen { added.push(cand) }
+    }
+    added
+}
+
+/// Diff two descriptors for the same `(origin, source_id)`.
+pub fn diff_source_descriptor(prev: AddedSource, next: AddedSource) -> SourceDescriptorUpdate {
+    SourceDescriptorUpdate {
+        origin: prev.origin.clone()
+        source_id: prev.source_id.clone()
+        descriptor_url: next.descriptor_url.clone()
+        previous_name: prev.name.clone()
+        next_name: next.name.clone()
+        added_api_origins: newly_added_origins(prev.api_origins.view_of(), next.api_origins.view_of())
+        added_download_origins: newly_added_origins(prev.download_origins.view_of(), next.download_origins.view_of())
+    }
+}
+
+/// Persisted list of reviewed `dmm-source` registries stored under `<addons>/.shiv/sources.json`.
+@derive(Eq, Show)
+pub struct Registry {
+    pub path: str
+    pub sources: Vec<AddedSource>
+}
+
+pub fn registry_path_for(paths: GamePaths) -> str {
+    std.path.join(std.path.join(paths.addons, SIDECAR_DIR), "sources.json")
+}
+
+pub fn Registry.load(paths: GamePaths) -> Registry needs { std.sys.Fs } fails { RegistryError } {
+    let p = registry_path_for(paths)
+    let text = read_regular_string_limited(p, MAX_REGISTRY_BYTES) catch {
+        e => {
+            match e {
+                .NotFound { .. } => return Registry { path: p, sources: [] }
+                _ => fail .Io { path: p, detail: e.message() }
+            }
+        }
+    }
+    let sources = std.json.decode<Vec<AddedSource>>(text) catch {
+        e => fail .Parse { detail: std.text.show(e) },
+    }
+    Registry { path: p, sources }
+}
+
+pub fn Registry.save(reg: Registry) -> () needs { std.sys.Fs } fails { RegistryError } {
+    let opts = std.json.PrettyOptions { indent: 2u64, max_output: 0u64 }
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<Vec<AddedSource>>(reg.sources.clone(), opts, mut buf)
+    write_atomic(reg.path, buf.view_of()) catch {
+        e => fail .Io { path: reg.path.clone(), detail: e.message() },
+    }
+}
+
+pub fn Registry.add(mut reg: Registry, source: AddedSource) -> () fails { RegistryError } {
+    for i in 0u64..reg.sources.len() {
+        let cur = reg.sources[i].clone()
+        if eq_ascii_ci(cur.origin, source.origin) && cur.source_id == source.source_id {
+            if cur.predates_origins() {
+                reg.sources[i] = source.clone()
+                return ()
+            }
+            fail .Refused { detail: "source '${source.source_id}' from ${source.origin} is already added" }
+        }
+    }
+    reg.sources.push(source.clone())
+}
+
+pub fn Registry.remove(mut reg: Registry, origin: str, source_id: str) -> bool {
+    let kept: Vec<AddedSource> = []
+    let removed = false
+    for i in 0u64..reg.sources.len() {
+        let cur = reg.sources[i].clone()
+        if eq_ascii_ci(cur.origin, origin) && cur.source_id == source_id {
+            removed = true
+        } else {
+            kept.push(cur)
+        }
+    }
+    reg.sources = kept
+    removed
+}
+
+pub fn Registry.set_enabled(mut reg: Registry, origin: str, source_id: str, enabled: bool) -> bool {
+    for i in 0u64..reg.sources.len() {
+        if eq_ascii_ci(reg.sources[i].origin, origin) && reg.sources[i].source_id == source_id {
+            reg.sources[i].enabled = enabled
+            return true
+        }
+    }
+    false
+}

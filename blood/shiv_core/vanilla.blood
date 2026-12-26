@@ -1,0 +1,139 @@
+/// Temporarily launch Deadlock without mods by stripping mod SearchPath mounts
+/// from `gameinfo.gi` for one session and restoring afterward.
+namespace shiv_core
+
+/// Path to the saved pre-vanilla `gameinfo.gi` backup.
+pub fn vanilla_backup_path(paths: GamePaths) -> str {
+    "${paths.gameinfo}.shiv-vanilla"
+}
+
+/// True when a vanilla session backup currently exists.
+pub fn vanilla_is_active(paths: GamePaths) -> bool needs { std.sys.Fs } {
+    is_file_path(vanilla_backup_path(paths))
+}
+
+pub fn vanilla_before_comment(text: str) -> str {
+    let idx_opt: Option<u64> = try text.find("//")
+    match idx_opt {
+        .Some(at) => text[0u64..at].clone()
+        .None => text.clone()
+    }
+}
+
+priv fn vanilla_mount_tail(line: str) -> Option<str> {
+    let t = line.trim()
+    let rest = if t.starts_with("\"") {
+        if t.len() < 6u64 { return .None }
+        if !eq_ascii_ci(t[1u64..5u64], "Game") || t.byte(5u64) != 34u8 {
+            return .None
+        }
+        t[6u64..t.len()].trim()
+    } else if t.len() >= 5u64 && eq_ascii_ci(t[0u64..4u64], "Game") {
+        let b4 = t.byte(4u64)
+        if b4 != 32u8 && b4 != 9u8 { return .None }
+        t[4u64..t.len()].trim()
+    } else {
+        return .None
+    }
+    let clean = vanilla_before_comment(rest).trim()
+    let path_tok = if clean.starts_with("\"") && clean.len() >= 2u64 {
+        let inner = clean[1u64..clean.len()]
+        let end_opt: Option<u64> = try inner.find("\"")
+        let .Some(end) = end_opt else { return .None }
+        inner[0u64..end].clone()
+    } else {
+        let end = clean.len()
+        for i in 0u64..clean.len() {
+            let b = clean.byte(i)
+            if b == 32u8 || b == 9u8 {
+                end = i
+                break
+            }
+        }
+        clean[0u64..end].clone()
+    }
+    let norm = normalize_search_path(path_tok)
+    if norm.len() > 8u64 && eq_ascii_ci(norm[0u64..8u64], "citadel/") {
+        .Some(norm[8u64..norm.len()].clone())
+    } else {
+        .None
+    }
+}
+
+/// True when a `gameinfo.gi` line mounts `citadel/addons[1..=10]`, `shiv_repair`, or `grimoire`.
+pub fn is_mod_mount_line(line: str) -> bool {
+    let .Some(tail) = vanilla_mount_tail(line) else { return false }
+    let low = ascii_lower(tail)
+    if low == "addons" || low == "shiv_repair" || low == "grimoire" {
+        return true
+    }
+    if low.starts_with("addons") && low.len() > 6u64 {
+        let num_str = low[6u64..low.len()]
+        if is_all_ascii_digits(num_str) {
+            let n = std.num.parse_u64(num_str) ?? 0u64
+            return n >= 1u64 && n <= MAX_SHARDS.to_u64()
+        }
+    }
+    false
+}
+
+/// Return `text` with mod mount lines removed (preserving line endings), or `.None` if none existed.
+pub fn vanilla_without_mounts(text: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let found = false
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == 10u8 {
+            let line = text[start..(i + 1u64)].clone()
+            if is_mod_mount_line(line) {
+                found = true
+            } else {
+                out.push_str(line)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < text.len() {
+        let line = text[start..text.len()].clone()
+        if is_mod_mount_line(line) {
+            found = true
+        } else {
+            out.push_str(line)
+        }
+    }
+    if found { .Some(out.to_str() ?? "") } else { .None }
+}
+
+/// Save `gameinfo.gi` to backup and write the mod-free version. Idempotent if already active.
+pub fn vanilla_enable(paths: GamePaths) -> () needs { std.sys.Fs } fails { FsError } {
+    if vanilla_is_active(paths) { return () }
+    let original = std.sys.Fs.read_text(paths.gameinfo) catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: paths.gameinfo.clone(), detail: kind.message() }
+        std.Malformed => fail .InvalidInput { path: paths.gameinfo.clone(), detail: "invalid UTF-8" }
+    }
+    let .Some(stripped) = vanilla_without_mounts(original) else { return () }
+    let backup = vanilla_backup_path(paths)
+    write_atomic(backup, std.bytes.of_str(original).view_of())?
+    let res = try write_atomic(paths.gameinfo, std.bytes.of_str(stripped).view_of())
+    if res is .Err(e) {
+        let _ = try remove_file_if_exists(backup)
+        fail e
+    }
+}
+
+/// Restore the original `gameinfo.gi` from the vanilla session backup (if unchanged since enable).
+pub fn vanilla_restore(paths: GamePaths) -> () needs { std.sys.Fs } fails { FsError } {
+    let backup = vanilla_backup_path(paths)
+    let original = std.sys.Fs.read_text(backup) catch {
+        std.sys.IoError { .. } => return (),
+        std.Malformed { .. } => return (),
+    }
+    let current_opt: Option<str> = try std.sys.Fs.read_text(paths.gameinfo)
+    let expected = vanilla_without_mounts(original)
+    if current_opt == expected {
+        write_atomic(paths.gameinfo, std.bytes.of_str(original).view_of())?
+    }
+    remove_file_if_exists(backup)?
+}
