@@ -1,0 +1,447 @@
+/// Omarchy theme discovery, `colors.toml` flat KV/hex parser, palette builder,
+/// and XDG color-scheme preference reader.
+///
+/// Port of `crates/shiv-app/src/omarchy.rs` + `crates/shiv-rune/src/os_theme.rs`.
+namespace shiv_platform
+
+priv const MAX_COLORS_BYTES: u64 = 65536u64
+priv const MAX_META_BYTES: u64 = 1024u64
+
+@derive(Copy, Eq, Show)
+pub struct Rgba8 {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColorScheme {
+    Unknown,
+    Light,
+    Dark,
+}
+
+@derive(Eq, Show)
+pub struct RawOmarchyTheme {
+    pub name: Option<str>
+    pub generation: Option<str>
+    pub font: Option<str>
+    pub kv: Map<str, str>
+}
+
+@derive(Eq, Show)
+pub struct OmarchyPalette {
+    pub is_dark: bool
+    pub bg: Rgba8
+    pub sidebar: Rgba8
+    pub surface: Rgba8
+    pub surface_raised: Rgba8
+    pub sunken: Rgba8
+    pub pill: Rgba8
+    pub pill_hover: Rgba8
+    pub border: Rgba8
+    pub border_strong: Rgba8
+    pub text: Rgba8
+    pub text_muted: Rgba8
+    pub text_subtle: Rgba8
+    pub accent: Rgba8
+    pub accent_soft: Rgba8
+    pub accent_fg: Rgba8
+    pub ok: Rgba8
+    pub ok_soft: Rgba8
+    pub warn: Rgba8
+    pub warn_soft: Rgba8
+    pub danger: Rgba8
+    pub danger_soft: Rgba8
+    pub logo_blade: Rgba8
+    pub logo_bevel: Rgba8
+    pub logo_handle: Rgba8
+}
+
+@derive(Eq, Show)
+pub struct OmarchyTheme {
+    pub name: Option<str>
+    pub generation: Option<str>
+    pub font: Option<str>
+    pub is_dark: bool
+    pub palette: OmarchyPalette
+}
+
+priv const COLOR_BLACK: Rgba8 = Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+priv const COLOR_WHITE: Rgba8 = Rgba8 { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+
+priv fn rgb(r: u8, g: u8, b: u8) -> Rgba8 {
+    Rgba8 { r, g, b, a: 255u8 }
+}
+
+priv fn with_alpha(c: Rgba8, alpha: f64) -> Rgba8 {
+    let a = std.num.clamp(alpha * 255.0, 0.0, 255.0).to_u8()
+    Rgba8 { r: c.r, g: c.g, b: c.b, a }
+}
+
+priv fn mix_channel(a: u8, b: u8, t: f64) -> u8 {
+    let v = a.to_f64() * (1.0 - t) + b.to_f64() * t
+    std.num.clamp(v + 0.5, 0.0, 255.0).to_u8()
+}
+
+priv fn mix_color(a: Rgba8, b: Rgba8, t: f64) -> Rgba8 {
+    let ct = std.num.clamp(t, 0.0, 1.0)
+    Rgba8 {
+        r: mix_channel(a.r, b.r, ct)
+        g: mix_channel(a.g, b.g, ct)
+        b: mix_channel(a.b, b.b, ct)
+        a: mix_channel(a.a, b.a, ct)
+    }
+}
+
+priv fn luminance(c: Rgba8) -> f64 {
+    (0.2126 * c.r.to_f64() + 0.7152 * c.g.to_f64() + 0.0722 * c.b.to_f64()) / 255.0
+}
+
+priv fn contrast_fg(bg: Rgba8) -> Rgba8 {
+    if luminance(bg) > 0.55 { rgb(0x14u8, 0x15u8, 0x19u8) } else { COLOR_WHITE }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn parse_hex_byte(s: str, off: u64) -> Option<u8> {
+    let .Some(hi) = hex_digit(s.byte(off)) else { return .None }
+    let .Some(lo) = hex_digit(s.byte(off + 1u64)) else { return .None }
+    .Some((hi << 4u8) | lo)
+}
+
+/// Parses a `#RRGGBB` or `#RRGGBBAA` color string into `Rgba8`.
+pub fn parse_hex_rgba(raw: str) -> Option<Rgba8> {
+    let trimmed = raw.trim()
+    let hex = if trimmed.starts_with("#") { trimmed[1..trimmed.len()].clone() } else { trimmed.clone() }
+    if hex.len() != 6u64 && hex.len() != 8u64 { return .None }
+    for i in 0..hex.len() {
+        if hex.byte(i) >= 0x80u8 { return .None }
+    }
+    let .Some(r) = parse_hex_byte(hex, 0u64) else { return .None }
+    let .Some(g) = parse_hex_byte(hex, 2u64) else { return .None }
+    let .Some(b) = parse_hex_byte(hex, 4u64) else { return .None }
+    let a = if hex.len() == 8u64 {
+        let .Some(av) = parse_hex_byte(hex, 6u64) else { return .None }
+        av
+    } else {
+        255u8
+    }
+    .Some(Rgba8 { r, g, b, a })
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 34u8 && !in_single {
+            in_double = !in_double
+        } else if b == 39u8 && !in_double {
+            in_single = !in_single
+        } else if b == 35u8 && !in_double && !in_single {
+            return line[0..i].clone()
+        }
+    }
+    line.clone()
+}
+
+/// Parses flat `key = "value"` entries from Omarchy `colors.toml`, ignoring sections and comments.
+pub fn parse_flat_kv(src: str) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    for raw_line in src.lines() {
+        let clean = strip_toml_comment(raw_line).trim()
+        if clean.is_empty() || clean.starts_with("[") { continue }
+        let eq = clean.find("=") catch { std.NotFound => continue }
+        let key = ascii_lower_str(clean[0..eq].trim())
+        let val = clean[(eq + 1u64)..clean.len()].trim()
+        if val.len() >= 2u64 && ((val.starts_with("\"") && val.ends_with("\"")) || (val.starts_with("'") && val.ends_with("'"))) {
+            val = val[1..(val.len() - 1u64)].clone()
+        }
+        if !key.is_empty() && !val.is_empty() {
+            map.insert(key, val)
+        }
+    }
+    map
+}
+
+priv fn has_required_colors(kv: Map<str, str>) -> bool {
+    let bg_ok = match kv.get_view("background") {
+        .Some(v) => parse_hex_rgba(v).is_some()
+        .None => false
+    }
+    let fg_ok = match kv.get_view("foreground") {
+        .Some(v) if parse_hex_rgba(v).is_some() => true
+        _ => match kv.get_view("bright_foreground") {
+            .Some(v) => parse_hex_rgba(v).is_some()
+            .None => false
+        }
+    }
+    bg_ok && fg_ok
+}
+
+/// Standard candidate theme directories checked on Linux desktops running Omarchy.
+pub fn candidate_theme_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(state) && !state.trim().is_empty() {
+        dirs.push(std.path.join(state.trim(), "omarchy/current/theme"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        let hp = home.trim()
+        dirs.push(std.path.join(hp, ".local/state/omarchy/current/theme"))
+        if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(cfg) && !cfg.trim().is_empty() {
+            dirs.push(std.path.join(cfg.trim(), "omarchy/current/theme"))
+        }
+        dirs.push(std.path.join(hp, ".config/omarchy/current/theme"))
+    }
+    dirs
+}
+
+priv fn read_bounded_utf8(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError => return .None }
+    if bytes.len() > max_bytes { return .None }
+    let s = std.text.from_utf8(bytes) catch { std.Malformed => return .None }
+    .Some(s)
+}
+
+/// Scans candidate theme directories in priority order for the first valid Omarchy theme.
+pub fn read_raw_omarchy_from_dirs(dirs: [str]) -> Option<RawOmarchyTheme> needs { std.sys.Fs } {
+    for i in 0..dirs.len() {
+        let dir = dirs[i]
+        let colors_path = std.path.join(dir, "colors.toml")
+        let .Some(contents) = read_bounded_utf8(colors_path, MAX_COLORS_BYTES) else { continue }
+        let kv = parse_flat_kv(contents)
+        if !has_required_colors(kv) { continue }
+
+        let parent = match (try std.path.parent(dir)) {
+            .Ok(p) => p
+            .Err(_) => ""
+        }
+        let name: Option<str> = if parent.is_empty() {
+            .None
+        } else {
+            match read_bounded_utf8(std.path.join(parent, "theme.name"), MAX_META_BYTES) {
+                .Some(s) => {
+                    let t = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => .None
+            }
+        }
+        let generation: Option<str> = if parent.is_empty() {
+            .None
+        } else {
+            match read_bounded_utf8(std.path.join(parent, "theme.generation"), MAX_META_BYTES) {
+                .Some(s) => {
+                    let t = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => .None
+            }
+        }
+        let font_raw: Option<str> = if !parent.is_empty() {
+            read_bounded_utf8(std.path.join(parent, "font.name"), MAX_META_BYTES)
+        } else {
+            .None
+        }
+        let font_raw2 = if font_raw.is_some() {
+            font_raw
+        } else {
+            read_bounded_utf8(std.path.join(dir, "font.name"), MAX_META_BYTES)
+        }
+        let font_raw3 = if font_raw2.is_some() { font_raw2 } else { kv.lookup("font") }
+        let font: Option<str> = match font_raw3 {
+            .Some(s) => {
+                let t = s.trim()
+                if t.is_empty() || t.contains("\n") || t.contains("\r") { .None } else { .Some(t) }
+            }
+            .None => .None
+        }
+        return .Some(RawOmarchyTheme { name, generation, font, kv })
+    }
+    .None
+}
+
+/// Reads the active Omarchy `colors.toml` and metadata from disk.
+pub fn read_raw_omarchy_theme() -> Option<RawOmarchyTheme> needs { std.sys.Env, std.sys.Fs } {
+    let dirs = candidate_theme_dirs()
+    read_raw_omarchy_from_dirs(dirs)
+}
+
+priv fn col_lookup(kv: Map<str, str>, key: str) -> Option<Rgba8> {
+    match kv.get_view(key) {
+        .Some(v) => parse_hex_rgba(v)
+        .None => .None
+    }
+}
+
+priv fn build_omarchy_theme(
+    kv: Map<str, str>,
+    move name: Option<str>,
+    move generation: Option<str>,
+    move font: Option<str>,
+) -> Option<OmarchyTheme> {
+    let .Some(bg) = col_lookup(kv, "background") else { return .None }
+    let fg_opt: Option<Rgba8> = match col_lookup(kv, "foreground") {
+        .Some(c) => .Some(c)
+        .None => col_lookup(kv, "bright_foreground")
+    }
+    let .Some(foreground) = fg_opt else { return .None }
+
+    let is_dark = match kv.get_view("mode") {
+        .Some(m) => {
+            let lm = ascii_lower_str(m.trim())
+            if lm == "light" { false } else if lm == "dark" { true } else { luminance(bg) < 0.25 }
+        }
+        .None => luminance(bg) < 0.25
+    }
+
+    let text = match col_lookup(kv, "bright_foreground") {
+        .Some(c) => c
+        .None => col_lookup(kv, "light_foreground") ?? foreground
+    }
+    let text_muted = foreground
+    let text_subtle = col_lookup(kv, "dark_foreground") ?? mix_color(foreground, bg, 0.35)
+
+    let dark_bg = col_lookup(kv, "dark_background")
+    let darker_bg = col_lookup(kv, "darker_background")
+    let lighter_bg = col_lookup(kv, "lighter_background")
+    let selection = match col_lookup(kv, "selection") {
+        .Some(c) => c
+        .None => lighter_bg ?? mix_color(bg, text, 0.10)
+    }
+    let muted = col_lookup(kv, "muted") ?? mix_color(bg, text, 0.22)
+
+    let sidebar = if is_dark {
+        match dark_bg {
+            .Some(c) => c
+            .None => darker_bg ?? mix_color(bg, COLOR_BLACK, 0.25)
+        }
+    } else {
+        dark_bg ?? mix_color(bg, COLOR_BLACK, 0.05)
+    }
+    let sunken = if is_dark {
+        match darker_bg {
+            .Some(c) => c
+            .None => dark_bg ?? mix_color(bg, COLOR_BLACK, 0.35)
+        }
+    } else {
+        match darker_bg {
+            .Some(c) => c
+            .None => dark_bg ?? mix_color(bg, COLOR_BLACK, 0.08)
+        }
+    }
+    let surface = if is_dark {
+        match lighter_bg {
+            .Some(lb) => mix_color(bg, lb, 0.58)
+            .None => mix_color(bg, text, 0.05)
+        }
+    } else {
+        lighter_bg ?? mix_color(bg, COLOR_WHITE, 0.72)
+    }
+    let surface_raised = if is_dark {
+        lighter_bg ?? selection
+    } else {
+        lighter_bg ?? COLOR_WHITE
+    }
+    let pill = selection
+    let pill_hover = if is_dark {
+        mix_color(selection, muted, 0.45)
+    } else {
+        mix_color(selection, muted, 0.35)
+    }
+    let border = if is_dark {
+        mix_color(muted, bg, 0.35)
+    } else {
+        mix_color(muted, bg, 0.45)
+    }
+    let border_strong = muted
+
+    let accent = match col_lookup(kv, "accent") {
+        .Some(c) => c
+        .None => match col_lookup(kv, "blue") {
+            .Some(c) => c
+            .None => col_lookup(kv, "cyan") ?? rgb(0x7Au8, 0xA2u8, 0xF7u8)
+        }
+    }
+    let ok = col_lookup(kv, "green") ?? rgb(0x4Au8, 0xDEu8, 0x80u8)
+    let warn = match col_lookup(kv, "yellow") {
+        .Some(c) => c
+        .None => col_lookup(kv, "orange") ?? rgb(0xE0u8, 0xAFu8, 0x68u8)
+    }
+    let danger = col_lookup(kv, "red") ?? rgb(0xF7u8, 0x76u8, 0x8Eu8)
+
+    let palette = OmarchyPalette {
+        is_dark
+        bg
+        sidebar
+        surface
+        surface_raised
+        sunken
+        pill
+        pill_hover
+        border
+        border_strong
+        text
+        text_muted
+        text_subtle
+        accent
+        accent_soft: with_alpha(accent, if is_dark { 0.16 } else { 0.13 })
+        accent_fg: contrast_fg(accent)
+        ok
+        ok_soft: with_alpha(ok, if is_dark { 0.15 } else { 0.12 })
+        warn
+        warn_soft: with_alpha(warn, if is_dark { 0.15 } else { 0.12 })
+        danger
+        danger_soft: with_alpha(danger, if is_dark { 0.16 } else { 0.12 })
+        logo_blade: text
+        logo_bevel: text_muted
+        logo_handle: accent
+    }
+    .Some(OmarchyTheme { name, generation, font, is_dark, palette })
+}
+
+/// Parses Omarchy `colors.toml` content into a complete `OmarchyTheme`.
+pub fn parse_omarchy_colors(
+    src: str,
+    name: Option<str>,
+    generation: Option<str>,
+) -> Option<OmarchyTheme> {
+    let kv = parse_flat_kv(src)
+    let font = kv.lookup("font")
+    build_omarchy_theme(kv, name.clone(), generation.clone(), move font)
+}
+
+/// Reads the active Omarchy theme from disk when running under an Omarchy setup.
+pub fn load_omarchy_theme() -> Option<OmarchyTheme> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw) = read_raw_omarchy_theme() else { return .None }
+    build_omarchy_theme(raw.kv, raw.name.clone(), raw.generation.clone(), raw.font.clone())
+}
+
+/// Detects the desktop color-scheme preference from Omarchy or `GTK_THEME` / `COLORFGBG` hints.
+pub fn detect_color_scheme() -> ColorScheme needs { std.sys.Env, std.sys.Fs } {
+    if load_omarchy_theme() is .Some(t) {
+        return if t.is_dark { .Dark } else { .Light }
+    }
+    if std.sys.Env.var("GTK_THEME") is .Some(gt) {
+        let lower = ascii_lower_str(gt)
+        if lower.contains("dark") { return .Dark }
+        if lower.contains("light") { return .Light }
+    }
+    .Unknown
+}

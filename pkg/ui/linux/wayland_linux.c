@@ -61,11 +61,14 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
 #define WL_CLIP_PEND_TTL_NS      1000000000uLL
 #define WL_CLIP_MIME_CAP         128u
 #define WL_CLIP_PENDING_CAP      8u
+#define WL_DROP_MAX_BYTES        (64u * 1024u)
+#define WL_DROP_QUEUE_CAP        (128u * 1024u)
 
 typedef struct WlClipOffer {
     struct wl_data_offer *offer;
     char                  mime[WL_CLIP_MIME_CAP];
     int                   rank;
+    bool                  has_uri_list;
 } WlClipOffer;
 
 typedef struct WlClipState {
@@ -78,6 +81,7 @@ typedef struct WlClipState {
     char                           sel_mime[WL_CLIP_MIME_CAP];
     int                            sel_rank;
     struct wl_data_offer          *dnd_offer;
+    bool                           dnd_has_uri;
     WlClipOffer                    pending_offers[WL_CLIP_PENDING_CAP];
     uint32_t                       last_serial;
     bool                           has_serial;
@@ -92,6 +96,51 @@ typedef struct WlClipState {
 
 static pthread_mutex_t g_wl_clip_mu = PTHREAD_MUTEX_INITIALIZER;
 static WlClipState     g_wl_clip[UI_MAX_WINDOWS];
+static pthread_mutex_t g_wl_drop_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t        *g_wl_drop_buf = NULL;
+static size_t          g_wl_drop_len = 0u;
+static size_t          g_wl_drop_cap = 0u;
+
+static void wl_drop_enqueue(const uint8_t *data, size_t len) {
+    if (!data || len == 0u || len > WL_DROP_MAX_BYTES) return;
+    pthread_mutex_lock(&g_wl_drop_mu);
+    size_t sep = (g_wl_drop_len > 0u) ? 1u : 0u;
+    if (g_wl_drop_len + sep + len <= WL_DROP_QUEUE_CAP) {
+        size_t need = g_wl_drop_len + sep + len;
+        if (need > g_wl_drop_cap) {
+            size_t ncap = g_wl_drop_cap > 0u ? g_wl_drop_cap * 2u : 4096u;
+            while (ncap < need && ncap < WL_DROP_QUEUE_CAP) ncap *= 2u;
+            if (ncap > WL_DROP_QUEUE_CAP) ncap = WL_DROP_QUEUE_CAP;
+            uint8_t *nbuf = realloc(g_wl_drop_buf, ncap);
+            if (!nbuf) { pthread_mutex_unlock(&g_wl_drop_mu); return; }
+            g_wl_drop_buf = nbuf;
+            g_wl_drop_cap = ncap;
+        }
+        if (sep) g_wl_drop_buf[g_wl_drop_len++] = '\n';
+        memcpy(g_wl_drop_buf + g_wl_drop_len, data, len);
+        g_wl_drop_len += len;
+    }
+    pthread_mutex_unlock(&g_wl_drop_mu);
+}
+
+#ifdef UI_LINUX_SHELL_UNITY
+uint64_t blood_linux_drain_file_drops(uint8_t *out, uint64_t cap) {
+    pthread_mutex_lock(&g_wl_drop_mu);
+    size_t len = g_wl_drop_len;
+    if (len == 0u) {
+        pthread_mutex_unlock(&g_wl_drop_mu);
+        return 0uLL;
+    }
+    if (!out || cap < (uint64_t)len) {
+        pthread_mutex_unlock(&g_wl_drop_mu);
+        return (uint64_t)len;
+    }
+    memcpy(out, g_wl_drop_buf, len);
+    g_wl_drop_len = 0u;
+    pthread_mutex_unlock(&g_wl_drop_mu);
+    return (uint64_t)len;
+}
+#endif
 
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
@@ -199,13 +248,19 @@ static void wl_clip_record_mime(char *dst, size_t dst_cap, int *rank_io, const c
 static void wl_clip_offer_ev(void *d, struct wl_data_offer *offer, const char *mime) {
     WlClipState *cs = (WlClipState *)d;
     if (!cs || !offer || !mime) return;
+    bool is_uri = (strcmp(mime, "text/uri-list") == 0);
     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
         if (cs->pending_offers[i].offer == offer) {
-            wl_clip_record_mime(cs->pending_offers[i].mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].rank, mime);
+            if (is_uri) cs->pending_offers[i].has_uri_list = true;
+            else wl_clip_record_mime(cs->pending_offers[i].mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].rank, mime);
             return;
         }
     }
-    if (cs->sel_offer == offer) {
+    if (cs->dnd_offer == offer && is_uri) {
+        cs->dnd_has_uri = true;
+        return;
+    }
+    if (cs->sel_offer == offer && !is_uri) {
         wl_clip_record_mime(cs->sel_mime, WL_CLIP_MIME_CAP, &cs->sel_rank, mime);
     }
 }
@@ -217,11 +272,12 @@ static const struct wl_data_offer_listener wl_clip_offer_l = {
     .action = wl_clip_offer_action,
 };
 
-static bool wl_clip_take_pending(WlClipState *cs, struct wl_data_offer *id, char *mime_out, int *rank_out) {
+static bool wl_clip_take_pending(WlClipState *cs, struct wl_data_offer *id, char *mime_out, int *rank_out, bool *has_uri_out) {
     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
         if (cs->pending_offers[i].offer == id) {
             if (mime_out) memcpy(mime_out, cs->pending_offers[i].mime, WL_CLIP_MIME_CAP);
             if (rank_out) *rank_out = cs->pending_offers[i].rank;
+            if (has_uri_out) *has_uri_out = cs->pending_offers[i].has_uri_list;
             memset(&cs->pending_offers[i], 0, sizeof(cs->pending_offers[i]));
             return true;
         }
@@ -254,24 +310,113 @@ static void wl_clip_dd_enter(void *d, struct wl_data_device *dev, uint32_t ser, 
     if (!cs) { if (id) wl_data_offer_destroy(id); return; }
     if (cs->dnd_offer && cs->dnd_offer != id) wl_data_offer_destroy(cs->dnd_offer);
     cs->dnd_offer = id;
+    cs->dnd_has_uri = false;
     if (id) {
-        (void)wl_clip_take_pending(cs, id, NULL, NULL);
-        wl_data_offer_accept(id, ser, NULL);
+        bool has_uri = false;
+        (void)wl_clip_take_pending(cs, id, NULL, NULL, &has_uri);
+        cs->dnd_has_uri = has_uri;
+        wl_data_offer_accept(id, ser, has_uri ? "text/uri-list" : NULL);
     }
 }
 
 static void wl_clip_dd_leave(void *d, struct wl_data_device *dev) {
     (void)dev;
     WlClipState *cs = (WlClipState *)d;
-    if (cs && cs->dnd_offer) {
-        wl_data_offer_destroy(cs->dnd_offer);
-        cs->dnd_offer = NULL;
+    if (cs) {
+        if (cs->dnd_offer) {
+            wl_data_offer_destroy(cs->dnd_offer);
+            cs->dnd_offer = NULL;
+        }
+        cs->dnd_has_uri = false;
     }
 }
 static void wl_clip_dd_motion(void *d, struct wl_data_device *dev, uint32_t tm, wl_fixed_t x, wl_fixed_t y) {
     (void)d; (void)dev; (void)tm; (void)x; (void)y;
 }
-static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) { (void)d; (void)dev; }
+static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) {
+    (void)dev;
+    WlClipState *cs = (WlClipState *)d;
+    if (!cs || !cs->dnd_offer) return;
+    struct wl_data_offer *offer = cs->dnd_offer;
+    bool has_uri = cs->dnd_has_uri;
+    cs->dnd_offer = NULL;
+    cs->dnd_has_uri = false;
+    if (!has_uri) {
+        wl_data_offer_destroy(offer);
+        return;
+    }
+    int fds[2];
+    if (pipe(fds) != 0) {
+        wl_data_offer_destroy(offer);
+        return;
+    }
+    int rfl = fcntl(fds[0], F_GETFL, 0);
+    if (rfl >= 0) (void)fcntl(fds[0], F_SETFL, rfl | O_NONBLOCK);
+    for (int i = 0; i < 2; i++) {
+        int fdfl = fcntl(fds[i], F_GETFD, 0);
+        if (fdfl >= 0) (void)fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
+    }
+    wl_data_offer_receive(offer, "text/uri-list", fds[1]);
+    close(fds[1]);
+    LinuxShell *s = (LinuxShell *)cs->owner;
+    if (s && s->wl_dpy) (void)wl_display_flush(s->wl_dpy);
+    uint8_t *tmp = NULL;
+    size_t got_len = 0u, got_cap = 0u;
+    bool eof = false, failed = false;
+    uint64_t start_ns = mono_ns();
+    uint64_t deadline = start_ns + WL_CLIP_TIMEOUT_NS;
+    uint64_t hard_end = start_ns + WL_CLIP_HARD_TIMEOUT_NS;
+    while (!eof && !failed) {
+        uint64_t now = mono_ns();
+        if (now >= deadline) break;
+        int rem = (int)((deadline - now + 999999uLL) / 1000000uLL);
+        if (rem > 50) rem = 50;
+        struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
+        int pr = poll(&pfd, 1, rem);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) break;
+        if (pfd.revents & (POLLERR | POLLNVAL)) { failed = true; break; }
+        if (pfd.revents & (POLLIN | POLLHUP)) {
+            bool grew = false;
+            for (;;) {
+                if (got_len == WL_DROP_MAX_BYTES) {
+                    uint8_t extra = 0u;
+                    ssize_t er = read(fds[0], &extra, 1u);
+                    if (er == 0) { eof = true; break; }
+                    if (er > 0) { failed = true; break; }
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    failed = true;
+                    break;
+                }
+                if (got_cap - got_len < 1024u) {
+                    size_t ncap = got_cap > 0u ? got_cap * 2u : 1024u;
+                    if (ncap > WL_DROP_MAX_BYTES) ncap = WL_DROP_MAX_BYTES;
+                    uint8_t *nbuf = realloc(tmp, ncap);
+                    if (!nbuf) { failed = true; break; }
+                    tmp = nbuf;
+                    got_cap = ncap;
+                }
+                ssize_t rd = read(fds[0], tmp + got_len, got_cap - got_len);
+                if (rd > 0) { got_len += (size_t)rd; grew = true; continue; }
+                if (rd == 0) { eof = true; break; }
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                failed = true;
+                break;
+            }
+            if (grew) {
+                uint64_t ext = mono_ns() + WL_CLIP_TIMEOUT_NS;
+                deadline = ext < hard_end ? ext : hard_end;
+            }
+        }
+    }
+    close(fds[0]);
+    if (!failed && eof && tmp && got_len > 0u) wl_drop_enqueue(tmp, got_len);
+    free(tmp);
+    if (wl_data_offer_get_version(offer) >= 3u) wl_data_offer_finish(offer);
+    wl_data_offer_destroy(offer);
+}
 
 static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *id) {
     (void)dev;
@@ -284,7 +429,7 @@ static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_
     wl_clip_clear_pend(cs);
     if (id) {
         cs->sel_offer = id;
-        (void)wl_clip_take_pending(cs, id, cs->sel_mime, &cs->sel_rank);
+        (void)wl_clip_take_pending(cs, id, cs->sel_mime, &cs->sel_rank, NULL);
     }
     if (!cs->owns_sel) {
         cs->has_local = false;

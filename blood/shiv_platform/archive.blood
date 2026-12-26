@@ -1,0 +1,142 @@
+/// Bounded archive inspection & extraction via `libarchive` + raw-DEFLATE inflate via `zlib`.
+///
+/// Trust boundaries enforced in `platform_shim.c`:
+/// - Rejects `..`, leading `/` or `\`, Windows drive prefixes, and control bytes.
+/// - Rejects symlinks, hardlinks, FIFOs, device nodes, and sockets.
+/// - Enforces `max_entries` and `max_total_bytes` on both declared metadata and streamed output.
+namespace shiv_platform
+
+pub const DEFAULT_MAX_ENTRIES: u64 = 16384u64
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 2147483648u64 // 2 GiB
+
+@derive(Copy, Eq, Show)
+pub struct ArchiveLimits {
+    pub max_entries: u64
+    pub max_total_bytes: u64
+}
+
+pub fn ArchiveLimits.default() -> ArchiveLimits {
+    ArchiveLimits {
+        max_entries: DEFAULT_MAX_ENTRIES
+        max_total_bytes: DEFAULT_MAX_TOTAL_BYTES
+    }
+}
+
+@derive(Eq, Show)
+pub struct ArchiveEntry {
+    pub path: str
+    pub size: u64
+    pub is_dir: bool
+}
+
+priv fn parse_listing(raw: str) -> Vec<ArchiveEntry> {
+    let entries: Vec<ArchiveEntry> = []
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() < 3 { continue }
+        let kind = parts[0]
+        let sz = std.num.parse_u64(parts[1]) ?? 0u64
+        // Re-join any rare tabs inside filenames.
+        let path = if parts.len() == 3 {
+            parts[2].clone()
+        } else {
+            let rest: Vec<str> = []
+            for i in 2..parts.len() { rest.push(parts[i].clone()) }
+            std.text.join(rest, "\t")
+        }
+        entries.push(ArchiveEntry {
+            path
+            size: sz
+            is_dir: kind == "D"
+        })
+    }
+    entries
+}
+
+pub fn list_archive_file(path: str, limits: ArchiveLimits) -> Vec<ArchiveEntry> needs { PlatformSys } fails { Error } {
+    let tok: u64 = 0u64
+    let len: u64 = 0u64
+    let rc = PlatformSys.archive_list_file(
+        std.bytes.of_str(path),
+        limits.max_entries,
+        limits.max_total_bytes,
+        mut tok,
+        mut len,
+    )
+    check_code(rc)?
+    let text = take_buf_str(tok, len)?
+    parse_listing(text)
+}
+
+pub fn list_archive_bytes(data: [u8], limits: ArchiveLimits) -> Vec<ArchiveEntry> needs { PlatformSys } fails { Error } {
+    let tok: u64 = 0u64
+    let len: u64 = 0u64
+    let rc = PlatformSys.archive_list_mem(
+        data,
+        limits.max_entries,
+        limits.max_total_bytes,
+        mut tok,
+        mut len,
+    )
+    check_code(rc)?
+    let text = take_buf_str(tok, len)?
+    parse_listing(text)
+}
+
+pub fn extract_archive_all(path: str, dst_dir: str, limits: ArchiveLimits) -> () needs { PlatformSys } fails { Error } {
+    let rc = PlatformSys.archive_extract_all_file(
+        std.bytes.of_str(path),
+        std.bytes.of_str(dst_dir),
+        limits.max_entries,
+        limits.max_total_bytes,
+    )
+    check_code(rc)?
+}
+
+pub fn extract_archive_entry_file(
+    path: str,
+    entry_path: str,
+    limits: ArchiveLimits,
+) -> Vec<u8> needs { PlatformSys } fails { Error } {
+    let tok: u64 = 0u64
+    let len: u64 = 0u64
+    let rc = PlatformSys.archive_extract_entry_file(
+        std.bytes.of_str(path),
+        std.bytes.of_str(entry_path),
+        limits.max_entries,
+        limits.max_total_bytes,
+        mut tok,
+        mut len,
+    )
+    check_code(rc)?
+    take_buf(tok, len)?
+}
+
+pub fn extract_archive_entry_bytes(
+    data: [u8],
+    entry_path: str,
+    limits: ArchiveLimits,
+) -> Vec<u8> needs { PlatformSys } fails { Error } {
+    let tok: u64 = 0u64
+    let len: u64 = 0u64
+    let rc = PlatformSys.archive_extract_entry_mem(
+        data,
+        std.bytes.of_str(entry_path),
+        limits.max_entries,
+        limits.max_total_bytes,
+        mut tok,
+        mut len,
+    )
+    check_code(rc)?
+    take_buf(tok, len)?
+}
+
+/// Bounded raw-DEFLATE (`-MAX_WBITS`) decompression for CompLock pack parts.
+pub fn inflate_raw(src: [u8], max_out: u64) -> Vec<u8> needs { PlatformSys } fails { Error } {
+    let tok: u64 = 0u64
+    let len: u64 = 0u64
+    let rc = PlatformSys.zlib_inflate_raw(src, max_out, mut tok, mut len)
+    check_code(rc)?
+    take_buf(tok, len)?
+}
