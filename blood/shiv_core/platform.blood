@@ -1,4 +1,4 @@
-/// OS-specific helpers: process scanning and default Steam / XDG locations.
+/// Platform paths, running-game detection, and recent activity log.
 namespace shiv_core
 
 /// One running process: known names, executable path, argv[0], and cwd when readable.
@@ -170,4 +170,143 @@ pub fn first_matching_process_pid(
         }
     }
     .None
+}
+
+pub const ACTIVITY_MAX_ENTRIES: u64 = 100u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ActivityKind {
+    @std.Json(rename: "installed")
+    Installed
+    @std.Json(rename: "updated")
+    Updated
+    @std.Json(rename: "replaced")
+    Replaced
+    @std.Json(rename: "removed")
+    Removed
+    @std.Json(rename: "reset")
+    Reset
+    @std.Json(rename: "restored")
+    Restored
+    @std.Json(rename: "repaired")
+    Repaired
+    @std.Json(rename: "settings_applied")
+    SettingsApplied
+    @std.Json(rename: "failed")
+    Failed
+    @std.Json(rename: "cancelled")
+    Cancelled
+}
+
+pub fn ActivityKind.label(k: ActivityKind) -> str {
+    match k {
+        .Installed => "Installed"
+        .Updated => "Updated"
+        .Replaced => "Replaced"
+        .Removed => "Removed"
+        .Reset => "Reset"
+        .Restored => "Restored"
+        .Repaired => "Repaired"
+        .SettingsApplied => "Settings"
+        .Failed => "Failed"
+        .Cancelled => "Cancelled"
+    }
+}
+
+/// One persisted Activity entry (newest first).
+@derive(Eq, Show, std.Json)
+pub struct ActivityEntry {
+    pub id: str
+    pub timestamp: u64
+    pub kind: ActivityKind
+    pub title: str
+    pub detail: str
+    @std.Json(omit_empty)
+    pub from_version: Option<str> = .None
+    @std.Json(omit_empty)
+    pub to_version: Option<str> = .None
+    @std.Json(omit_empty)
+    pub source: Option<str> = .None
+    @std.Json(omit_empty)
+    pub target: Option<str> = .None
+    @std.Json(omit_empty)
+    pub folder: Option<str> = .None
+}
+
+/// Format an entry's Unix timestamp relative to `now` (`"Just now"`, `"5m ago"`, etc.).
+pub fn format_activity_relative(timestamp: u64, now: u64) -> str {
+    if timestamp == 0u64 { return "" }
+    let elapsed = if now > timestamp { now - timestamp } else { 0u64 }
+    if elapsed < 60u64 {
+        "Just now"
+    } else if elapsed < 3600u64 {
+        "${elapsed / 60u64}m ago"
+    } else if elapsed < 86_400u64 {
+        "${elapsed / 3600u64}h ago"
+    } else {
+        "${elapsed / 86_400u64}d ago"
+    }
+}
+
+/// Format an entry's Unix timestamp with explicit UTC date/time and relative age.
+pub fn format_activity_timestamp(timestamp: u64, now: u64) -> str {
+    if timestamp == 0u64 { return "" }
+    let dt = display_utc(timestamp)
+    let rel = format_activity_relative(timestamp, now)
+    if rel.is_empty() { dt } else { "$dt · $rel" }
+}
+
+priv fn pick_activity_key(prefix: str, target: Option<str>, fallback: str) -> str {
+    let raw = match target {
+        .Some(t) => {
+            let tr = t.trim()
+            if tr.is_empty() { fallback.clone() } else { tr }
+        }
+        .None => fallback.clone()
+    }
+    "$prefix:${ascii_lower(raw)}"
+}
+
+/// Canonical superseding key for an Activity item (`None` for Failed/Cancelled).
+pub fn superseding_key(kind: ActivityKind, target: Option<str>, title: str) -> Option<str> {
+    match kind {
+        .Failed => .None
+        .Cancelled => .None
+        .SettingsApplied => .Some(pick_activity_key("settings", target, "gameinfo.gi"))
+        .Repaired => .Some(pick_activity_key("repair", target, "repair"))
+        _ => .Some(pick_activity_key("mod", target, title))
+    }
+}
+
+/// Default location of `activity.json`.
+pub fn activity_default_path() -> Option<str> needs { std.sys.Env } {
+    match settings_dir() {
+        .Some(d) => .Some(std.path.join(d, "activity.json"))
+        .None => .None
+    }
+}
+
+/// Load entries from `path` (missing or corrupt files yield an empty vector).
+pub fn activity_load_from(path: str) -> Vec<ActivityEntry> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else { return [] }
+    let entries = std.json.decode<Vec<ActivityEntry>>(text) catch { std.json.Bad { .. } => return [] }
+    if entries.len() > ACTIVITY_MAX_ENTRIES {
+        entries.slice(0u64, ACTIVITY_MAX_ENTRIES)
+    } else {
+        entries
+    }
+}
+
+/// Atomically persist up to `ACTIVITY_MAX_ENTRIES` entries to `path`.
+pub fn activity_save_to(path: str, entries: [ActivityEntry]) -> () needs { std.sys.Fs } fails { FsError } {
+    let limit = std.num.min<u64>(entries.len(), ACTIVITY_MAX_ENTRIES)
+    let capped: Vec<ActivityEntry> = []
+    for i in 0u64..limit {
+        capped.push(entries[i].clone())
+    }
+    let opts = std.json.PrettyOptions { indent: 2u64, max_output: 0u64 }
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<Vec<ActivityEntry>>(capped, opts, mut buf)
+    write_atomic(path, buf.view_of())?
 }
