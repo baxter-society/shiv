@@ -64,3 +64,7 @@ screenshots out="docs/assets": build
 # Hermetic Nix package build
 nix-build:
     nix build .#shiv
+
+# Differential CLI & on-disk parity oracle: Rust v0.34.0 vs Blood
+diff-parity *args: (build "blood/target/shiv")
+    python3 scripts/differential_parity.py {{args}}
