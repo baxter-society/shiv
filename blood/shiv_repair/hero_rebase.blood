@@ -5,6 +5,63 @@ namespace shiv_repair
 priv const HERO_CLASS: str = "CitadelHeroData_t"
 priv const HERO_DEV_STATE_FIELD: str = "m_eHeroDevelopmentState"
 
+priv fn is_released_hero_row(row: source2.Kv3Value) -> bool {
+    if kv3_value_get_str_ci(row, "_class") != .Some(HERO_CLASS) { return false }
+    let .Some(.Bool(disabled)) = kv3_value_get_ci(row, "m_bDisabled") else { return false }
+    let .Some(.Bool(in_dev)) = kv3_value_get_ci(row, "m_bInDevelopment") else { return false }
+    !disabled && !in_dev
+}
+
+priv fn hero_donor_dev_state(
+    pair: source2.Kv3Pair,
+    current_encodings: [source2.Kv3EncPair],
+    model_norm: str,
+) -> Option<(bool, source2.Kv3Value, source2.Kv3Encoding)> {
+    // Returns (abort_all, val, enc) or .None to skip non-matching donors.
+    if !is_released_hero_row(pair.value) { return .None }
+    let .Some(dm) = kv3_value_get_str_ci(pair.value, "m_strModelName") else { return .None }
+    if normalize_rel_path(dm) != model_norm { return .None }
+    let .Some(val) = kv3_value_get_ci(pair.value, HERO_DEV_STATE_FIELD) else { return .None }
+    if !(val is .String(_)) { return .None }
+    let .Some(donor_enc) = kv3_enc_get_ci(current_encodings, pair.key) else {
+        return .Some((true, val, source2.Kv3Encoding.leaf(source2.NODE_NULL, 0u8)))
+    }
+    let .Object(d_enc_pairs) = donor_enc.children else {
+        return .Some((true, val, source2.Kv3Encoding.leaf(source2.NODE_NULL, 0u8)))
+    }
+    let .Some(wire_enc) = kv3_enc_get_ci(d_enc_pairs.view_of(), HERO_DEV_STATE_FIELD) else {
+        return .Some((true, val, source2.Kv3Encoding.leaf(source2.NODE_NULL, 0u8)))
+    }
+    .Some((false, val, wire_enc))
+}
+
+priv fn find_consensus_hero_dev_state(
+    current_rows: [source2.Kv3Pair],
+    current_encodings: [source2.Kv3EncPair],
+    model_norm: str,
+) -> Option<(source2.Kv3Value, source2.Kv3Encoding)> {
+    let chosen_val: Option<source2.Kv3Value> = .None
+    let chosen_enc: Option<source2.Kv3Encoding> = .None
+    for pair in current_rows {
+        let .Some((abort_all, val, wire_enc)) = hero_donor_dev_state(pair, current_encodings, model_norm) else {
+            continue
+        }
+        if abort_all { return .None }
+        if chosen_val is .Some(prev_v) {
+            let prev_e = chosen_enc ?? wire_enc
+            if !source2.kv3_value_eq(prev_v, val) || !source2.kv3_encoding_eq(prev_e, wire_enc) {
+                return .None
+            }
+            continue
+        }
+        chosen_val = .Some(val)
+        chosen_enc = .Some(wire_enc)
+    }
+    let .Some(final_val) = chosen_val else { return .None }
+    let .Some(final_enc) = chosen_enc else { return .None }
+    .Some((final_val, final_enc))
+}
+
 /// Restore missing `m_eHeroDevelopmentState` when every matching current hero donor
 /// with the same model, class, disabled, and in-development flags agrees verbatim.
 pub fn restore_hero_development_state(
@@ -13,58 +70,21 @@ pub fn restore_hero_development_state(
     mut hero: source2.Kv3Value,
     mut encoding: source2.Kv3Encoding,
 ) -> bool fails { RepairError } {
-    if kv3_value_get_ci(hero, HERO_DEV_STATE_FIELD).is_some() {
-        return false
-    }
-    if !(kv3_value_get_str_ci(hero, "_class") is .Some(cls) && cls == HERO_CLASS) {
-        return false
-    }
-    let .Some(.Bool(disabled)) = kv3_value_get_ci(hero, "m_bDisabled") else { return false }
-    let .Some(.Bool(in_dev)) = kv3_value_get_ci(hero, "m_bInDevelopment") else { return false }
-    if disabled || in_dev {
-        return false
-    }
+    if kv3_value_get_ci(hero, HERO_DEV_STATE_FIELD).is_some() { return false }
+    if !is_released_hero_row(hero) { return false }
     let .Some(model) = kv3_value_get_str_ci(hero, "m_strModelName") else { return false }
     if model.is_empty() { return false }
-    let model_norm = normalize_rel_path(model)
-
-    let chosen_val: Option<source2.Kv3Value> = .None
-    let chosen_enc: Option<source2.Kv3Encoding> = .None
-    for pair in current_rows {
-        let donor = pair.value
-        if !(kv3_value_get_str_ci(donor, "_class") is .Some(dc) && dc == HERO_CLASS) { continue }
-        if !(kv3_value_get_ci(donor, "m_bDisabled") is .Some(.Bool(dd)) && !dd) { continue }
-        if !(kv3_value_get_ci(donor, "m_bInDevelopment") is .Some(.Bool(di)) && !di) { continue }
-        let .Some(dm) = kv3_value_get_str_ci(donor, "m_strModelName") else { continue }
-        if normalize_rel_path(dm) != model_norm { continue }
-        let .Some(val) = kv3_value_get_ci(donor, HERO_DEV_STATE_FIELD) else { continue }
-        if !(val is .String(_)) { continue }
-        let .Some(donor_enc) = kv3_enc_get_ci(current_encodings, pair.key) else { return false }
-        let .Object(d_enc_pairs) = donor_enc.children else { return false }
-        let .Some(wire_enc) = kv3_enc_get_ci(d_enc_pairs.view_of(), HERO_DEV_STATE_FIELD) else { return false }
-        match chosen_val {
-            .None => {
-                chosen_val = .Some(val)
-                chosen_enc = .Some(wire_enc)
-            }
-            .Some(prev_v) => {
-                let prev_e = chosen_enc ?? wire_enc
-                if !source2.kv3_value_eq(prev_v, val) || !source2.kv3_encoding_eq(prev_e, wire_enc) {
-                    return false
-                }
-            }
-        }
+    let .Some((final_val, final_enc)) = find_consensus_hero_dev_state(
+        current_rows,
+        current_encodings,
+        normalize_rel_path(model),
+    ) else { return false }
+    let .Object(fs) = hero else { return false }
+    let fields = clone_kv3_pairs(fs.view_of())
+    let .Object(efs) = encoding.children else {
+        fail .ModInvalid("Custom hero has no object encoding metadata")
     }
-    let .Some(final_val) = chosen_val else { return false }
-    let .Some(final_enc) = chosen_enc else { return false }
-    let fields: Vec<source2.Kv3Pair> = match hero {
-        .Object(fs) => clone_kv3_pairs(fs.view_of())
-        _ => return false
-    }
-    let enc_fields: Vec<source2.Kv3EncPair> = match encoding.children {
-        .Object(efs) => clone_kv3_enc_pairs(efs.view_of())
-        _ => fail .ModInvalid("Custom hero has no object encoding metadata")
-    }
+    let enc_fields = clone_kv3_enc_pairs(efs.view_of())
     kv3_obj_set_ci(mut fields, HERO_DEV_STATE_FIELD, move final_val)
     kv3_enc_set_ci(mut enc_fields, HERO_DEV_STATE_FIELD, move final_enc)
     hero = .Object(fields)

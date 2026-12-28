@@ -337,44 +337,18 @@ pub fn resolve_hero_image(
     }
 }
 
-/// Build the Discord Rich Presence payload for the current game snapshot and settings.
-pub fn build_activity(
+priv fn format_activity_text(
     game: GameState,
-    hero_asset: Option<shiv_api.HeroAsset>,
-    settings: DiscordRpcSettings,
-    session_start_epoch: i64,
-    profile_account_id: Option<u32>,
-    elapsed_secs_override: Option<u64> = .None,
-) -> ActivityPayload {
-    let show_hero: bool = settings.show_hero_image && game.phase.shows_hero()
-    let eff_asset: Option<shiv_api.HeroAsset> = if show_hero { hero_asset } else { .None }
-    let hero_key: Option<str> = if show_hero { game.hero_key.clone() } else { .None }
-
-    let hero_name: Option<str> = match eff_asset {
-        .Some(a) => .Some(a.name.clone()),
-        .None => .None,
-    }
-    let hideout_text: Option<str> = match eff_asset {
-        .Some(a) => if a.hideout_text.is_empty() { .None } else { .Some(a.hideout_text.clone()) },
-        .None => .None,
-    }
-    let timer_text: Option<str> = if settings.show_match_timer {
-        match elapsed_secs_override {
-            .Some(s) => .Some(format_match_elapsed_secs(s)),
-            .None => .None,
-        }
-    } else {
-        .None
-    }
-
-    let hideout_line: str = hideout_text ?? "In the Hideout"
-    let show_party: bool = game.phase == .Hideout && game.party_size > 1u8
-
-    let (details, state): (str, Option<str>) = match game.phase {
+    hideout_line: str,
+    show_party: bool,
+    hero_name: Option<str>,
+    timer_text: Option<str>,
+) -> (str, Option<str>) {
+    match game.phase {
         .NotRunning => ("Not Running", .None),
         .MainMenu => ("Browsing the Main Menu", .None),
-        .Hideout => (hideout_line, if show_party { .Some("In a Party") } else { .None }),
-        .InQueue => (hideout_line, .Some("Searching for a Match...")),
+        .Hideout => (hideout_line.clone(), if show_party { .Some("In a Party") } else { .None }),
+        .InQueue => (hideout_line.clone(), .Some("Searching for a Match...")),
         .MatchIntro => {
             let line: str = if game.match_mode == .Unknown {
                 "Loading into Match"
@@ -396,29 +370,62 @@ pub fn build_activity(
         .PostMatch => ("Reviewing Match Results", .None),
         .Spectating => ("Spectating a Match", .None),
     }
+}
+
+priv fn build_profile_buttons(
+    settings: DiscordRpcSettings,
+    profile_account_id: Option<u32>,
+) -> Vec<ActivityButton> {
+    let buttons: Vec<ActivityButton> = []
+    let .Some(site) = settings.profile_button_site else { return buttons }
+    let .Some(acct) = profile_account_id else { return buttons }
+    if site.profile_url(acct) is .Some(url) {
+        buttons.push(ActivityButton { label: site.rpc_button_label(), url: url })
+    }
+    buttons
+}
+
+priv fn resolve_timer_text(settings: DiscordRpcSettings, elapsed_secs_override: Option<u64>) -> Option<str> {
+    if !settings.show_match_timer { return .None }
+    match elapsed_secs_override {
+        .Some(s) => .Some(format_match_elapsed_secs(s)),
+        .None => .None,
+    }
+}
+
+/// Build the Discord Rich Presence payload for the current game snapshot and settings.
+pub fn build_activity(
+    game: GameState,
+    hero_asset: Option<shiv_api.HeroAsset>,
+    settings: DiscordRpcSettings,
+    session_start_epoch: i64,
+    profile_account_id: Option<u32>,
+    elapsed_secs_override: Option<u64> = .None,
+) -> ActivityPayload {
+    let show_hero: bool = settings.show_hero_image && game.phase.shows_hero()
+    let eff_asset: Option<shiv_api.HeroAsset> = if show_hero { hero_asset } else { .None }
+    let hero_key: Option<str> = if show_hero { game.hero_key.clone() } else { .None }
+
+    let hero_name: Option<str> = match eff_asset {
+        .Some(a) => .Some(a.name.clone()),
+        .None => .None,
+    }
+    let hideout_text: Option<str> = match eff_asset {
+        .Some(a) => if a.hideout_text.is_empty() { .None } else { .Some(a.hideout_text.clone()) },
+        .None => .None,
+    }
+    let timer_text: Option<str> = resolve_timer_text(settings, elapsed_secs_override)
+    let show_party: bool = game.phase == .Hideout && game.party_size > 1u8
+    let (details, state) = format_activity_text(game, hideout_text ?? "In the Hideout", show_party, hero_name, timer_text)
 
     let large_image: str = match (hero_key, eff_asset) {
         (.Some(k), .Some(a)) => resolve_hero_image(k, a, settings.hero_portrait_style) ?? RPC_FALLBACK_LARGE_IMAGE,
         _ => RPC_FALLBACK_LARGE_IMAGE,
     }
-    let large_text: str = hero_name ?? RPC_FALLBACK_LARGE_TOOLTIP
     let (small_image, small_text): (Option<str>, Option<str>) = if large_image == RPC_CORNER_IMAGE {
         (.None, .None)
     } else {
         (.Some(RPC_CORNER_IMAGE), .Some(RPC_CORNER_TOOLTIP))
-    }
-
-    let buttons: Vec<ActivityButton> = []
-    match (settings.profile_button_site, profile_account_id) {
-        (.Some(site), .Some(acct)) => {
-            if site.profile_url(acct) is .Some(url) {
-                buttons.push(ActivityButton {
-                    label: site.rpc_button_label(),
-                    url: url,
-                })
-            }
-        },
-        _ => (),
     }
 
     ActivityPayload {
@@ -427,7 +434,7 @@ pub fn build_activity(
         timestamps: .Some(ActivityTimestamps { start: session_start_epoch }),
         assets: .Some(ActivityAssets {
             large_image: large_image,
-            large_text: large_text,
+            large_text: hero_name ?? RPC_FALLBACK_LARGE_TOOLTIP,
             small_image: small_image,
             small_text: small_text,
         }),
@@ -436,6 +443,6 @@ pub fn build_activity(
         } else {
             .None
         },
-        buttons: buttons,
+        buttons: build_profile_buttons(settings, profile_account_id),
     }
 }

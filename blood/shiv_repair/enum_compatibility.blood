@@ -45,6 +45,62 @@ priv fn enum_alias_key(field: str, old_val: str) -> str {
     "${ascii_lower(field)}\0$old_val"
 }
 
+priv fn enum_compare_objects(
+    mut compat: EnumCompatibility,
+    curr_fields: [source2.Kv3Pair],
+    enc_children: source2.Kv3EncodingChildren,
+    src_fields: [source2.Kv3Pair],
+) {
+    let .Object(enc_fields) = enc_children else { return }
+    for sp in src_fields {
+        if eq_ascii_ci(sp.key, "_editor") { continue }
+        let .Some(cv) = kv3_obj_get_ci(curr_fields, sp.key) else { continue }
+        let .Some(ce) = kv3_enc_get_ci(enc_fields.view_of(), sp.key) else { continue }
+        enum_compare(mut compat, cv, ce, sp.value, sp.key)
+    }
+}
+
+priv fn enum_compare_arrays(
+    mut compat: EnumCompatibility,
+    curr_arr: [source2.Kv3Value],
+    enc_children: source2.Kv3EncodingChildren,
+    src_arr: [source2.Kv3Value],
+    field: str,
+) {
+    if curr_arr.len != src_arr.len { return }
+    let .Array(enc_arr) = enc_children else { return }
+    if enc_arr.len() != curr_arr.len { return }
+    for i in 0..curr_arr.len {
+        enum_compare(mut compat, curr_arr[i], enc_arr[i], src_arr[i], field)
+    }
+}
+
+priv fn enum_record_alias(
+    mut compat: EnumCompatibility,
+    curr_s: str,
+    encoding: source2.Kv3Encoding,
+    old_s: str,
+    field: str,
+) {
+    if !field.starts_with("m_e") || curr_s.is_empty() { return }
+    let .Some(prefix) = strip_suffix(old_s, curr_s) else { return }
+    if !is_enum_prefix(prefix) { return }
+    let key = enum_alias_key(field, old_s)
+    let repl = EnumReplacement {
+        value: curr_s.clone(),
+        encoding: source2.kv3_encoding_clone(encoding),
+    }
+    match compat.aliases.get_view(key) {
+        .None => compat.aliases.insert(key, .Some(repl))
+        .Some(.Some(existing)) => {
+            if existing.value != repl.value || !source2.kv3_encoding_eq(existing.encoding, repl.encoding) {
+                compat.aliases.insert(key, .None)
+            }
+        }
+        .Some(.None) => {}
+    }
+}
+
 priv fn enum_compare(
     mut compat: EnumCompatibility,
     current: source2.Kv3Value,
@@ -54,42 +110,13 @@ priv fn enum_compare(
 ) {
     match (current, source) {
         (.Object(curr_fields), .Object(src_fields)) => {
-            let .Object(enc_fields) = encoding.children else { return }
-            for sp in src_fields {
-                if eq_ascii_ci(sp.key, "_editor") { continue }
-                if kv3_obj_get_ci(curr_fields.view_of(), sp.key) is .Some(cv) {
-                    if kv3_enc_get_ci(enc_fields.view_of(), sp.key) is .Some(ce) {
-                        enum_compare(mut compat, cv, ce, sp.value, sp.key)
-                    }
-                }
-            }
+            enum_compare_objects(mut compat, curr_fields.view_of(), encoding.children, src_fields.view_of())
         }
         (.Array(curr_arr), .Array(src_arr)) => {
-            if curr_arr.len() != src_arr.len() { return }
-            let .Array(enc_arr) = encoding.children else { return }
-            if enc_arr.len() != curr_arr.len() { return }
-            for i in 0..curr_arr.len() {
-                enum_compare(mut compat, curr_arr[i], enc_arr[i], src_arr[i], field)
-            }
+            enum_compare_arrays(mut compat, curr_arr.view_of(), encoding.children, src_arr.view_of(), field)
         }
         (.String(curr_s), .String(old_s)) => {
-            if !field.starts_with("m_e") || curr_s.is_empty() { return }
-            let .Some(prefix) = strip_suffix(old_s, curr_s) else { return }
-            if !is_enum_prefix(prefix) { return }
-            let key = enum_alias_key(field, old_s)
-            let repl = EnumReplacement {
-                value: curr_s.clone(),
-                encoding: source2.kv3_encoding_clone(encoding),
-            }
-            match compat.aliases.get_view(key) {
-                .None => compat.aliases.insert(key, .Some(repl))
-                .Some(.Some(existing)) => {
-                    if existing.value != repl.value || !source2.kv3_encoding_eq(existing.encoding, repl.encoding) {
-                        compat.aliases.insert(key, .None)
-                    }
-                }
-                .Some(.None) => {}
-            }
+            enum_record_alias(mut compat, curr_s, encoding, old_s, field)
         }
         _ => {}
     }

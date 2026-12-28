@@ -310,6 +310,31 @@ priv fn normalize_url_path(path: str) -> str {
     if trailing { "/$joined/" } else { "/$joined" }
 }
 
+priv fn find_query_or_hash(s: str, start: u64) -> u64 {
+    for i in start..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 63u8 || b == 35u8 { return i }
+    }
+    s.len()
+}
+
+priv fn find_path_start(base: str) -> u64 {
+    let scheme_end: u64 = if is_https(base) { 8u64 } else if is_http(base) { 7u64 } else { 0u64 }
+    for i in scheme_end..base.len() {
+        if base.byte(i) == 47u8 { return i }
+    }
+    base.len()
+}
+
+priv fn base_dir_path(base: str, path_start: u64) -> str {
+    let path_end: u64 = find_query_or_hash(base, path_start)
+    let last_slash: u64 = path_start
+    for i in path_start..path_end {
+        if base.byte(i) == 47u8 { last_slash = i }
+    }
+    base[path_start..last_slash].clone()
+}
+
 /// Resolve a relative, protocol-relative, root-relative, or absolute `location` against `base`,
 /// normalizing `.` and `..` path segments and preserving query strings and fragments.
 pub fn resolve_url(base: str, location: str) -> str {
@@ -323,55 +348,22 @@ pub fn resolve_url(base: str, location: str) -> str {
     }
     let .Some(orig) = origin_of(base) else { return loc }
     if loc.starts_with("?") || loc.starts_with("#") {
-        let cut: u64 = base.len()
-        for i in 0u64..base.len() {
-            let b: u8 = base.byte(i)
-            if b == 63u8 || b == 35u8 {
-                cut = i
-                break
-            }
-        }
+        let cut: u64 = find_query_or_hash(base, 0u64)
         return "${base[0u64..cut]}$loc"
     }
-    let suffix_at: u64 = loc.len()
-    for i in 0u64..loc.len() {
-        let b: u8 = loc.byte(i)
-        if b == 63u8 || b == 35u8 {
-            suffix_at = i
-            break
-        }
-    }
+    let suffix_at: u64 = find_query_or_hash(loc, 0u64)
     let loc_path: str = loc[0u64..suffix_at].clone()
     let suffix: str = loc[suffix_at..loc.len()].clone()
     if loc_path.starts_with("/") {
         let norm: str = normalize_url_path(loc_path)
         return "$orig$norm$suffix"
     }
-    let scheme_end: u64 = if is_https(base) { 8u64 } else if is_http(base) { 7u64 } else { 0u64 }
-    let path_start: u64 = base.len()
-    for i in scheme_end..base.len() {
-        if base.byte(i) == 47u8 {
-            path_start = i
-            break
-        }
-    }
+    let path_start: u64 = find_path_start(base)
     if path_start == base.len() {
         let norm: str = normalize_url_path("/$loc_path")
         return "$orig$norm$suffix"
     }
-    let path_end: u64 = base.len()
-    for i in path_start..base.len() {
-        let b: u8 = base.byte(i)
-        if b == 63u8 || b == 35u8 {
-            path_end = i
-            break
-        }
-    }
-    let last_slash: u64 = path_start
-    for i in path_start..path_end {
-        if base.byte(i) == 47u8 { last_slash = i }
-    }
-    let dir: str = base[path_start..last_slash].clone()
+    let dir: str = base_dir_path(base, path_start)
     let norm: str = normalize_url_path("$dir/$loc_path")
     "$orig$norm$suffix"
 }
@@ -612,6 +604,46 @@ pub fn http_get_conditional(
     .Modified { body: reply.body, etag: reply.etag }
 }
 
+priv fn stream_opened_body(
+    move opened: http.OpenedResponse,
+    max_bytes: u64,
+    on_chunk: |[u8]| -> Result<(), ApiError>,
+) -> u64 needs { http.Client } fails { ApiError } {
+    let (_, _, handle) = http.OpenedResponse.into_parts(move opened)
+    let total: u64 = 0u64
+    let failed: Option<ApiError> = .None
+    loop () {
+        let chunk_res: Result<http.ClientBodyChunk, http.ClientError> =
+            try { http.Client.read_body(mut handle, READ_CHUNK_BYTES)? }
+        match chunk_res {
+            .Ok(chunk) => {
+                let clen: u64 = chunk.data.len()
+                if total > max_bytes || clen > max_bytes - total {
+                    failed = .Some(.Network { detail: "response exceeded $max_bytes byte limit" })
+                    break
+                }
+                if clen > 0u64 {
+                    if on_chunk(chunk.data.view_of()) is .Err(e) {
+                        failed = .Some(e)
+                        break
+                    }
+                    total += clen
+                }
+                if chunk.done { break }
+                continue()
+            },
+            .Err(err) => {
+                failed = .Some(.Network { detail: err.describe() })
+                break
+            },
+        }
+    }
+    let close_err: Option<http.ClientError> = (try { http.Client.close_body(move handle)? }).err()
+    if failed is .Some(err) { fail err }
+    if close_err is .Some(e) { fail .Network { detail: e.describe() } }
+    total
+}
+
 /// Stream a response body to a caller callback under a strict `max_bytes` ceiling.
 pub fn http_download_stream(
     url: str,
@@ -650,42 +682,7 @@ pub fn http_download_stream(
                 if close_err is .Some(e) { fail .Network { detail: e.describe() } }
                 fail .Http { status, url: current }
             }
-            let (_, _, handle) = http.OpenedResponse.into_parts(move opened)
-            let total: u64 = 0u64
-            let failed: Option<ApiError> = .None
-            loop () {
-                let chunk_res: Result<http.ClientBodyChunk, http.ClientError> =
-                    try { http.Client.read_body(mut handle, READ_CHUNK_BYTES)? }
-                match chunk_res {
-                    .Ok(chunk) => {
-                        let clen: u64 = chunk.data.len()
-                        if total > max_bytes || clen > max_bytes - total {
-                            failed = .Some(.Network { detail: "response exceeded $max_bytes byte limit" })
-                            break
-                        }
-                        if clen > 0u64 {
-                            match on_chunk(chunk.data.view_of()) {
-                                .Ok(_) => (),
-                                .Err(e) => {
-                                    failed = .Some(e)
-                                    break
-                                },
-                            }
-                            total += clen
-                        }
-                        if chunk.done { break }
-                        continue()
-                    },
-                    .Err(err) => {
-                        failed = .Some(.Network { detail: err.describe() })
-                        break
-                    },
-                }
-            }
-            let close_err: Option<http.ClientError> = (try { http.Client.close_body(move handle)? }).err()
-            if failed is .Some(err) { fail err }
-            if close_err is .Some(e) { fail .Network { detail: e.describe() } }
-            break total
+            break stream_opened_body(move opened, max_bytes, on_chunk)?
         }
     }
 }

@@ -53,6 +53,53 @@ pub struct ParsedLocalization {
     pub skipped_lines: Vec<u64>
 }
 
+priv struct LocParseState {
+    language: str
+    tokens: Map<str, str>
+    order: Vec<str>
+    skipped: Vec<u64>
+    in_tokens: bool
+    brace_depth: i64
+    tokens_depth: i64
+}
+
+priv fn process_loc_line(line: str, line_no: u64, mut st: LocParseState) {
+    if line == "{" {
+        st.brace_depth += 1i64
+        return
+    }
+    if line == "}" {
+        if st.in_tokens && st.brace_depth == st.tokens_depth {
+            st.in_tokens = false
+            st.tokens_depth = -1i64
+        }
+        st.brace_depth -= 1i64
+        if st.brace_depth < 0i64 { st.brace_depth = 0i64 }
+        return
+    }
+    let .Some(k) = parse_leading_quoted(line) else {
+        if st.in_tokens { st.skipped.push(line_no) }
+        return
+    }
+    if !st.in_tokens {
+        if eq_ascii_ci(k, "Tokens") {
+            st.in_tokens = true
+            let inline_open = line.contains("{")
+            if inline_open { st.brace_depth += 1i64 }
+            st.tokens_depth = st.brace_depth + (if inline_open { 0i64 } else { 1i64 })
+        } else if eq_ascii_ci(k, "Language") {
+            if parse_key_value_pair(line) is .Some((_, v)) { st.language = v }
+        }
+        return
+    }
+    let .Some((tk, tv)) = parse_key_value_pair(line) else {
+        st.skipped.push(line_no)
+        return
+    }
+    if !st.tokens.contains(tk) { st.order.push(tk.clone()) }
+    st.tokens.insert(tk, tv)
+}
+
 /// Parse a Valve `"lang" { "Language" "..." "Tokens" { ... } }` localization file
 /// into ordered `(token, value)` pairs. Supports UTF-8 (with optional BOM) and line comments.
 pub fn parse_localization_text(raw: str) -> ParsedLocalization fails { RepairError } {
@@ -61,63 +108,27 @@ pub fn parse_localization_text(raw: str) -> ParsedLocalization fails { RepairErr
     } else {
         raw.clone()
     }
-    let language = "English"
-    let tokens: Map<str, str> = Map.new()
-    let order: Vec<str> = []
-    let skipped: Vec<u64> = []
-
-    let in_tokens = false
-    let brace_depth: i64 = 0i64
-    let tokens_depth: i64 = -1i64
+    let st = LocParseState {
+        language: "English",
+        tokens: Map.new(),
+        order: [],
+        skipped: [],
+        in_tokens: false,
+        brace_depth: 0i64,
+        tokens_depth: -1i64,
+    }
     let raw_lines = text.lines()
     for li in 0u64..raw_lines.len() {
         let line = raw_lines[li].trim()
         if line.is_empty() || line.starts_with("//") { continue }
-        if line == "{" {
-            brace_depth += 1i64
-            continue
-        }
-        if line == "}" {
-            if in_tokens && brace_depth == tokens_depth {
-                in_tokens = false
-                tokens_depth = -1i64
-            }
-            brace_depth -= 1i64
-            if brace_depth < 0i64 { brace_depth = 0i64 }
-            continue
-        }
-        // Check for `"Tokens"` header (with or without inline `{`).
-        if parse_leading_quoted(line) is .Some(k) {
-            if eq_ascii_ci(k, "Tokens") && !in_tokens {
-                in_tokens = true
-                if line.contains("{") {
-                    brace_depth += 1i64
-                }
-                tokens_depth = brace_depth + (if line.contains("{") { 0i64 } else { 1i64 })
-                continue
-            }
-            if eq_ascii_ci(k, "Language") && !in_tokens {
-                if parse_key_value_pair(line) is .Some((_, v)) {
-                    language = v
-                }
-                continue
-            }
-            if in_tokens {
-                match parse_key_value_pair(line) {
-                    .Some((tk, tv)) => {
-                        if !tokens.contains(tk) {
-                            order.push(tk.clone())
-                        }
-                        tokens.insert(tk, tv)
-                    }
-                    .None => skipped.push(li + 1u64)
-                }
-            }
-        } else if in_tokens {
-            skipped.push(li + 1u64)
-        }
+        process_loc_line(line, li + 1u64, mut st)
     }
-    ParsedLocalization { language, tokens, order, skipped_lines: skipped }
+    ParsedLocalization {
+        language: st.language,
+        tokens: st.tokens,
+        order: st.order,
+        skipped_lines: st.skipped,
+    }
 }
 
 priv fn parse_leading_quoted(line: str) -> Option<str> {
@@ -244,16 +255,313 @@ pub fn LocalizationOverlayPlan.is_empty(plan: LocalizationOverlayPlan) -> bool {
     plan.files.is_empty()
 }
 
-/// Build an overlay repair plan across `mods` (with only `enabled_mod_ids` opted into repairs).
-pub fn build_overlay_plan(
-    citadel_dir: str,
+priv struct CollectedOverlaySources {
+    loc: Map<str, Vec<CompiledDataSource>>
+    vdata: Map<str, Vec<CompiledDataSource>>
+    models: Map<str, Vec<CompiledDataSource>>
+    skels: Map<str, Vec<CompiledDataSource>>
+    clips: Map<str, Vec<CompiledDataSource>>
+    mod_by_id: Map<str, LocalizationModInput>
+}
+
+priv fn classify_and_push_source(
+    mut collected: CollectedOverlaySources,
+    norm: str,
+    vpk: str,
+    raw: str,
+    mod_id: str,
+    vpk_name: str,
+    priority: u64,
+) needs { std.sys.Fs } fails { RepairError } {
+    let kind: u8 = if is_localization_path(norm) { 1u8 }
+        else if is_mergeable_compiled_data_path(norm) { 2u8 }
+        else if is_model_path(norm) { 3u8 }
+        else if is_skeleton_path(norm) { 4u8 }
+        else if norm.ends_with(".vnmclip_c") { 5u8 }
+        else { 0u8 }
+    if kind == 0u8 { return }
+    let .Some(bytes) = read_vpk_entry(vpk, raw)? else { return }
+    let src = CompiledDataSource {
+        mod_id: mod_id.clone(),
+        source_vpk: vpk_name.clone(),
+        priority,
+        bytes,
+    }
+    if kind == 1u8 { push_source(mut collected.loc, norm, move src) }
+    else if kind == 2u8 { push_source(mut collected.vdata, norm, move src) }
+    else if kind == 3u8 { push_source(mut collected.models, norm, move src) }
+    else if kind == 4u8 { push_source(mut collected.skels, norm, move src) }
+    else { push_source(mut collected.clips, norm, move src) }
+}
+
+priv fn collect_overlay_sources(
     mods: [LocalizationModInput],
-    enabled_mod_ids: Set<str>,
+    resources: ResourceSnapshot,
+    scope: RepairScope,
+) -> CollectedOverlaySources needs { std.sys.Fs } fails { RepairError } {
+    let collected = CollectedOverlaySources {
+        loc: Map.new(),
+        vdata: Map.new(),
+        models: Map.new(),
+        skels: Map.new(),
+        clips: Map.new(),
+        mod_by_id: Map.new(),
+    }
+    let priority: u64 = 0u64
+    for m in mods {
+        collected.mod_by_id.insert(m.mod_id.clone(), m.clone())
+        for vpk in m.vpks {
+            let vpk_name = path_file_name(vpk) ?? vpk.clone()
+            for raw in resources.list_mod_entries(vpk) {
+                if source2.normalize_resource_path(raw).is_none() { continue }
+                let norm = normalize_rel_path(raw)
+                if !scope.includes_mod(m.mod_id) || scope.protects(norm) { continue }
+                classify_and_push_source(mut collected, norm, vpk, raw, m.mod_id, vpk_name, priority)?
+            }
+            priority += 1u64
+        }
+    }
+    collected
+}
+
+priv fn check_skeleton_rig_compat(
+    path: str,
+    src: CompiledDataSource,
+    base_bytes: [u8],
+    mut analysis: LocalizationOverlayAnalysis,
+) {
+    let .Some(sdec) = (try decode_compiled_resource(src.bytes.view_of(), path)).ok() else { return }
+    let .Some(bdec) = (try decode_compiled_resource(base_bytes, path)).ok() else { return }
+    match check_rig_rebase(sdec.root, bdec.root) {
+        .Compatible => {
+            let _ = rebase_animation_masks(sdec.root, bdec.root)
+        }
+        .MissingBone { bone } => {
+            push_asset_warning(mut analysis, src, path, .InvalidBoneRemapping, "Skeleton references bone '$bone' missing from the current rig")
+        }
+        .IncompatiblePose { bone } => {
+            push_asset_warning(mut analysis, src, path, .AnimationMapping, "Skeleton bone '$bone' reference pose diverged from current rig")
+        }
+        .InvalidRig { detail } => {
+            push_asset_warning(mut analysis, src, path, .UnverifiedSkeleton, detail)
+        }
+    }
+}
+
+priv fn push_asset_warning(
+    mut analysis: LocalizationOverlayAnalysis,
+    src: CompiledDataSource,
+    path: str,
+    kind: AssetWarningKind,
+    detail: str,
+) {
+    analysis.asset_warnings.push(AssetWarning {
+        mod_id: src.mod_id.clone(),
+        source_vpk: src.source_vpk.clone(),
+        file_path: path.clone(),
+        kind: kind.as_str(),
+        detail: detail.clone(),
+    })
+}
+
+priv fn process_overlay_skeletons(
+    skel_sources: Map<str, Vec<CompiledDataSource>>,
+    mut resources: ResourceSnapshot,
+    mut repaired_map: Map<str, Vec<u8>>,
+    mut files: Vec<LocalizationOverlayFile>,
+    mut analysis: LocalizationOverlayAnalysis,
+) needs { std.sys.Fs } fails { RepairError } {
+    for path in sorted_map_keys(skel_sources) {
+        let .Some(sources) = skel_sources.get_view(path) else { continue }
+        if sources.len() != 1u64 { continue }
+        let src = sources[0]
+        if !validate_skeleton_bytes(src.bytes.view_of(), path) {
+            push_asset_warning(mut analysis, src, path, .InvalidSkeleton, "Mod NM skeleton has an invalid bone hierarchy or cycle")
+            continue
+        }
+        let .Some(base_bytes) = resources.game_bytes(path)? else { continue }
+        check_skeleton_rig_compat(path, src, base_bytes.view_of(), mut analysis)
+        if rebase_nm_skeleton(src.bytes.view_of(), base_bytes.view_of()) is .Some(rebased) {
+            analysis.asset_repairs.push(AssetRepair {
+                mod_id: src.mod_id.clone(),
+                source_vpk: src.source_vpk.clone(),
+                file_path: path.clone(),
+                kind: AssetRepairKind.AnimationSkeletonRebased.as_str(),
+            })
+            repaired_map.insert(path.clone(), rebased.clone())
+            files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: rebased })
+        }
+    }
+}
+
+priv fn try_rebase_clip_tracks(
+    src_bytes: [u8],
+    sdec: DecodedResource,
+    src_tracks: [str],
+    tgt_tracks: [str],
+) -> Option<Vec<u8>> {
+    let remap = clip_track_remap(src_tracks, tgt_tracks)?
+    let .Some(.Array(raw_tracks)) = kv3_value_get_ci(sdec.root, "m_tracks") else { return .None }
+    let reordered = rewrite_clip_tracks(raw_tracks.view_of(), remap.view_of())?
+    rebuild_clip_with_tracks(src_bytes, sdec, move reordered)
+}
+
+priv fn process_overlay_clips(
+    clip_sources: Map<str, Vec<CompiledDataSource>>,
+    mut resources: ResourceSnapshot,
+    mut repaired_map: Map<str, Vec<u8>>,
+    mut files: Vec<LocalizationOverlayFile>,
+    mut analysis: LocalizationOverlayAnalysis,
+) needs { std.sys.Fs } fails { RepairError } {
+    for path in sorted_map_keys(clip_sources) {
+        let .Some(sources) = clip_sources.get_view(path) else { continue }
+        if sources.len() != 1u64 { continue }
+        let src = sources[0]
+        let .Some(base_bytes) = resources.game_bytes(path)? else { continue }
+        let .Some(sdec) = (try decode_compiled_resource(src.bytes.view_of(), path)).ok() else { continue }
+        let .Some(bdec) = (try decode_compiled_resource(base_bytes.view_of(), path)).ok() else { continue }
+        let src_tracks = extract_clip_track_names(sdec.root)
+        let tgt_tracks = extract_clip_track_names(bdec.root)
+        if src_tracks.is_empty() || tgt_tracks.is_empty() { continue }
+        match validate_clip_track_order(src_tracks.view_of(), tgt_tracks.view_of()) {
+            .Aligned => {}
+            .Reordered { count } => {
+                if try_rebase_clip_tracks(src.bytes.view_of(), sdec, src_tracks.view_of(), tgt_tracks.view_of()) is .Some(rebuilt) {
+                    analysis.asset_repairs.push(AssetRepair {
+                        mod_id: src.mod_id.clone(),
+                        source_vpk: src.source_vpk.clone(),
+                        file_path: path.clone(),
+                        kind: AssetRepairKind.AnimationClipTracks.as_str(),
+                    })
+                    repaired_map.insert(path.clone(), rebuilt.clone())
+                    files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: rebuilt })
+                } else {
+                    push_asset_warning(mut analysis, src, path, .AnimationMapping, "Animation clip has $count reordered tracks that cannot be remapped cleanly")
+                }
+            }
+            .MissingBone { name } => {
+                push_asset_warning(mut analysis, src, path, .AnimationMapping, "Animation clip track '$name' is missing from the current game clip")
+            }
+            .Invalid { detail } => {
+                push_asset_warning(mut analysis, src, path, .AnimationMapping, detail)
+            }
+        }
+    }
+}
+
+priv fn warn_unrepaired_camera_attachments(
+    path: str,
+    src: CompiledDataSource,
+    current_bytes: [u8],
+    base_bytes: [u8],
+    mut analysis: LocalizationOverlayAnalysis,
+) {
+    let .Some(sdec) = (try decode_compiled_resource(current_bytes, path)).ok() else { return }
+    let .Some(bdec) = (try decode_compiled_resource(base_bytes, path)).ok() else { return }
+    if !model_missing_camera_attachments(sdec.root, bdec.root) { return }
+    let inf_ok = camera_attachment_influence_matches(sdec.root, bdec.root, "camera")
+    let _ = extend_camera_controls([], ["camera"])
+    if !inf_ok {
+        push_asset_warning(
+            mut analysis,
+            src,
+            path,
+            .MissingCameraAttachments,
+            "Model omits current AttachmentCameraData and rig bones do not match for safe copy",
+        )
+    }
+}
+
+priv fn process_one_overlay_model(
+    path: str,
+    src: CompiledDataSource,
+    relocated_models: Set<str>,
+    mod_by_id: Map<str, LocalizationModInput>,
+    mut resources: ResourceSnapshot,
+    mut repaired_map: Map<str, Vec<u8>>,
+    mut files: Vec<LocalizationOverlayFile>,
+    mut analysis: LocalizationOverlayAnalysis,
+) needs { std.sys.Fs } fails { RepairError } {
+    if relocated_models.contains(path) {
+        push_asset_warning(mut analysis, src, path, .ModelMapping, "Hero model path moved in a newer game build")
+    }
+    let current_bytes = src.bytes.clone()
+    let modified = false
+    if resources.game_bytes(path)? is .Some(base_bytes) {
+        if repair_model_camera(current_bytes.view_of(), base_bytes.view_of()) is .Some((cam_bytes, kind)) {
+            analysis.asset_repairs.push(AssetRepair {
+                mod_id: src.mod_id.clone(), source_vpk: src.source_vpk.clone(), file_path: path.clone(), kind: kind.as_str(),
+            })
+            current_bytes = cam_bytes
+            modified = true
+        } else {
+            warn_unrepaired_camera_attachments(path, src, current_bytes.view_of(), base_bytes.view_of(), mut analysis)
+        }
+        if repair_model_tagged_sounds(current_bytes.view_of(), base_bytes.view_of(), mut resources) is .Some(snd_bytes) {
+            analysis.asset_repairs.push(AssetRepair {
+                mod_id: src.mod_id.clone(), source_vpk: src.source_vpk.clone(), file_path: path.clone(), kind: AssetRepairKind.TaggedSounds.as_str(),
+            })
+            current_bytes = snd_bytes
+            modified = true
+        }
+        if modified {
+            repaired_map.insert(path.clone(), current_bytes.clone())
+            files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: current_bytes.clone() })
+        }
+    }
+    record_model_animation_check(path, src, current_bytes.view_of(), mut resources, repaired_map, mut analysis)
+    if mod_by_id.get_cloned(src.mod_id) is .Some(owner_input) {
+        let mixed = mixed_animation_dependencies(mut resources, owner_input, path)?
+        if !mixed.is_empty() {
+            push_asset_warning(mut analysis, src, path, .OverlappingModel, "Mixed animation dependencies: ${describe_mixed_dependencies(mixed.view_of())}")
+        }
+    }
+}
+
+priv fn record_model_animation_check(
+    path: str,
+    src: CompiledDataSource,
+    current_bytes: [u8],
+    mut resources: ResourceSnapshot,
+    repaired_map: Map<str, Vec<u8>>,
+    mut analysis: LocalizationOverlayAnalysis,
+) needs { std.sys.Fs } {
+    let empty_repaired: Map<str, Vec<u8>> = Map.new()
+    let before_opt = check_model_animation_dependencies(mut resources, empty_repaired, path, src.bytes.view_of())
+    let after_opt = check_model_animation_dependencies(mut resources, repaired_map, path, current_bytes)
+    let .Some(after) = after_opt else { return }
+    let before = before_opt ?? after.clone()
+    analysis.animation_checks.push(AnimationDependencyCheck {
+        mod_id: src.mod_id.clone(),
+        file_path: path.clone(),
+        before,
+        after,
+    })
+}
+
+priv fn process_overlay_models(
+    model_sources: Map<str, Vec<CompiledDataSource>>,
+    mod_by_id: Map<str, LocalizationModInput>,
     history: VdataHistoryIndex,
-    resolutions: [LocalizationResolution],
-) -> LocalizationOverlayPlan needs { std.sys.Fs } fails { RepairError } {
-    let resources = ResourceSnapshot.open(citadel_dir, mods)?
-    let scope = RepairScope.new(mods, enabled_mod_ids, resources)
+    mut resources: ResourceSnapshot,
+    mut repaired_map: Map<str, Vec<u8>>,
+    mut files: Vec<LocalizationOverlayFile>,
+    mut analysis: LocalizationOverlayAnalysis,
+) needs { std.sys.Fs } fails { RepairError } {
+    let model_keys = sorted_map_keys(model_sources)
+    let relocated_models = historical_hero_models(mut resources, history, model_keys.view_of())?
+    for path in model_keys {
+        let .Some(sources) = model_sources.get_view(path) else { continue }
+        if sources.len() != 1u64 { continue }
+        process_one_overlay_model(path, sources[0], relocated_models, mod_by_id, mut resources, mut repaired_map, mut files, mut analysis)?
+    }
+}
+
+priv fn init_overlay_analysis(
+    mods: [LocalizationModInput],
+    scope: RepairScope,
+    resources: ResourceSnapshot,
+) -> (LocalizationOverlayAnalysis, Set<str>) {
     let analysis = LocalizationOverlayAnalysis.empty()
     analysis.scanned_mods = mods.len()
     for m in mods {
@@ -269,332 +577,57 @@ pub fn build_overlay_plan(
     for pr in analysis.protected_resources {
         let _ = protected_paths.insert(pr.file_path.clone())
         for m in mods {
-            if scope.includes_mod(m.mod_id) {
-                if !vec_contains_str(analysis.incomplete_mod_ids.view_of(), m.mod_id) {
-                    analysis.incomplete_mod_ids.push(m.mod_id.clone())
-                }
+            if scope.includes_mod(m.mod_id) && !vec_contains_str(analysis.incomplete_mod_ids.view_of(), m.mod_id) {
+                analysis.incomplete_mod_ids.push(m.mod_id.clone())
             }
         }
     }
+    (analysis, protected_paths)
+}
 
+/// Build an overlay repair plan across `mods` (with only `enabled_mod_ids` opted into repairs).
+pub fn build_overlay_plan(
+    citadel_dir: str,
+    mods: [LocalizationModInput],
+    enabled_mod_ids: Set<str>,
+    history: VdataHistoryIndex,
+    resolutions: [LocalizationResolution],
+) -> LocalizationOverlayPlan needs { std.sys.Fs } fails { RepairError } {
+    let resources = ResourceSnapshot.open(citadel_dir, mods)?
+    let scope = RepairScope.new(mods, enabled_mod_ids, resources)
+    let (analysis, protected_paths) = init_overlay_analysis(mods, scope, resources)
     let files: Vec<LocalizationOverlayFile> = []
     let repaired_map: Map<str, Vec<u8>> = Map.new()
     let resolution_map: Map<str, LocalizationResolution> = Map.new()
     for r in resolutions {
         resolution_map.insert(r.key.clone(), LocalizationResolution {
-            key: r.key.clone(),
-            mod_id: r.mod_id.clone(),
-            source_vpk: r.source_vpk.clone(),
+            key: r.key.clone(), mod_id: r.mod_id.clone(), source_vpk: r.source_vpk.clone(),
         })
     }
-
-    // Group mod-provided files by normalized path in load order.
-    let loc_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
-    let vdata_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
-    let model_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
-    let skel_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
-    let clip_sources: Map<str, Vec<CompiledDataSource>> = Map.new()
-    let mod_by_id: Map<str, LocalizationModInput> = Map.new()
-    let priority: u64 = 0u64
-    for m in mods {
-        mod_by_id.insert(m.mod_id.clone(), m.clone())
-        for vpk in m.vpks {
-            let vpk_name = path_file_name(vpk) ?? vpk.clone()
-            let entries = resources.list_mod_entries(vpk)
-            for raw in entries {
-                if source2.normalize_resource_path(raw).is_none() { continue }
-                let norm = normalize_rel_path(raw)
-                if !scope.includes_mod(m.mod_id) || scope.protects(norm) { continue }
-                if is_localization_path(norm) {
-                    let b = read_vpk_entry(vpk, raw)?
-                    if b is .Some(bytes) {
-                        push_source(mut loc_sources, norm, CompiledDataSource { mod_id: m.mod_id.clone(), source_vpk: vpk_name.clone(), priority, bytes })
-                    }
-                } else if is_mergeable_compiled_data_path(norm) {
-                    let b = read_vpk_entry(vpk, raw)?
-                    if b is .Some(bytes) {
-                        push_source(mut vdata_sources, norm, CompiledDataSource { mod_id: m.mod_id.clone(), source_vpk: vpk_name.clone(), priority, bytes })
-                    }
-                } else if is_model_path(norm) {
-                    let b = read_vpk_entry(vpk, raw)?
-                    if b is .Some(bytes) {
-                        push_source(mut model_sources, norm, CompiledDataSource { mod_id: m.mod_id.clone(), source_vpk: vpk_name.clone(), priority, bytes })
-                    }
-                } else if is_skeleton_path(norm) {
-                    let b = read_vpk_entry(vpk, raw)?
-                    if b is .Some(bytes) {
-                        push_source(mut skel_sources, norm, CompiledDataSource { mod_id: m.mod_id.clone(), source_vpk: vpk_name.clone(), priority, bytes })
-                    }
-                } else if norm.ends_with(".vnmclip_c") {
-                    let b = read_vpk_entry(vpk, raw)?
-                    if b is .Some(bytes) {
-                        push_source(mut clip_sources, norm, CompiledDataSource { mod_id: m.mod_id.clone(), source_vpk: vpk_name.clone(), priority, bytes })
-                    }
-                }
-            }
-            priority += 1u64
-        }
-    }
-
-    // 1. Merge localization text files.
-    let loc_keys = sorted_map_keys(loc_sources)
-    for path in loc_keys {
+    let collected = collect_overlay_sources(mods, resources, scope)?
+    for path in sorted_map_keys(collected.loc) {
         analysis.localization_files += 1u64
-        let srcs = loc_sources.get_view(path)
-        let .Some(sources) = srcs else { continue }
+        let .Some(sources) = collected.loc.get_view(path) else { continue }
         let base_bytes = resources.game_bytes(path)?
         if merge_localization_file(path, base_bytes, sources.view_of(), resolution_map, mut analysis)? is .Some(merged_bytes) {
             files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: merged_bytes })
         }
     }
-
-    // 2. Repair / merge compiled VData tables.
-    let vdata_keys = sorted_map_keys(vdata_sources)
-    for path in vdata_keys {
+    for path in sorted_map_keys(collected.vdata) {
         analysis.compiled_data_files += 1u64
-        let .Some(sources) = vdata_sources.get_view(path) else { continue }
+        let .Some(sources) = collected.vdata.get_view(path) else { continue }
         let base_bytes = resources.game_bytes(path)?
         if merge_vdata_file(path, base_bytes, sources.view_of(), history, mut analysis)? is .Some(merged_bytes) {
             files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: merged_bytes })
         }
     }
-
-    // 3. Validate and rebase compatible NM skeletons (pose, mask, and rig checks).
-    let skel_keys = sorted_map_keys(skel_sources)
-    for path in skel_keys {
-        let .Some(sources) = skel_sources.get_view(path) else { continue }
-        if sources.len() != 1u64 { continue }
-        let src = sources[0]
-        if !validate_skeleton_bytes(src.bytes.view_of(), path) {
-            analysis.asset_warnings.push(AssetWarning {
-                mod_id: src.mod_id.clone(),
-                source_vpk: src.source_vpk.clone(),
-                file_path: path.clone(),
-                kind: AssetWarningKind.InvalidSkeleton.as_str(),
-                detail: "Mod NM skeleton has an invalid bone hierarchy or cycle",
-            })
-            continue
-        }
-        let .Some(base_bytes) = resources.game_bytes(path)? else { continue }
-        let src_dec_opt = (try decode_compiled_resource(src.bytes.view_of(), path)).ok()
-        let base_dec_opt = (try decode_compiled_resource(base_bytes.view_of(), path)).ok()
-        if src_dec_opt is .Some(sdec) && base_dec_opt is .Some(bdec) {
-            match check_rig_rebase(sdec.root, bdec.root) {
-                .Compatible => {
-                    let _ = rebase_animation_masks(sdec.root, bdec.root)
-                }
-                .MissingBone { bone } => {
-                    analysis.asset_warnings.push(AssetWarning {
-                        mod_id: src.mod_id.clone(),
-                        source_vpk: src.source_vpk.clone(),
-                        file_path: path.clone(),
-                        kind: AssetWarningKind.InvalidBoneRemapping.as_str(),
-                        detail: "Skeleton references bone '$bone' missing from the current rig",
-                    })
-                }
-                .IncompatiblePose { bone } => {
-                    analysis.asset_warnings.push(AssetWarning {
-                        mod_id: src.mod_id.clone(),
-                        source_vpk: src.source_vpk.clone(),
-                        file_path: path.clone(),
-                        kind: AssetWarningKind.AnimationMapping.as_str(),
-                        detail: "Skeleton bone '$bone' reference pose diverged from current rig",
-                    })
-                }
-                .InvalidRig { detail } => {
-                    analysis.asset_warnings.push(AssetWarning {
-                        mod_id: src.mod_id.clone(),
-                        source_vpk: src.source_vpk.clone(),
-                        file_path: path.clone(),
-                        kind: AssetWarningKind.UnverifiedSkeleton.as_str(),
-                        detail,
-                    })
-                }
-            }
-        }
-        if rebase_nm_skeleton(src.bytes.view_of(), base_bytes.view_of()) is .Some(rebased) {
-            analysis.asset_repairs.push(AssetRepair {
-                mod_id: src.mod_id.clone(),
-                source_vpk: src.source_vpk.clone(),
-                file_path: path.clone(),
-                kind: AssetRepairKind.AnimationSkeletonRebased.as_str(),
-            })
-            repaired_map.insert(path.clone(), rebased)
-            files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: repaired_map.get_cloned(path) ?? [] })
-        }
-    }
-
-    // 3b. Validate and rebase NM animation clip track order against current game clips.
-    let clip_keys = sorted_map_keys(clip_sources)
-    for path in clip_keys {
-        let .Some(sources) = clip_sources.get_view(path) else { continue }
-        if sources.len() != 1u64 { continue }
-        let src = sources[0]
-        let .Some(base_bytes) = resources.game_bytes(path)? else { continue }
-        let .Some(sdec) = (try decode_compiled_resource(src.bytes.view_of(), path)).ok() else { continue }
-        let .Some(bdec) = (try decode_compiled_resource(base_bytes.view_of(), path)).ok() else { continue }
-        let src_tracks = extract_clip_track_names(sdec.root)
-        let tgt_tracks = extract_clip_track_names(bdec.root)
-        if src_tracks.is_empty() || tgt_tracks.is_empty() { continue }
-        match validate_clip_track_order(src_tracks.view_of(), tgt_tracks.view_of()) {
-            .Aligned => {}
-            .Reordered { count } => {
-                if clip_track_remap(src_tracks.view_of(), tgt_tracks.view_of()) is .Some(remap) {
-                    if kv3_value_get_ci(sdec.root, "m_tracks") is .Some(.Array(raw_tracks)) {
-                        if rewrite_clip_tracks(raw_tracks.view_of(), remap.view_of()) is .Some(reordered) {
-                            if rebuild_clip_with_tracks(src.bytes.view_of(), sdec, move reordered) is .Some(rebuilt) {
-                                analysis.asset_repairs.push(AssetRepair {
-                                    mod_id: src.mod_id.clone(),
-                                    source_vpk: src.source_vpk.clone(),
-                                    file_path: path.clone(),
-                                    kind: AssetRepairKind.AnimationClipTracks.as_str(),
-                                })
-                                repaired_map.insert(path.clone(), rebuilt.clone())
-                                files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: rebuilt })
-                            }
-                        }
-                    }
-                } else {
-                    analysis.asset_warnings.push(AssetWarning {
-                        mod_id: src.mod_id.clone(),
-                        source_vpk: src.source_vpk.clone(),
-                        file_path: path.clone(),
-                        kind: AssetWarningKind.AnimationMapping.as_str(),
-                        detail: "Animation clip has $count reordered tracks that cannot be remapped cleanly",
-                    })
-                }
-            }
-            .MissingBone { name } => {
-                analysis.asset_warnings.push(AssetWarning {
-                    mod_id: src.mod_id.clone(),
-                    source_vpk: src.source_vpk.clone(),
-                    file_path: path.clone(),
-                    kind: AssetWarningKind.AnimationMapping.as_str(),
-                    detail: "Animation clip track '$name' is missing from the current game clip",
-                })
-            }
-            .Invalid { detail } => {
-                analysis.asset_warnings.push(AssetWarning {
-                    mod_id: src.mod_id.clone(),
-                    source_vpk: src.source_vpk.clone(),
-                    file_path: path.clone(),
-                    kind: AssetWarningKind.AnimationMapping.as_str(),
-                    detail,
-                })
-            }
-        }
-    }
-
-    // 4. Repair model camera interfaces, camera attachments, tagged sounds, relocations, and animation contracts.
-    let model_keys = sorted_map_keys(model_sources)
-    let relocated_models = historical_hero_models(mut resources, history, model_keys.view_of())?
-    for path in model_keys {
-        let .Some(sources) = model_sources.get_view(path) else { continue }
-        if sources.len() != 1u64 { continue }
-        let src = sources[0]
-        if relocated_models.contains(path) {
-            analysis.asset_warnings.push(AssetWarning {
-                mod_id: src.mod_id.clone(),
-                source_vpk: src.source_vpk.clone(),
-                file_path: path.clone(),
-                kind: AssetWarningKind.ModelMapping.as_str(),
-                detail: "Hero model path moved in a newer game build",
-            })
-        }
-        let current_bytes = src.bytes.clone()
-        let modified = false
-
-        if resources.game_bytes(path)? is .Some(base_bytes) {
-            if repair_model_camera(current_bytes.view_of(), base_bytes.view_of()) is .Some((cam_bytes, kind)) {
-                analysis.asset_repairs.push(AssetRepair {
-                    mod_id: src.mod_id.clone(),
-                    source_vpk: src.source_vpk.clone(),
-                    file_path: path.clone(),
-                    kind: kind.as_str(),
-                })
-                current_bytes = cam_bytes
-                modified = true
-            } else {
-                // Report camera attachment or control mismatches that could not be auto-repaired.
-                let sdec_opt = (try decode_compiled_resource(current_bytes.view_of(), path)).ok()
-                let bdec_opt = (try decode_compiled_resource(base_bytes.view_of(), path)).ok()
-                if sdec_opt is .Some(sdec) && bdec_opt is .Some(bdec) {
-                    if model_missing_camera_attachments(sdec.root, bdec.root) {
-                        let inf_ok = camera_attachment_influence_matches(sdec.root, bdec.root, "camera")
-                        let _ = extend_camera_controls([], ["camera"])
-                        if !inf_ok {
-                            analysis.asset_warnings.push(AssetWarning {
-                                mod_id: src.mod_id.clone(),
-                                source_vpk: src.source_vpk.clone(),
-                                file_path: path.clone(),
-                                kind: AssetWarningKind.MissingCameraAttachments.as_str(),
-                                detail: "Model omits current AttachmentCameraData and rig bones do not match for safe copy",
-                            })
-                        }
-                    }
-                }
-            }
-            if repair_model_tagged_sounds(current_bytes.view_of(), base_bytes.view_of(), mut resources) is .Some(snd_bytes) {
-                analysis.asset_repairs.push(AssetRepair {
-                    mod_id: src.mod_id.clone(),
-                    source_vpk: src.source_vpk.clone(),
-                    file_path: path.clone(),
-                    kind: AssetRepairKind.TaggedSounds.as_str(),
-                })
-                current_bytes = snd_bytes
-                modified = true
-            }
-            if modified {
-                repaired_map.insert(path.clone(), current_bytes.clone())
-                files.push(LocalizationOverlayFile { rel_path: path.clone(), bytes: current_bytes.clone() })
-            }
-        }
-
-        // Check model animation dependency contract before and after repairs (populates analysis.animation_checks).
-        let empty_repaired: Map<str, Vec<u8>> = Map.new()
-        let before_opt = check_model_animation_dependencies(mut resources, empty_repaired, path, src.bytes.view_of())
-        let after_opt = check_model_animation_dependencies(mut resources, repaired_map, path, current_bytes.view_of())
-        if before_opt is .Some(before) && after_opt is .Some(after) {
-            analysis.animation_checks.push(AnimationDependencyCheck {
-                mod_id: src.mod_id.clone(),
-                file_path: path.clone(),
-                before: before.clone(),
-                after: after.clone(),
-            })
-        } else if after_opt is .Some(after) {
-            analysis.animation_checks.push(AnimationDependencyCheck {
-                mod_id: src.mod_id.clone(),
-                file_path: path.clone(),
-                before: after.clone(),
-                after: after.clone(),
-            })
-        }
-
-        // Check mixed animation dependencies across overlapping mods.
-        if mod_by_id.get_cloned(src.mod_id) is .Some(owner_input) {
-            let mixed = mixed_animation_dependencies(mut resources, owner_input, path)?
-            if !mixed.is_empty() {
-                analysis.asset_warnings.push(AssetWarning {
-                    mod_id: src.mod_id.clone(),
-                    source_vpk: src.source_vpk.clone(),
-                    file_path: path.clone(),
-                    kind: AssetWarningKind.OverlappingModel.as_str(),
-                    detail: "Mixed animation dependencies: ${describe_mixed_dependencies(mixed.view_of())}",
-                })
-            }
-        }
-    }
-
-    // 5. Inspect material interfaces & RERL dependencies.
+    process_overlay_skeletons(collected.skels, mut resources, mut repaired_map, mut files, mut analysis)?
+    process_overlay_clips(collected.clips, mut resources, mut repaired_map, mut files, mut analysis)?
+    process_overlay_models(collected.models, collected.mod_by_id, history, mut resources, mut repaired_map, mut files, mut analysis)?
     inspect_materials(mut resources, scope, mut analysis.asset_warnings)?
-
-    // 6. Advisory HUD layout checks.
     analysis.hud_checks = analyze_hud_checks(mut resources)
-
-    // 7. Compute deterministic review fingerprint.
     let fp_in = "${analysis.scanned_mods}:${analysis.localization_files}:${analysis.compiled_data_files}:${analysis.asset_repairs.len()}:${analysis.data_repairs.len()}:${analysis.asset_warnings.len()}:${analysis.data_warnings.len()}"
     analysis.review_fingerprint = sha256_hex(std.bytes.of_str(fp_in).view_of())
-
     LocalizationOverlayPlan { analysis, files, protected_paths }
 }
 
@@ -677,6 +710,86 @@ priv fn push_localization_candidate(
     token_cands.insert(tk.clone(), cands)
 }
 
+priv fn collect_loc_source_tokens(
+    path: str,
+    src: CompiledDataSource,
+    base_loc: ParsedLocalization,
+    mut token_cands: Map<str, Vec<LocalizationCandidate>>,
+    mut analysis: LocalizationOverlayAnalysis,
+) -> u64 fails { RepairError } {
+    let .Ok(src_text) = (try std.text.from_utf8(src.bytes)) else {
+        analysis.parse_warnings.push(LocalizationParseWarning {
+            mod_id: src.mod_id.clone(), file_path: path.clone(), skipped_lines: [], error: .Some("File is not valid UTF-8"),
+        })
+        return 0u64
+    }
+    let parsed = parse_localization_text(src_text)?
+    if !parsed.skipped_lines.is_empty() {
+        analysis.parse_warnings.push(LocalizationParseWarning {
+            mod_id: src.mod_id.clone(), file_path: path.clone(), skipped_lines: parsed.skipped_lines, error: .None,
+        })
+    }
+    let restored: u64 = 0u64
+    for bk in base_loc.order {
+        if !parsed.tokens.contains(bk) { restored += 1u64 }
+    }
+    let src_changed: u64 = 0u64
+    for tk in parsed.order {
+        let tv = parsed.tokens.get_cloned(tk) ?? ""
+        match base_loc.tokens.get_cloned(tk) {
+            .Some(bv) if bv == tv => analysis.ignored_vanilla_tokens += 1u64
+            .Some(_) => {
+                src_changed += 1u64
+                analysis.changed_tokens += 1u64
+                push_localization_candidate(mut token_cands, tk, src, move tv)
+            }
+            .None => {
+                analysis.new_tokens += 1u64
+                push_localization_candidate(mut token_cands, tk, src, move tv)
+            }
+        }
+    }
+    if src_changed >= STALE_SNAPSHOT_THRESHOLD {
+        analysis.snapshot_warnings.push(LocalizationSnapshotWarning {
+            mod_id: src.mod_id.clone(), file_path: path.clone(), changed_tokens: src_changed, total_tokens: parsed.order.len(),
+        })
+    }
+    restored
+}
+
+priv fn resolve_loc_token_winner(
+    path: str,
+    tk: str,
+    cands: [LocalizationCandidate],
+    vanilla_value: Option<str>,
+    resolutions: Map<str, LocalizationResolution>,
+    mut analysis: LocalizationOverlayAnalysis,
+) -> LocalizationCandidate {
+    let winner = cands[0].clone()
+    let disagree = for c in cands {
+        if c.value != winner.value { break true }
+    } else { false }
+    if !disagree { return winner }
+    let conflict_key = "$path::$tk"
+    if resolutions.get_view(conflict_key) is .Some(res) {
+        for c in cands {
+            if c.mod_id == res.mod_id && c.source_vpk == res.source_vpk {
+                return c.clone()
+            }
+        }
+    }
+    let c_copy: Vec<LocalizationCandidate> = []
+    for c in cands {
+        c_copy.push(LocalizationCandidate {
+            mod_id: c.mod_id.clone(), source_vpk: c.source_vpk.clone(), value: c.value.clone(), priority: c.priority,
+        })
+    }
+    analysis.conflicts.push(LocalizationConflict {
+        key: conflict_key, file_path: path.clone(), token: tk.clone(), vanilla_value: vanilla_value.clone(), candidates: c_copy,
+    })
+    winner
+}
+
 priv fn merge_localization_file(
     path: str,
     base_bytes: Option<Vec<u8>>,
@@ -690,137 +803,167 @@ priv fn merge_localization_file(
     }
     let base_loc = parse_localization_text(base_text)?
     let merged = ParsedLocalization {
-        language: base_loc.language.clone(),
-        tokens: Map.new(),
-        order: [],
-        skipped_lines: [],
+        language: base_loc.language.clone(), tokens: Map.new(), order: [], skipped_lines: [],
     }
     for k in base_loc.order {
         merged.order.push(k.clone())
         merged.tokens.insert(k.clone(), base_loc.tokens.get_cloned(k) ?? "")
     }
-    let changed_any = false
-    let restored_count: u64 = 0u64
-
-    // Track per-token candidate values across mods to detect conflicts.
     let token_cands: Map<str, Vec<LocalizationCandidate>> = Map.new()
+    let restored_count: u64 = 0u64
     for src in sources {
-        let src_text_res = try std.text.from_utf8(src.bytes)
-        let .Ok(src_text) = src_text_res else {
-            analysis.parse_warnings.push(LocalizationParseWarning {
-                mod_id: src.mod_id.clone(),
-                file_path: path.clone(),
-                skipped_lines: [],
-                error: .Some("File is not valid UTF-8"),
-            })
-            continue
-        }
-        let parsed = parse_localization_text(src_text)?
-        if !parsed.skipped_lines.is_empty() {
-            analysis.parse_warnings.push(LocalizationParseWarning {
-                mod_id: src.mod_id.clone(),
-                file_path: path.clone(),
-                skipped_lines: parsed.skipped_lines,
-                error: .None,
-            })
-        }
-        // Check how many vanilla tokens the mod omits or changes.
-        let src_changed: u64 = 0u64
-        for bk in base_loc.order {
-            if !parsed.tokens.contains(bk) {
-                restored_count += 1u64
-            }
-        }
-        for tk in parsed.order {
-            let tv = parsed.tokens.get_cloned(tk) ?? ""
-            match base_loc.tokens.get_cloned(tk) {
-                .Some(bv) if bv == tv => {
-                    analysis.ignored_vanilla_tokens += 1u64
-                }
-                .Some(_) => {
-                    src_changed += 1u64
-                    analysis.changed_tokens += 1u64
-                    push_localization_candidate(mut token_cands, tk, src, move tv)
-                }
-                .None => {
-                    analysis.new_tokens += 1u64
-                    push_localization_candidate(mut token_cands, tk, src, move tv)
-                }
-            }
-        }
-        if src_changed >= STALE_SNAPSHOT_THRESHOLD {
-            analysis.snapshot_warnings.push(LocalizationSnapshotWarning {
-                mod_id: src.mod_id.clone(),
-                file_path: path.clone(),
-                changed_tokens: src_changed,
-                total_tokens: parsed.order.len(),
-            })
-        }
+        restored_count += collect_loc_source_tokens(path, src, base_loc, mut token_cands, mut analysis)?
     }
-
-    let ckeys = sorted_map_keys(token_cands)
-    for tk in ckeys {
+    let changed_any = false
+    for tk in sorted_map_keys(token_cands) {
         let .Some(cands) = token_cands.get_view(tk) else { continue }
         if cands.is_empty() { continue }
-        // Check if candidates disagree on value.
-        let winner = cands[0].clone()
-        let disagree = false
-        for c in cands.view_of() {
-            if c.value != winner.value { disagree = true }
-        }
-        let conflict_key = "$path::$tk"
-        if disagree {
-            let chosen: Option<LocalizationCandidate> = .None
-            if resolutions.get_view(conflict_key) is .Some(res) {
-                for c in cands.view_of() {
-                    if c.mod_id == res.mod_id && c.source_vpk == res.source_vpk {
-                        chosen = .Some(c.clone())
-                        break
-                    }
-                }
-            }
-            if chosen is .Some(ch) {
-                winner = ch
-            } else {
-                let c_copy: Vec<LocalizationCandidate> = []
-                for c in cands.view_of() {
-                    c_copy.push(LocalizationCandidate {
-                        mod_id: c.mod_id.clone(),
-                        source_vpk: c.source_vpk.clone(),
-                        value: c.value.clone(),
-                        priority: c.priority,
-                    })
-                }
-                analysis.conflicts.push(LocalizationConflict {
-                    key: conflict_key,
-                    file_path: path.clone(),
-                    token: tk.clone(),
-                    vanilla_value: base_loc.tokens.get_cloned(tk),
-                    candidates: c_copy,
-                })
-            }
-        }
-        if !merged.tokens.contains(tk) {
-            merged.order.push(tk.clone())
-        }
+        let winner = resolve_loc_token_winner(path, tk, cands.view_of(), base_loc.tokens.get_cloned(tk), resolutions, mut analysis)
+        if !merged.tokens.contains(tk) { merged.order.push(tk.clone()) }
         merged.tokens.insert(tk.clone(), winner.value.clone())
         changed_any = true
     }
-
     if restored_count > 0u64 {
         analysis.data_repairs.push(DataRepair {
-            mod_id: sources[0].mod_id.clone(),
-            source_vpk: sources[0].source_vpk.clone(),
-            file_path: path.clone(),
-            row_name: "",
-            kind: DataRepairKind.RestoredGameText.as_str(),
+            mod_id: sources[0].mod_id.clone(), source_vpk: sources[0].source_vpk.clone(),
+            file_path: path.clone(), row_name: "", kind: DataRepairKind.RestoredGameText.as_str(),
             detail: "Restore $restored_count game text entries the mod leaves out",
         })
         changed_any = true
     }
     if !changed_any { return .None }
-    let out = serialize_localization(merged)
-    .Some(std.bytes.of_str(out))
+    .Some(std.bytes.of_str(serialize_localization(merged)))
+}
+
+priv fn push_data_repair(
+    mut analysis: LocalizationOverlayAnalysis,
+    src: CompiledDataSource,
+    path: str,
+    row_name: str,
+    kind: DataRepairKind,
+    detail: str,
+) {
+    analysis.data_repairs.push(DataRepair {
+        mod_id: src.mod_id.clone(),
+        source_vpk: src.source_vpk.clone(),
+        file_path: path.clone(),
+        row_name: row_name.clone(),
+        kind: kind.as_str(),
+        detail: detail.clone(),
+    })
+}
+
+priv fn check_vdata_row_warnings(
+    src: CompiledDataSource,
+    path: str,
+    row_key: str,
+    row_val: source2.Kv3Value,
+    base_root: source2.Kv3Value,
+    base_rows: [source2.Kv3Pair],
+    src_rows: [source2.Kv3Pair],
+    mut analysis: LocalizationOverlayAnalysis,
+) {
+    if vdata_unsupported_definition(row_val, base_root) is .Some(unsupported_reason) {
+        analysis.data_warnings.push(DataWarning {
+            mod_id: src.mod_id.clone(), source_vpk: src.source_vpk.clone(), file_path: path.clone(),
+            row_name: row_key.clone(), kind: DataWarningKind.UnverifiedDefinition.as_str(),
+            field_path: "", target_file: "", target_row: "",
+            reason: DataWarningReason.UnrecognizedClassOrEnum.as_str(), detail: unsupported_reason,
+        })
+    }
+    for vr in vdata_references(row_val, path) {
+        if vr.table != path { continue }
+        if kv3_obj_get_ci(base_rows, vr.row).is_some() || kv3_obj_get_ci(src_rows, vr.row).is_some() { continue }
+        analysis.data_warnings.push(DataWarning {
+            mod_id: src.mod_id.clone(), source_vpk: src.source_vpk.clone(), file_path: path.clone(),
+            row_name: row_key.clone(), kind: DataWarningKind.MissingDefinition.as_str(),
+            field_path: "", target_file: vr.table.clone(), target_row: vr.row.clone(),
+            reason: DataWarningReason.DefinitionUnavailable.as_str(),
+            detail: "Referenced definition '${vr.row}' is missing from ${vr.table}",
+        })
+    }
+}
+
+priv fn apply_vdata_row_repairs(
+    src: CompiledDataSource,
+    path: str,
+    row_key: str,
+    base_rows: [source2.Kv3Pair],
+    base_encs: [source2.Kv3EncPair],
+    enum_compat: EnumCompatibility,
+    enum_map_compat: EnumMapCompatibility,
+    mut row_val: source2.Kv3Value,
+    mut row_enc: source2.Kv3Encoding,
+    mut analysis: LocalizationOverlayAnalysis,
+) fails { RepairError } {
+    if enum_compat.normalize(mut row_val, mut row_enc)? > 0u64 {
+        push_data_repair(mut analysis, src, path, row_key, .CurrentReference, "Normalized retired enum prefix")
+    }
+    let removed_keys = enum_map_compat.normalize(mut row_val, mut row_enc)?
+    if !removed_keys.is_empty() {
+        push_data_repair(mut analysis, src, path, row_key, .EnumMapEntry, "Removed retired modifier keys: ${std.text.join(removed_keys, ", ")}")
+    }
+    if restore_hero_development_state(base_rows, base_encs, mut row_val, mut row_enc)? {
+        push_data_repair(mut analysis, src, path, row_key, .HeroDevelopmentState, "Restored missing m_eHeroDevelopmentState from matching current hero")
+    }
+}
+
+priv fn merge_vdata_source(
+    path: str,
+    src: CompiledDataSource,
+    base_root: source2.Kv3Value,
+    base_rows: [source2.Kv3Pair],
+    base_encs: [source2.Kv3EncPair],
+    enum_map_compat: EnumMapCompatibility,
+    history: VdataHistoryIndex,
+    mut merged_rows: Vec<source2.Kv3Pair>,
+    mut merged_encs: Vec<source2.Kv3EncPair>,
+    mut analysis: LocalizationOverlayAnalysis,
+) -> bool fails { RepairError } {
+    let .Ok(src_dec) = (try decode_compiled_resource(src.bytes.view_of(), path)) else {
+        analysis.data_warnings.push(DataWarning {
+            mod_id: src.mod_id.clone(), source_vpk: src.source_vpk.clone(), file_path: path.clone(),
+            row_name: "", kind: DataWarningKind.UnreadableData.as_str(),
+            field_path: "", target_file: "", target_row: "",
+            reason: DataWarningReason.UnreadableResource.as_str(),
+            detail: "Could not decode compiled VData table",
+        })
+        return false
+    }
+    let (_, evidence) = history.match_with_evidence(path, src_dec.root)
+    analysis.compiled_data_baselines.push(CompiledDataBaseline {
+        mod_id: src.mod_id.clone(), source_vpk: src.source_vpk.clone(), file_path: path.clone(), evidence,
+    })
+    let .Object(src_rows) = src_dec.root else { return false }
+    let .Object(src_encs) = src_dec.encoding.children else { return false }
+    let enum_compat = EnumCompatibility.learn(base_rows, base_encs, src_rows.view_of())
+    let changed = false
+    let omitted_rows: u64 = 0u64
+    for bp in base_rows {
+        if kv3_obj_get_ci(src_rows.view_of(), bp.key).is_none() { omitted_rows += 1u64 }
+    }
+    if omitted_rows > 0u64 {
+        push_data_repair(mut analysis, src, path, "", .RestoredGameData, "Restore $omitted_rows game data rows the mod leaves out")
+        changed = true
+    }
+    for sp in src_rows {
+        let row_val = source2.kv3_value_clone(sp.value)
+        let row_enc = kv3_enc_get_ci(src_encs.view_of(), sp.key) ?? source2.Kv3Encoding.leaf(source2.NODE_NULL, 0u8)
+        match kv3_obj_get_ci(base_rows, sp.key) {
+            .Some(bv) if kv3_runtime_eq(bv, row_val) => {
+                analysis.ignored_vanilla_rows += 1u64
+                continue
+            }
+            .Some(_) => analysis.changed_rows += 1u64
+            .None => analysis.new_rows += 1u64
+        }
+        apply_vdata_row_repairs(src, path, sp.key, base_rows, base_encs, enum_compat, enum_map_compat, mut row_val, mut row_enc, mut analysis)?
+        check_vdata_row_warnings(src, path, sp.key, row_val, base_root, base_rows, src_rows.view_of(), mut analysis)
+        kv3_obj_set_ci(mut merged_rows, sp.key, move row_val)
+        kv3_enc_set_ci(mut merged_encs, sp.key, move row_enc)
+        changed = true
+    }
+    changed
 }
 
 priv fn merge_vdata_file(
@@ -834,147 +977,19 @@ priv fn merge_vdata_file(
     let base_dec = decode_compiled_resource(base_raw.view_of(), path)?
     let .Object(base_rows) = base_dec.root else { return .None }
     let .Object(base_encs) = base_dec.encoding.children else { return .None }
-
     let merged_rows = clone_kv3_pairs(base_rows.view_of())
     let merged_encs = clone_kv3_enc_pairs(base_encs.view_of())
     let enum_map_compat = EnumMapCompatibility.learn(base_rows.view_of())
     let changed = false
-
     for src in sources {
-        let src_dec_res = try decode_compiled_resource(src.bytes.view_of(), path)
-        let .Ok(src_dec) = src_dec_res else {
-            analysis.data_warnings.push(DataWarning {
-                mod_id: src.mod_id.clone(),
-                source_vpk: src.source_vpk.clone(),
-                file_path: path.clone(),
-                row_name: "",
-                kind: DataWarningKind.UnreadableData.as_str(),
-                field_path: "",
-                target_file: "",
-                target_row: "",
-                reason: DataWarningReason.UnreadableResource.as_str(),
-                detail: "Could not decode compiled VData table",
-            })
-            continue
-        }
-        let (_, evidence) = history.match_with_evidence(path, src_dec.root)
-        analysis.compiled_data_baselines.push(CompiledDataBaseline {
-            mod_id: src.mod_id.clone(),
-            source_vpk: src.source_vpk.clone(),
-            file_path: path.clone(),
-            evidence,
-        })
-        let .Object(src_rows) = src_dec.root else { continue }
-        let .Object(src_encs) = src_dec.encoding.children else { continue }
-        let enum_compat = EnumCompatibility.learn(base_rows.view_of(), base_encs.view_of(), src_rows.view_of())
-
-        // Detect omitted vanilla rows.
-        let omitted_rows: u64 = 0u64
-        for bp in base_rows {
-            if kv3_obj_get_ci(src_rows.view_of(), bp.key).is_none() {
-                omitted_rows += 1u64
-            }
-        }
-        if omitted_rows > 0u64 {
-            analysis.data_repairs.push(DataRepair {
-                mod_id: src.mod_id.clone(),
-                source_vpk: src.source_vpk.clone(),
-                file_path: path.clone(),
-                row_name: "",
-                kind: DataRepairKind.RestoredGameData.as_str(),
-                detail: "Restore $omitted_rows game data rows the mod leaves out",
-            })
-            changed = true
-        }
-
-        // Apply mod row changes & normalizations.
-        for sp in src_rows {
-            let row_val = source2.kv3_value_clone(sp.value)
-            let row_enc = kv3_enc_get_ci(src_encs.view_of(), sp.key) ?? source2.Kv3Encoding.leaf(source2.NODE_NULL, 0u8)
-            match kv3_obj_get_ci(base_rows.view_of(), sp.key) {
-                .Some(bv) if kv3_runtime_eq(bv, row_val) => {
-                    analysis.ignored_vanilla_rows += 1u64
-                    continue
-                }
-                .Some(_) => analysis.changed_rows += 1u64
-                .None => analysis.new_rows += 1u64
-            }
-            if enum_compat.normalize(mut row_val, mut row_enc)? > 0u64 {
-                analysis.data_repairs.push(DataRepair {
-                    mod_id: src.mod_id.clone(),
-                    source_vpk: src.source_vpk.clone(),
-                    file_path: path.clone(),
-                    row_name: sp.key.clone(),
-                    kind: DataRepairKind.CurrentReference.as_str(),
-                    detail: "Normalized retired enum prefix",
-                })
-                changed = true
-            }
-            let removed_keys = enum_map_compat.normalize(mut row_val, mut row_enc)?
-            if !removed_keys.is_empty() {
-                analysis.data_repairs.push(DataRepair {
-                    mod_id: src.mod_id.clone(),
-                    source_vpk: src.source_vpk.clone(),
-                    file_path: path.clone(),
-                    row_name: sp.key.clone(),
-                    kind: DataRepairKind.EnumMapEntry.as_str(),
-                    detail: "Removed retired modifier keys: ${std.text.join(removed_keys, ", ")}",
-                })
-                changed = true
-            }
-            if restore_hero_development_state(base_rows.view_of(), base_encs.view_of(), mut row_val, mut row_enc)? {
-                analysis.data_repairs.push(DataRepair {
-                    mod_id: src.mod_id.clone(),
-                    source_vpk: src.source_vpk.clone(),
-                    file_path: path.clone(),
-                    row_name: sp.key.clone(),
-                    kind: DataRepairKind.HeroDevelopmentState.as_str(),
-                    detail: "Restored missing m_eHeroDevelopmentState from matching current hero",
-                })
-                changed = true
-            }
-            if vdata_unsupported_definition(row_val, base_dec.root) is .Some(unsupported_reason) {
-                analysis.data_warnings.push(DataWarning {
-                    mod_id: src.mod_id.clone(),
-                    source_vpk: src.source_vpk.clone(),
-                    file_path: path.clone(),
-                    row_name: sp.key.clone(),
-                    kind: DataWarningKind.UnverifiedDefinition.as_str(),
-                    field_path: "",
-                    target_file: "",
-                    target_row: "",
-                    reason: DataWarningReason.UnrecognizedClassOrEnum.as_str(),
-                    detail: unsupported_reason,
-                })
-            }
-            let refs = vdata_references(row_val, path)
-            for vr in refs {
-                if vr.table == path && kv3_obj_get_ci(base_rows.view_of(), vr.row).is_none() && kv3_obj_get_ci(src_rows.view_of(), vr.row).is_none() {
-                    analysis.data_warnings.push(DataWarning {
-                        mod_id: src.mod_id.clone(),
-                        source_vpk: src.source_vpk.clone(),
-                        file_path: path.clone(),
-                        row_name: sp.key.clone(),
-                        kind: DataWarningKind.MissingDefinition.as_str(),
-                        field_path: "",
-                        target_file: vr.table.clone(),
-                        target_row: vr.row.clone(),
-                        reason: DataWarningReason.DefinitionUnavailable.as_str(),
-                        detail: "Referenced definition '${vr.row}' is missing from ${vr.table}",
-                    })
-                }
-            }
-            kv3_obj_set_ci(mut merged_rows, sp.key, move row_val)
-            kv3_enc_set_ci(mut merged_encs, sp.key, move row_enc)
+        if merge_vdata_source(path, src, base_dec.root, base_rows.view_of(), base_encs.view_of(), enum_map_compat, history, mut merged_rows, mut merged_encs, mut analysis)? {
             changed = true
         }
     }
     if !changed { return .None }
     let out_root: source2.Kv3Value = .Object(merged_rows)
     let out_enc = source2.Kv3Encoding {
-        datatype: base_dec.encoding.datatype,
-        flag: base_dec.encoding.flag,
-        children: .Object(merged_encs),
+        datatype: base_dec.encoding.datatype, flag: base_dec.encoding.flag, children: .Object(merged_encs),
     }
     let data = source2.kv3_encode_preserving(out_root, out_enc, base_dec.format) catch {
         e => fail .ModInvalid("Failed to encode merged $path: ${source2.DecodeError.message(e)}")

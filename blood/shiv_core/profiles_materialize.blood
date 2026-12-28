@@ -260,6 +260,87 @@ priv fn ingest_blob(
     }
 }
 
+priv fn ingest_mod_blobs(
+    citadel: str,
+    shard: u32,
+    vpks: [InstalledVpk],
+    mode: IngestMode,
+    known: [KnownVaultBlob],
+) -> Vec<LocalBlobRef> needs { std.sys.Fs } fails { ProfileError } {
+    let blobs: Vec<LocalBlobRef> = []
+    for j in 0u64..vpks.len() {
+        let vpk = vpks[j]
+        let dir_meta = ingest_blob(citadel, vpk.file, mode, known)?
+        let chunk_blobs: Vec<str> = []
+        let size_bytes = dir_meta.size_bytes
+        for c in 0u64..vpk.chunks.len() {
+            let cm = ingest_blob(citadel, vpk.chunks[c], mode, known)?
+            size_bytes += cm.size_bytes
+            chunk_blobs.push(cm.sha256)
+        }
+        blobs.push(LocalBlobRef {
+            dir_blob: dir_meta.sha256
+            chunk_blobs
+            pak_number: vpk.pak ?? 0u32
+            shard
+            size_bytes
+        })
+    }
+    blobs
+}
+
+priv fn local_record_from_sidecar(sc: Sidecar, enabled: bool, blobs: Vec<LocalBlobRef>) -> LocalModRecord {
+    LocalModRecord {
+        mod_id: sc.mod_id.clone()
+        name: sc.name.clone()
+        enabled
+        catalog: ModCatalogMeta {
+            version: sc.version.clone()
+            version_label: sc.version_label.clone()
+            thumbnail_url: sc.thumbnail_url.clone()
+            nsfw: sc.nsfw
+            hero: sc.hero.clone()
+            category: sc.category.clone()
+        }
+        install: ModInstallMeta {
+            notes: sc.notes.clone()
+            source: sc.source.clone()
+            unverified: sc.unverified
+            files: sc.files.clone()
+            position_locked: sc.position_locked
+        }
+        blobs: blobs.clone()
+    }
+}
+
+priv fn record_ingested_mod(
+    installed: InstalledMod,
+    blobs: Vec<LocalBlobRef>,
+    mut records: Vec<LocalModRecord>,
+    mut managed_index: Map<str, u64>,
+) {
+    if (installed.sidecar) is .Some(sc) && is_valid_sidecar_id(sc.mod_id) && !is_reserved_shiv_json(sc.mod_id) {
+        if (managed_index.lookup(sc.mod_id)) is .Some(idx) {
+            let rec = records[idx].clone()
+            rec.enabled = rec.enabled && installed.is_enabled()
+            for b in 0u64..blobs.len() { rec.blobs.push(blobs[b].clone()) }
+            records[idx] = rec
+            return ()
+        }
+        managed_index.insert(sc.mod_id.clone(), records.len())
+        records.push(local_record_from_sidecar(sc, installed.is_enabled(), blobs))
+        return ()
+    }
+    if installed.vpks.is_empty() { return () }
+    let first_name = path_basename(installed.vpks[0u64].file)
+    let stem = if first_name.ends_with(DISABLED_EXT) {
+        first_name[0u64..(first_name.len() - DISABLED_EXT.len())].clone()
+    } else {
+        first_name
+    }
+    records.push(LocalModRecord { mod_id: "file:$stem", name: stem, enabled: installed.is_enabled(), blobs: blobs.clone() })
+}
+
 priv fn ingest_shards_with_known(
     citadel: str,
     shards: [ShardInput],
@@ -268,7 +349,6 @@ priv fn ingest_shards_with_known(
 ) -> Vec<LocalModRecord> needs { std.sys.Fs } fails { ProfileError } {
     let records: Vec<LocalModRecord> = []
     let managed_index: Map<str, u64> = Map.new()
-
     for s in 0u64..shards.len() {
         let shard = shards[s].shard
         let mods = list_mods(shards[s].path) catch {
@@ -276,74 +356,8 @@ priv fn ingest_shards_with_known(
         }
         for i in 0u64..mods.len() {
             let installed = mods[i]
-            let blobs: Vec<LocalBlobRef> = []
-            for j in 0u64..installed.vpks.len() {
-                let vpk = installed.vpks[j]
-                let dir_meta = ingest_blob(citadel, vpk.file, mode, known)?
-                let chunk_blobs: Vec<str> = []
-                let size_bytes = dir_meta.size_bytes
-                for c in 0u64..vpk.chunks.len() {
-                    let cm = ingest_blob(citadel, vpk.chunks[c], mode, known)?
-                    size_bytes += cm.size_bytes
-                    chunk_blobs.push(cm.sha256)
-                }
-                blobs.push(LocalBlobRef {
-                    dir_blob: dir_meta.sha256
-                    chunk_blobs
-                    pak_number: vpk.pak ?? 0u32
-                    shard
-                    size_bytes
-                })
-            }
-
-            if (installed.sidecar) is .Some(sc) {
-                if is_valid_sidecar_id(sc.mod_id) && !is_reserved_shiv_json(sc.mod_id) {
-                    if (managed_index.lookup(sc.mod_id)) is .Some(idx) {
-                        let rec = records[idx].clone()
-                        rec.enabled = rec.enabled && installed.is_enabled()
-                        for b in 0u64..blobs.len() { rec.blobs.push(blobs[b].clone()) }
-                        records[idx] = rec
-                        continue
-                    }
-                    managed_index.insert(sc.mod_id.clone(), records.len())
-                    records.push(LocalModRecord {
-                        mod_id: sc.mod_id.clone()
-                        name: sc.name.clone()
-                        enabled: installed.is_enabled()
-                        catalog: ModCatalogMeta {
-                            version: sc.version.clone()
-                            version_label: sc.version_label.clone()
-                            thumbnail_url: sc.thumbnail_url.clone()
-                            nsfw: sc.nsfw
-                            hero: sc.hero.clone()
-                            category: sc.category.clone()
-                        }
-                        install: ModInstallMeta {
-                            notes: sc.notes.clone()
-                            source: sc.source.clone()
-                            unverified: sc.unverified
-                            files: sc.files.clone()
-                            position_locked: sc.position_locked
-                        }
-                        blobs
-                    })
-                    continue
-                }
-            }
-
-            if installed.vpks.is_empty() { continue }
-            let first_name = path_basename(installed.vpks[0u64].file)
-            let stem = if first_name.ends_with(DISABLED_EXT) {
-                first_name[0u64..(first_name.len() - DISABLED_EXT.len())].clone()
-            } else {
-                first_name
-            }
-            records.push(LocalModRecord {
-                mod_id: "file:$stem"
-                name: stem
-                enabled: installed.is_enabled()
-                blobs
-            })
+            let blobs = ingest_mod_blobs(citadel, shard, installed.vpks.view_of(), mode, known)?
+            record_ingested_mod(installed, blobs, mut records, mut managed_index)
         }
     }
     records
@@ -454,6 +468,81 @@ priv fn shard_search_order(preferred: u32) -> Vec<u32> {
     out
 }
 
+priv fn pick_blob_target(
+    rec: LocalModRecord,
+    b: LocalBlobRef,
+    mut reserved_paks: Vec<Set<u32>>,
+    mut reserved_non_pak: Vec<Set<str>>,
+    mut keep_vpks: Vec<Set<str>>,
+) -> BlobTarget {
+    let pref_shard = if shard_idx(b.shard).is_some() { b.shard } else { 1u32 }
+    let s_idx = shard_idx(pref_shard) ?? 1u64
+    if b.pak_number == 0u32 && b.chunk_blobs.is_empty() {
+        if (unmanaged_non_pak_filename(rec.mod_id)) is .Some(fname) {
+            let lc = ascii_lower(fname)
+            if !chunk_conflicts_with_pak(fname, reserved_paks[s_idx]) && !reserved_non_pak[s_idx].contains(lc) {
+                let _ = reserved_non_pak[s_idx].insert(lc)
+                let _ = keep_vpks[s_idx].insert(disk_filename(fname, rec.enabled))
+                return .PreSlottedNonPak { shard: pref_shard, file_name: fname }
+            }
+        }
+    }
+    let .Some(b_idx) = shard_idx(b.shard) else { return .NeedsSlot { preferred_shard: pref_shard } }
+    let can_reserve = b.pak_number >= 1u32
+        && b.pak_number <= PAK_CAPACITY
+        && !reserved_paks[b_idx].contains(b.pak_number)
+        && !pak_conflicts_with_chunk(b.pak_number, reserved_non_pak[b_idx])
+    if !can_reserve { return .NeedsSlot { preferred_shard: pref_shard } }
+    let _ = reserved_paks[b_idx].insert(b.pak_number)
+    let _ = keep_vpks[b_idx].insert(disk_filename(pak_dir_name(b.pak_number), rec.enabled))
+    for ci in 0u64..b.chunk_blobs.len() {
+        let _ = keep_vpks[b_idx].insert(disk_filename(pak_chunk_name(b.pak_number, ci), rec.enabled))
+    }
+    .PreSlottedPak { shard: b.shard, pak_number: b.pak_number }
+}
+
+priv fn verify_unslotted_capacity(
+    addons: str,
+    reserved_paks: [Set<u32>],
+    items: [PlannedBlob],
+) -> () fails { ProfileError } {
+    let counts: Vec<u64> = []
+    for i in 0u64..SHARD_ARRAY_LEN { counts.push(reserved_paks[i].len()) }
+    for i in 0u64..items.len() {
+        let .NeedsSlot { preferred_shard } = items[i].target else { continue }
+        let order = shard_search_order(preferred_shard)
+        let placed = false
+        for k in 0u64..order.len() {
+            let s_idx = shard_idx(order[k]) ?? 1u64
+            if counts[s_idx] < PAK_CAPACITY.to_u64() {
+                counts[s_idx] += 1u64
+                placed = true
+                break
+            }
+        }
+        if !placed { fail .Addons { err: .Full { dir: addons.clone() } } }
+    }
+}
+
+priv fn build_expected_sidecars(
+    mods: [LocalModRecord],
+    items: [PlannedBlob],
+    mod_has_unslotted: [bool],
+) -> Vec<Map<str, Vec<str>>> {
+    let expected_sidecars: Vec<Map<str, Vec<str>>> = []
+    for _ in 0u64..SHARD_ARRAY_LEN { expected_sidecars.push(Map.new()) }
+    for i in 0u64..items.len() {
+        let it = items[i]
+        if mod_has_unslotted[it.mod_idx] || is_unmanaged_id(mods[it.mod_idx].mod_id) { continue }
+        let .PreSlottedPak { shard, pak_number } = it.target else { continue }
+        let s_idx = shard_idx(shard) ?? 1u64
+        let vpks_list: Vec<str> = expected_sidecars[s_idx].lookup(mods[it.mod_idx].mod_id) ?? []
+        vpks_list.push(pak_dir_name(pak_number))
+        expected_sidecars[s_idx].insert(mods[it.mod_idx].mod_id.clone(), vpks_list)
+    }
+    expected_sidecars
+}
+
 priv fn build_materialization_plan(
     addons: str,
     mods: [LocalModRecord],
@@ -461,54 +550,19 @@ priv fn build_materialization_plan(
     let reserved_paks: Vec<Set<u32>> = []
     let reserved_non_pak: Vec<Set<str>> = []
     let keep_vpks: Vec<Set<str>> = []
-    let expected_sidecars: Vec<Map<str, Vec<str>>> = []
     for _ in 0u64..SHARD_ARRAY_LEN {
         reserved_paks.push(Set.new())
         reserved_non_pak.push(Set.new())
         keep_vpks.push(Set.new())
-        expected_sidecars.push(Map.new())
     }
-
     let mod_has_unslotted: Vec<bool> = Vec.filled<bool>(mods.len(), false)
     let items: Vec<PlannedBlob> = []
-
     for mod_idx in 0u64..mods.len() {
         let rec = mods[mod_idx]
         for blob_idx in 0u64..rec.blobs.len() {
             let b = rec.blobs[blob_idx]
-            let pref_shard = if shard_idx(b.shard).is_some() { b.shard } else { 1u32 }
-            let s_idx = shard_idx(pref_shard) ?? 1u64
-            let target: BlobTarget = .NeedsSlot { preferred_shard: pref_shard }
-
-            if b.pak_number == 0u32 && b.chunk_blobs.is_empty() {
-                if (unmanaged_non_pak_filename(rec.mod_id)) is .Some(fname) {
-                    let lc = ascii_lower(fname)
-                    if !chunk_conflicts_with_pak(fname, reserved_paks[s_idx]) && !reserved_non_pak[s_idx].contains(lc) {
-                        let _ = reserved_non_pak[s_idx].insert(lc)
-                        let _ = keep_vpks[s_idx].insert(disk_filename(fname, rec.enabled))
-                        target = .PreSlottedNonPak { shard: pref_shard, file_name: fname }
-                    }
-                }
-            }
-            if target is .NeedsSlot { .. } {
-                if (shard_idx(b.shard)) is .Some(b_idx) {
-                    if b.pak_number >= 1u32
-                        && b.pak_number <= PAK_CAPACITY
-                        && !reserved_paks[b_idx].contains(b.pak_number)
-                        && !pak_conflicts_with_chunk(b.pak_number, reserved_non_pak[b_idx])
-                    {
-                        let _ = reserved_paks[b_idx].insert(b.pak_number)
-                        let _ = keep_vpks[b_idx].insert(disk_filename(pak_dir_name(b.pak_number), rec.enabled))
-                        for ci in 0u64..b.chunk_blobs.len() {
-                            let _ = keep_vpks[b_idx].insert(disk_filename(pak_chunk_name(b.pak_number, ci), rec.enabled))
-                        }
-                        target = .PreSlottedPak { shard: b.shard, pak_number: b.pak_number }
-                    }
-                }
-            }
-            if target is .NeedsSlot { .. } {
-                mod_has_unslotted[mod_idx] = true
-            }
+            let target = pick_blob_target(rec, b, mut reserved_paks, mut reserved_non_pak, mut keep_vpks)
+            if target is .NeedsSlot { .. } { mod_has_unslotted[mod_idx] = true }
             items.push(PlannedBlob {
                 mod_idx
                 blob_idx
@@ -519,41 +573,8 @@ priv fn build_materialization_plan(
             })
         }
     }
-
-    // Verify capacity across all shards before mutating disk.
-    let counts: Vec<u64> = []
-    for i in 0u64..SHARD_ARRAY_LEN { counts.push(reserved_paks[i].len()) }
-    for i in 0u64..items.len() {
-        if (items[i].target) is .NeedsSlot { preferred_shard } {
-            let order = shard_search_order(preferred_shard)
-            let placed = false
-            for k in 0u64..order.len() {
-                let s_idx = shard_idx(order[k]) ?? 1u64
-                if counts[s_idx] < PAK_CAPACITY.to_u64() {
-                    counts[s_idx] += 1u64
-                    placed = true
-                    break
-                }
-            }
-            if !placed {
-                fail .Addons { err: .Full { dir: addons.clone() } }
-            }
-        }
-    }
-
-    for i in 0u64..items.len() {
-        let it = items[i]
-        if mod_has_unslotted[it.mod_idx] { continue }
-        let rec = mods[it.mod_idx]
-        if is_unmanaged_id(rec.mod_id) { continue }
-        if (it.target) is .PreSlottedPak { shard, pak_number } {
-            let s_idx = shard_idx(shard) ?? 1u64
-            let vpks_list: Vec<str> = expected_sidecars[s_idx].lookup(rec.mod_id) ?? []
-            vpks_list.push(pak_dir_name(pak_number))
-            expected_sidecars[s_idx].insert(rec.mod_id.clone(), vpks_list)
-        }
-    }
-
+    verify_unslotted_capacity(addons, reserved_paks.view_of(), items.view_of())?
+    let expected_sidecars = build_expected_sidecars(mods, items.view_of(), mod_has_unslotted.view_of())
     MaterializationPlan { items, mod_has_unslotted, keep_vpks, expected_sidecars }
 }
 
@@ -563,6 +584,30 @@ priv fn prune_all_shards(addons: str, plan: MaterializationPlan) -> () needs { s
         let .Some(dir) = shard_dir(addons, shard) else { continue }
         if is_plain_real_dir(dir) {
             prune_shard_dir(dir, plan.keep_vpks[s_idx], plan.expected_sidecars[s_idx])?
+        }
+    }
+}
+
+priv fn prune_stale_sidecars(
+    dir: str,
+    expected_sidecars: Map<str, Vec<str>>,
+) -> () needs { std.sys.Fs } fails { ProfileError } {
+    let shiv_dir = std.path.join(dir, SIDECAR_DIR)
+    if !is_plain_real_dir(shiv_dir) { return () }
+    let sc_entries = std.sys.Fs.list(shiv_dir) catch {
+        e => fail .Io { path: shiv_dir, detail: e.kind.message() },
+    }
+    for i in 0u64..sc_entries.len() {
+        let se = sc_entries[i]
+        if se.kind != .File || !se.name.ends_with(".json") { continue }
+        let stem = se.name[0u64..(se.name.len() - 5u64)].clone()
+        if !is_valid_sidecar_id(stem) || is_reserved_shiv_json(stem) { continue }
+        let .Ok(.Some(sc)) = (try sidecar_read(dir, stem)) else { continue }
+        if sc.mod_id != stem { continue }
+        let keep = match expected_sidecars.lookup(stem) { .Some(want) => want == sc.vpks, .None => false }
+        if !keep {
+            let p = std.path.join(shiv_dir, se.name)
+            remove_file_if_exists(p) catch { fe => fail .Io { path: p, detail: fe.message() } }
         }
     }
 }
@@ -577,38 +622,12 @@ priv fn prune_shard_dir(
     }
     for i in 0u64..entries.len() {
         let e = entries[i]
-        if e.kind != .File { continue }
-        if split_vpk_name(e.name).is_some() && !keep_vpks.contains(e.name) {
-            remove_file_if_exists(std.path.join(dir, e.name)) catch {
-                fe => fail .Io { path: std.path.join(dir, e.name), detail: fe.message() },
-            }
+        if e.kind == .File && split_vpk_name(e.name).is_some() && !keep_vpks.contains(e.name) {
+            let p = std.path.join(dir, e.name)
+            remove_file_if_exists(p) catch { fe => fail .Io { path: p, detail: fe.message() } }
         }
     }
-    let shiv_dir = std.path.join(dir, SIDECAR_DIR)
-    if !is_plain_real_dir(shiv_dir) { return () }
-    let sc_entries = std.sys.Fs.list(shiv_dir) catch {
-        e => fail .Io { path: shiv_dir, detail: e.kind.message() },
-    }
-    for i in 0u64..sc_entries.len() {
-        let se = sc_entries[i]
-        if se.kind != .File || !se.name.ends_with(".json") { continue }
-        let stem = se.name[0u64..(se.name.len() - 5u64)].clone()
-        if !is_valid_sidecar_id(stem) || is_reserved_shiv_json(stem) { continue }
-        if ((try sidecar_read(dir, stem))) is .Ok(.Some(sc)) {
-            if sc.mod_id == stem {
-                let keep = match expected_sidecars.lookup(stem) {
-                    .Some(want) => want == sc.vpks
-                    .None => false
-                }
-                if !keep {
-                    let p = std.path.join(shiv_dir, se.name)
-                    remove_file_if_exists(p) catch {
-                        fe => fail .Io { path: p, detail: fe.message() },
-                    }
-                }
-            }
-        }
-    }
+    prune_stale_sidecars(dir, expected_sidecars)?
 }
 
 priv fn ensure_blob_at(
@@ -709,6 +728,40 @@ priv fn materialize_planned_mods(
     materialize_unslotted_pass(citadel, addons, local_mods, plan, mut placed_slots, false, permit)?
 }
 
+priv fn place_unslotted_blob(
+    citadel: str,
+    addons: str,
+    it: PlannedBlob,
+    preferred_shard: u32,
+    permit: InstallPermit,
+) -> PlacedBlob needs { std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    let order = shard_search_order(preferred_shard)
+    for k in 0u64..order.len() {
+        let shard = order[k]
+        let .Some(sdir) = shard_dir(addons, shard) else { continue }
+        let slot = match (try pak_slot_free_slots(sdir, 1u64, permit)) {
+            .Ok(slots) => {
+                if slots.is_empty() { continue }
+                slots[0u64]
+            }
+            .Err(.Full { .. }) => continue
+            .Err(err) => fail .Addons { err }
+        }
+        if shard > 1u32 {
+            ensure_dir(sdir) catch { e => fail .Io { path: sdir, detail: e.message() } }
+        }
+        return materialize_pak_entry(citadel, sdir, shard, slot, it.dir_blob, it.chunk_blobs.view_of(), it.enabled)?
+    }
+    fail .Addons { err: .Full { dir: addons.clone() } }
+}
+
+priv fn all_slots_placed(row: [Option<PlacedBlob>]) -> bool {
+    for b in 0u64..row.len() {
+        if row[b].is_none() { return false }
+    }
+    true
+}
+
 priv fn materialize_unslotted_pass(
     citadel: str,
     addons: str,
@@ -723,44 +776,10 @@ priv fn materialize_unslotted_pass(
         let .NeedsSlot { preferred_shard } = it.target else { continue }
         let rec = local_mods[it.mod_idx]
         if is_complock_id(rec.mod_id) != only_complock { continue }
-
-        let order = shard_search_order(preferred_shard)
-        let placed: Option<PlacedBlob> = .None
-        for k in 0u64..order.len() {
-            let shard = order[k]
-            let .Some(sdir) = shard_dir(addons, shard) else { continue }
-            let slot = match (try pak_slot_free_slots(sdir, 1u64, permit)) {
-                .Ok(slots) => {
-                    if slots.is_empty() { continue }
-                    slots[0u64]
-                }
-                .Err(.Full { .. }) => continue
-                .Err(err) => fail .Addons { err }
-            }
-            if shard > 1u32 {
-                ensure_dir(sdir) catch {
-                    e => fail .Io { path: sdir, detail: e.message() },
-                }
-            }
-            placed = .Some(materialize_pak_entry(citadel, sdir, shard, slot, it.dir_blob, it.chunk_blobs.view_of(), it.enabled)?)
-            break
-        }
-        let .Some(done) = placed else {
-            fail .Addons { err: .Full { dir: addons.clone() } }
-        }
+        let done = place_unslotted_blob(citadel, addons, it, preferred_shard, permit)?
         placed_slots[it.mod_idx][it.blob_idx] = .Some(done)
-
-        if !is_unmanaged_id(rec.mod_id) {
-            let all_placed = true
-            for b in 0u64..placed_slots[it.mod_idx].len() {
-                if placed_slots[it.mod_idx][b].is_none() {
-                    all_placed = false
-                    break
-                }
-            }
-            if all_placed {
-                write_mod_sidecars(addons, rec, placed_slots[it.mod_idx].view_of())?
-            }
+        if !is_unmanaged_id(rec.mod_id) && all_slots_placed(placed_slots[it.mod_idx].view_of()) {
+            write_mod_sidecars(addons, rec, placed_slots[it.mod_idx].view_of())?
         }
     }
 }

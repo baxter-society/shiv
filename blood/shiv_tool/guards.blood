@@ -412,31 +412,31 @@ priv fn parse_octet(raw: [u8], pos: u64) -> Option<(u64, u64)> {
     .Some((val, end))
 }
 
+priv fn match_cgnat_at(raw: [u8], i: u64) -> Option<u64> {
+    if raw[i] != '1' || raw[i + 1u64] != '0' || raw[i + 2u64] != '0' || raw[i + 3u64] != '.' {
+        return .None
+    }
+    if i > 0u64 && is_digit(raw[i - 1u64]) { return .None }
+    let .Some((o2, p2)) = parse_octet(raw, i + 4u64) else { return .None }
+    if o2 < 64u64 || o2 > 127u64 || p2 >= raw.len() || raw[p2] != '.' { return .None }
+    let .Some((_, p3)) = parse_octet(raw, p2 + 1u64) else { return .None }
+    if p3 >= raw.len() || raw[p3] != '.' { return .None }
+    let .Some((_, p4)) = parse_octet(raw, p3 + 1u64) else { return .None }
+    if p4 < raw.len() && is_digit(raw[p4]) { return .None }
+    .Some(p4)
+}
+
 priv fn scan_line_cgnat(line: str, rel: str, lineno: u64, mut errors: Vec<str>) {
     let raw: [u8] = line
     let i: u64 = 0u64
     while i + 8u64 <= raw.len() {
-        if raw[i] == '1' && raw[i + 1u64] == '0' && raw[i + 2u64] == '0' && raw[i + 3u64] == '.' {
-            let prev_ok = i == 0u64 || !is_digit(raw[i - 1u64])
-            if prev_ok {
-                if parse_octet(raw, i + 4u64) is .Some((o2, p2)) && o2 >= 64u64 && o2 <= 127u64 {
-                    if p2 < raw.len() && raw[p2] == '.' {
-                        if parse_octet(raw, p2 + 1u64) is .Some((_, p3)) && p3 < raw.len() && raw[p3] == '.' {
-                            if parse_octet(raw, p3 + 1u64) is .Some((_, p4)) {
-                                let next_ok = p4 >= raw.len() || !is_digit(raw[p4])
-                                if next_ok {
-                                    let ip: view str = line[i..p4]
-                                    errors.push("$rel:$lineno: private CGNAT/Tailscale IP `$ip`")
-                                    i = p4
-                                    continue
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if match_cgnat_at(raw, i) is .Some(p4) {
+            let ip: view str = line[i..p4]
+            errors.push("$rel:$lineno: private CGNAT/Tailscale IP `$ip`")
+            i = p4
+        } else {
+            i += 1u64
         }
-        i += 1u64
     }
 }
 
@@ -681,21 +681,56 @@ priv fn extract_fn_spans(text: str) -> Vec<FnSpan> {
     spans
 }
 
+priv fn is_variant_arm_start(trimmed: str, needle: str) -> bool {
+    if !trimmed.starts_with(needle) { return false }
+    let raw_t: [u8] = trimmed
+    let nlen = needle.len()
+    let next_b: u8 = if nlen < raw_t.len() { raw_t[nlen] } else { 0u8 }
+    next_b == 0u8 || is_ws_byte(next_b) || next_b == '=' || next_b == '{'
+}
+
+priv fn brace_delta(code: str) -> (i64, bool) {
+    let raw: [u8] = code
+    let depth: i64 = 0i64
+    let seen_open = false
+    for j in 0u64..raw.len() {
+        if raw[j] == '{' {
+            depth += 1i64
+            seen_open = true
+        } else if raw[j] == '}' {
+            depth -= 1i64
+        }
+    }
+    (depth, seen_open)
+}
+
+priv fn collect_arm_body(lines: [str], start_i: u64, rhs: str, mut out: Vec<(u64, str)>) -> u64 {
+    let (depth, seen_open) = brace_delta(rhs)
+    let i = start_i
+    if !seen_open {
+        // Single-expression arm (or expression on the next line).
+        if rhs.trim().is_empty() && i < lines.len() {
+            out.push((i + 1u64, lines[i].clone()))
+            i += 1u64
+        }
+        return i
+    }
+    while i < lines.len() && depth > 0i64 {
+        out.push((i + 1u64, lines[i].clone()))
+        let (delta, _) = brace_delta(strip_comments_and_strings(lines[i]))
+        depth += delta
+        i += 1u64
+    }
+    i
+}
+
 priv fn extract_match_arm_lines(text: str, variant: str) -> Vec<(u64, str)> {
     let lines = text.lines()
     let out: Vec<(u64, str)> = []
     let needle = ".$variant"
     let i: u64 = 0u64
     while i < lines.len() {
-        let trimmed = lines[i].trim()
-        if !trimmed.starts_with(needle) {
-            i += 1u64
-            continue
-        }
-        let raw_t: [u8] = trimmed
-        let nlen = needle.len()
-        let next_b: u8 = if nlen < raw_t.len() { raw_t[nlen] } else { 0u8 }
-        if next_b != 0u8 && !is_ws_byte(next_b) && next_b != '=' && next_b != '{' {
+        if !is_variant_arm_start(lines[i].trim(), needle) {
             i += 1u64
             continue
         }
@@ -709,37 +744,7 @@ priv fn extract_match_arm_lines(text: str, variant: str) -> Vec<(u64, str)> {
         }
         out.push((i + 1u64, lines[i].clone()))
         let rhs: view str = code_first[(arrow_pos + 2u64)..code_first.len()]
-        let rhs_raw: [u8] = rhs
-        let depth: i64 = 0i64
-        let seen_open = false
-        for j in 0u64..rhs_raw.len() {
-            if rhs_raw[j] == '{' {
-                depth += 1i64
-                seen_open = true
-            } else if rhs_raw[j] == '}' {
-                depth -= 1i64
-            }
-        }
-        i += 1u64
-        if !seen_open {
-            // Single-expression arm (or expression on the next line).
-            if rhs.trim().is_empty() && i < lines.len() {
-                out.push((i + 1u64, lines[i].clone()))
-                i += 1u64
-            }
-            continue
-        }
-        if depth <= 0i64 { continue }
-        while i < lines.len() {
-            out.push((i + 1u64, lines[i].clone()))
-            let code = strip_comments_and_strings(lines[i])
-            let raw: [u8] = code
-            for j in 0u64..raw.len() {
-                if raw[j] == '{' { depth += 1i64 } else if raw[j] == '}' { depth -= 1i64 }
-            }
-            i += 1u64
-            if depth <= 0i64 { break }
-        }
+        i = collect_arm_body(lines, i + 1u64, rhs, mut out)
     }
     out
 }
@@ -964,6 +969,38 @@ pub fn check_no_hardcoded_steam_running_false(root: str) -> Vec<str> needs { std
     errors
 }
 
+priv fn find_call_close_paren(raw: [u8], start: u64) -> u64 {
+    let j = start
+    let depth: i64 = 1i64
+    let in_str = false
+    while j < raw.len() && depth > 0i64 {
+        let ch = raw[j]
+        if in_str {
+            if ch == '\\' && j + 1u64 < raw.len() {
+                j += 2u64
+                continue
+            }
+            if ch == '"' { in_str = false }
+        } else if ch == '"' {
+            in_str = true
+        } else if ch == '(' {
+            depth += 1i64
+        } else if ch == ')' {
+            depth -= 1i64
+        }
+        j += 1u64
+    }
+    j
+}
+
+priv fn count_line_number(raw: [u8], pos: u64) -> u64 {
+    let lineno: u64 = 1u64
+    for k in 0u64..pos {
+        if raw[k] == '\n' { lineno += 1u64 }
+    }
+    lineno
+}
+
 priv fn scan_scr_btn_calls(rel: str, text: str, mut errors: Vec<str>) {
     let clean = strip_line_comments(text)
     let raw: [u8] = clean
@@ -974,38 +1011,14 @@ priv fn scan_scr_btn_calls(rel: str, text: str, mut errors: Vec<str>) {
             .Ok(p) => p
             .Err(_) => break
         }
-        let prev_ok = pos == 0u64 || !is_word_byte(raw[pos - 1u64])
-        if !prev_ok {
+        if pos > 0u64 && is_word_byte(raw[pos - 1u64]) {
             cursor = pos + 1u64
             continue
         }
-        let j = pos + needle.len()
-        let depth: i64 = 1i64
-        let in_str = false
-        while j < raw.len() && depth > 0i64 {
-            let ch = raw[j]
-            if in_str {
-                if ch == '\\' && j + 1u64 < raw.len() {
-                    j += 2u64
-                    continue
-                }
-                if ch == '"' { in_str = false }
-            } else if ch == '"' {
-                in_str = true
-            } else if ch == '(' {
-                depth += 1i64
-            } else if ch == ')' {
-                depth -= 1i64
-            }
-            j += 1u64
-        }
+        let j = find_call_close_paren(raw, pos + needle.len())
         let call: view str = clean[pos..j]
-        let has_pill_key = call.contains("\"tab-") || call.contains("\"f-")
-        if has_pill_key && contains_word(call, "Primary") {
-            let lineno: u64 = 1u64
-            for k in 0u64..pos {
-                if raw[k] == '\n' { lineno += 1u64 }
-            }
+        if (call.contains("\"tab-") || call.contains("\"f-")) && contains_word(call, "Primary") {
+            let lineno = count_line_number(raw, pos)
             errors.push("$rel:$lineno: `.Primary` tone forbidden on tab/filter pill (`scr_btn` with `\"tab-\"`/`\"f-\"`)")
         }
         cursor = pos + needle.len()
@@ -1194,6 +1207,38 @@ pub fn check_no_stub_queue_handlers(root: str) -> Vec<str> needs { std.sys.Fs } 
     errors
 }
 
+priv fn is_worker_call_line(bare: str) -> bool {
+    bare.contains("execute_worker_cmd(")
+        || bare.contains("mx_run(")
+        || bare.contains("run_cmd_collect(")
+        || bare.contains("inv_exec_collect(")
+}
+
+priv fn detect_host_leak(bare: str) -> Option<str> {
+    if bare.contains("std.sys.Host") { return .Some("std.sys.Host") }
+    if bare.contains("std.sys.SystemEnv") { return .Some("std.sys.SystemEnv") }
+    .None
+}
+
+priv fn find_worker_ctx_brace(bare: str) -> Option<u64> {
+    let pos = (try bare.find("WorkerContext")).ok() ?? return .None
+    let brace_pos = skip_ws(bare, pos + 13u64)
+    if brace_pos < bare.len() && bare.byte(brace_pos) == 123u8 { .Some(brace_pos) } else { .None }
+}
+
+priv fn step_ctx_depth(bare: str, start: u64, mut depth: i64) -> bool {
+    for j in start..bare.len() {
+        let b = bare.byte(j)
+        if b == 123u8 {
+            depth += 1i64
+        } else if b == 125u8 {
+            depth -= 1i64
+            if depth == 0i64 { return true }
+        }
+    }
+    false
+}
+
 priv fn scan_hermetic_worker_test_file(rel: str, text: str, mut errors: Vec<str>) {
     let lines = text.lines()
     let calls_worker = false
@@ -1209,60 +1254,30 @@ priv fn scan_hermetic_worker_test_file(rel: str, text: str, mut errors: Vec<str>
         let code = strip_line_comment_keep_strings(lines[i])
         let bare = strip_comments_and_strings(lines[i])
 
-        if bare.contains("execute_worker_cmd(")
-            || bare.contains("mx_run(")
-            || bare.contains("run_cmd_collect(")
-            || bare.contains("inv_exec_collect(")
-        {
-            calls_worker = true
-        }
+        if is_worker_call_line(bare) { calls_worker = true }
         if host_leak_line == 0u64 {
-            if bare.contains("std.sys.Host") {
+            if detect_host_leak(bare) is .Some(name) {
                 host_leak_line = lineno
-                host_leak_name = "std.sys.Host"
-            } else if bare.contains("std.sys.SystemEnv") {
-                host_leak_line = lineno
-                host_leak_name = "std.sys.SystemEnv"
+                host_leak_name = name
             }
         }
-
-        let scan_start: Option<u64> = if !in_ctx {
-            if (try bare.find("WorkerContext")) is .Ok(pos) {
-                let brace_pos = pos + 13u64
-                while brace_pos < bare.len() && is_ws_byte(bare.byte(brace_pos)) {
-                    brace_pos += 1u64
-                }
-                if brace_pos < bare.len() && bare.byte(brace_pos) == 123u8 {
-                    in_ctx = true
-                    ctx_start_line = lineno
-                    ctx_depth = 0i64
-                    ctx_has_isolated = code.contains("isolated: true")
-                    .Some(brace_pos)
-                } else {
-                    .None
-                }
-            } else {
-                .None
-            }
-        } else {
+        let scan_start: Option<u64> = if in_ctx {
             if code.contains("isolated: true") { ctx_has_isolated = true }
             .Some(0u64)
+        } else if find_worker_ctx_brace(bare) is .Some(brace_pos) {
+            in_ctx = true
+            ctx_start_line = lineno
+            ctx_depth = 0i64
+            ctx_has_isolated = code.contains("isolated: true")
+            .Some(brace_pos)
+        } else {
+            .None
         }
-        if scan_start is .Some(start) {
-            for j in start..bare.len() {
-                let b = bare.byte(j)
-                if b == 123u8 { ctx_depth += 1i64 }
-                else if b == 125u8 {
-                    ctx_depth -= 1i64
-                    if ctx_depth == 0i64 {
-                        if !ctx_has_isolated {
-                            errors.push("$rel:$ctx_start_line: `WorkerContext` literal in test must set `isolated: true`")
-                        }
-                        in_ctx = false
-                        break
-                    }
-                }
+        if scan_start is .Some(start) && step_ctx_depth(bare, start, mut ctx_depth) {
+            if !ctx_has_isolated {
+                errors.push("$rel:$ctx_start_line: `WorkerContext` literal in test must set `isolated: true`")
             }
+            in_ctx = false
         }
     }
     if calls_worker && host_leak_line > 0u64 {

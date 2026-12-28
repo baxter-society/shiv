@@ -273,6 +273,43 @@ priv fn pull_str_vec(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
     out
 }
 
+priv fn pull_donation_link(mut p: std.json.Pull) -> Option<DonationLink> fails { std.json.Bad } {
+    if p.peek_kind()? != .Object {
+        p.skip_value()?
+        return .None
+    }
+    let link_url: Option<str> = .None
+    let link_plat: Option<str> = .None
+    p.enter_object()?
+    loop () {
+        let .Some(lk) = p.next_field_key()? else { break }
+        if std.json.key_eq(lk, "url") {
+            link_url = pull_opt_str(mut p)?
+        } else if std.json.key_eq(lk, "platform") {
+            link_plat = pull_opt_str(mut p)?
+        } else {
+            p.skip_value()?
+        }
+        continue()
+    }
+    .Some(DonationLink { url: link_url, platform: link_plat })
+}
+
+priv fn append_donation_links(mut p: std.json.Pull, mut links: Vec<DonationLink>) fails { std.json.Bad } {
+    if p.peek_kind()? != .Array {
+        p.skip_value()?
+        return
+    }
+    p.enter_array()?
+    loop () {
+        let .Some(_) = p.next_elem_kind()? else { break }
+        if pull_donation_link(mut p)? is .Some(link) {
+            links.push(link)
+        }
+        continue()
+    }
+}
+
 priv fn pull_metadata(mut p: std.json.Pull) -> Option<ModMetadata> fails { std.json.Bad } {
     if p.peek_kind()? != .Object {
         p.skip_value()?
@@ -282,37 +319,126 @@ priv fn pull_metadata(mut p: std.json.Pull) -> Option<ModMetadata> fails { std.j
     p.enter_object()?
     loop () {
         let .Some(key_raw) = p.next_field_key()? else { break }
-        if std.json.key_eq(key_raw, "donationLinks") && p.peek_kind()? == .Array {
-            p.enter_array()?
-            loop () {
-                let .Some(ek) = p.next_elem_kind()? else { break }
-                if ek == .Object {
-                    let link_url: Option<str> = .None
-                    let link_plat: Option<str> = .None
-                    p.enter_object()?
-                    loop () {
-                        let .Some(lk) = p.next_field_key()? else { break }
-                        if std.json.key_eq(lk, "url") {
-                            link_url = pull_opt_str(mut p)?
-                        } else if std.json.key_eq(lk, "platform") {
-                            link_plat = pull_opt_str(mut p)?
-                        } else {
-                            p.skip_value()?
-                        }
-                        continue()
-                    }
-                    links.push(DonationLink { url: link_url, platform: link_plat })
-                } else {
-                    p.skip_value()?
-                }
-                continue()
-            }
+        if std.json.key_eq(key_raw, "donationLinks") {
+            append_donation_links(mut p, mut links)?
         } else {
             p.skip_value()?
         }
         continue()
     }
     if links.is_empty() { .None } else { .Some(ModMetadata { donation_links: links }) }
+}
+
+@derive(Copy)
+priv enum ModField {
+    Id,
+    RemoteId,
+    Name,
+    Description,
+    RemoteUrl,
+    Category,
+    Author,
+    Likes,
+    DownloadCount,
+    Downloadable,
+    Images,
+    ThumbnailUrl,
+    Hero,
+    IsAudio,
+    IsWip,
+    IsNsfw,
+    RemoteAddedAt,
+    RemoteUpdatedAt,
+    FilesUpdatedAt,
+    ModAuthorId,
+    Metadata,
+    Unknown,
+}
+
+priv fn classify_mod_core_field(k: [u8]) -> ModField {
+    if std.json.key_eq(k, "id") { return .Id }
+    if std.json.key_eq(k, "remoteId") { return .RemoteId }
+    if std.json.key_eq(k, "name") { return .Name }
+    if std.json.key_eq(k, "description") { return .Description }
+    if std.json.key_eq(k, "remoteUrl") { return .RemoteUrl }
+    if std.json.key_eq(k, "category") { return .Category }
+    if std.json.key_eq(k, "author") { return .Author }
+    .Unknown
+}
+
+priv fn classify_mod_extra_field(k: [u8]) -> ModField {
+    if std.json.key_eq(k, "likes") { return .Likes }
+    if std.json.key_eq(k, "downloadCount") { return .DownloadCount }
+    if std.json.key_eq(k, "downloadable") { return .Downloadable }
+    if std.json.key_eq(k, "images") { return .Images }
+    if std.json.key_eq(k, "thumbnailUrl") { return .ThumbnailUrl }
+    if std.json.key_eq(k, "hero") { return .Hero }
+    if std.json.key_eq(k, "isAudio") { return .IsAudio }
+    if std.json.key_eq(k, "isWip") { return .IsWip }
+    if std.json.key_eq(k, "isNSFW") { return .IsNsfw }
+    if std.json.key_eq(k, "remoteAddedAt") { return .RemoteAddedAt }
+    if std.json.key_eq(k, "remoteUpdatedAt") { return .RemoteUpdatedAt }
+    if std.json.key_eq(k, "filesUpdatedAt") { return .FilesUpdatedAt }
+    if std.json.key_eq(k, "modAuthorId") { return .ModAuthorId }
+    if std.json.key_eq(k, "metadata") { return .Metadata }
+    .Unknown
+}
+
+priv fn classify_mod_field(k: [u8]) -> ModField {
+    let f: ModField = classify_mod_core_field(k)
+    match f {
+        .Unknown => classify_mod_extra_field(k),
+        _ => f,
+    }
+}
+
+@derive(Copy)
+priv struct RequiredModFields {
+    has_id: bool = false,
+    has_remote_id: bool = false,
+    has_name: bool = false,
+    valid: bool = true,
+}
+
+priv fn apply_mod_field(
+    mut p: std.json.Pull,
+    field: ModField,
+    mut m: ModDto,
+    mut req: RequiredModFields,
+) fails { std.json.Bad } {
+    match field {
+        .Id => match pull_opt_str(mut p)? {
+            .Some(s) => { m.id = s; req.has_id = true },
+            .None => { req.valid = false },
+        },
+        .RemoteId => match pull_opt_str(mut p)? {
+            .Some(s) => { m.remote_id = s; req.has_remote_id = true },
+            .None => { req.valid = false },
+        },
+        .Name => match pull_opt_str(mut p)? {
+            .Some(s) => { m.name = s; req.has_name = true },
+            .None => { req.valid = false },
+        },
+        .Description => { m.description = pull_opt_str(mut p)? },
+        .RemoteUrl => { m.remote_url = pull_opt_str(mut p)? },
+        .Category => { m.category = pull_opt_str(mut p)? },
+        .Author => { m.author = pull_opt_str(mut p)? },
+        .Likes => { m.likes = pull_u64_or_zero(mut p)? },
+        .DownloadCount => { m.download_count = pull_u64_or_zero(mut p)? },
+        .Downloadable => { m.downloadable = pull_bool_or_false(mut p)? },
+        .Images => { m.images = pull_str_vec(mut p)? },
+        .ThumbnailUrl => { m.thumbnail_url = pull_opt_str(mut p)? },
+        .Hero => { m.hero = pull_opt_str(mut p)? },
+        .IsAudio => { m.is_audio = pull_bool_or_false(mut p)? },
+        .IsWip => { m.is_wip = pull_bool_or_false(mut p)? },
+        .IsNsfw => { m.is_nsfw = pull_bool_or_false(mut p)? },
+        .RemoteAddedAt => { m.remote_added_at = pull_opt_str(mut p)? },
+        .RemoteUpdatedAt => { m.remote_updated_at = pull_opt_str(mut p)? },
+        .FilesUpdatedAt => { m.files_updated_at = pull_opt_str(mut p)? },
+        .ModAuthorId => { m.mod_author_id = pull_opt_str(mut p)? },
+        .Metadata => { m.metadata = pull_metadata(mut p)? },
+        .Unknown => { p.skip_value()? },
+    }
 }
 
 /// Parse one `ModDto` from a streaming `Pull` parser positioned at an object.
@@ -323,70 +449,15 @@ priv fn pull_mod_dto(mut p: std.json.Pull) -> Option<ModDto> fails { std.json.Ba
         return .None
     }
     let m: ModDto = ModDto {}
-    let has_id: bool = false
-    let has_remote_id: bool = false
-    let has_name: bool = false
-    let valid: bool = true
+    let req: RequiredModFields = RequiredModFields {}
     p.enter_object()?
     loop () {
         let .Some(k) = p.next_field_key()? else { break }
-        if std.json.key_eq(k, "id") {
-            match pull_opt_str(mut p)? {
-                .Some(s) => { m.id = s; has_id = true },
-                .None => { valid = false },
-            }
-        } else if std.json.key_eq(k, "remoteId") {
-            match pull_opt_str(mut p)? {
-                .Some(s) => { m.remote_id = s; has_remote_id = true },
-                .None => { valid = false },
-            }
-        } else if std.json.key_eq(k, "name") {
-            match pull_opt_str(mut p)? {
-                .Some(s) => { m.name = s; has_name = true },
-                .None => { valid = false },
-            }
-        } else if std.json.key_eq(k, "description") {
-            m.description = pull_opt_str(mut p)?
-        } else if std.json.key_eq(k, "remoteUrl") {
-            m.remote_url = pull_opt_str(mut p)?
-        } else if std.json.key_eq(k, "category") {
-            m.category = pull_opt_str(mut p)?
-        } else if std.json.key_eq(k, "author") {
-            m.author = pull_opt_str(mut p)?
-        } else if std.json.key_eq(k, "likes") {
-            m.likes = pull_u64_or_zero(mut p)?
-        } else if std.json.key_eq(k, "downloadCount") {
-            m.download_count = pull_u64_or_zero(mut p)?
-        } else if std.json.key_eq(k, "downloadable") {
-            m.downloadable = pull_bool_or_false(mut p)?
-        } else if std.json.key_eq(k, "images") {
-            m.images = pull_str_vec(mut p)?
-        } else if std.json.key_eq(k, "thumbnailUrl") {
-            m.thumbnail_url = pull_opt_str(mut p)?
-        } else if std.json.key_eq(k, "hero") {
-            m.hero = pull_opt_str(mut p)?
-        } else if std.json.key_eq(k, "isAudio") {
-            m.is_audio = pull_bool_or_false(mut p)?
-        } else if std.json.key_eq(k, "isWip") {
-            m.is_wip = pull_bool_or_false(mut p)?
-        } else if std.json.key_eq(k, "isNSFW") {
-            m.is_nsfw = pull_bool_or_false(mut p)?
-        } else if std.json.key_eq(k, "remoteAddedAt") {
-            m.remote_added_at = pull_opt_str(mut p)?
-        } else if std.json.key_eq(k, "remoteUpdatedAt") {
-            m.remote_updated_at = pull_opt_str(mut p)?
-        } else if std.json.key_eq(k, "filesUpdatedAt") {
-            m.files_updated_at = pull_opt_str(mut p)?
-        } else if std.json.key_eq(k, "modAuthorId") {
-            m.mod_author_id = pull_opt_str(mut p)?
-        } else if std.json.key_eq(k, "metadata") {
-            m.metadata = pull_metadata(mut p)?
-        } else {
-            p.skip_value()?
-        }
+        let field: ModField = classify_mod_field(k)
+        apply_mod_field(mut p, field, mut m, mut req)?
         continue()
     }
-    if valid && has_id && has_remote_id && has_name { .Some(m) } else { .None }
+    if req.valid && req.has_id && req.has_remote_id && req.has_name { .Some(m) } else { .None }
 }
 
 /// Zero-DOM streaming parser for `GET /v2/mods` JSON arrays.

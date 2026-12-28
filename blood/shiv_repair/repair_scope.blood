@@ -7,6 +7,39 @@ pub struct RepairScope {
     protected: Map<str, Vec<str>>
 }
 
+priv fn scope_should_protect_path(
+    resources: ResourceSnapshot,
+    path: str,
+    mod_id: str,
+) -> bool needs { std.sys.Fs } {
+    // Merged tables combine providers; binary assets follow the winning provider.
+    if is_localization_path(path) || is_mergeable_compiled_data_path(path) {
+        return true
+    }
+    let .Some(prov) = resources.provider(path) else { return true }
+    let .Some(mid) = prov.mod_id else { return true }
+    mid == mod_id
+}
+
+priv fn protect_mod_entries(
+    mut protected: Map<str, Vec<str>>,
+    resources: ResourceSnapshot,
+    input: LocalizationModInput,
+) needs { std.sys.Fs } {
+    for vpk in input.vpks {
+        for raw in resources.list_mod_entries(vpk) {
+            if source2.normalize_resource_path(raw).is_none() { continue }
+            let path = normalize_rel_path(raw)
+            if !scope_should_protect_path(resources, path, input.mod_id) { continue }
+            let list = protected.get_cloned(path) ?? []
+            if !vec_contains_str(list.view_of(), input.mod_id) {
+                list.push(input.mod_id.clone())
+            }
+            protected.insert(path, list)
+        }
+    }
+}
+
 pub fn RepairScope.new(
     mods: [LocalizationModInput],
     enabled_mod_ids: Set<str>,
@@ -15,26 +48,7 @@ pub fn RepairScope.new(
     let protected: Map<str, Vec<str>> = Map.new()
     for input in mods {
         if enabled_mod_ids.contains(input.mod_id) { continue }
-        for vpk in input.vpks {
-            let entries = resources.list_mod_entries(vpk)
-            for raw in entries {
-                if source2.normalize_resource_path(raw).is_none() { continue }
-                let path = normalize_rel_path(raw)
-                // Merged tables combine providers; binary assets follow the winning provider.
-                if !is_localization_path(path) && !is_mergeable_compiled_data_path(path) {
-                    if resources.provider(path) is .Some(prov) {
-                        if prov.mod_id is .Some(mid) {
-                            if mid != input.mod_id { continue }
-                        }
-                    }
-                }
-                let list = protected.get_cloned(path) ?? []
-                if !vec_contains_str(list.view_of(), input.mod_id) {
-                    list.push(input.mod_id.clone())
-                }
-                protected.insert(path, list)
-            }
-        }
+        protect_mod_entries(mut protected, resources, input)
     }
     RepairScope { enabled_mod_ids: enabled_mod_ids.clone(), protected }
 }

@@ -295,6 +295,29 @@ priv fn allocate_unique_id(base_candidate: str, mut used: Set<str>) -> str {
     candidate
 }
 
+priv fn ensure_migrated_fallback_profile(
+    paths: GamePaths,
+    was_link: bool,
+    mut order: Vec<str>,
+    mut used_ids: Set<str>,
+    permit: InstallPermit,
+) -> () needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
+    if was_link && !order.is_empty() { return () }
+    let live_mods = list_mods_across_shards(paths.addons) catch { err => { let _ = err; [] } }
+    if !order.is_empty() && live_mods.is_empty() { return () }
+    let (base, label) = if order.is_empty() { (DEFAULT_PROFILE_ID, "Default") } else { ("recovered", "Recovered") }
+    let pid = allocate_unique_id(base, mut used_ids)
+    let doc = ModProfileDoc.new(label)
+    let now = rfc3339_utc_now()
+    let last_used: Option<str> = if order.is_empty() { .Some(now.clone()) } else { .None }
+    doc.set_shiv_extension(ShivExtension {
+        local: .Some(LocalProfileState { id: pid.clone(), created_at: .Some(now), last_used })
+    }) catch { err => fail .ModProfile { err } }
+    store_write_profile_doc(paths, pid, doc)?
+    let _ = capture_live_into_profile(paths, pid, permit)?
+    order.push(pid)
+}
+
 priv fn legacy_migrate_locked(
     paths: GamePaths,
     root: str,
@@ -326,31 +349,7 @@ priv fn legacy_migrate_locked(
             order.push(new_id)
         }
     }
-
-    if !was_link || order.is_empty() {
-        let live_mods = list_mods_across_shards(paths.addons) catch { err => { let _ = err; [] } }
-        if order.is_empty() {
-            let def_id = allocate_unique_id(DEFAULT_PROFILE_ID, mut used_ids)
-            let doc = ModProfileDoc.new("Default")
-            let now = rfc3339_utc_now()
-            doc.set_shiv_extension(ShivExtension {
-                local: .Some(LocalProfileState { id: def_id.clone(), created_at: .Some(now.clone()), last_used: .Some(now) })
-            }) catch { err => fail .ModProfile { err } }
-            store_write_profile_doc(paths, def_id, doc)?
-            let _ = capture_live_into_profile(paths, def_id, permit)?
-            order.push(def_id)
-        } else if !live_mods.is_empty() {
-            let rec_id = allocate_unique_id("recovered", mut used_ids)
-            let doc = ModProfileDoc.new("Recovered")
-            doc.set_shiv_extension(ShivExtension {
-                local: .Some(LocalProfileState { id: rec_id.clone(), created_at: .Some(rfc3339_utc_now()) })
-            }) catch { err => fail .ModProfile { err } }
-            store_write_profile_doc(paths, rec_id, doc)?
-            let _ = capture_live_into_profile(paths, rec_id, permit)?
-            order.push(rec_id)
-        }
-    }
-
+    ensure_migrated_fallback_profile(paths, was_link, mut order, mut used_ids, permit)?
     let active_id: str = match linked_id {
         .Some(old) => id_map.lookup(old) ?? order[0u64].clone()
         .None => if order.contains(DEFAULT_PROFILE_ID) { DEFAULT_PROFILE_ID } else { order[0u64].clone() }
@@ -881,6 +880,53 @@ priv fn live_mod_id(installed: InstalledMod) -> Option<str> {
     .Some("file:${strip_disabled_ext(path_basename(installed.vpks[0u64].file))}")
 }
 
+priv fn set_live_mod_enabled(addons: str, mod_id: str, enabled: bool) -> bool needs { std.sys.Fs } fails { ProfileError } {
+    let found = false
+    let shards = existing_shards(addons)
+    for s in 0u64..shards.len() {
+        let mods = list_mods(shards[s].path) catch { err => { let _ = err; continue } }
+        for i in 0u64..mods.len() {
+            if live_mod_id(mods[i]) != .Some(mod_id.clone()) { continue }
+            for v in 0u64..mods[i].vpks.len() {
+                set_enabled(mods[i].vpks[v], enabled) catch { e => fail .Addons { err: e } }
+            }
+            found = true
+        }
+    }
+    found
+}
+
+priv fn update_doc_mod_enabled(
+    paths: GamePaths,
+    profile_id: str,
+    mod_id: str,
+    enabled: bool,
+    require_found: bool,
+) -> () needs { std.sys.Fs } fails { ProfileError } {
+    let doc = match (try store_read_profile_doc(paths, profile_id)) {
+        .Ok(d) => d
+        .Err(e) => if require_found { fail e } else { return () }
+    }
+    let ext = doc.shiv_extension() ?? ShivExtension.empty()
+    let .Some(loc_ref) = ext.local else {
+        if require_found { fail .ModNotFound { mod_id: mod_id.clone() } }
+        return ()
+    }
+    let loc = loc_ref.clone()
+    let found = false
+    for i in 0u64..loc.mods.len() {
+        if loc.mods[i].mod_id == mod_id { loc.mods[i].enabled = enabled; found = true }
+    }
+    if require_found && !found { fail .ModNotFound { mod_id: mod_id.clone() } }
+    ext.local = .Some(loc)
+    if require_found {
+        doc.set_shiv_extension(ext) catch { e => fail .ModProfile { err: e } }
+        store_write_profile_doc(paths, profile_id, doc)?
+    } else if ((try doc.set_shiv_extension(ext))) is .Ok(_) {
+        store_write_profile_doc(paths, profile_id, doc)?
+    }
+}
+
 pub fn profiles_set_mod_enabled(
     paths: GamePaths,
     profile_id: str,
@@ -892,48 +938,12 @@ pub fn profiles_set_mod_enabled(
         let profiles = load_with_permit(paths, .Some(g.permit()))?
         let _ = find_profile(profiles, profile_id)?
         if profiles.active == profile_id {
-            let found = false
-            let shards = existing_shards(paths.addons)
-            for s in 0u64..shards.len() {
-                let mods = list_mods(shards[s].path) catch { err => { let _ = err; continue } }
-                for i in 0u64..mods.len() {
-                    if live_mod_id(mods[i]) == .Some(mod_id.clone()) {
-                        for v in 0u64..mods[i].vpks.len() {
-                            set_enabled(mods[i].vpks[v], enabled) catch { e => fail .Addons { err: e } }
-                        }
-                        found = true
-                    }
-                }
+            if !set_live_mod_enabled(paths.addons, mod_id, enabled)? {
+                fail .ModNotFound { mod_id: mod_id.clone() }
             }
-            if !found { fail .ModNotFound { mod_id: mod_id.clone() } }
-            if ((try store_read_profile_doc(paths, profile_id))) is .Ok(doc) {
-                let ext = doc.shiv_extension() ?? ShivExtension.empty()
-                if (ext.local) is .Some(loc_ref) {
-                    let loc = loc_ref.clone()
-                    for i in 0u64..loc.mods.len() {
-                        if loc.mods[i].mod_id == mod_id { loc.mods[i].enabled = enabled }
-                    }
-                    ext.local = .Some(loc)
-                    if ((try doc.set_shiv_extension(ext))) is .Ok(_) {
-                        store_write_profile_doc(paths, profile_id, doc)?
-                    }
-                }
-            }
+            update_doc_mod_enabled(paths, profile_id, mod_id, enabled, false)?
         } else {
-            let doc = store_read_profile_doc(paths, profile_id)?
-            let ext = doc.shiv_extension() ?? ShivExtension.empty()
-            let .Some(loc) = ext.local else { fail .ModNotFound { mod_id: mod_id.clone() } }
-            let found = false
-            for i in 0u64..loc.mods.len() {
-                if loc.mods[i].mod_id == mod_id {
-                    loc.mods[i].enabled = enabled
-                    found = true
-                }
-            }
-            if !found { fail .ModNotFound { mod_id: mod_id.clone() } }
-            ext.local = .Some(loc)
-            doc.set_shiv_extension(ext) catch { e => fail .ModProfile { err: e } }
-            store_write_profile_doc(paths, profile_id, doc)?
+            update_doc_mod_enabled(paths, profile_id, mod_id, enabled, true)?
         }
     }
     g.release()
@@ -960,45 +970,52 @@ priv fn sort_summary_entries(mut mods: Vec<ProfileModEntry>) {
     }
 }
 
+priv fn pick_version_label(label: Option<str>, version: Option<str>) -> Option<str> {
+    if label is .Some(vl) && !vl.is_empty() { return .Some(vl.clone()) }
+    version.clone()
+}
+
+priv fn live_mod_summary_entry(m: InstalledMod) -> (ProfileModEntry, bool, u64) needs { std.sys.Fs } {
+    let enabled = false
+    let pak_numbers: Vec<u32> = []
+    let mod_bytes: u64 = 0u64
+    for j in 0u64..m.vpks.len() {
+        let v = m.vpks[j]
+        if v.enabled { enabled = true }
+        if (v.pak) is .Some(p) && !pak_numbers.contains(p) { pak_numbers.push(p) }
+        if ((try std.sys.Fs.lstat(v.file))) is .Ok(st) { mod_bytes += st.len }
+        for c in 0u64..v.chunks.len() {
+            if ((try std.sys.Fs.lstat(v.chunks[c]))) is .Ok(cst) { mod_bytes += cst.len }
+        }
+    }
+    pak_numbers.sort()
+    let entry = match m.sidecar {
+        .Some(sc_ref) => {
+            let sc = sc_ref.clone()
+            ProfileModEntry {
+                mod_id: sc.mod_id, name: sc.name, version: pick_version_label(sc.version_label, sc.version),
+                enabled, pak_numbers, size_bytes: mod_bytes, source_name: sc.source,
+                is_audio: is_audio_category(sc.category),
+            }
+        }
+        .None => {
+            let stem = strip_disabled_ext(if m.vpks.is_empty() { "" } else { path_basename(m.vpks[0u64].file) })
+            ProfileModEntry { mod_id: "file:$stem", name: stem, enabled, pak_numbers, size_bytes: mod_bytes }
+        }
+    }
+    (entry, enabled, mod_bytes)
+}
+
 priv fn summary_from_live(paths: GamePaths, gameinfo: Option<ProfileGameinfo>) -> ProfileSummary needs { std.sys.Fs } {
     let grouped = list_mods_across_shards(paths.addons) catch { err => { let _ = err; [] } }
     let mods: Vec<ProfileModEntry> = []
     let enabled_mods: u64 = 0u64
     let total_bytes: u64 = 0u64
     for i in 0u64..grouped.len() {
-        let m = grouped[i]
-        let enabled = false
-        let pak_numbers: Vec<u32> = []
-        let mod_bytes: u64 = 0u64
-        for j in 0u64..m.vpks.len() {
-            let v = m.vpks[j]
-            if v.enabled { enabled = true }
-            if (v.pak) is .Some(p) { if !pak_numbers.contains(p) { pak_numbers.push(p) } }
-            if ((try std.sys.Fs.lstat(v.file))) is .Ok(st) { mod_bytes += st.len }
-            for c in 0u64..v.chunks.len() {
-                if ((try std.sys.Fs.lstat(v.chunks[c]))) is .Ok(cst) { mod_bytes += cst.len }
-            }
-        }
+        let (entry, enabled, mod_bytes) = live_mod_summary_entry(grouped[i])
         if enabled { enabled_mods += 1u64 }
-        pak_numbers.sort()
         total_bytes += mod_bytes
-        match m.sidecar {
-            .Some(sc_ref) => {
-                let sc = sc_ref.clone()
-                let ver: Option<str> = match sc.version_label {
-                    .Some(vl) => if !vl.is_empty() { Option.Some(vl.clone()) } else { sc.version.clone() }
-                    .None => sc.version.clone()
-                }
-                mods.push(ProfileModEntry {
-                    mod_id: sc.mod_id, name: sc.name, version: ver, enabled, pak_numbers,
-                    size_bytes: mod_bytes, source_name: sc.source, is_audio: is_audio_category(sc.category),
-                })
-            }
-            .None => {
-                let stem = strip_disabled_ext(if m.vpks.is_empty() { "" } else { path_basename(m.vpks[0u64].file) })
-                mods.push(ProfileModEntry { mod_id: "file:$stem", name: stem, enabled, pak_numbers, size_bytes: mod_bytes })
-            }
-        }
+        mods.push(entry)
     }
     sort_summary_entries(mut mods)
     ProfileSummary { total_mods: mods.len(), enabled_mods, total_bytes, mods, gameinfo: gameinfo.clone() }
@@ -1095,6 +1112,61 @@ pub fn export_portable(
     export_portable_selected(paths, id, remote_of, .None, include_gameinfo, include_crosshair)?
 }
 
+priv fn resolve_portable_vpk_stem(origin: PortableOrigin, rec: LocalModRecord) -> Option<str> {
+    if (origin.original_file_name) is .Some(on) {
+        if (safe_vpk_stem_from(on)) is .Some(st) { return .Some(st) }
+    }
+    let .Some(fl) = rec.install.files else { return .None }
+    for f in 0u64..fl.len() {
+        if (safe_vpk_stem_from(fl[f])) is .Some(st) { return .Some(st) }
+    }
+    .None
+}
+
+priv fn filter_selected_local_mods(raw_local: [LocalModRecord], selected_mod_ids: Option<Set<str>>) -> Vec<LocalModRecord> {
+    let local_mods: Vec<LocalModRecord> = []
+    for i in 0u64..raw_local.len() {
+        let rec = raw_local[i]
+        if selected_mod_ids is .Some(allowed) && !allowed.contains(rec.mod_id) { continue }
+        local_mods.push(rec.clone())
+    }
+    local_mods
+}
+
+priv fn build_portable_mods(
+    local_mods: [LocalModRecord],
+    remote_of: |str| -> Option<PortableOrigin>,
+) -> (Vec<PortableMod>, Vec<str>, Map<str, str>) {
+    let portable_mods: Vec<PortableMod> = []
+    let warnings: Vec<str> = []
+    let integrity: Map<str, str> = Map.new()
+    for i in 0u64..local_mods.len() {
+        let rec = local_mods[i]
+        let .Some(origin) = remote_of(rec.mod_id) else {
+            warnings.push("${rec.name}: omitted (local or non-GameBanana mod)")
+            continue
+        }
+        if origin.submission_id == 0u64 {
+            warnings.push("${rec.name}: omitted (local or non-GameBanana mod)")
+            continue
+        }
+        if !rec.blobs.is_empty() { integrity.insert(std.text.show(origin.submission_id), rec.blobs[0u64].dir_blob.clone()) }
+        let vpk_stem = resolve_portable_vpk_stem(origin, rec)
+        let vpk_index: Option<u32> = if vpk_stem.is_some() { .Some(0u32) } else { .None }
+        portable_mods.push(PortableMod {
+            source: "gamebanana"
+            mod_ref: .GameBanana {
+                submission_id: origin.submission_id, file_id: origin.file_id ?? 0u64,
+                section: .Some(if origin.is_audio { "Sound" } else { "Mod" }), vpk_index, vpk_stem,
+            }
+            enabled: rec.enabled
+            priority: portable_mods.len().to_u32()
+            hint: .Some(ModHint { name: .Some(rec.name.clone()), category: rec.catalog.category.clone(), hero: rec.catalog.hero.clone(), thumbnail_url: rec.catalog.thumbnail_url.clone(), file_label: origin.file_label })
+        })
+    }
+    (portable_mods, warnings, integrity)
+}
+
 pub fn export_portable_selected(
     paths: GamePaths,
     id: str,
@@ -1114,51 +1186,8 @@ pub fn export_portable_selected(
     g.release()
     let source_doc = source_res?
     let ext = source_doc.shiv_extension() ?? ShivExtension.empty()
-    let raw_local = doc_local_mods(source_doc)
-    let local_mods: Vec<LocalModRecord> = []
-    for i in 0u64..raw_local.len() {
-        let rec = raw_local[i]
-        if selected_mod_ids is .Some(allowed) { if !allowed.contains(rec.mod_id) { continue } }
-        local_mods.push(rec.clone())
-    }
-
-    let portable_mods: Vec<PortableMod> = []
-    let warnings: Vec<str> = []
-    let integrity: Map<str, str> = Map.new()
-    for i in 0u64..local_mods.len() {
-        let rec = local_mods[i]
-        let .Some(origin) = remote_of(rec.mod_id) else {
-            warnings.push("${rec.name}: omitted (local or non-GameBanana mod)")
-            continue
-        }
-        if origin.submission_id == 0u64 {
-            warnings.push("${rec.name}: omitted (local or non-GameBanana mod)")
-            continue
-        }
-        if !rec.blobs.is_empty() { integrity.insert(std.text.show(origin.submission_id), rec.blobs[0u64].dir_blob.clone()) }
-        let vpk_stem: Option<str> = match origin.original_file_name { .Some(on) => safe_vpk_stem_from(on), .None => .None }
-        if vpk_stem.is_none() {
-            if (rec.install.files) is .Some(fl) {
-                for f in 0u64..fl.len() {
-                    if (safe_vpk_stem_from(fl[f])) is .Some(st) {
-                        vpk_stem = .Some(st)
-                        break
-                    }
-                }
-            }
-        }
-        let vpk_index: Option<u32> = if vpk_stem.is_some() { .Some(0u32) } else { .None }
-        portable_mods.push(PortableMod {
-            source: "gamebanana"
-            mod_ref: .GameBanana {
-                submission_id: origin.submission_id, file_id: origin.file_id ?? 0u64,
-                section: .Some(if origin.is_audio { "Sound" } else { "Mod" }), vpk_index, vpk_stem,
-            }
-            enabled: rec.enabled
-            priority: portable_mods.len().to_u32()
-            hint: .Some(ModHint { name: .Some(rec.name.clone()), category: rec.catalog.category.clone(), hero: rec.catalog.hero.clone(), thumbnail_url: rec.catalog.thumbnail_url.clone(), file_label: origin.file_label })
-        })
-    }
+    let local_mods = filter_selected_local_mods(doc_local_mods(source_doc).view_of(), selected_mod_ids)
+    let (portable_mods, warnings, integrity) = build_portable_mods(local_mods.view_of(), remote_of)
 
     let out = ModProfileDoc {
         format: MODPROFILE_FORMAT, schema_version: MODPROFILE_SCHEMA_VERSION, game: GameIdentity.deadlock(),

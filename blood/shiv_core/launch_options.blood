@@ -143,9 +143,15 @@ pub fn read_launch_options_vdf(text: str) -> Option<str> {
     .None
 }
 
+priv fn is_launch_options_pair(t: str) -> bool {
+    let .Some(pair) = kv_extract_quoted_pair(t) else { return false }
+    eq_ascii_ci(pair.0, "LaunchOptions")
+}
+
 /// Surgically patch or insert Deadlock's `LaunchOptions` in `localconfig.vdf` text.
 pub fn patch_launch_options_vdf(text: str, new_value: str) -> str fails { LaunchOptionsError } {
     let escaped = escape_vdf_string(new_value)
+    let launch_line = "\t\t\t\t\t\t\"LaunchOptions\"\t\t\"$escaped\""
     let lines = text.lines()
     let out: Vec<str> = []
     let stack: Vec<str> = []
@@ -163,7 +169,7 @@ pub fn patch_launch_options_vdf(text: str, new_value: str) -> str fails { Launch
         }
         if t == "}" {
             if is_deadlock_apps_path(stack.view_of()) && !patched {
-                out.push("\t\t\t\t\t\t\"LaunchOptions\"\t\t\"$escaped\"")
+                out.push(launch_line.clone())
                 patched = true
             }
             if !stack.is_empty() {
@@ -175,20 +181,13 @@ pub fn patch_launch_options_vdf(text: str, new_value: str) -> str fails { Launch
             out.push(line)
             continue
         }
-        if is_deadlock_apps_path(stack.view_of()) {
-            if (kv_extract_quoted_pair(t)) is .Some(pair) {
-                if eq_ascii_ci(pair.0, "LaunchOptions") {
-                    out.push("\t\t\t\t\t\t\"LaunchOptions\"\t\t\"$escaped\"")
-                    patched = true
-                    continue
-                }
-            }
-            pending_key = extract_single_quoted_key(t)
-            out.push(line)
-        } else {
-            pending_key = extract_single_quoted_key(t)
-            out.push(line)
+        if is_deadlock_apps_path(stack.view_of()) && is_launch_options_pair(t) {
+            out.push(launch_line.clone())
+            patched = true
+            continue
         }
+        pending_key = extract_single_quoted_key(t)
+        out.push(line)
     }
     if !patched {
         fail .Malformed { detail: "Deadlock app entry $LAUNCH_DEADLOCK_APP_ID not found in localconfig.vdf" }
@@ -218,6 +217,39 @@ pub fn is_steam_running() -> bool needs { std.sys.Fs } {
     any_steam_process(names.view_of())
 }
 
+priv fn localconfig_path_for_account(userdata: str, aid: u32) -> str {
+    std.path.join(std.path.join(std.path.join(userdata, "$aid"), "config"), "localconfig.vdf")
+}
+
+priv fn find_localconfig_from_loginusers(sdir: str, userdata: str) -> Option<(str, u32)> needs { std.sys.Fs } {
+    let login_path = std.path.join(std.path.join(sdir, "config"), "loginusers.vdf")
+    let .Ok(vdf_text) = (try read_regular_string_limited(login_path, 1_048_576u64)) else { return .None }
+    let accts = parse_loginusers_vdf(vdf_text)
+    for ai in 0u64..accts.len() {
+        let aid = accts[ai].account_id
+        let p = localconfig_path_for_account(userdata, aid)
+        if is_regular_file(p) { return .Some((p, aid)) }
+    }
+    .None
+}
+
+priv fn find_localconfig_by_scan(userdata: str) -> Option<(str, u32)> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(userdata) catch { std.sys.IoError { .. } => return .None }
+    let ids: Vec<u32> = []
+    for ei in 0u64..entries.len() {
+        let name = entries[ei].name
+        if name.is_empty() || !is_all_ascii_digits(name) { continue }
+        let parsed = std.num.parse_u64(name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        if parsed == 0u64 || parsed > std.u32.MAX.to_u64() { continue }
+        let aid = parsed.to_u32()
+        if is_regular_file(localconfig_path_for_account(userdata, aid)) { ids.push(aid) }
+    }
+    if ids.is_empty() { return .None }
+    ids.sort()
+    let aid = ids[0u64]
+    .Some((localconfig_path_for_account(userdata, aid), aid))
+}
+
 /// Locate `<steam_dir>/userdata/<account_id>/config/localconfig.vdf` across `steam_dirs`.
 pub fn find_localconfig_in_dirs(
     steam_dirs: [str],
@@ -228,43 +260,11 @@ pub fn find_localconfig_in_dirs(
         let userdata = std.path.join(sdir, "userdata")
         if !is_dir_path(userdata) { continue }
         if preferred_account_id is .Some(pref) && pref > 0u32 {
-            let p = std.path.join(std.path.join(std.path.join(userdata, "$pref"), "config"), "localconfig.vdf")
-            if is_regular_file(p) {
-                return .Some((p, pref))
-            }
+            let p = localconfig_path_for_account(userdata, pref)
+            if is_regular_file(p) { return .Some((p, pref)) }
         }
-        // Prefer the top-ranked account from loginusers.vdf that has a localconfig.vdf.
-        let login_path = std.path.join(std.path.join(sdir, "config"), "loginusers.vdf")
-        if (try read_regular_string_limited(login_path, 1_048_576u64)) is .Ok(vdf_text) {
-            let accts = parse_loginusers_vdf(vdf_text)
-            for ai in 0u64..accts.len() {
-                let aid = accts[ai].account_id
-                let p = std.path.join(std.path.join(std.path.join(userdata, "$aid"), "config"), "localconfig.vdf")
-                if is_regular_file(p) {
-                    return .Some((p, aid))
-                }
-            }
-        }
-        // Fallback: scan numeric account directories in userdata.
-        let entries = std.sys.Fs.list(userdata) catch { std.sys.IoError { .. } => continue }
-        let ids: Vec<u32> = []
-        for ei in 0u64..entries.len() {
-            let name = entries[ei].name
-            if name.is_empty() || !is_all_ascii_digits(name) { continue }
-            let parsed = std.num.parse_u64(name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
-            if parsed == 0u64 || parsed > std.u32.MAX.to_u64() { continue }
-            let aid = parsed.to_u32()
-            let p = std.path.join(std.path.join(std.path.join(userdata, "$aid"), "config"), "localconfig.vdf")
-            if is_regular_file(p) {
-                ids.push(aid)
-            }
-        }
-        if !ids.is_empty() {
-            ids.sort()
-            let aid = ids[0u64]
-            let p = std.path.join(std.path.join(std.path.join(userdata, "$aid"), "config"), "localconfig.vdf")
-            return .Some((p, aid))
-        }
+        if (find_localconfig_from_loginusers(sdir, userdata)) is .Some(hit) { return .Some(hit) }
+        if (find_localconfig_by_scan(userdata)) is .Some(hit) { return .Some(hit) }
     }
     .None
 }

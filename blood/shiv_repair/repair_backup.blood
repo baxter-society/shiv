@@ -235,6 +235,49 @@ pub fn restore_backup_set(backup: str) -> RestoreOutcome needs { std.sys.Fs } fa
     restore_backup_set_except(backup, [])?
 }
 
+priv fn should_skip_restore(target: str, name: str, skip: [str]) -> bool {
+    for s in skip {
+        if same_file_path(target, name, s) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stage_restore_entry(
+    entry: BackupEntry,
+    files_dir: str,
+    skip: [str],
+    mut staged_pairs: Vec<(str, str)>,
+    mut removals: Vec<str>,
+) needs { std.sys.Fs } fails { RepairError } {
+    let name = bare_file_name(entry.name)?
+    let dest = std.path.join(entry.target, name)
+    if should_skip_restore(entry.target, name, skip) { return }
+    if !entry.existed {
+        if path_exists(dest) { removals.push(dest) }
+        return
+    }
+    let source = std.path.join(files_dir, name)
+    if files_equal(source, dest) { return }
+    std.sys.Fs.make_dir_all(entry.target) catch {
+        e => fail .Io("Failed to create directory ${entry.target}: $e")
+    }
+    let data = std.sys.Fs.read(source) catch {
+        e => fail .Io("Failed to read backup source $source: $e")
+    }
+    let tmp = std.path.join(entry.target, ".shiv-restore-tmp-$name")
+    write_durable_bytes(tmp, data.view_of())?
+    staged_pairs.push((tmp, dest))
+}
+
+priv fn remove_empty_target_dir(target: str) needs { std.sys.Fs } {
+    let .Ok(items) = (try std.sys.Fs.list(target)) else { return }
+    if items.is_empty() {
+        let _ = try std.sys.Fs.remove_tree(target)
+    }
+}
+
 /// Restore every file in `backup` except paths listed in `skip`.
 pub fn restore_backup_set_except(
     backup: str,
@@ -251,39 +294,9 @@ pub fn restore_backup_set_except(
 
     // Stage all replacements beside their targets before committing any rename.
     for entry in index.entries {
-        let name = bare_file_name(entry.name)?
-        let dest = std.path.join(entry.target, name)
-        let should_skip = false
-        for s in skip {
-            if same_file_path(entry.target, name, s) {
-                should_skip = true
-                break
-            }
-        }
-        if should_skip { continue }
-        if !entry.existed {
-            if path_exists(dest) {
-                removals.push(dest)
-            }
-            continue
-        }
-        let source = std.path.join(files_dir, name)
-        if files_equal(source, dest) {
-            continue
-        }
-        std.sys.Fs.make_dir_all(entry.target) catch {
-            e => fail .Io("Failed to create directory ${entry.target}: $e")
-        }
-        let data = std.sys.Fs.read(source) catch {
-            e => fail .Io("Failed to read backup source $source: $e")
-        }
-        let tmp = std.path.join(entry.target, ".shiv-restore-tmp-$name")
-        write_durable_bytes(tmp, data.view_of())?
-        staged_pairs.push((tmp, dest))
+        stage_restore_entry(entry, files_dir, skip, mut staged_pairs, mut removals)?
     }
-
-    for pair in staged_pairs {
-        let (tmp, dest) = pair
+    for (tmp, dest) in staged_pairs {
         std.sys.Fs.rename(tmp, dest) catch {
             e => fail .BackupRestoreFailed("Failed to persist $dest: $e")
         }
@@ -297,13 +310,7 @@ pub fn restore_backup_set_except(
     }
     for entry in index.entries {
         if !entry.target_existed {
-            // Only remove empty directories.
-            let listing = try std.sys.Fs.list(entry.target)
-            if listing is .Ok(items) {
-                if items.is_empty() {
-                    let _ = try std.sys.Fs.remove_tree(entry.target)
-                }
-            }
+            remove_empty_target_dir(entry.target)
         }
     }
     outcome

@@ -271,52 +271,36 @@ priv struct DiscoveredMod {
     pak: Option<u32>
 }
 
-priv fn discover_mods(addons_dir: str) -> Vec<DiscoveredMod> needs { std.sys.Fs } fails { RepairError } {
-    if !is_dir(addons_dir) { return [] }
-    let listed_res = try shiv_core.list_mods_across_shards(addons_dir)
-    if listed_res is .Ok(installed) {
-        let mods: Vec<DiscoveredMod> = []
-        for i in 0u64..installed.len() {
-            let im = installed[i]
-            if im.vpks.is_empty() { continue }
-            let files: Vec<str> = []
-            let vpks: Vec<str> = []
-            let min_pak: Option<u32> = .None
-            let any_enabled = false
-            for j in 0u64..im.vpks.len() {
-                let v = im.vpks[j]
-                let fname = path_file_name(v.file) ?? v.file.clone()
-                files.push(fname)
-                vpks.push(v.file.clone())
-                if v.enabled { any_enabled = true }
-                if v.pak is .Some(p) {
-                    min_pak = match min_pak {
-                        .Some(cur) if cur <= p => .Some(cur)
-                        _ => .Some(p)
-                    }
-                }
+priv fn discovered_mod_from_installed(im: shiv_core.InstalledMod) -> Option<DiscoveredMod> {
+    if im.vpks.is_empty() { return .None }
+    let files: Vec<str> = []
+    let vpks: Vec<str> = []
+    let min_pak: Option<u32> = .None
+    let any_enabled = false
+    for j in 0u64..im.vpks.len() {
+        let v = im.vpks[j]
+        files.push(path_file_name(v.file) ?? v.file.clone())
+        vpks.push(v.file.clone())
+        if v.enabled { any_enabled = true }
+        if v.pak is .Some(p) {
+            min_pak = match min_pak {
+                .Some(cur) if cur <= p => .Some(cur)
+                _ => .Some(p)
             }
-            let (mod_id, name) = match im.sidecar {
-                .Some(sc) => (sc.mod_id.clone(), if sc.name.is_empty() { sc.mod_id.clone() } else { sc.name.clone() })
-                .None => {
-                    let first_file = files[0u64].clone()
-                    let stem = strip_suffix(first_file, DISABLED_EXT) ?? first_file
-                    ("file:$stem", stem)
-                }
-            }
-            mods.push(DiscoveredMod {
-                mod_id,
-                name,
-                files,
-                vpks,
-                enabled: any_enabled,
-                pak: min_pak,
-            })
         }
-        sort_discovered_mods(mut mods)
-        return mods
     }
-    // Fallback if addons listing fails on exotic layouts.
+    let (mod_id, name) = match im.sidecar {
+        .Some(sc) => (sc.mod_id.clone(), if sc.name.is_empty() { sc.mod_id.clone() } else { sc.name.clone() })
+        .None => {
+            let first_file = files[0u64].clone()
+            let stem = strip_suffix(first_file, DISABLED_EXT) ?? first_file
+            ("file:$stem", stem)
+        }
+    }
+    .Some(DiscoveredMod { mod_id, name, files, vpks, enabled: any_enabled, pak: min_pak })
+}
+
+priv fn discover_mods_fallback(addons_dir: str) -> Vec<DiscoveredMod> needs { std.sys.Fs } fails { RepairError } {
     let entries = std.sys.Fs.list(addons_dir) catch {
         e => fail .InvalidInput("Failed to list addons directory $addons_dir: $e")
     }
@@ -324,21 +308,32 @@ priv fn discover_mods(addons_dir: str) -> Vec<DiscoveredMod> needs { std.sys.Fs 
     for entry in entries {
         if !(entry.kind is .File) { continue }
         let lower = ascii_lower(entry.name)
-        if !lower.ends_with("_dir.vpk") && !lower.ends_with("_dir.vpk.disabled") {
-            continue
-        }
+        if !lower.ends_with("_dir.vpk") && !lower.ends_with("_dir.vpk.disabled") { continue }
         let enabled = !lower.ends_with(DISABLED_EXT)
         let stem = strip_suffix(entry.name, DISABLED_EXT) ?? entry.name.clone()
-        let full = std.path.join(addons_dir, entry.name)
-        let pak = parse_pak_number(entry.name)
         mods.push(DiscoveredMod {
             mod_id: "file:$stem",
             name: stem,
             files: [entry.name.clone()],
-            vpks: [full],
+            vpks: [std.path.join(addons_dir, entry.name)],
             enabled,
-            pak,
+            pak: parse_pak_number(entry.name),
         })
+    }
+    sort_discovered_mods(mut mods)
+    mods
+}
+
+priv fn discover_mods(addons_dir: str) -> Vec<DiscoveredMod> needs { std.sys.Fs } fails { RepairError } {
+    if !is_dir(addons_dir) { return [] }
+    let .Ok(installed) = (try shiv_core.list_mods_across_shards(addons_dir)) else {
+        return discover_mods_fallback(addons_dir)?
+    }
+    let mods: Vec<DiscoveredMod> = []
+    for i in 0u64..installed.len() {
+        if discovered_mod_from_installed(installed[i]) is .Some(dm) {
+            mods.push(dm)
+        }
     }
     sort_discovered_mods(mut mods)
     mods
@@ -497,6 +492,26 @@ priv fn is_non_conflicting_vpk_metadata(path: str) -> bool {
     false
 }
 
+priv fn record_vpk_overlap_entries(
+    vpk: str,
+    m: DiscoveredMod,
+    pak: u32,
+    mut providers: Map<str, Vec<ShadowedMod>>,
+) needs { std.sys.Fs } {
+    let .Ok(entries) = (try vpk_parser.VpkParser.parse_directory_from_file(vpk)) else { return }
+    for e in entries {
+        if is_non_conflicting_vpk_metadata(e.full_path) { continue }
+        let norm = normalize_rel_path(e.full_path)
+        let list = providers.get_cloned(norm) ?? []
+        let already = for item in list {
+            if item.mod_id == m.mod_id { break true }
+        } else { false }
+        if already { continue }
+        list.push(ShadowedMod { mod_id: m.mod_id.clone(), name: m.name.clone(), pak })
+        providers.insert(norm, list)
+    }
+}
+
 /// Detect files provided by multiple enabled mod VPKs (`winner` has lowest pak slot).
 pub fn scan_file_overlaps(ctx: RepairContext) -> Vec<FileOverlap> needs { std.sys.Fs } fails { RepairError } {
     let mods = discover_mods(ctx.addons_dir)?
@@ -505,23 +520,11 @@ pub fn scan_file_overlaps(ctx: RepairContext) -> Vec<FileOverlap> needs { std.sy
         if !m.enabled { continue }
         let pak = m.pak ?? std.u32.MAX
         for vpk in m.vpks {
-            let .Ok(entries) = (try vpk_parser.VpkParser.parse_directory_from_file(vpk)) else { continue }
-            for e in entries {
-                if is_non_conflicting_vpk_metadata(e.full_path) { continue }
-                let norm = normalize_rel_path(e.full_path)
-                let list = providers.get_cloned(norm) ?? []
-                let already = for item in list {
-                    if item.mod_id == m.mod_id { break true }
-                } else { false }
-                if already { continue }
-                list.push(ShadowedMod { mod_id: m.mod_id.clone(), name: m.name.clone(), pak })
-                providers.insert(norm, list)
-            }
+            record_vpk_overlap_entries(vpk, m, pak, mut providers)
         }
     }
     let overlaps: Vec<FileOverlap> = []
-    let keys = sorted_map_keys(providers)
-    for path in keys {
+    for path in sorted_map_keys(providers) {
         let .Some(list) = providers.get_view(path) else { continue }
         if list.len() < 2u64 { continue }
         let winner = list[0]
@@ -792,6 +795,81 @@ pub fn apply_with_progress(
     apply_with_permit(ctx, mod_ids, permit, on_progress)?
 }
 
+priv fn read_gameinfo_text(gameinfo_path: str) -> str needs { std.sys.Fs } fails { RepairError } {
+    std.sys.Fs.read_text(gameinfo_path) catch {
+        std.sys.IoError { .. } => fail .Gameinfo("Could not read $gameinfo_path")
+        std.Malformed { .. } => fail .Gameinfo("gameinfo.gi is not valid UTF-8: $gameinfo_path")
+    }
+}
+
+priv fn update_gameinfo_mount(
+    gameinfo_path: str,
+    mount: bool,
+) -> bool needs { std.sys.Fs } fails { RepairError } {
+    if !path_exists(gameinfo_path) { return false }
+    let gi_text = read_gameinfo_text(gameinfo_path)?
+    let next = if mount { with_overlay(gi_text)? } else { without_overlay(gi_text)? }
+    let .Some(updated) = next else { return false }
+    write_atomic_text(gameinfo_path, updated)?
+    true
+}
+
+priv fn apply_empty_overlay_cleanup(
+    ctx: RepairContext,
+    backup_path: str,
+    build: Option<u32>,
+    on_progress: RepairPlanProgress -> (),
+) -> FixReport needs { std.sys.Fs, std.sys.Clock } fails { RepairError } {
+    let ov_vpk = overlay_vpk_path(ctx)
+    let rec_path = receipt_path(ctx)
+    if path_exists(ov_vpk) { let _ = try std.sys.Fs.remove(ov_vpk) }
+    if path_exists(rec_path) { let _ = try std.sys.Fs.remove(rec_path) }
+    let gi_res = try update_gameinfo_mount(ctx.gameinfo_path, false)
+    let gameinfo_changed = match gi_res {
+        .Ok(changed) => changed
+        .Err(err) => {
+            let _ = try restore_backup_set_except(backup_path, [])
+            fail err
+        }
+    }
+    persist_observed_history(ctx, build)
+    let _ = try prune_backups(ctx.backup_dir, KEEP_BACKUPS)
+    on_progress(RepairPlanProgress { stage: .Finalizing, completed: 3u64, total: 3u64 })
+    FixReport {
+        status: .Applied,
+        fixed: [],
+        skipped: [],
+        overlay: .None,
+        gameinfo_changed,
+        backup: .Some(backup_path.clone()),
+        packed_files: 0u64,
+        notes: [],
+    }
+}
+
+priv fn write_overlay_and_mount(
+    ctx: RepairContext,
+    plan: LocalizationOverlayPlan,
+    build: Option<u32>,
+    fixed: [str],
+) -> (u64, bool) needs { std.sys.Fs, std.sys.Clock } fails { RepairError } {
+    let ov_vpk = overlay_vpk_path(ctx)
+    let apply_res = write_overlay_plan(plan, ov_vpk)?
+    let sig = state_signature(ctx)?
+    let fixed_copy: Vec<str> = []
+    for id in fixed { fixed_copy.push(id.clone()) }
+    let receipt = RepairReceipt {
+        revision: REPAIR_REVISION,
+        signature: sig.hash,
+        game_build: build,
+        fixed_mod_ids: fixed_copy,
+        packed_files: apply_res.packed_files,
+    }
+    write_atomic_text(receipt_path(ctx), std.json.encode(receipt))?
+    let gameinfo_changed = update_gameinfo_mount(ctx.gameinfo_path, true)?
+    (apply_res.packed_files, gameinfo_changed)
+}
+
 /// Apply repairs under an already-held `shiv_core.InstallPermit`, enforcing the `ReviewRequired`
 /// conflict gate, atomic backup rollback on partial failure, and `observed-history.bin` learning.
 pub fn apply_with_permit(
@@ -821,37 +899,20 @@ pub fn apply_with_permit(
         for id in mod_ids { skipped.push(id.clone()) }
         on_progress(RepairPlanProgress { stage: .Finalizing, completed: 3u64, total: 3u64 })
         return FixReport {
-            status: .Applied,
-            fixed: [],
-            skipped,
-            overlay: .None,
-            gameinfo_changed: false,
-            backup: .None,
-            packed_files: 0u64,
-            notes: [],
+            status: .Applied, fixed: [], skipped, overlay: .None,
+            gameinfo_changed: false, backup: .None, packed_files: 0u64, notes: [],
         }
     }
     on_progress(RepairPlanProgress { stage: .MergingData, completed: 1u64, total: 3u64 })
     let plan = build_overlay_plan(ctx.citadel_dir(), inputs.view_of(), enabled_set, history, resolutions.view_of())?
-
-    // Gate apply on unresolved localization conflicts so user picks winners explicitly.
     if !plan.analysis.conflicts.is_empty() {
         return FixReport {
-            status: .ReviewRequired,
-            fixed: [],
-            skipped: fixed,
-            overlay: .None,
-            gameinfo_changed: false,
-            backup: .None,
-            packed_files: 0u64,
+            status: .ReviewRequired, fixed: [], skipped: fixed, overlay: .None,
+            gameinfo_changed: false, backup: .None, packed_files: 0u64,
             notes: ["${plan.analysis.conflicts.len()} localization conflict(s) require review before applying repairs"],
         }
     }
-
-    // Backup existing overlay VPK, receipt, and gameinfo.gi before touching disk.
     let ov_dir = ctx.overlay_dir()
-    let ov_vpk = overlay_vpk_path(ctx)
-    let rec_path = receipt_path(ctx)
     let gi_parent = std.path.parent(ctx.gameinfo_path) catch { NotFound => ctx.citadel_dir() }
     let gi_name = path_file_name(ctx.gameinfo_path) ?? "gameinfo.gi"
     let targets: Vec<BackupTarget> = [
@@ -861,91 +922,23 @@ pub fn apply_with_permit(
     ]
     let new_dirs: Vec<str> = if is_dir(ov_dir) { [] } else { [ov_dir.clone()] }
     let backup_path = create_backup_set(ctx.backup_dir, targets.view_of(), new_dirs.view_of())?
-
     on_progress(RepairPlanProgress { stage: .Finalizing, completed: 2u64, total: 3u64 })
-    let gameinfo_changed = false
     if plan.files.is_empty() {
-        // Nothing to repair — remove any stale overlay and unmount gameinfo.gi.
-        if path_exists(ov_vpk) {
-            let _ = try std.sys.Fs.remove(ov_vpk)
-        }
-        if path_exists(rec_path) {
-            let _ = try std.sys.Fs.remove(rec_path)
-        }
-        if path_exists(ctx.gameinfo_path) {
-            let gi_res = try {
-                let gi_text = std.sys.Fs.read_text(ctx.gameinfo_path) catch {
-                    std.sys.IoError { .. } => fail .Gameinfo("Could not read ${ctx.gameinfo_path}")
-                    std.Malformed { .. } => fail .Gameinfo("gameinfo.gi is not valid UTF-8: ${ctx.gameinfo_path}")
-                }
-                if without_overlay(gi_text)? is .Some(updated) {
-                    write_atomic_text(ctx.gameinfo_path, updated)?
-                    gameinfo_changed = true
-                }
-            }
-            if gi_res is .Err(err) {
-                let _ = try restore_backup_set_except(backup_path, [])
-                fail err
-            }
-        }
-        persist_observed_history(ctx, build)
-        let _ = try prune_backups(ctx.backup_dir, KEEP_BACKUPS)
-        on_progress(RepairPlanProgress { stage: .Finalizing, completed: 3u64, total: 3u64 })
-        return FixReport {
-            status: .Applied,
-            fixed: [],
-            skipped: [],
-            overlay: .None,
-            gameinfo_changed,
-            backup: .Some(backup_path),
-            packed_files: 0u64,
-            notes: [],
+        return apply_empty_overlay_cleanup(ctx, backup_path, build, on_progress)?
+    }
+    let (packed_files, gameinfo_changed) = match (try write_overlay_and_mount(ctx, plan, build, fixed.view_of())) {
+        .Ok(res) => res
+        .Err(err) => {
+            let _ = try restore_backup_set_except(backup_path, [])
+            fail err
         }
     }
-
-    let packed_files: u64 = 0u64
-    let write_res = try {
-        let apply_res = write_overlay_plan(plan, ov_vpk)?
-        packed_files = apply_res.packed_files
-        let sig = state_signature(ctx)?
-        let receipt = RepairReceipt {
-            revision: REPAIR_REVISION,
-            signature: sig.hash,
-            game_build: build,
-            fixed_mod_ids: fixed.clone(),
-            packed_files,
-        }
-        write_atomic_text(rec_path, std.json.encode(receipt))?
-
-        // Mount `Game citadel/shiv_repair` before `citadel/addons` in gameinfo.gi.
-        if path_exists(ctx.gameinfo_path) {
-            let gi_text = std.sys.Fs.read_text(ctx.gameinfo_path) catch {
-                std.sys.IoError { .. } => fail .Gameinfo("Could not read ${ctx.gameinfo_path}")
-                std.Malformed { .. } => fail .Gameinfo("gameinfo.gi is not valid UTF-8: ${ctx.gameinfo_path}")
-            }
-            if with_overlay(gi_text)? is .Some(updated) {
-                write_atomic_text(ctx.gameinfo_path, updated)?
-                gameinfo_changed = true
-            }
-        }
-    }
-    if write_res is .Err(err) {
-        let _ = try restore_backup_set_except(backup_path, [])
-        fail err
-    }
-
     persist_observed_history(ctx, build)
     let _ = try prune_backups(ctx.backup_dir, KEEP_BACKUPS)
     on_progress(RepairPlanProgress { stage: .Finalizing, completed: 3u64, total: 3u64 })
     FixReport {
-        status: .Applied,
-        fixed,
-        skipped: [],
-        overlay: .Some(ov_vpk),
-        gameinfo_changed,
-        backup: .Some(backup_path),
-        packed_files,
-        notes: [],
+        status: .Applied, fixed, skipped: [], overlay: .Some(overlay_vpk_path(ctx)),
+        gameinfo_changed, backup: .Some(backup_path), packed_files, notes: [],
     }
 }
 
@@ -973,40 +966,30 @@ pub fn restore_backup_by_name_with(ctx: RepairContext, name: str) -> RestoreRepo
     RestoreReport { backup: target, restored: outcome.restored, removed: outcome.removed }
 }
 
+priv fn validate_owned_overlay_files(ov_dir: str) -> Vec<str> needs { std.sys.Fs } fails { RepairError } {
+    let owned_files: Vec<str> = []
+    let .Ok(st) = (try std.sys.Fs.lstat(ov_dir)) else { return owned_files }
+    if !(st.kind is .Dir) {
+        fail .InvalidInput("$ov_dir is not a real directory (a link or a file); remove it by hand")
+    }
+    for name in [OVERLAY_VPK_NAME, RECEIPT_NAME, HISTORY_NAME] {
+        let fpath = std.path.join(ov_dir, name)
+        let .Ok(fst) = (try std.sys.Fs.lstat(fpath)) else { continue }
+        if !(fst.kind is .File) {
+            fail .InvalidInput("$fpath is not a regular file; remove it by hand")
+        }
+        owned_files.push(name.clone())
+    }
+    owned_files
+}
+
 /// Remove the repair overlay package and unmount it from `gameinfo.gi`.
 /// Refuses symlinked overlay directories, non-regular overlay files, and unremovable conditional mounts.
 pub fn remove_package(ctx: RepairContext) -> RemoveReport needs { std.sys.Fs, std.sys.Clock } fails { RepairError } {
     let ov_dir = ctx.overlay_dir()
-    let ov_vpk = overlay_vpk_path(ctx)
-    let rec_path = receipt_path(ctx)
-    let obs_path = std.path.join(ov_dir, HISTORY_NAME)
-    let owned_files: Vec<str> = []
-    match (try std.sys.Fs.lstat(ov_dir)) {
-        .Ok(st) => {
-            if !(st.kind is .Dir) {
-                fail .InvalidInput("$ov_dir is not a real directory (a link or a file); remove it by hand")
-            }
-            for name in [OVERLAY_VPK_NAME, RECEIPT_NAME, HISTORY_NAME] {
-                let fpath = std.path.join(ov_dir, name)
-                match (try std.sys.Fs.lstat(fpath)) {
-                    .Ok(fst) => {
-                        if !(fst.kind is .File) {
-                            fail .InvalidInput("$fpath is not a regular file; remove it by hand")
-                        }
-                        owned_files.push(name.clone())
-                    }
-                    .Err(_) => ()
-                }
-            }
-        }
-        .Err(_) => ()
-    }
+    let owned_files = validate_owned_overlay_files(ov_dir)?
     let next_gi: Option<str> = if path_exists(ctx.gameinfo_path) {
-        let gi_text = std.sys.Fs.read_text(ctx.gameinfo_path) catch {
-            std.sys.IoError { .. } => fail .Gameinfo("Could not read ${ctx.gameinfo_path}")
-            std.Malformed { .. } => fail .Gameinfo("gameinfo.gi is not valid UTF-8: ${ctx.gameinfo_path}")
-        }
-        without_overlay(gi_text)?
+        without_overlay(read_gameinfo_text(ctx.gameinfo_path)?)?
     } else {
         .None
     }
@@ -1025,19 +1008,19 @@ pub fn remove_package(ctx: RepairContext) -> RemoveReport needs { std.sys.Fs, st
     let backup = create_backup_set(ctx.backup_dir, targets.view_of(), [])?
     let removed_overlay = false
     if vec_contains_str(owned_files.view_of(), OVERLAY_VPK_NAME) {
+        let ov_vpk = overlay_vpk_path(ctx)
         std.sys.Fs.remove(ov_vpk) catch { e => fail .Io("Failed to remove $ov_vpk: $e") }
         removed_overlay = true
     }
     if vec_contains_str(owned_files.view_of(), RECEIPT_NAME) {
-        let _ = try std.sys.Fs.remove(rec_path)
+        let _ = try std.sys.Fs.remove(receipt_path(ctx))
     }
     if vec_contains_str(owned_files.view_of(), HISTORY_NAME) {
-        let _ = try std.sys.Fs.remove(obs_path)
+        let _ = try std.sys.Fs.remove(std.path.join(ov_dir, HISTORY_NAME))
     }
     let gameinfo_changed = false
     if next_gi is .Some(updated) {
-        let wr_res = try write_atomic_text(ctx.gameinfo_path, updated)
-        if wr_res is .Err(err) {
+        if (try write_atomic_text(ctx.gameinfo_path, updated)) is .Err(err) {
             let _ = try restore_backup_set_except(backup, [])
             fail err
         }

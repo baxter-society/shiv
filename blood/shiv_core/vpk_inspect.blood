@@ -153,67 +153,81 @@ priv struct OwnerRank {
     owner: ModFileOwner
 }
 
-/// Scan all enabled VPKs across `addons` and overflow shards for inner-path overlaps.
-/// Higher shard index or lower pak number wins Source 2 load order.
-pub fn scan_conflicts(addons: str) -> ConflictReport needs { std.sys.Fs } {
-    let shards = existing_shards(addons)
-    let claims: Map<str, Vec<OwnerRank>> = Map.new()
-    let seen_mods: Set<str> = Set.new()
-
-    for s_idx in 0u64..shards.len() {
-        let dir = shards[s_idx].path.clone()
-        let mods = list_mods(dir) catch { err => { let _ = err; continue } }
-        for m_idx in 0u64..mods.len() {
-            let m = mods[m_idx].clone()
-            let (mod_id, mod_name) = match m.sidecar {
-                .Some(sc) => (sc.mod_id.clone(), sc.name.clone())
-                .None => {
-                    if m.vpks.is_empty() { continue }
-                    let base = vpk_enabled_basename(m.vpks[0u64].file)
-                    ("file:$base", base)
-                }
-            }
-            let any_enabled = false
-            for v_idx in 0u64..m.vpks.len() {
-                let v = m.vpks[v_idx].clone()
-                if !v.enabled { continue }
-                any_enabled = true
-                let pak_name = vpk_enabled_basename(v.file)
-                let pak_sort = (v.pak ?? 1000u32).to_u64()
-                // Lower rank wins: shard 1 beats shard 2; pak01 beats pak02.
-                let rank = s_idx * 10000u64 + pak_sort
-                let contents = inspect_vpk(v.file, true)
-                if contents.error.is_some() { continue }
-                let owner = ModFileOwner {
-                    mod_id: mod_id.clone()
-                    mod_name: mod_name.clone()
-                    pak_number: v.pak
-                    pak_name
-                }
-                for e_idx in 0u64..contents.entries.len() {
-                    let fp = contents.entries[e_idx].full_path.clone()
-                    if is_non_conflicting_metadata(fp) { continue }
-                    let key = ascii_lower(fp)
-                    let list = claims.lookup(key) ?? []
-                    let dup = false
-                    for k in 0u64..list.len() {
-                        if list[k].owner.mod_id == mod_id {
-                            dup = true
-                            break
-                        }
-                    }
-                    if !dup {
-                        list.push(OwnerRank { rank, owner: owner.clone() })
-                        claims.insert(key, list)
-                    }
-                }
-            }
-            if any_enabled {
-                let _ = seen_mods.insert(mod_id)
-            }
+priv fn resolve_mod_identity(m: InstalledMod) -> Option<(str, str)> {
+    match m.sidecar {
+        .Some(sc) => .Some((sc.mod_id.clone(), sc.name.clone()))
+        .None => {
+            if m.vpks.is_empty() { return .None }
+            let base = vpk_enabled_basename(m.vpks[0u64].file)
+            .Some(("file:$base", base))
         }
     }
+}
 
+priv fn list_has_mod_owner(list: [OwnerRank], mod_id: str) -> bool {
+    for k in 0u64..list.len() {
+        if list[k].owner.mod_id == mod_id { return true }
+    }
+    false
+}
+
+priv fn record_vpk_claims(
+    s_idx: u64,
+    mod_id: str,
+    mod_name: str,
+    v: InstalledVpk,
+    mut claims: Map<str, Vec<OwnerRank>>,
+) needs { std.sys.Fs } {
+    let contents = inspect_vpk(v.file, true)
+    if contents.error.is_some() { return () }
+    // Lower rank wins: shard 1 beats shard 2; pak01 beats pak02.
+    let rank = s_idx * 10000u64 + (v.pak ?? 1000u32).to_u64()
+    let owner = ModFileOwner {
+        mod_id: mod_id.clone()
+        mod_name: mod_name.clone()
+        pak_number: v.pak
+        pak_name: vpk_enabled_basename(v.file)
+    }
+    for e_idx in 0u64..contents.entries.len() {
+        let fp = contents.entries[e_idx].full_path.clone()
+        if is_non_conflicting_metadata(fp) { continue }
+        let key = ascii_lower(fp)
+        let list = claims.lookup(key) ?? []
+        if !list_has_mod_owner(list.view_of(), mod_id) {
+            list.push(OwnerRank { rank, owner: owner.clone() })
+            claims.insert(key, list)
+        }
+    }
+}
+
+priv fn record_conflict_pair(
+    key: str,
+    winner: ModFileOwner,
+    loser: ModFileOwner,
+    mut pair_map: Map<str, ConflictPairSummary>,
+) {
+    let pk = "${winner.mod_id}\t${loser.mod_id}"
+    let summary = match pair_map.lookup(pk) {
+        .Some(s) => s
+        .None => ConflictPairSummary {
+            winner_id: winner.mod_id.clone()
+            winner_name: winner.mod_name.clone()
+            winner_pak: winner.pak_number
+            loser_id: loser.mod_id.clone()
+            loser_name: loser.mod_name.clone()
+            loser_pak: loser.pak_number
+            file_count: 0u64
+            sample_paths: []
+        }
+    }
+    summary.file_count += 1u64
+    if summary.sample_paths.len() < 5u64 {
+        summary.sample_paths.push(key.clone())
+    }
+    pair_map.insert(pk, summary)
+}
+
+priv fn build_conflict_report(claims: Map<str, Vec<OwnerRank>>, scanned_mods: u64) -> ConflictReport {
     let conflicts: Vec<FileConflict> = []
     let pair_map: Map<str, ConflictPairSummary> = Map.new()
     let keys = claims.keys_view()
@@ -226,25 +240,7 @@ pub fn scan_conflicts(addons: str) -> ConflictReport needs { std.sys.Fs } {
         let overridden: Vec<ModFileOwner> = []
         for j in 1u64..list.len() {
             let loser = list[j].owner.clone()
-            let pk = "${winner.mod_id}\t${loser.mod_id}"
-            let summary = match pair_map.lookup(pk) {
-                .Some(s) => s
-                .None => ConflictPairSummary {
-                    winner_id: winner.mod_id.clone()
-                    winner_name: winner.mod_name.clone()
-                    winner_pak: winner.pak_number
-                    loser_id: loser.mod_id.clone()
-                    loser_name: loser.mod_name.clone()
-                    loser_pak: loser.pak_number
-                    file_count: 0u64
-                    sample_paths: []
-                }
-            }
-            summary.file_count += 1u64
-            if summary.sample_paths.len() < 5u64 {
-                summary.sample_paths.push(key.clone())
-            }
-            pair_map.insert(pk, summary)
+            record_conflict_pair(key, winner, loser, mut pair_map)
             overridden.push(loser)
         }
         conflicts.push(FileConflict { path: key, winner, overridden })
@@ -253,10 +249,34 @@ pub fn scan_conflicts(addons: str) -> ConflictReport needs { std.sys.Fs } {
     let pairs: Vec<ConflictPairSummary> = []
     let pkeys = pair_map.keys_view()
     for i in 0u64..pkeys.len() {
-        if (pair_map.lookup(pkeys[i])) is .Some(ps) {
-            pairs.push(ps)
-        }
+        if (pair_map.lookup(pkeys[i])) is .Some(ps) { pairs.push(ps) }
     }
     pairs.sort_by { a, b => b.file_count.cmp(a.file_count) }
-    ConflictReport { scanned_mods: seen_mods.len(), conflicts, pairs }
+    ConflictReport { scanned_mods, conflicts, pairs }
+}
+
+/// Scan all enabled VPKs across `addons` and overflow shards for inner-path overlaps.
+/// Higher shard index or lower pak number wins Source 2 load order.
+pub fn scan_conflicts(addons: str) -> ConflictReport needs { std.sys.Fs } {
+    let shards = existing_shards(addons)
+    let claims: Map<str, Vec<OwnerRank>> = Map.new()
+    let seen_mods: Set<str> = Set.new()
+
+    for s_idx in 0u64..shards.len() {
+        let mods = list_mods(shards[s_idx].path.clone()) catch { err => { let _ = err; continue } }
+        for m_idx in 0u64..mods.len() {
+            let m = mods[m_idx].clone()
+            let .Some((mod_id, mod_name)) = resolve_mod_identity(m.clone()) else { continue }
+            let any_enabled = false
+            for v_idx in 0u64..m.vpks.len() {
+                if !m.vpks[v_idx].enabled { continue }
+                any_enabled = true
+                record_vpk_claims(s_idx, mod_id, mod_name, m.vpks[v_idx].clone(), mut claims)
+            }
+            if any_enabled {
+                let _ = seen_mods.insert(mod_id)
+            }
+        }
+    }
+    build_conflict_report(claims, seen_mods.len())
 }

@@ -279,6 +279,65 @@ priv fn VdhReader.take_changes(mut r: VdhReader) -> Vec<FingerprintChange> fails
     out
 }
 
+priv fn VdhReader.take_table_history(
+    mut r: VdhReader,
+    norm: str,
+    exact: bool,
+    is_v3: bool,
+    mut observed_strings: Set<str>,
+) -> TableHistory fails { RepairError } {
+    let build_count = r.take_u32()?.to_u64()
+    if build_count > r.remaining() / 12u64 {
+        fail .InvalidInput("VData history build count exceeds payload")
+    }
+    let builds: Vec<BuildDelta> = Vec.with_capacity<BuildDelta>(build_count)
+    for _ in 0u64..build_count {
+        let version = r.take_u32()?
+        let rows = r.take_changes()?
+        let exact_rows: Vec<FingerprintChange> = if exact { r.take_changes()? } else { [] }
+        let fields = r.take_changes()?
+        if !is_v3 {
+            record_legacy_field_bindings(norm, fields.view_of(), mut observed_strings)
+        }
+        builds.push(BuildDelta { version, rows, exact_rows, fields })
+    }
+    TableHistory { exact, builds }
+}
+
+priv fn record_legacy_field_bindings(
+    norm: str,
+    fields: [FingerprintChange],
+    mut observed_strings: Set<str>,
+) {
+    for ch in fields {
+        if ch.value is .Some(v) {
+            let bk = binding_key_hex(norm, ch.key)
+            let _ = observed_strings.insert("$bk:$v")
+        }
+    }
+}
+
+priv fn VdhReader.take_string_bindings(
+    mut r: VdhReader,
+    mut observed_strings: Set<str>,
+) fails { RepairError } {
+    let count = r.take_u32()?.to_u64()
+    if count > r.remaining() / 36u64 {
+        fail .InvalidInput("String binding count exceeds payload")
+    }
+    for _ in 0u64..count {
+        let key = r.take_fp()?
+        let val_count = r.take_u32()?.to_u64()
+        if val_count > r.remaining() / FINGERPRINT_SIZE {
+            fail .InvalidInput("String binding value count exceeds payload")
+        }
+        for _ in 0u64..val_count {
+            let v = r.take_fp()?
+            let _ = observed_strings.insert("$key:$v")
+        }
+    }
+}
+
 /// Decode an uncompressed `DMMVDH01`/`02`/`03` binary VData history index.
 pub fn VdataHistoryIndex.from_bytes(bytes: [u8]) -> VdataHistoryIndex fails { RepairError } {
     if bytes.len < 8u64 {
@@ -299,46 +358,12 @@ pub fn VdataHistoryIndex.from_bytes(bytes: [u8]) -> VdataHistoryIndex fails { Re
     let tables: Map<str, TableHistory> = Map.new()
     let observed_strings: Set<str> = Set.new()
     for _ in 0u64..table_count {
-        let path = r.take_string()?
-        let norm = normalize_rel_path(path)
-        let build_count = r.take_u32()?.to_u64()
-        if build_count > r.remaining() / 12u64 {
-            fail .InvalidInput("VData history build count exceeds payload")
-        }
-        let builds: Vec<BuildDelta> = Vec.with_capacity<BuildDelta>(build_count)
-        for _ in 0u64..build_count {
-            let version = r.take_u32()?
-            let rows = r.take_changes()?
-            let exact_rows: Vec<FingerprintChange> = if exact { r.take_changes()? } else { [] }
-            let fields = r.take_changes()?
-            if !is_v3 {
-                for ch in fields {
-                    if ch.value is .Some(v) {
-                        let bk = binding_key_hex(norm, ch.key)
-                        let _ = observed_strings.insert("$bk:$v")
-                    }
-                }
-            }
-            builds.push(BuildDelta { version, rows, exact_rows, fields })
-        }
-        tables.insert(norm, TableHistory { exact, builds })
+        let norm = normalize_rel_path(r.take_string()?)
+        let table = r.take_table_history(norm, exact, is_v3, mut observed_strings)?
+        tables.insert(norm, table)
     }
     if is_v3 {
-        let count = r.take_u32()?.to_u64()
-        if count > r.remaining() / 36u64 {
-            fail .InvalidInput("String binding count exceeds payload")
-        }
-        for _ in 0u64..count {
-            let key = r.take_fp()?
-            let val_count = r.take_u32()?.to_u64()
-            if val_count > r.remaining() / FINGERPRINT_SIZE {
-                fail .InvalidInput("String binding value count exceeds payload")
-            }
-            for _ in 0u64..val_count {
-                let v = r.take_fp()?
-                let _ = observed_strings.insert("$key:$v")
-            }
-        }
+        r.take_string_bindings(mut observed_strings)?
     }
     if r.remaining() != 0u64 {
         fail .InvalidInput("VData history index has trailing bytes")

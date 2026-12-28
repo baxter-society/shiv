@@ -283,6 +283,130 @@ priv fn parse_config_entries_json(arr: view std.json.Value) -> Option<Vec<Config
     .Some(out)
 }
 
+priv fn json_str_field_or(v: view std.json.Value, key: str, fallback: str) -> str {
+    json_get_str(v, key) ?? fallback
+}
+
+priv fn json_opt_f64_field(v: view std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) { .Some(x) => x.as_f64(), .None => .None }
+}
+
+priv fn parse_perf_categories(root: view std.json.Value) -> Vec<PerfCategory> {
+    let categories: Vec<PerfCategory> = []
+    let .Some(carr) = root.get_view("categories") else { return categories }
+    if !carr.is_array() { return categories }
+    for i in 0u64..carr.len() {
+        let .Some(c) = carr.at_view(i) else { continue }
+        let cid = json_str_field_or(c, "id", "")
+        if cid.is_empty() { continue }
+        categories.push(PerfCategory {
+            id: cid
+            label: json_str_field_or(c, "label", "")
+            weight: json_opt_f64_field(c, "weight") ?? 0.0
+        })
+    }
+    categories
+}
+
+priv fn parse_convar_enum_values(cv: view std.json.Value) -> Vec<EnumValue> {
+    let enum_vals: Vec<EnumValue> = []
+    let .Some(ea) = cv.get_view("enumValues") else { return enum_vals }
+    if !ea.is_array() { return enum_vals }
+    for j in 0u64..ea.len() {
+        let .Some(ev) = ea.at_view(j) else { continue }
+        enum_vals.push(EnumValue {
+            value: json_str_field_or(ev, "value", "")
+            label: json_str_field_or(ev, "label", "")
+        })
+    }
+    enum_vals
+}
+
+priv fn parse_perf_convars(root: view std.json.Value) -> (Vec<ConvarMeta>, Map<str, u64>) {
+    let convars: Vec<ConvarMeta> = []
+    let index: Map<str, u64> = Map.new()
+    let .Some(varr) = root.get_view("convars") else { return (convars, index) }
+    if !varr.is_array() { return (convars, index) }
+    for i in 0u64..varr.len() {
+        let .Some(cv) = varr.at_view(i) else { continue }
+        let name = json_str_field_or(cv, "name", "")
+        if name.is_empty() { continue }
+        let kind = ConvarKind.from_str(json_str_field_or(cv, "kind", "string")) ?? .String
+        let status = ConvarStatus.from_str(json_str_field_or(cv, "status", "active"))
+        index.insert(ascii_lower(name), convars.len())
+        convars.push(ConvarMeta {
+            name
+            kind
+            default_val: json_get_str(cv, "default")
+            min: json_opt_f64_field(cv, "min")
+            max: json_opt_f64_field(cv, "max")
+            step: json_opt_f64_field(cv, "step")
+            enum_values: parse_convar_enum_values(cv)
+            help: json_get_str(cv, "help")
+            label: json_get_str(cv, "label")
+            description: json_get_str(cv, "description")
+            category: json_str_field_or(cv, "category", "")
+            side_effects: json_get_str(cv, "sideEffects")
+            status
+        })
+    }
+    (convars, index)
+}
+
+priv fn parse_perf_presets(root: view std.json.Value) -> Vec<PerfPreset> fails { PerfError } {
+    let presets: Vec<PerfPreset> = []
+    let .Some(parr) = root.get_view("presets") else { return presets }
+    if !parr.is_array() { return presets }
+    for i in 0u64..parr.len() {
+        let .Some(pv) = parr.at_view(i) else { continue }
+        let .Some(tier) = Tier.from_str(json_str_field_or(pv, "tier", "")) else { continue }
+        let rec = match pv.get_view("recommended") { .Some(x) => x.as_bool() ?? false, .None => false }
+        let entries = match pv.get_view("entries") {
+            .Some(ea) => parse_config_entries_json(ea) ?? fail .InvalidCatalog { detail: "invalid preset entries" }
+            .None => []
+        }
+        presets.push(PerfPreset {
+            id: json_str_field_or(pv, "id", "")
+            name: json_str_field_or(pv, "name", "")
+            author: json_str_field_or(pv, "author", "")
+            tier
+            blurb: json_str_field_or(pv, "blurb", "")
+            highlights: json_get_str_vec(pv, "highlights")
+            recommended: rec
+            entries
+        })
+    }
+    presets
+}
+
+priv fn parse_denied_rules(rv: view std.json.Value) -> Vec<DeniedRule> {
+    let denied: Vec<DeniedRule> = []
+    let .Some(da) = rv.get_view("denied") else { return denied }
+    if !da.is_array() { return denied }
+    for i in 0u64..da.len() {
+        let .Some(dv) = da.at_view(i) else { continue }
+        let dpath: Option<Vec<str>> = match dv.get_view("path") {
+            .Some(pa) => if pa.is_array() { .Some(json_get_str_vec(dv, "path")) } else { .None }
+            .None => .None
+        }
+        denied.push(DeniedRule {
+            path: dpath
+            pattern: json_get_str(dv, "pattern")
+            reason: json_str_field_or(dv, "reason", "")
+        })
+    }
+    denied
+}
+
+priv fn parse_perf_rules(root: view std.json.Value) -> PerfRules {
+    let .Some(rv) = root.get_view("rules") else { return PerfRules { excluded_sections: [], guarded_sections: [], denied: [] } }
+    PerfRules {
+        excluded_sections: json_get_str_vec(rv, "excludedSections")
+        guarded_sections: json_get_str_vec(rv, "guardedSections")
+        denied: parse_denied_rules(rv)
+    }
+}
+
 /// Parse a perf catalog JSON document, validating `schemaVersion == PERF_SCHEMA_VERSION`.
 pub fn PerfCatalog.parse(text: str) -> PerfCatalog fails { PerfError } {
     let root = std.json.Value.parse(text) catch {
@@ -295,161 +419,13 @@ pub fn PerfCatalog.parse(text: str) -> PerfCatalog fails { PerfError } {
     if sv.to_u32() != PERF_SCHEMA_VERSION {
         fail .SchemaVersion { found: sv.to_u32(), expected: PERF_SCHEMA_VERSION }
     }
-    let version = match root.get_view("version") {
-        .Some(v) => v.as_str() ?? ""
-        .None => fail .InvalidCatalog { detail: "missing version" },
-    }
-    let generated_at = match root.get_view("generatedAt") {
-        .Some(v) => v.as_str() ?? ""
-        .None => ""
-    }
-    let categories: Vec<PerfCategory> = []
-    if (root.get_view("categories")) is .Some(carr) {
-        if carr.is_array() {
-            for i in 0u64..carr.len() {
-                if (carr.at_view(i)) is .Some(c) {
-                    let cid = match c.get_view("id") { .Some(x) => x.as_str() ?? "", .None => "" }
-                    let label = match c.get_view("label") { .Some(x) => x.as_str() ?? "", .None => "" }
-                    let weight = match c.get_view("weight") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
-                    if !cid.is_empty() {
-                        categories.push(PerfCategory { id: cid, label, weight })
-                    }
-                }
-            }
-        }
-    }
-    let convars: Vec<ConvarMeta> = []
-    let index: Map<str, u64> = Map.new()
-    if (root.get_view("convars")) is .Some(varr) {
-        if varr.is_array() {
-            for i in 0u64..varr.len() {
-                let .Some(cv) = varr.at_view(i) else { continue }
-                let name = match cv.get_view("name") { .Some(x) => x.as_str() ?? "", .None => "" }
-                let kind_str = match cv.get_view("kind") { .Some(x) => x.as_str() ?? "string", .None => "string" }
-                let kind = ConvarKind.from_str(kind_str) ?? .String
-                let category = match cv.get_view("category") { .Some(x) => x.as_str() ?? "", .None => "" }
-                let status_str = match cv.get_view("status") { .Some(x) => x.as_str() ?? "active", .None => "active" }
-                let enum_vals: Vec<EnumValue> = []
-                if (cv.get_view("enumValues")) is .Some(ea) {
-                    if ea.is_array() {
-                        for j in 0u64..ea.len() {
-                            if (ea.at_view(j)) is .Some(ev) {
-                                let v_s = match ev.get_view("value") { .Some(x) => x.as_str() ?? "", .None => "" }
-                                let l_s = match ev.get_view("label") { .Some(x) => x.as_str() ?? "", .None => "" }
-                                enum_vals.push(EnumValue { value: v_s, label: l_s })
-                            }
-                        }
-                    }
-                }
-                if !name.is_empty() {
-                    index.insert(ascii_lower(name), convars.len())
-                    convars.push(ConvarMeta {
-                        name
-                        kind
-                        default_val: match cv.get_view("default") { .Some(x) => x.as_str(), .None => .None }
-                        min: match cv.get_view("min") { .Some(x) => x.as_f64(), .None => .None }
-                        max: match cv.get_view("max") { .Some(x) => x.as_f64(), .None => .None }
-                        step: match cv.get_view("step") { .Some(x) => x.as_f64(), .None => .None }
-                        enum_values: enum_vals
-                        help: match cv.get_view("help") { .Some(x) => x.as_str(), .None => .None }
-                        label: match cv.get_view("label") { .Some(x) => x.as_str(), .None => .None }
-                        description: match cv.get_view("description") { .Some(x) => x.as_str(), .None => .None }
-                        category
-                        side_effects: match cv.get_view("sideEffects") { .Some(x) => x.as_str(), .None => .None }
-                        status: ConvarStatus.from_str(status_str)
-                    })
-                }
-            }
-        }
-    }
-    let presets: Vec<PerfPreset> = []
-    if (root.get_view("presets")) is .Some(parr) {
-        if parr.is_array() {
-            for i in 0u64..parr.len() {
-                let .Some(pv) = parr.at_view(i) else { continue }
-                // Skip presets for retired/unknown tiers cleanly.
-                let tier_str = match pv.get_view("tier") { .Some(x) => x.as_str() ?? "", .None => "" }
-                let .Some(tier) = Tier.from_str(tier_str) else { continue }
-                let pid = match pv.get_view("id") { .Some(x) => x.as_str() ?? "", .None => "" }
-                let pname = match pv.get_view("name") { .Some(x) => x.as_str() ?? "", .None => "" }
-                let author = match pv.get_view("author") { .Some(x) => x.as_str() ?? "", .None => "" }
-                let blurb = match pv.get_view("blurb") { .Some(x) => x.as_str() ?? "", .None => "" }
-                let rec = match pv.get_view("recommended") { .Some(x) => x.as_bool() ?? false, .None => false }
-                let highlights: Vec<str> = []
-                if (pv.get_view("highlights")) is .Some(ha) {
-                    if ha.is_array() {
-                        for j in 0u64..ha.len() {
-                            if (ha.at_view(j)) is .Some(hi) {
-                                if (hi.as_str()) is .Some(s) { highlights.push(s) }
-                            }
-                        }
-                    }
-                }
-                let entries = match pv.get_view("entries") {
-                    .Some(ea) => parse_config_entries_json(ea) ?? fail .InvalidCatalog { detail: "invalid preset entries" }
-                    .None => []
-                }
-                presets.push(PerfPreset { id: pid, name: pname, author, tier, blurb, highlights, recommended: rec, entries })
-            }
-        }
-    }
-    let excluded: Vec<str> = []
-    let guarded: Vec<str> = []
-    let denied: Vec<DeniedRule> = []
-    if (root.get_view("rules")) is .Some(rv) {
-        if (rv.get_view("excludedSections")) is .Some(ea) {
-            if ea.is_array() {
-                for i in 0u64..ea.len() {
-                    if (ea.at_view(i)) is .Some(item) {
-                        if (item.as_str()) is .Some(s) { excluded.push(s) }
-                    }
-                }
-            }
-        }
-        if (rv.get_view("guardedSections")) is .Some(ga) {
-            if ga.is_array() {
-                for i in 0u64..ga.len() {
-                    if (ga.at_view(i)) is .Some(item) {
-                        if (item.as_str()) is .Some(s) { guarded.push(s) }
-                    }
-                }
-            }
-        }
-        if (rv.get_view("denied")) is .Some(da) {
-            if da.is_array() {
-                for i in 0u64..da.len() {
-                    if (da.at_view(i)) is .Some(dv) {
-                        let dpath: Option<Vec<str>> = match dv.get_view("path") {
-                            .Some(pa) => {
-                                if pa.is_array() {
-                                    let ps: Vec<str> = []
-                                    for j in 0u64..pa.len() {
-                                        if (pa.at_view(j)) is .Some(pi) {
-                                            if (pi.as_str()) is .Some(s) { ps.push(s) }
-                                        }
-                                    }
-                                    .Some(ps)
-                                } else { .None }
-                            }
-                            .None => .None
-                        }
-                        let pat: Option<str> = match dv.get_view("pattern") { .Some(x) => x.as_str(), .None => .None }
-                        let reason = match dv.get_view("reason") { .Some(x) => x.as_str() ?? "", .None => "" }
-                        denied.push(DeniedRule { path: dpath, pattern: pat, reason })
-                    }
-                }
-            }
-        }
-    }
-    PerfCatalog {
-        version
-        generated_at
-        categories
-        convars
-        presets
-        rules: PerfRules { excluded_sections: excluded, guarded_sections: guarded, denied }
-        index
-    }
+    let version = json_get_str(root, "version") ?? fail .InvalidCatalog { detail: "missing version" }
+    let generated_at = json_str_field_or(root, "generatedAt", "")
+    let categories = parse_perf_categories(root)
+    let (convars, index) = parse_perf_convars(root)
+    let presets = parse_perf_presets(root)?
+    let rules = parse_perf_rules(root)
+    PerfCatalog { version, generated_at, categories, convars, presets, rules, index }
 }
 
 pub fn PerfCatalog.convar(cat: PerfCatalog, name: str) -> Option<ConvarMeta> {
@@ -784,14 +760,7 @@ priv struct GiObjectSpan {
     close: u64
 }
 
-/// Apply `entries` to `text` source-preservingly and verify the result parses back cleanly.
-pub fn perf_edit_gameinfo(path: str, text: str, entries: [ConfigEntry]) -> str fails { PerfError } {
-    let doc = kv_parser.SourceDocument.parse(text, complock_kv_options()) catch {
-        e => fail .Unparsable { path: path.clone(), reason: std.text.show(e) },
-    }
-    let lines = perf_split_lines(text)
-    let fallback_eol = if text.contains("\r\n") { "\r\n" } else { "\n" }
-
+priv fn dedup_planned_entries(entries: [ConfigEntry]) -> Vec<ConfigEntry> fails { PerfError } {
     let planned: Vec<ConfigEntry> = []
     for i in 0u64..entries.len() {
         let entry = entries[i]
@@ -806,27 +775,29 @@ pub fn perf_edit_gameinfo(path: str, text: str, entries: [ConfigEntry]) -> str f
         }
         if !updated { planned.push(entry.clone()) }
     }
+    planned
+}
 
+priv fn collect_object_spans(doc: kv_parser.SourceDocument) -> Vec<GiObjectSpan> {
     let objects: Vec<GiObjectSpan> = []
     for i in 0u64..doc.sites.len() {
         let s = doc.sites[i]
-        match s.kind {
-            .Object { open, close } => {
-                if s.path.len() >= 2u64 {
-                    objects.push(GiObjectSpan { path: s.path.slice(1u64, s.path.len()), open, close })
-                }
-            }
-            .Scalar { .. } => ()
+        if (s.kind) is .Object { open, close } && s.path.len() >= 2u64 {
+            objects.push(GiObjectSpan { path: s.path.slice(1u64, s.path.len()), open, close })
         }
     }
+    objects
+}
 
-    let replaced: Map<u64, str> = Map.new()
-    let inserted: Map<u64, Vec<str>> = Map.new()
-    for i in 0u64..planned.len() {
-        apply_one_entry(planned[i], doc, lines.view_of(), objects.view_of(), mut replaced, mut inserted)?
-    }
-
-    let out = std.bytes.Bytes.with_capacity(text.len() + 64u64 * inserted.len())
+priv fn render_edited_lines(
+    lines: [GiLine],
+    fallback_eol: str,
+    replaced: Map<u64, str>,
+    inserted: Map<u64, Vec<str>>,
+    cap: u64,
+    path: str,
+) -> str fails { PerfError } {
+    let out = std.bytes.Bytes.with_capacity(cap)
     for i in 0u64..lines.len() {
         let line = lines[i]
         let eol = if line.eol.is_empty() { fallback_eol } else { line.eol }
@@ -836,15 +807,122 @@ pub fn perf_edit_gameinfo(path: str, text: str, entries: [ConfigEntry]) -> str f
                 out.push_str(eol)
             }
         }
-        let body = replaced.get_cloned(i) ?? line.content
-        out.push_str(body)
+        out.push_str(replaced.get_cloned(i) ?? line.content)
         out.push_str(line.eol)
     }
-    let result = out.to_str() catch {
-        _ => fail .Unparsable { path: path.clone(), reason: "non-UTF-8 output" },
+    out.to_str() catch { _ => fail .Unparsable { path: path.clone(), reason: "non-UTF-8 output" } }
+}
+
+/// Apply `entries` to `text` source-preservingly and verify the result parses back cleanly.
+pub fn perf_edit_gameinfo(path: str, text: str, entries: [ConfigEntry]) -> str fails { PerfError } {
+    let doc = kv_parser.SourceDocument.parse(text, complock_kv_options()) catch {
+        e => fail .Unparsable { path: path.clone(), reason: std.text.show(e) },
     }
+    let lines = perf_split_lines(text)
+    let fallback_eol = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let planned = dedup_planned_entries(entries)?
+    let objects = collect_object_spans(doc)
+    let replaced: Map<u64, str> = Map.new()
+    let inserted: Map<u64, Vec<str>> = Map.new()
+    for i in 0u64..planned.len() {
+        apply_one_entry(planned[i], doc, lines.view_of(), objects.view_of(), mut replaced, mut inserted)?
+    }
+    let result = render_edited_lines(lines.view_of(), fallback_eol, replaced, inserted, text.len() + 64u64 * inserted.len(), path)?
     verify_perf_edit(path, doc, result, planned.view_of())?
     result
+}
+
+priv fn replace_matching_scalars(
+    entry: ConfigEntry,
+    setting: str,
+    doc: kv_parser.SourceDocument,
+    lines: [GiLine],
+    mut replaced: Map<u64, str>,
+) -> bool fails { PerfError } {
+    let matched_scalar = false
+    for i in 0u64..doc.sites.len() {
+        let s = doc.sites[i]
+        if s.path.len() < 2u64 { continue }
+        let rel = s.path.slice(1u64, s.path.len())
+        if !config_path_eq(rel.view_of(), entry.path.view_of()) { continue }
+        let .Scalar { value_range, .. } = s.kind else { continue }
+        matched_scalar = true
+        let li = gi_line_index(lines, s.key_start)
+        let line = lines[li]
+        let local_start = value_range.start - line.start
+        let local_end = value_range.end - line.start
+        let .Some((_, ps, pe)) = perf_parse_entry_line(line.content) else {
+            fail .Entry { setting: setting.clone(), reason: "it shares its line with other settings" }
+        }
+        if ps != local_start || pe != local_end {
+            fail .Entry { setting: setting.clone(), reason: "it shares its line with other settings" }
+        }
+        let new_line = match entry.value {
+            .Some(v) => gi_with_value(line.content, local_start, local_end, v)
+            .None => {
+                let ind = gi_indent_of(line.content)
+                "$ind$PERF_OFF_TAG${line.content[ind.len()..line.content.len()]}"
+            }
+        }
+        replaced.insert(li, new_line)
+    }
+    matched_scalar
+}
+
+priv fn line_inside_nested_object(line_start: u64, obj: GiObjectSpan, parent_len: u64, objects: [GiObjectSpan]) -> bool {
+    for j in 0u64..objects.len() {
+        let no = objects[j]
+        if no.path.len() == parent_len + 1u64 && no.open > obj.open && no.close < obj.close {
+            if line_start > no.open && line_start < no.close { return true }
+        }
+    }
+    false
+}
+
+priv fn try_restore_off_line(
+    lines: [GiLine],
+    objects: [GiObjectSpan],
+    obj: GiObjectSpan,
+    parent_len: u64,
+    key: str,
+    val: str,
+    open_line: u64,
+    close_line: u64,
+    mut replaced: Map<u64, str>,
+) -> bool {
+    let li = open_line + 1u64
+    while li < close_line {
+        let line = lines[li]
+        if !line_inside_nested_object(line.start, obj, parent_len, objects) {
+            let ind = gi_indent_of(line.content)
+            let after_ind = line.content[ind.len()..line.content.len()]
+            if after_ind.starts_with(PERF_OFF_TAG) {
+                let rest = after_ind[PERF_OFF_TAG.len()..after_ind.len()]
+                if (perf_parse_entry_line(rest)) is .Some((k, vs, ve)) && eq_ascii_ci(k, key) {
+                    replaced.insert(li, "$ind${gi_with_value(rest, vs, ve, val)}")
+                    return true
+                }
+            }
+        }
+        li += 1u64
+    }
+    false
+}
+
+priv fn find_block_child_indent(
+    doc: kv_parser.SourceDocument,
+    lines: [GiLine],
+    obj: GiObjectSpan,
+    parent_len: u64,
+    close_line: u64,
+) -> str {
+    for i in 0u64..doc.sites.len() {
+        let s = doc.sites[i]
+        if s.key_start > obj.open && s.key_start < obj.close && s.path.len() == parent_len + 2u64 {
+            return gi_indent_of(lines[gi_line_index(lines, s.key_start)].content)
+        }
+    }
+    "${gi_indent_of(lines[close_line].content)}\t"
 }
 
 priv fn apply_one_entry(
@@ -856,38 +934,7 @@ priv fn apply_one_entry(
     mut inserted: Map<u64, Vec<str>>,
 ) -> () fails { PerfError } {
     let setting = std.text.join(entry.path, "/")
-    let matched_scalar = false
-    for i in 0u64..doc.sites.len() {
-        let s = doc.sites[i]
-        if s.path.len() < 2u64 { continue }
-        let rel = s.path.slice(1u64, s.path.len())
-        if !config_path_eq(rel.view_of(), entry.path.view_of()) { continue }
-        match s.kind {
-            .Scalar { value_range, .. } => {
-                matched_scalar = true
-                let li = gi_line_index(lines, s.key_start)
-                let line = lines[li]
-                let local_start = value_range.start - line.start
-                let local_end = value_range.end - line.start
-                let .Some((_, ps, pe)) = perf_parse_entry_line(line.content) else {
-                    fail .Entry { setting, reason: "it shares its line with other settings" }
-                }
-                if ps != local_start || pe != local_end {
-                    fail .Entry { setting, reason: "it shares its line with other settings" }
-                }
-                let new_line = match entry.value {
-                    .Some(v) => gi_with_value(line.content, local_start, local_end, v)
-                    .None => {
-                        let ind = gi_indent_of(line.content)
-                        "$ind$PERF_OFF_TAG${line.content[ind.len()..line.content.len()]}"
-                    }
-                }
-                replaced.insert(li, new_line)
-            }
-            .Object { .. } => ()
-        }
-    }
-    if matched_scalar { return () }
+    if replace_matching_scalars(entry, setting, doc, lines, mut replaced)? { return () }
     let .Some(val) = entry.value else { return () }
     for i in 0u64..objects.len() {
         if config_path_eq(objects[i].path.view_of(), entry.path.view_of()) {
@@ -898,59 +945,42 @@ priv fn apply_one_entry(
     let key = entry.path[entry.path.len() - 1u64]
     let target_obj: Option<GiObjectSpan> = .None
     for i in 0u64..objects.len() {
-        if config_path_eq(objects[i].path.view_of(), parent.view_of()) {
-            target_obj = .Some(objects[i].clone())
-        }
+        if config_path_eq(objects[i].path.view_of(), parent.view_of()) { target_obj = .Some(objects[i].clone()) }
     }
     let .Some(obj) = target_obj else {
         fail .Entry { setting, reason: "gameinfo.gi has no ${std.text.join(parent, "/")} block" }
     }
     let open_line = gi_line_index(lines, obj.open)
     let close_line = gi_line_index(lines, obj.close)
-    // Restore a previously commented-out `// shiv off:` line when present.
-    let li = open_line + 1u64
-    while li < close_line {
-        let line = lines[li]
-        let inside_nested = false
-        for j in 0u64..objects.len() {
-            let no = objects[j]
-            if no.path.len() == parent.len() + 1u64 && no.open > obj.open && no.close < obj.close {
-                if line.start > no.open && line.start < no.close {
-                    inside_nested = true
-                    break
-                }
-            }
-        }
-        if !inside_nested {
-            let ind = gi_indent_of(line.content)
-            let after_ind = line.content[ind.len()..line.content.len()]
-            if after_ind.starts_with(PERF_OFF_TAG) {
-                let rest = after_ind[PERF_OFF_TAG.len()..after_ind.len()]
-                if (perf_parse_entry_line(rest)) is .Some((k, vs, ve)) {
-                    if eq_ascii_ci(k, key) {
-                        replaced.insert(li, "$ind${gi_with_value(rest, vs, ve, val)}")
-                        return ()
-                    }
-                }
-            }
-        }
-        li += 1u64
+    if try_restore_off_line(lines, objects, obj, parent.len(), key, val, open_line, close_line, mut replaced) {
+        return ()
     }
     let before_close = lines[close_line].content[0u64..(obj.close - lines[close_line].start)]
     if open_line == close_line || !before_close.trim().is_empty() {
         fail .Entry { setting, reason: "the ${std.text.join(parent, "/")} block closes on a shared line" }
     }
-    let indent = "${gi_indent_of(lines[close_line].content)}\t"
-    for i in 0u64..doc.sites.len() {
-        let s = doc.sites[i]
-        if s.key_start > obj.open && s.key_start < obj.close && s.path.len() == parent.len() + 2u64 {
-            indent = gi_indent_of(lines[gi_line_index(lines, s.key_start)].content)
-            break
-        }
-    }
+    let indent = find_block_child_indent(doc, lines, obj, parent.len(), close_line)
     let list = inserted.get_cloned(close_line) ?? []
     list.push("$indent\"$key\"\t\t\"$val\"")
     inserted.insert(close_line, list)
+}
+
+priv fn entry_matches_parsed_doc(after: kv_parser.SourceDocument, entry: ConfigEntry) -> bool {
+    let found = false
+    let all_match = true
+    for j in 0u64..after.sites.len() {
+        let s = after.sites[j]
+        if s.path.len() < 2u64 { continue }
+        let rel = s.path.slice(1u64, s.path.len())
+        if !config_path_eq(rel.view_of(), entry.path.view_of()) { continue }
+        let .Scalar { value, .. } = s.kind else { continue }
+        found = true
+        match entry.value {
+            .Some(want) => if value != want { all_match = false }
+            .None => all_match = false
+        }
+    }
+    match entry.value { .Some(_) => found && all_match, .None => !found }
 }
 
 priv fn verify_perf_edit(
@@ -963,31 +993,8 @@ priv fn verify_perf_edit(
         _ => fail .Unparsable { path: path.clone(), reason: "the edit would not parse back" },
     }
     for i in 0u64..planned.len() {
-        let entry = planned[i]
-        let found = false
-        let all_match = true
-        for j in 0u64..after.sites.len() {
-            let s = after.sites[j]
-            if s.path.len() < 2u64 { continue }
-            let rel = s.path.slice(1u64, s.path.len())
-            if !config_path_eq(rel.view_of(), entry.path.view_of()) { continue }
-            match s.kind {
-                .Scalar { value, .. } => {
-                    found = true
-                    match entry.value {
-                        .Some(want) => if value != want { all_match = false }
-                        .None => all_match = false
-                    }
-                }
-                .Object { .. } => ()
-            }
-        }
-        let ok = match entry.value {
-            .Some(_) => found && all_match
-            .None => !found
-        }
-        if !ok {
-            fail .Unparsable { path: path.clone(), reason: "the edit would not set ${std.text.join(entry.path, "/")}" }
+        if !entry_matches_parsed_doc(after, planned[i]) {
+            fail .Unparsable { path: path.clone(), reason: "the edit would not set ${std.text.join(planned[i].path, "/")}" }
         }
     }
     let _ = before

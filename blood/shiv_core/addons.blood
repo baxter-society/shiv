@@ -217,119 +217,85 @@ priv fn list_addons_dir_or_empty(addons: str) -> Vec<std.sys.DirEntry> needs { s
     }
 }
 
+priv fn find_chunk_owner(out: [InstalledVpk], pak: u32) -> Option<u64> {
+    let owner_idx: Option<u64> = .None
+    for j in 0u64..out.len() {
+        if out[j].pak != .Some(pak) { continue }
+        match owner_idx {
+            .None => owner_idx = .Some(j)
+            .Some(prev) => {
+                if !out[prev].enabled && out[j].enabled { owner_idx = .Some(j) }
+            }
+        }
+    }
+    owner_idx
+}
+
+priv fn compare_installed_vpks(a: InstalledVpk, b: InstalledVpk) -> Ordering {
+    let pa = a.pak ?? 100000u32
+    let pb = b.pak ?? 100000u32
+    if pa != pb { return pa.cmp(pb) }
+    if a.enabled != b.enabled {
+        return if a.enabled { .Less } else { .Greater }
+    }
+    a.file.cmp(b.file)
+}
+
+priv fn classify_addon_entry(addons: str, name: str, mut out: Vec<InstalledVpk>, mut chunks: Vec<ChunkEntry>) {
+    let .Some(sp) = split_vpk_name(name) else { return () }
+    let full = std.path.join(addons, name)
+    let .Some(pp) = parse_pak(sp.stem) else {
+        out.push(InstalledVpk { file: full, pak: .None, enabled: sp.enabled, chunks: [] })
+        return ()
+    }
+    match pp.kind {
+        .Dir => out.push(InstalledVpk { file: full, pak: .Some(pp.number), enabled: sp.enabled, chunks: [] })
+        .Chunk { .. } => chunks.push(ChunkEntry {
+            pak: pp.number
+            vpk: InstalledVpk { file: full, pak: .None, enabled: sp.enabled, chunks: [] }
+        })
+    }
+}
+
 /// List VPK files directly in `addons`, folding chunk files into their `pakNN_dir` entry.
 pub fn list_addons(addons: str) -> Vec<InstalledVpk> needs { std.sys.Fs } fails { AddonsError } {
     let entries = list_addons_dir_or_empty(addons)?
     let out: Vec<InstalledVpk> = []
     let chunks: Vec<ChunkEntry> = []
     for i in 0u64..entries.len() {
-        let entry = entries[i]
-        if entry.kind != .File { continue }
-        let .Some(sp) = split_vpk_name(entry.name) else { continue }
-        let full = std.path.join(addons, entry.name)
-        match parse_pak(sp.stem) {
-            .Some(pp) => {
-                match pp.kind {
-                    .Dir => {
-                        out.push(InstalledVpk {
-                            file: full
-                            pak: .Some(pp.number)
-                            enabled: sp.enabled
-                            chunks: []
-                        })
-                    }
-                    .Chunk { .. } => {
-                        chunks.push(ChunkEntry {
-                            pak: pp.number
-                            vpk: InstalledVpk {
-                                file: full
-                                pak: .None
-                                enabled: sp.enabled
-                                chunks: []
-                            }
-                        })
-                    }
-                }
-            }
-            .None => {
-                out.push(InstalledVpk {
-                    file: full
-                    pak: .None
-                    enabled: sp.enabled
-                    chunks: []
-                })
-            }
-        }
+        if entries[i].kind != .File { continue }
+        classify_addon_entry(addons, entries[i].name, mut out, mut chunks)
     }
-    // Fold chunks into their owning dir VPK (preferring enabled dir VPK).
     chunks.sort_by { a, b => a.vpk.file.cmp(b.vpk.file) }
     for i in 0u64..chunks.len() {
         let ch = chunks[i]
-        let owner_idx: Option<u64> = .None
-        for j in 0u64..out.len() {
-            if out[j].pak == .Some(ch.pak) {
-                match owner_idx {
-                    .None => owner_idx = .Some(j)
-                    .Some(prev) => {
-                        if !out[prev].enabled && out[j].enabled {
-                            owner_idx = .Some(j)
-                        }
-                    }
-                }
-            }
-        }
-        match owner_idx {
+        match find_chunk_owner(out.view_of(), ch.pak) {
             .Some(idx) => out[idx].chunks.push(ch.vpk.file.clone())
             .None => out.push(ch.vpk.clone())
         }
     }
-    out.sort_by { a, b => { }
-        let pa = a.pak ?? 100000u32
-        let pb = b.pak ?? 100000u32
-        if pa != pb { return pa.cmp(pb) }
-        if a.enabled != b.enabled {
-            return if a.enabled { .Less } else { .Greater }
-        }
-        a.file.cmp(b.file)
-    }
+    out.sort_by { a, b => compare_installed_vpks(a, b) }
     out
 }
 
-/// Enable or disable a VPK and its chunk files by renaming in place (atomic rollback on error).
-pub fn set_enabled(vpk: InstalledVpk, enabled: bool) -> () needs { std.sys.Fs } fails { AddonsError } {
-    let name = path_basename(vpk.file)
-    if name.is_empty() {
-        fail .NotAPak { path: vpk.file.clone() }
-    }
-    let stem = if name.ends_with(DISABLED_EXT) {
-        name[0u64..(name.len() - DISABLED_EXT.len())].clone()
-    } else {
-        name.clone()
-    }
-    let dir = path_parent(vpk.file) ?? ""
+priv fn collect_pak_chunk_stems(dir: str, stem: str) -> Vec<str> needs { std.sys.Fs } fails { AddonsError } {
     let stems: Vec<str> = [stem.clone()]
-    if (parse_pak(stem)) is .Some(pp) {
-        if pp.kind == .Dir {
-            let entries = std.sys.Fs.list(dir) catch {
-                e => fail .Io { path: dir, detail: e.kind.message() },
-            }
-            for i in 0u64..entries.len() {
-                if (split_vpk_name(entries[i].name)) is .Some(sp) {
-                    if (parse_pak(sp.stem)) is .Some(cp) {
-                        match cp.kind {
-                            .Chunk { .. } => {
-                                if cp.number == pp.number && !stems.contains(sp.stem) {
-                                    stems.push(sp.stem)
-                                }
-                            }
-                            .Dir => ()
-                        }
-                    }
-                }
-            }
+    let .Some(pp) = parse_pak(stem) else { return stems }
+    if pp.kind != .Dir { return stems }
+    let entries = std.sys.Fs.list(dir) catch {
+        e => fail .Io { path: dir.clone(), detail: e.kind.message() },
+    }
+    for i in 0u64..entries.len() {
+        let .Some(sp) = split_vpk_name(entries[i].name) else { continue }
+        let .Some(cp) = parse_pak(sp.stem) else { continue }
+        if cp.kind is .Chunk { .. } && cp.number == pp.number && !stems.contains(sp.stem) {
+            stems.push(sp.stem)
         }
     }
+    stems
+}
 
+priv fn plan_enable_renames(dir: str, stems: [str], enabled: bool) -> Vec<(str, str)> needs { std.sys.Fs } fails { AddonsError } {
     let renames: Vec<(str, str)> = []
     for i in 0u64..stems.len() {
         let on_path = std.path.join(dir, stems[i])
@@ -337,15 +303,36 @@ pub fn set_enabled(vpk: InstalledVpk, enabled: bool) -> () needs { std.sys.Fs } 
         let (want, other) = if enabled { (on_path, off_path) } else { (off_path, on_path) }
         let want_exists = path_exists(want)
         let other_exists = path_exists(other)
-        if want_exists && other_exists {
-            fail .TargetExists { target: want }
-        }
+        if want_exists && other_exists { fail .TargetExists { target: want } }
         if !want_exists && other_exists {
             renames.push((other, want))
         } else if !want_exists && !other_exists && i == 0u64 {
             fail .Io { path: other, detail: "not found" }
         }
     }
+    renames
+}
+
+priv fn rollback_pairs(done: [(str, str)]) needs { std.sys.Fs } {
+    let k = done.len()
+    while k > 0u64 {
+        k -= 1u64
+        let _ = rename_quiet(done[k].1.clone(), done[k].0.clone())
+    }
+}
+
+/// Enable or disable a VPK and its chunk files by renaming in place (atomic rollback on error).
+pub fn set_enabled(vpk: InstalledVpk, enabled: bool) -> () needs { std.sys.Fs } fails { AddonsError } {
+    let name = path_basename(vpk.file)
+    if name.is_empty() { fail .NotAPak { path: vpk.file.clone() } }
+    let stem = if name.ends_with(DISABLED_EXT) {
+        name[0u64..(name.len() - DISABLED_EXT.len())].clone()
+    } else {
+        name.clone()
+    }
+    let dir = path_parent(vpk.file) ?? ""
+    let stems = collect_pak_chunk_stems(dir, stem)?
+    let renames = plan_enable_renames(dir, stems.view_of(), enabled)?
 
     let done: Vec<(str, str)> = []
     for i in 0u64..renames.len() {
@@ -353,14 +340,7 @@ pub fn set_enabled(vpk: InstalledVpk, enabled: bool) -> () needs { std.sys.Fs } 
         let to = renames[i].1.clone()
         std.sys.Fs.rename(from, to) catch {
             e => {
-                // Roll back in reverse order.
-                let k = done.len()
-                while k > 0u64 {
-                    k -= 1u64
-                    let df = done[k].0.clone()
-                    let dt = done[k].1.clone()
-                    let _ = rename_quiet(dt, df)
-                }
+                rollback_pairs(done.view_of())
                 fail .Io { path: from.clone(), detail: e.kind.message() }
             }
         }

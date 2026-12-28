@@ -158,6 +158,22 @@ priv fn is_ui_flag(arg: str) -> bool {
         || arg == "--prepare-scene-cache" || arg.starts_with("--prepare-scene-cache=")
 }
 
+priv fn parse_zero_arg_cli(name: str, args: [str], out: Cli) -> Cli {
+    if args.len() == 1u64 {
+        out
+    } else {
+        .Fail("unexpected argument to `$name`: ${args[1u64]}")
+    }
+}
+
+priv fn parse_single_flag_cli(args: [str], out: Cli) -> Cli {
+    if args.len() == 1u64 {
+        out
+    } else {
+        .Fail("unexpected argument: ${args[1u64]}")
+    }
+}
+
 /// Parse `args` (`argv[1..]`) into `Cli`.
 pub fn parse_cli(args: [str], version: str) -> Cli {
     if args.is_empty() {
@@ -171,73 +187,101 @@ pub fn parse_cli(args: [str], version: str) -> Cli {
     if is_ui_flag(first) {
         return parse_ui_run(args)
     }
-    if first == "-h" || first == "--help" {
-        if args.len() == 1u64 {
-            return .Print(CLI_USAGE)
-        }
-        return .Fail("unexpected argument: ${args[1u64]}")
+    match first {
+        "-h" | "--help" => parse_single_flag_cli(args, .Print(CLI_USAGE)),
+        "-V" | "--version" => parse_single_flag_cli(args, .Print("shiv $version")),
+        "launch" => parse_launch(slice_from(args, 1u64).view_of()),
+        "status" => parse_zero_arg_cli("status", args, .Command(.Status)),
+        "list" => parse_list(slice_from(args, 1u64).view_of()),
+        "enable" => parse_mod_target("enable", slice_from(args, 1u64).view_of(), 0u8),
+        "disable" => parse_mod_target("disable", slice_from(args, 1u64).view_of(), 1u8),
+        "remove" | "uninstall" => parse_mod_target("remove", slice_from(args, 1u64).view_of(), 2u8),
+        "install" => parse_install(slice_from(args, 1u64).view_of()),
+        "repair" => parse_repair(slice_from(args, 1u64).view_of()),
+        "update" => parse_zero_arg_cli("update", args, .Command(.Update)),
+        "self-update" => parse_self_update(slice_from(args, 1u64).view_of()),
+        "complock" => parse_complock(slice_from(args, 1u64).view_of()),
+        "profile" | "profiles" => parse_profiles(slice_from(args, 1u64).view_of()),
+        "rpc" | "--rpc" => parse_zero_arg_cli("rpc", args, .Command(.Rpc)),
+        "--launch-with-command" => parse_launch_with_command(slice_from(args, 1u64).view_of()),
+        _ => if args.len() == 1u64 && is_manager_uri(first) {
+            .Run { uri: .Some(first.clone()), ui: UiOptions {} }
+        } else {
+            .Fail("unknown argument: $first\n\n$CLI_USAGE")
+        },
     }
-    if first == "-V" || first == "--version" {
-        if args.len() == 1u64 {
-            return .Print("shiv $version")
-        }
-        return .Fail("unexpected argument: ${args[1u64]}")
+}
+
+priv fn match_opt_value(
+    args: [str],
+    mut idx: u64,
+    flag: str,
+    eq_prefix: str,
+    missing_msg: str,
+) -> Result<Option<str>, str> {
+    let arg: str = args[idx]
+    if arg == flag {
+        idx += 1u64
+        let .Some(val) = get_arg(args, idx) else { return .Err(missing_msg.clone()) }
+        return .Ok(.Some(val))
     }
-    if first == "launch" {
-        return parse_launch(slice_from(args, 1u64).view_of())
+    if strip_prefix_str(arg, eq_prefix) is .Some(val) {
+        return .Ok(.Some(val))
     }
-    if first == "status" {
-        if args.len() == 1u64 {
-            return .Command(.Status)
-        }
-        return .Fail("unexpected argument to `status`: ${args[1u64]}")
+    .Ok(.None)
+}
+
+priv fn parse_non_empty_flag(
+    args: [str],
+    mut idx: u64,
+    flag: str,
+    eq_prefix: str,
+    missing_msg: str,
+    empty_msg: str,
+) -> Result<Option<str>, str> {
+    let .Some(val) = match_opt_value(args, mut idx, flag, eq_prefix, missing_msg)? else {
+        return .Ok(.None)
     }
-    if first == "list" {
-        return parse_list(slice_from(args, 1u64).view_of())
+    if val.trim().is_empty() {
+        return .Err(empty_msg.clone())
     }
-    if first == "enable" {
-        return parse_mod_target("enable", slice_from(args, 1u64).view_of(), 0u8)
+    .Ok(.Some(val))
+}
+
+priv fn parse_frames_value(val: str) -> Result<u64, str> {
+    let n: u64 = std.num.parse_u64(val) catch { std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid --frames value: $val") }
+    if n == 0u64 { return .Err("--frames must be at least 1") }
+    .Ok(n)
+}
+
+priv fn apply_ui_value_flag(args: [str], mut idx: u64, mut ui: UiOptions) -> Result<bool, str> {
+    if parse_non_empty_flag(args, mut idx, "--scene", "--scene=", "--scene requires a value", "--scene requires a non-empty value")? is .Some(val) {
+        ui.scene = .Some(val)
+        return .Ok(true)
     }
-    if first == "disable" {
-        return parse_mod_target("disable", slice_from(args, 1u64).view_of(), 1u8)
+    if parse_non_empty_flag(args, mut idx, "--headless-render", "--headless-render=", "--headless-render requires a PNG path", "--headless-render requires a non-empty PNG path")? is .Some(val) {
+        ui.headless_render = .Some(val)
+        return .Ok(true)
     }
-    if first == "remove" || first == "uninstall" {
-        return parse_mod_target("remove", slice_from(args, 1u64).view_of(), 2u8)
+    if parse_non_empty_flag(args, mut idx, "--prepare-scene-cache", "--prepare-scene-cache=", "--prepare-scene-cache requires a directory path", "--prepare-scene-cache requires a non-empty directory path")? is .Some(val) {
+        ui.prepare_scene_cache = .Some(val)
+        return .Ok(true)
     }
-    if first == "install" {
-        return parse_install(slice_from(args, 1u64).view_of())
+    if match_opt_value(args, mut idx, "--frames", "--frames=", "--frames requires a number")? is .Some(val) {
+        ui.frames = parse_frames_value(val)?
+        return .Ok(true)
     }
-    if first == "repair" {
-        return parse_repair(slice_from(args, 1u64).view_of())
+    if match_opt_value(args, mut idx, "--size", "--size=", "--size requires WxH")? is .Some(val) {
+        let .Some(sz) = parse_size_arg(val) else { return .Err("invalid --size value: $val") }
+        ui.size = .Some(sz)
+        return .Ok(true)
     }
-    if first == "update" {
-        if args.len() == 1u64 {
-            return .Command(.Update)
-        }
-        return .Fail("unexpected argument to `update`: ${args[1u64]}")
+    if match_opt_value(args, mut idx, "--scale", "--scale=", "--scale requires a number")? is .Some(val) {
+        let .Some(sc) = parse_scale_arg(val) else { return .Err("invalid --scale value: $val") }
+        ui.scale = .Some(sc)
+        return .Ok(true)
     }
-    if first == "self-update" {
-        return parse_self_update(slice_from(args, 1u64).view_of())
-    }
-    if first == "complock" {
-        return parse_complock(slice_from(args, 1u64).view_of())
-    }
-    if first == "profile" || first == "profiles" {
-        return parse_profiles(slice_from(args, 1u64).view_of())
-    }
-    if first == "rpc" || first == "--rpc" {
-        if args.len() == 1u64 {
-            return .Command(.Rpc)
-        }
-        return .Fail("unexpected argument to `rpc`: ${args[1u64]}")
-    }
-    if first == "--launch-with-command" {
-        return parse_launch_with_command(slice_from(args, 1u64).view_of())
-    }
-    if args.len() == 1u64 && is_manager_uri(first) {
-        return .Run { uri: .Some(first.clone()), ui: UiOptions {} }
-    }
-    .Fail("unknown argument: $first\n\n$CLI_USAGE")
+    .Ok(false)
 }
 
 priv fn parse_ui_run(args: [str]) -> Cli {
@@ -250,62 +294,20 @@ priv fn parse_ui_run(args: [str]) -> Cli {
             ui.bench = true
         } else if arg == "--after-update" {
             ui.after_update = true
-        } else if arg == "--scene" {
-            idx += 1u64
-            let .Some(val) = get_arg(args, idx) else { return .Fail("--scene requires a value") }
-            if val.trim().is_empty() { return .Fail("--scene requires a non-empty value") }
-            ui.scene = .Some(val)
-        } else if strip_prefix_str(arg, "--scene=") is .Some(val) {
-            if val.trim().is_empty() { return .Fail("--scene requires a non-empty value") }
-            ui.scene = .Some(val)
-        } else if arg == "--headless-render" {
-            idx += 1u64
-            let .Some(val) = get_arg(args, idx) else { return .Fail("--headless-render requires a PNG path") }
-            if val.trim().is_empty() { return .Fail("--headless-render requires a non-empty PNG path") }
-            ui.headless_render = .Some(val)
-        } else if strip_prefix_str(arg, "--headless-render=") is .Some(val) {
-            if val.trim().is_empty() { return .Fail("--headless-render requires a non-empty PNG path") }
-            ui.headless_render = .Some(val)
-        } else if arg == "--frames" {
-            idx += 1u64
-            let .Some(val) = get_arg(args, idx) else { return .Fail("--frames requires a number") }
-            let n: u64 = std.num.parse_u64(val) catch { std.Malformed { .. } | std.Overflow { .. } => return .Fail("invalid --frames value: $val") }
-            if n == 0u64 { return .Fail("--frames must be at least 1") }
-            ui.frames = n
-        } else if strip_prefix_str(arg, "--frames=") is .Some(val) {
-            let n: u64 = std.num.parse_u64(val) catch { std.Malformed { .. } | std.Overflow { .. } => return .Fail("invalid --frames value: $val") }
-            if n == 0u64 { return .Fail("--frames must be at least 1") }
-            ui.frames = n
-        } else if arg == "--size" {
-            idx += 1u64
-            let .Some(val) = get_arg(args, idx) else { return .Fail("--size requires WxH") }
-            let .Some(sz) = parse_size_arg(val) else { return .Fail("invalid --size value: $val") }
-            ui.size = .Some(sz)
-        } else if strip_prefix_str(arg, "--size=") is .Some(val) {
-            let .Some(sz) = parse_size_arg(val) else { return .Fail("invalid --size value: $val") }
-            ui.size = .Some(sz)
-        } else if arg == "--scale" {
-            idx += 1u64
-            let .Some(val) = get_arg(args, idx) else { return .Fail("--scale requires a number") }
-            let .Some(sc) = parse_scale_arg(val) else { return .Fail("invalid --scale value: $val") }
-            ui.scale = .Some(sc)
-        } else if strip_prefix_str(arg, "--scale=") is .Some(val) {
-            let .Some(sc) = parse_scale_arg(val) else { return .Fail("invalid --scale value: $val") }
-            ui.scale = .Some(sc)
-        } else if arg == "--prepare-scene-cache" {
-            idx += 1u64
-            let .Some(val) = get_arg(args, idx) else { return .Fail("--prepare-scene-cache requires a directory path") }
-            if val.trim().is_empty() { return .Fail("--prepare-scene-cache requires a non-empty directory path") }
-            ui.prepare_scene_cache = .Some(val)
-        } else if strip_prefix_str(arg, "--prepare-scene-cache=") is .Some(val) {
-            if val.trim().is_empty() { return .Fail("--prepare-scene-cache requires a non-empty directory path") }
-            ui.prepare_scene_cache = .Some(val)
         } else if arg == "-h" || arg == "--help" {
             return .Print(CLI_USAGE)
-        } else if uri.is_none() && is_manager_uri(arg) {
-            uri = .Some(arg.clone())
         } else {
-            return .Fail("unknown option: $arg")
+            let matched: bool = match apply_ui_value_flag(args, mut idx, mut ui) {
+                .Ok(hit) => hit,
+                .Err(msg) => return .Fail(msg),
+            }
+            if !matched {
+                if uri.is_none() && is_manager_uri(arg) {
+                    uri = .Some(arg.clone())
+                } else {
+                    return .Fail("unknown option: $arg")
+                }
+            }
         }
         idx += 1u64
     }

@@ -210,60 +210,47 @@ priv fn read_bounded_utf8(path: str, max_bytes: u64) -> Option<str> needs { std.
     .Some(s)
 }
 
+priv fn read_trimmed_meta(parent: str, filename: str) -> Option<str> needs { std.sys.Fs } {
+    if parent.is_empty() { return .None }
+    let .Some(s) = read_bounded_utf8(std.path.join(parent, filename), MAX_META_BYTES) else { return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv fn read_omarchy_font(parent: str, dir: str, kv: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    let raw: Option<str> = if !parent.is_empty() {
+        read_bounded_utf8(std.path.join(parent, "font.name"), MAX_META_BYTES)
+    } else {
+        .None
+    }
+    let candidate = if raw.is_some() {
+        raw
+    } else {
+        read_bounded_utf8(std.path.join(dir, "font.name"), MAX_META_BYTES)
+    }
+    let final_raw = if candidate.is_some() { candidate } else { kv.lookup("font") }
+    let .Some(s) = final_raw else { return .None }
+    let t = s.trim()
+    if t.is_empty() || t.contains("\n") || t.contains("\r") { .None } else { .Some(t) }
+}
+
+priv fn try_read_omarchy_dir(dir: str) -> Option<RawOmarchyTheme> needs { std.sys.Fs } {
+    let .Some(contents) = read_bounded_utf8(std.path.join(dir, "colors.toml"), MAX_COLORS_BYTES) else { return .None }
+    let kv = parse_flat_kv(contents)
+    if !has_required_colors(kv) { return .None }
+    let parent = (try std.path.parent(dir)).ok() ?? ""
+    let name = read_trimmed_meta(parent, "theme.name")
+    let generation = read_trimmed_meta(parent, "theme.generation")
+    let font = read_omarchy_font(parent, dir, kv)
+    .Some(RawOmarchyTheme { name, generation, font, kv })
+}
+
 /// Scans candidate theme directories in priority order for the first valid Omarchy theme.
 pub fn read_raw_omarchy_from_dirs(dirs: [str]) -> Option<RawOmarchyTheme> needs { std.sys.Fs } {
     for i in 0..dirs.len() {
-        let dir = dirs[i]
-        let colors_path = std.path.join(dir, "colors.toml")
-        let .Some(contents) = read_bounded_utf8(colors_path, MAX_COLORS_BYTES) else { continue }
-        let kv = parse_flat_kv(contents)
-        if !has_required_colors(kv) { continue }
-
-        let parent = match (try std.path.parent(dir)) {
-            .Ok(p) => p
-            .Err(_) => ""
+        if try_read_omarchy_dir(dirs[i]) is .Some(theme) {
+            return .Some(theme)
         }
-        let name: Option<str> = if parent.is_empty() {
-            .None
-        } else {
-            match read_bounded_utf8(std.path.join(parent, "theme.name"), MAX_META_BYTES) {
-                .Some(s) => {
-                    let t = s.trim()
-                    if t.is_empty() { .None } else { .Some(t) }
-                }
-                .None => .None
-            }
-        }
-        let generation: Option<str> = if parent.is_empty() {
-            .None
-        } else {
-            match read_bounded_utf8(std.path.join(parent, "theme.generation"), MAX_META_BYTES) {
-                .Some(s) => {
-                    let t = s.trim()
-                    if t.is_empty() { .None } else { .Some(t) }
-                }
-                .None => .None
-            }
-        }
-        let font_raw: Option<str> = if !parent.is_empty() {
-            read_bounded_utf8(std.path.join(parent, "font.name"), MAX_META_BYTES)
-        } else {
-            .None
-        }
-        let font_raw2 = if font_raw.is_some() {
-            font_raw
-        } else {
-            read_bounded_utf8(std.path.join(dir, "font.name"), MAX_META_BYTES)
-        }
-        let font_raw3 = if font_raw2.is_some() { font_raw2 } else { kv.lookup("font") }
-        let font: Option<str> = match font_raw3 {
-            .Some(s) => {
-                let t = s.trim()
-                if t.is_empty() || t.contains("\n") || t.contains("\r") { .None } else { .Some(t) }
-            }
-            .None => .None
-        }
-        return .Some(RawOmarchyTheme { name, generation, font, kv })
     }
     .None
 }
@@ -281,6 +268,49 @@ priv fn col_lookup(kv: Map<str, str>, key: str) -> Option<Rgba8> {
     }
 }
 
+priv fn first_col_2(kv: Map<str, str>, k1: str, k2: str) -> Option<Rgba8> {
+    if col_lookup(kv, k1) is .Some(c) { .Some(c) } else { col_lookup(kv, k2) }
+}
+
+priv fn resolve_is_dark(kv: Map<str, str>, bg: Rgba8) -> bool {
+    let .Some(m) = kv.get_view("mode") else { return luminance(bg) < 0.25 }
+    let lm = to_ascii_lower(m.trim())
+    if lm == "light" { return false }
+    if lm == "dark" { return true }
+    luminance(bg) < 0.25
+}
+
+@derive(Copy)
+priv struct OmarchySurfaces {
+    sidebar: Rgba8
+    sunken: Rgba8
+    surface: Rgba8
+    surface_raised: Rgba8
+    selection: Rgba8
+    muted: Rgba8
+}
+
+priv fn resolve_omarchy_surfaces(kv: Map<str, str>, bg: Rgba8, text: Rgba8, is_dark: bool) -> OmarchySurfaces {
+    let dark_bg = col_lookup(kv, "dark_background")
+    let darker_bg = col_lookup(kv, "darker_background")
+    let lighter_bg = col_lookup(kv, "lighter_background")
+    let selection = col_lookup(kv, "selection") ?? lighter_bg ?? mix_color(bg, text, 0.10)
+    let muted = col_lookup(kv, "muted") ?? mix_color(bg, text, 0.22)
+    let sidebar = if is_dark {
+        dark_bg ?? darker_bg ?? mix_color(bg, COLOR_BLACK, 0.25)
+    } else {
+        dark_bg ?? mix_color(bg, COLOR_BLACK, 0.05)
+    }
+    let sunken_mix = if is_dark { 0.35 } else { 0.08 }
+    let sunken = darker_bg ?? dark_bg ?? mix_color(bg, COLOR_BLACK, sunken_mix)
+    let surface = match lighter_bg {
+        .Some(lb) => if is_dark { mix_color(bg, lb, 0.58) } else { lb }
+        .None => if is_dark { mix_color(bg, text, 0.05) } else { mix_color(bg, COLOR_WHITE, 0.72) }
+    }
+    let surface_raised = lighter_bg ?? (if is_dark { selection } else { COLOR_WHITE })
+    OmarchySurfaces { sidebar, sunken, surface, surface_raised, selection, muted }
+}
+
 priv fn build_omarchy_theme(
     kv: Map<str, str>,
     move name: Option<str>,
@@ -288,120 +318,49 @@ priv fn build_omarchy_theme(
     move font: Option<str>,
 ) -> Option<OmarchyTheme> {
     let .Some(bg) = col_lookup(kv, "background") else { return .None }
-    let fg_opt: Option<Rgba8> = match col_lookup(kv, "foreground") {
-        .Some(c) => .Some(c)
-        .None => col_lookup(kv, "bright_foreground")
-    }
-    let .Some(foreground) = fg_opt else { return .None }
+    let .Some(foreground) = first_col_2(kv, "foreground", "bright_foreground") else { return .None }
 
-    let is_dark = match kv.get_view("mode") {
-        .Some(m) => {
-            let lm = to_ascii_lower(m.trim())
-            if lm == "light" { false } else if lm == "dark" { true } else { luminance(bg) < 0.25 }
-        }
-        .None => luminance(bg) < 0.25
-    }
-
-    let text = match col_lookup(kv, "bright_foreground") {
-        .Some(c) => c
-        .None => col_lookup(kv, "light_foreground") ?? foreground
-    }
-    let text_muted = foreground
+    let is_dark = resolve_is_dark(kv, bg)
+    let text = first_col_2(kv, "bright_foreground", "light_foreground") ?? foreground
     let text_subtle = col_lookup(kv, "dark_foreground") ?? mix_color(foreground, bg, 0.35)
+    let surf = resolve_omarchy_surfaces(kv, bg, text, is_dark)
 
-    let dark_bg = col_lookup(kv, "dark_background")
-    let darker_bg = col_lookup(kv, "darker_background")
-    let lighter_bg = col_lookup(kv, "lighter_background")
-    let selection = match col_lookup(kv, "selection") {
-        .Some(c) => c
-        .None => lighter_bg ?? mix_color(bg, text, 0.10)
-    }
-    let muted = col_lookup(kv, "muted") ?? mix_color(bg, text, 0.22)
-
-    let sidebar = if is_dark {
-        match dark_bg {
-            .Some(c) => c
-            .None => darker_bg ?? mix_color(bg, COLOR_BLACK, 0.25)
-        }
-    } else {
-        dark_bg ?? mix_color(bg, COLOR_BLACK, 0.05)
-    }
-    let sunken = if is_dark {
-        match darker_bg {
-            .Some(c) => c
-            .None => dark_bg ?? mix_color(bg, COLOR_BLACK, 0.35)
-        }
-    } else {
-        match darker_bg {
-            .Some(c) => c
-            .None => dark_bg ?? mix_color(bg, COLOR_BLACK, 0.08)
-        }
-    }
-    let surface = if is_dark {
-        match lighter_bg {
-            .Some(lb) => mix_color(bg, lb, 0.58)
-            .None => mix_color(bg, text, 0.05)
-        }
-    } else {
-        lighter_bg ?? mix_color(bg, COLOR_WHITE, 0.72)
-    }
-    let surface_raised = if is_dark {
-        lighter_bg ?? selection
-    } else {
-        lighter_bg ?? COLOR_WHITE
-    }
-    let pill = selection
-    let pill_hover = if is_dark {
-        mix_color(selection, muted, 0.45)
-    } else {
-        mix_color(selection, muted, 0.35)
-    }
-    let border = if is_dark {
-        mix_color(muted, bg, 0.35)
-    } else {
-        mix_color(muted, bg, 0.45)
-    }
-    let border_strong = muted
-
-    let accent = match col_lookup(kv, "accent") {
-        .Some(c) => c
-        .None => match col_lookup(kv, "blue") {
-            .Some(c) => c
-            .None => col_lookup(kv, "cyan") ?? rgb(0x7Au8, 0xA2u8, 0xF7u8)
-        }
-    }
+    let accent = first_col_2(kv, "accent", "blue") ?? col_lookup(kv, "cyan") ?? rgb(0x7Au8, 0xA2u8, 0xF7u8)
     let ok = col_lookup(kv, "green") ?? rgb(0x4Au8, 0xDEu8, 0x80u8)
-    let warn = match col_lookup(kv, "yellow") {
-        .Some(c) => c
-        .None => col_lookup(kv, "orange") ?? rgb(0xE0u8, 0xAFu8, 0x68u8)
-    }
+    let warn = first_col_2(kv, "yellow", "orange") ?? rgb(0xE0u8, 0xAFu8, 0x68u8)
     let danger = col_lookup(kv, "red") ?? rgb(0xF7u8, 0x76u8, 0x8Eu8)
+
+    let soft_a = if is_dark { 0.15 } else { 0.12 }
+    let accent_a = if is_dark { 0.16 } else { 0.13 }
+    let danger_a = if is_dark { 0.16 } else { 0.12 }
+    let hover_t = if is_dark { 0.45 } else { 0.35 }
+    let border_t = if is_dark { 0.35 } else { 0.45 }
 
     let palette = OmarchyPalette {
         is_dark
         bg
-        sidebar
-        surface
-        surface_raised
-        sunken
-        pill
-        pill_hover
-        border
-        border_strong
+        sidebar: surf.sidebar
+        surface: surf.surface
+        surface_raised: surf.surface_raised
+        sunken: surf.sunken
+        pill: surf.selection
+        pill_hover: mix_color(surf.selection, surf.muted, hover_t)
+        border: mix_color(surf.muted, bg, border_t)
+        border_strong: surf.muted
         text
-        text_muted
+        text_muted: foreground
         text_subtle
         accent
-        accent_soft: with_alpha(accent, if is_dark { 0.16 } else { 0.13 })
+        accent_soft: with_alpha(accent, accent_a)
         accent_fg: contrast_fg(accent)
         ok
-        ok_soft: with_alpha(ok, if is_dark { 0.15 } else { 0.12 })
+        ok_soft: with_alpha(ok, soft_a)
         warn
-        warn_soft: with_alpha(warn, if is_dark { 0.15 } else { 0.12 })
+        warn_soft: with_alpha(warn, soft_a)
         danger
-        danger_soft: with_alpha(danger, if is_dark { 0.16 } else { 0.12 })
+        danger_soft: with_alpha(danger, danger_a)
         logo_blade: text
-        logo_bevel: text_muted
+        logo_bevel: foreground
         logo_handle: accent
     }
     .Some(OmarchyTheme { name, generation, font, is_dark, palette })

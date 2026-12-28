@@ -47,14 +47,101 @@ priv fn collect_param_names(mat: source2.Kv3Value, field: str) -> Set<str> {
     out
 }
 
+priv fn append_material_warning(
+    mut warnings: Vec<AssetWarning>,
+    mod_id: str,
+    source_vpk: str,
+    file_path: str,
+    kind: AssetWarningKind,
+    detail: str,
+) {
+    warnings.push(AssetWarning {
+        mod_id: mod_id.clone(),
+        source_vpk: source_vpk.clone(),
+        file_path: file_path.clone(),
+        kind: kind.as_str(),
+        detail: detail.clone(),
+    })
+}
+
+priv fn compare_material_with_current(
+    src_val: source2.Kv3Value,
+    cur_bytes: [u8],
+    mod_id: str,
+    source_vpk: str,
+    path: str,
+    mut warnings: Vec<AssetWarning>,
+) {
+    let cur_res = try source2.mr_decode(cur_bytes)
+    let .Ok((cur_val, _, _)) = cur_res else {
+        let msg = match cur_res {
+            .Err(e) => source2.RepairError.message(e)
+            .Ok(_) => "Unreadable material"
+        }
+        append_material_warning(
+            mut warnings,
+            mod_id,
+            source_vpk,
+            path,
+            .MaterialInterface,
+            "Current material interface could not be decoded: $msg",
+        )
+        return
+    }
+    let diffs = material_interface_differences(src_val, cur_val)
+    if (try material_interface_diff_strict(src_val, cur_val)) is .Ok(strict_diffs) {
+        for sd in strict_diffs {
+            if !vec_contains_str(diffs.view_of(), sd) {
+                diffs.push(sd.clone())
+            }
+        }
+    }
+    for d in diffs {
+        append_material_warning(mut warnings, mod_id, source_vpk, path, .MaterialInterface, d)
+    }
+}
+
+priv fn inspect_legacy_minion_glow(
+    src_val: source2.Kv3Value,
+    mod_id: str,
+    source_vpk: str,
+    path: str,
+    mut warnings: Vec<AssetWarning>,
+) {
+    let .Some(role) = minion_glow_source_role(path) else { return }
+    // Legacy candle-wax trooper material whose target model moved to Amber/Sapphire variants.
+    let targets = minion_glow_targets()
+    let detail = if material_drives_dynamic_emission(src_val) {
+        "Legacy trooper material ($role) uses dynamic emission and cannot use $MINION_GLOW_RECIPE (${targets.len()} targets)"
+    } else {
+        "Legacy trooper material ($role) maps to current Amber/Sapphire trooper shaders ($MINION_GLOW_RECIPE)"
+    }
+    append_material_warning(mut warnings, mod_id, source_vpk, path, .MaterialMapping, detail)
+}
+
+priv fn inspect_material_references(
+    mut resources: ResourceSnapshot,
+    bytes: [u8],
+    mod_id: str,
+    source_vpk: str,
+    path: str,
+    mut warnings: Vec<AssetWarning>,
+) needs { std.sys.Fs } fails { RepairError } {
+    let .Ok(refs) = (try source2.mr_references(bytes)) else { return }
+    for r in refs {
+        if resources.resolve(r.path)?.is_none() {
+            append_material_warning(mut warnings, mod_id, source_vpk, path, .MissingResource, r.path)
+        }
+    }
+}
+
 /// Inspect all mod-provided `.vmat_c` materials inside `scope` and append interface/dependency warnings.
 pub fn inspect_materials(
     mut resources: ResourceSnapshot,
     scope: RepairScope,
     mut warnings: Vec<AssetWarning>,
 ) -> () needs { std.sys.Fs } fails { RepairError } {
-    let paths = resources.mod_paths()
-    for path in paths {
+    for path in resources.mod_paths() {
         if !path.ends_with(".vmat_c") { continue }
         let .Some(prov) = resources.provider(path) else { continue }
         let .Some(mid) = prov.mod_id else { continue }
@@ -68,83 +155,13 @@ pub fn inspect_materials(
                 .Err(e) => source2.RepairError.message(e)
                 .Ok(_) => "Unreadable material"
             }
-            warnings.push(AssetWarning {
-                mod_id,
-                source_vpk,
-                file_path: path.clone(),
-                kind: AssetWarningKind.UnreadableResource.as_str(),
-                detail: err_msg,
-            })
+            append_material_warning(mut warnings, mod_id, source_vpk, path, .UnreadableResource, err_msg)
             continue
         }
-        if resources.game_bytes(path)? is .Some(cur_bytes) {
-            match (try source2.mr_decode(cur_bytes.view_of())) {
-                .Ok((cur_val, _, _)) => {
-                    let diffs = material_interface_differences(src_val, cur_val)
-                    let strict_res = try material_interface_diff_strict(src_val, cur_val)
-                    if strict_res is .Ok(strict_diffs) {
-                        for sd in strict_diffs {
-                            if !vec_contains_str(diffs.view_of(), sd) {
-                                diffs.push(sd.clone())
-                            }
-                        }
-                    }
-                    for d in diffs {
-                        warnings.push(AssetWarning {
-                            mod_id: mod_id.clone(),
-                            source_vpk: source_vpk.clone(),
-                            file_path: path.clone(),
-                            kind: AssetWarningKind.MaterialInterface.as_str(),
-                            detail: d.clone(),
-                        })
-                    }
-                }
-                .Err(e) => {
-                    warnings.push(AssetWarning {
-                        mod_id: mod_id.clone(),
-                        source_vpk: source_vpk.clone(),
-                        file_path: path.clone(),
-                        kind: AssetWarningKind.MaterialInterface.as_str(),
-                        detail: "Current material interface could not be decoded: ${source2.RepairError.message(e)}",
-                    })
-                }
-            }
-        } else if minion_glow_source_role(path) is .Some(role) {
-            // Legacy candle-wax trooper material whose target model moved to Amber/Sapphire variants.
-            let targets = minion_glow_targets()
-            if material_drives_dynamic_emission(src_val) {
-                warnings.push(AssetWarning {
-                    mod_id: mod_id.clone(),
-                    source_vpk: source_vpk.clone(),
-                    file_path: path.clone(),
-                    kind: AssetWarningKind.MaterialMapping.as_str(),
-                    detail: "Legacy trooper material ($role) uses dynamic emission and cannot use $MINION_GLOW_RECIPE (${targets.len()} targets)",
-                })
-            } else {
-                warnings.push(AssetWarning {
-                    mod_id: mod_id.clone(),
-                    source_vpk: source_vpk.clone(),
-                    file_path: path.clone(),
-                    kind: AssetWarningKind.MaterialMapping.as_str(),
-                    detail: "Legacy trooper material ($role) maps to current Amber/Sapphire trooper shaders ($MINION_GLOW_RECIPE)",
-                })
-            }
+        match resources.game_bytes(path)? {
+            .Some(cur_bytes) => compare_material_with_current(src_val, cur_bytes.view_of(), mod_id, source_vpk, path, mut warnings)
+            .None => inspect_legacy_minion_glow(src_val, mod_id, source_vpk, path, mut warnings)
         }
-        match (try source2.mr_references(bytes.view_of())) {
-            .Ok(refs) => {
-                for r in refs {
-                    if resources.resolve(r.path)?.is_none() {
-                        warnings.push(AssetWarning {
-                            mod_id: mod_id.clone(),
-                            source_vpk: source_vpk.clone(),
-                            file_path: path.clone(),
-                            kind: AssetWarningKind.MissingResource.as_str(),
-                            detail: r.path.clone(),
-                        })
-                    }
-                }
-            }
-            .Err(_) => {}
-        }
+        inspect_material_references(mut resources, bytes.view_of(), mod_id, source_vpk, path, mut warnings)?
     }
 }

@@ -137,17 +137,43 @@ pub fn ComponentPlan.selected_files(plan: ComponentPlan, chosen_ids: [str]) -> V
     files
 }
 
-/// Parse and strictly validate a release's `installation` JSON object.
-pub fn parse_installation_plan(
+priv fn parse_component_files(
+    cv: view std.json.Value,
+    cid: str,
+    release_id: str,
+    artifact_ids: Set<str>,
+) -> Vec<ComponentFile> fails { ApiError } {
+    let .Some(farr) = cv.get_view("files") else {
+        fail .Parse { detail: "component $cid in $release_id must declare 1..=$MAX_COMPONENT_FILES files" }
+    }
+    if !farr.is_array() || farr.len() == 0u64 || farr.len() > MAX_COMPONENT_FILES {
+        fail .Parse { detail: "component $cid in $release_id must declare 1..=$MAX_COMPONENT_FILES files" }
+    }
+    let files: Vec<ComponentFile> = []
+    for j in 0u64..farr.len() {
+        let .Some(fv) = farr.at_view(j) else { continue }
+        let .Some(aid) = fv.get_view("artifactId").and_then { move v => v.as_str() } else {
+            fail .Parse { detail: "component $cid in $release_id references unknown artifactId" }
+        }
+        if !artifact_ids.contains(aid) {
+            fail .Parse { detail: "component $cid in $release_id references unknown artifactId $aid" }
+        }
+        let .Some(path) = fv.get_view("path").and_then { move v => v.as_str() } else {
+            fail .Parse { detail: "component $cid in $release_id has an invalid VPK path" }
+        }
+        if !is_valid_component_vpk_path(path) {
+            fail .Parse { detail: "component $cid in $release_id has an invalid VPK path: $path" }
+        }
+        files.push(ComponentFile { artifact_id: aid, path })
+    }
+    files
+}
+
+priv fn parse_install_components(
     inst: view std.json.Value,
     release_id: str,
     artifact_ids: Set<str>,
-) -> Option<ComponentPlan> fails { ApiError } {
-    let mode: str = inst.get_view("mode").and_then { move v => v.as_str() } ?? "manual"
-    if mode == "manual" { return .None }
-    if mode != "components" {
-        fail .Parse { detail: "release $release_id uses unsupported installation mode $mode" }
-    }
+) -> (Vec<InstallComponent>, Set<str>) fails { ApiError } {
     let .Some(comp_arr) = inst.get_view("components") else {
         fail .Parse { detail: "release $release_id must declare 1..=$MAX_COMPONENTS components" }
     }
@@ -173,112 +199,153 @@ pub fn parse_installation_plan(
         if label.trim().is_empty() || label.len() > MAX_LABEL_LEN {
             fail .Parse { detail: "component $cid in $release_id has an invalid label" }
         }
-        let .Some(farr) = cv.get_view("files") else {
-            fail .Parse { detail: "component $cid in $release_id must declare 1..=$MAX_COMPONENT_FILES files" }
-        }
-        if !farr.is_array() || farr.len() == 0u64 || farr.len() > MAX_COMPONENT_FILES {
-            fail .Parse { detail: "component $cid in $release_id must declare 1..=$MAX_COMPONENT_FILES files" }
-        }
-        let files: Vec<ComponentFile> = []
-        for j in 0u64..farr.len() {
-            let .Some(fv) = farr.at_view(j) else { continue }
-            let .Some(aid) = fv.get_view("artifactId").and_then { move v => v.as_str() } else {
-                fail .Parse { detail: "component $cid in $release_id references unknown artifactId" }
-            }
-            if !artifact_ids.contains(aid) {
-                fail .Parse { detail: "component $cid in $release_id references unknown artifactId $aid" }
-            }
-            let .Some(path) = fv.get_view("path").and_then { move v => v.as_str() } else {
-                fail .Parse { detail: "component $cid in $release_id has an invalid VPK path" }
-            }
-            if !is_valid_component_vpk_path(path) {
-                fail .Parse { detail: "component $cid in $release_id has an invalid VPK path: $path" }
-            }
-            files.push(ComponentFile { artifact_id: aid, path })
-        }
+        let files: Vec<ComponentFile> = parse_component_files(cv, cid, release_id, artifact_ids)?
         components.push(InstallComponent { id: cid, label, files })
     }
+    (components, seen_comp_ids)
+}
 
+priv fn parse_required_components(
+    inst: view std.json.Value,
+    release_id: str,
+    seen_comp_ids: Set<str>,
+    mut assigned: Set<str>,
+) -> Vec<str> fails { ApiError } {
     let required_components: Vec<str> = []
-    let assigned: Set<str> = Set.new<str>()
-    if inst.get_view("requiredComponents") is .Some(rarr) && rarr.is_array() {
-        for i in 0u64..rarr.len() {
-            let .Some(req) = rarr.at_view(i).and_then { move v => v.as_str() } else { continue }
-            if !seen_comp_ids.contains(req) {
-                fail .Parse { detail: "required component $req in $release_id does not exist" }
+    let .Some(rarr) = inst.get_view("requiredComponents") else { return required_components }
+    if !rarr.is_array() { return required_components }
+    for i in 0u64..rarr.len() {
+        let .Some(req) = rarr.at_view(i).and_then { move v => v.as_str() } else { continue }
+        if !seen_comp_ids.contains(req) {
+            fail .Parse { detail: "required component $req in $release_id does not exist" }
+        }
+        if !assigned.insert(req.clone()) {
+            fail .Parse { detail: "required component $req in $release_id is listed twice" }
+        }
+        required_components.push(req)
+    }
+    required_components
+}
+
+priv fn parse_choice_group_members(
+    gv: view std.json.Value,
+    gid: str,
+    seen_comp_ids: Set<str>,
+    mut assigned: Set<str>,
+) -> (Vec<str>, Set<str>) fails { ApiError } {
+    let comp_ids: Vec<str> = []
+    let group_members: Set<str> = Set.new<str>()
+    let .Some(cids) = gv.get_view("componentIds") else { return (comp_ids, group_members) }
+    if !cids.is_array() { return (comp_ids, group_members) }
+    for j in 0u64..cids.len() {
+        let .Some(cid) = cids.at_view(j).and_then { move v => v.as_str() } else { continue }
+        if !seen_comp_ids.contains(cid) {
+            fail .Parse { detail: "choice group $gid references unknown component $cid" }
+        }
+        if !assigned.insert(cid.clone()) {
+            fail .Parse { detail: "component $cid is assigned more than once" }
+        }
+        group_members.insert(cid.clone())
+        comp_ids.push(cid)
+    }
+    (comp_ids, group_members)
+}
+
+priv fn parse_choice_group_defaults(
+    gv: view std.json.Value,
+    gid: str,
+    group_members: Set<str>,
+    min_sel: u64,
+    max_sel: u64,
+) -> Vec<str> fails { ApiError } {
+    let defs: Vec<str> = []
+    let seen_defs: Set<str> = Set.new<str>()
+    if gv.get_view("defaultComponentIds") is .Some(darr) && darr.is_array() {
+        for j in 0u64..darr.len() {
+            let .Some(did) = darr.at_view(j).and_then { move v => v.as_str() } else { continue }
+            if !group_members.contains(did) || !seen_defs.insert(did.clone()) {
+                fail .Parse { detail: "choice group $gid has invalid default $did" }
             }
-            if !assigned.insert(req.clone()) {
-                fail .Parse { detail: "required component $req in $release_id is listed twice" }
-            }
-            required_components.push(req)
+            defs.push(did)
         }
     }
+    if defs.len() < min_sel || defs.len() > max_sel {
+        fail .Parse { detail: "choice group $gid defaults outside selection bounds" }
+    }
+    defs
+}
 
+priv fn parse_choice_group(
+    gv: view std.json.Value,
+    release_id: str,
+    seen_comp_ids: Set<str>,
+    mut seen_gids: Set<str>,
+    mut assigned: Set<str>,
+) -> ChoiceGroup fails { ApiError } {
+    let .Some(gid) = gv.get_view("id").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "a choice group in $release_id has no id" }
+    }
+    if gid.trim().is_empty() || !seen_gids.insert(gid.clone()) {
+        fail .Parse { detail: "choice group $gid in $release_id is invalid or duplicated" }
+    }
+    let .Some(glabel) = gv.get_view("label").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "choice group $gid in $release_id has an invalid label" }
+    }
+    if glabel.trim().is_empty() || glabel.len() > MAX_LABEL_LEN {
+        fail .Parse { detail: "choice group $gid in $release_id has an invalid label" }
+    }
+    let (comp_ids, group_members) = parse_choice_group_members(gv, gid, seen_comp_ids, mut assigned)?
+    let min_sel: u64 = gv.get_view("minSelections").and_then { move v => v.as_u64() } ?? 0u64
+    let max_sel: u64 = gv.get_view("maxSelections").and_then { move v => v.as_u64() } ?? comp_ids.len()
+    if min_sel > max_sel || max_sel > comp_ids.len() {
+        fail .Parse { detail: "choice group $gid in $release_id has invalid selection bounds" }
+    }
+    let defs: Vec<str> = parse_choice_group_defaults(gv, gid, group_members, min_sel, max_sel)?
+    ChoiceGroup {
+        id: gid,
+        label: glabel,
+        min_selections: min_sel,
+        max_selections: max_sel,
+        component_ids: comp_ids,
+        default_component_ids: defs,
+    }
+}
+
+priv fn parse_choice_groups(
+    inst: view std.json.Value,
+    release_id: str,
+    seen_comp_ids: Set<str>,
+    mut assigned: Set<str>,
+) -> Vec<ChoiceGroup> fails { ApiError } {
     let choice_groups: Vec<ChoiceGroup> = []
-    if inst.get_view("choiceGroups") is .Some(garr) && garr.is_array() {
-        if garr.len() > MAX_CHOICE_GROUPS {
-            fail .Parse { detail: "release $release_id has more than $MAX_CHOICE_GROUPS choice groups" }
-        }
-        let seen_gids: Set<str> = Set.new<str>()
-        for i in 0u64..garr.len() {
-            let .Some(gv) = garr.at_view(i) else { continue }
-            let .Some(gid) = gv.get_view("id").and_then { move v => v.as_str() } else {
-                fail .Parse { detail: "a choice group in $release_id has no id" }
-            }
-            if gid.trim().is_empty() || !seen_gids.insert(gid.clone()) {
-                fail .Parse { detail: "choice group $gid in $release_id is invalid or duplicated" }
-            }
-            let .Some(glabel) = gv.get_view("label").and_then { move v => v.as_str() } else {
-                fail .Parse { detail: "choice group $gid in $release_id has an invalid label" }
-            }
-            if glabel.trim().is_empty() || glabel.len() > MAX_LABEL_LEN {
-                fail .Parse { detail: "choice group $gid in $release_id has an invalid label" }
-            }
-            let comp_ids: Vec<str> = []
-            let group_members: Set<str> = Set.new<str>()
-            if gv.get_view("componentIds") is .Some(cids) && cids.is_array() {
-                for j in 0u64..cids.len() {
-                    let .Some(cid) = cids.at_view(j).and_then { move v => v.as_str() } else { continue }
-                    if !seen_comp_ids.contains(cid) {
-                        fail .Parse { detail: "choice group $gid references unknown component $cid" }
-                    }
-                    if !assigned.insert(cid.clone()) {
-                        fail .Parse { detail: "component $cid is assigned more than once" }
-                    }
-                    group_members.insert(cid.clone())
-                    comp_ids.push(cid)
-                }
-            }
-            let min_sel: u64 = gv.get_view("minSelections").and_then { move v => v.as_u64() } ?? 0u64
-            let max_sel: u64 = gv.get_view("maxSelections").and_then { move v => v.as_u64() } ?? comp_ids.len()
-            if min_sel > max_sel || max_sel > comp_ids.len() {
-                fail .Parse { detail: "choice group $gid in $release_id has invalid selection bounds" }
-            }
-            let defs: Vec<str> = []
-            let seen_defs: Set<str> = Set.new<str>()
-            if gv.get_view("defaultComponentIds") is .Some(darr) && darr.is_array() {
-                for j in 0u64..darr.len() {
-                    let .Some(did) = darr.at_view(j).and_then { move v => v.as_str() } else { continue }
-                    if !group_members.contains(did) || !seen_defs.insert(did.clone()) {
-                        fail .Parse { detail: "choice group $gid has invalid default $did" }
-                    }
-                    defs.push(did)
-                }
-            }
-            if defs.len() < min_sel || defs.len() > max_sel {
-                fail .Parse { detail: "choice group $gid defaults outside selection bounds" }
-            }
-            choice_groups.push(ChoiceGroup {
-                id: gid,
-                label: glabel,
-                min_selections: min_sel,
-                max_selections: max_sel,
-                component_ids: comp_ids,
-                default_component_ids: defs,
-            })
-        }
+    let .Some(garr) = inst.get_view("choiceGroups") else { return choice_groups }
+    if !garr.is_array() { return choice_groups }
+    if garr.len() > MAX_CHOICE_GROUPS {
+        fail .Parse { detail: "release $release_id has more than $MAX_CHOICE_GROUPS choice groups" }
     }
+    let seen_gids: Set<str> = Set.new<str>()
+    for i in 0u64..garr.len() {
+        let .Some(gv) = garr.at_view(i) else { continue }
+        choice_groups.push(parse_choice_group(gv, release_id, seen_comp_ids, mut seen_gids, mut assigned)?)
+    }
+    choice_groups
+}
 
+/// Parse and strictly validate a release's `installation` JSON object.
+pub fn parse_installation_plan(
+    inst: view std.json.Value,
+    release_id: str,
+    artifact_ids: Set<str>,
+) -> Option<ComponentPlan> fails { ApiError } {
+    let mode: str = inst.get_view("mode").and_then { move v => v.as_str() } ?? "manual"
+    if mode == "manual" { return .None }
+    if mode != "components" {
+        fail .Parse { detail: "release $release_id uses unsupported installation mode $mode" }
+    }
+    let (components, seen_comp_ids) = parse_install_components(inst, release_id, artifact_ids)?
+    let assigned: Set<str> = Set.new<str>()
+    let required_components: Vec<str> = parse_required_components(inst, release_id, seen_comp_ids, mut assigned)?
+    let choice_groups: Vec<ChoiceGroup> = parse_choice_groups(inst, release_id, seen_comp_ids, mut assigned)?
     if assigned.len() != components.len() {
         fail .Parse { detail: "every component in $release_id must be required or in one choice group" }
     }

@@ -138,6 +138,34 @@ priv struct HudWalkItem {
     depth: u64
 }
 
+priv fn extract_panel_attribute_id(node: source2.Kv3Value) -> Option<str> fails { RepairError } {
+    if kv3_value_get_str_ci(node, "name") != .Some("id") { return .None }
+    let .Some(child) = kv3_value_get_ci(node, "child") else {
+        fail .ModInvalid("Unsupported panel ID")
+    }
+    let .Some(id) = kv3_value_get_str_ci(child, "name") else {
+        fail .ModInvalid("Unsupported panel ID")
+    }
+    .Some(id)
+}
+
+priv fn push_hud_children(
+    node: source2.Kv3Value,
+    depth: u64,
+    mut pending: Vec<HudWalkItem>,
+) fails { RepairError } {
+    if kv3_value_get_ci(node, "child") is .Some(ch) {
+        pending.push(HudWalkItem { node: ch, depth: depth + 1u64 })
+    }
+    let .Some(vc) = kv3_value_get_ci(node, "vecChildren") else { return }
+    let .Array(children) = vc else {
+        fail .ModInvalid("Unsupported layout children")
+    }
+    for ch in children {
+        pending.push(HudWalkItem { node: source2.kv3_value_clone(ch), depth: depth + 1u64 })
+    }
+}
+
 priv fn collect_hud_panel_ids(root: source2.Kv3Value) -> Vec<str> fails { RepairError } {
     if kv3_value_get_str_ci(root, "eType").is_none() {
         fail .ModInvalid("Unsupported layout root")
@@ -159,32 +187,12 @@ priv fn collect_hud_panel_ids(root: source2.Kv3Value) -> Vec<str> fails { Repair
         // Snippet IDs are templates, not guaranteed instantiated panels.
         if kind == "SNIPPET" { continue }
         if kind == "PANEL_ATTRIBUTE" {
-            if kv3_value_get_str_ci(item.node, "name") is .Some(n) {
-                if n == "id" {
-                    let .Some(child) = kv3_value_get_ci(item.node, "child") else {
-                        fail .ModInvalid("Unsupported panel ID")
-                    }
-                    let .Some(id) = kv3_value_get_str_ci(child, "name") else {
-                        fail .ModInvalid("Unsupported panel ID")
-                    }
-                    if !id.is_empty() {
-                        ids.push(id)
-                    }
-                    continue
-                }
+            if extract_panel_attribute_id(item.node)? is .Some(id) {
+                if !id.is_empty() { ids.push(id) }
+                continue
             }
         }
-        if kv3_value_get_ci(item.node, "child") is .Some(ch) {
-            pending.push(HudWalkItem { node: ch, depth: item.depth + 1u64 })
-        }
-        if kv3_value_get_ci(item.node, "vecChildren") is .Some(vc) {
-            let .Array(children) = vc else {
-                fail .ModInvalid("Unsupported layout children")
-            }
-            for ch in children {
-                pending.push(HudWalkItem { node: source2.kv3_value_clone(ch), depth: item.depth + 1u64 })
-            }
-        }
+        push_hud_children(item.node, item.depth, mut pending)?
     }
     ids
 }
@@ -210,15 +218,75 @@ priv fn correlate_hud_console(mut check: HudCheck) {
     check.console.lines = kept
 }
 
+priv fn compare_hud_layout_bytes(
+    current_bytes: [u8],
+    base_bytes: [u8],
+    mut check: HudCheck,
+) {
+    let cur_ids = match (try hud_panel_ids(current_bytes)) {
+        .Ok(ids) => ids
+        .Err(e) => {
+            check.status = HudCheckStatus.Unsupported.as_str()
+            check.detail = .Some(RepairError.message(e))
+            return
+        }
+    }
+    let van_ids = match (try hud_panel_ids(base_bytes)) {
+        .Ok(ids) => ids
+        .Err(e) => {
+            check.status = HudCheckStatus.Unsupported.as_str()
+            check.detail = .Some(RepairError.message(e))
+            return
+        }
+    }
+    let cur_set: Set<str> = Set.new()
+    for id in cur_ids { let _ = cur_set.insert(id.clone()) }
+    let missing: Vec<str> = []
+    for id in van_ids {
+        if !cur_set.contains(id) { missing.push(id.clone()) }
+    }
+    check.missing_panels = missing
+}
+
+priv fn evaluate_hud_check(
+    mut resources: ResourceSnapshot,
+    path: str,
+    mut check: HudCheck,
+) needs { std.sys.Fs } {
+    let current_bytes = match (try resources.resolve(path)) {
+        .Ok(.Some((_, b))) => b
+        .Ok(.None) => {
+            check.status = HudCheckStatus.Unreadable.as_str()
+            check.detail = .Some("Winning resource unavailable")
+            return
+        }
+        .Err(e) => {
+            check.status = HudCheckStatus.Unreadable.as_str()
+            check.detail = .Some(RepairError.message(e))
+            return
+        }
+    }
+    match (try resources.game_bytes(path)) {
+        .Err(e) => {
+            check.status = HudCheckStatus.Unreadable.as_str()
+            check.detail = .Some(RepairError.message(e))
+        }
+        .Ok(.None) => {
+            check.status = HudCheckStatus.NoBaseline.as_str()
+            check.detail = .Some("No installed vanilla layout; custom layout not compared")
+        }
+        .Ok(.Some(base_bytes)) => {
+            compare_hud_layout_bytes(current_bytes.view_of(), base_bytes.view_of(), mut check)
+        }
+    }
+}
+
 /// Compare every mod-provided `.vxml_c` layout under `panorama/layout/` against vanilla.
 pub fn analyze_hud_checks(mut resources: ResourceSnapshot) -> Vec<HudCheck> needs { std.sys.Fs } {
     let console = read_hud_console(resources.console_log_path())
     let checks: Vec<HudCheck> = []
-    let paths = resources.mod_paths()
-    for path in paths {
-        if !path.starts_with("panorama/layout/") || !path.ends_with(".vxml_c") {
-            continue
-        }
+    for path in resources.mod_paths() {
+        if !path.starts_with("panorama/layout/") || !path.ends_with(".vxml_c") { continue }
         let .Some(provider) = resources.provider(path) else { continue }
         let .Some(mod_id) = provider.mod_id else { continue }
         let check = HudCheck {
@@ -230,58 +298,7 @@ pub fn analyze_hud_checks(mut resources: ResourceSnapshot) -> Vec<HudCheck> need
             detail: .None,
             console: HudConsoleEvidence.clone_ev(console),
         }
-        let mod_bytes_res = try resources.resolve(path)
-        let mod_bytes: Option<Vec<u8>> = match mod_bytes_res {
-            .Ok(.Some((_, b))) => .Some(b)
-            .Ok(.None) => {
-                check.status = HudCheckStatus.Unreadable.as_str()
-                check.detail = .Some("Winning resource unavailable")
-                .None
-            }
-            .Err(e) => {
-                check.status = HudCheckStatus.Unreadable.as_str()
-                check.detail = .Some(RepairError.message(e))
-                .None
-            }
-        }
-        if mod_bytes is .Some(current_bytes) {
-            let base_res = try resources.game_bytes(path)
-            match base_res {
-                .Err(e) => {
-                    check.status = HudCheckStatus.Unreadable.as_str()
-                    check.detail = .Some(RepairError.message(e))
-                }
-                .Ok(.None) => {
-                    check.status = HudCheckStatus.NoBaseline.as_str()
-                    check.detail = .Some("No installed vanilla layout; custom layout not compared")
-                }
-                .Ok(.Some(base_bytes)) => {
-                    let cur_ids = try hud_panel_ids(current_bytes.view_of())
-                    let van_ids = try hud_panel_ids(base_bytes.view_of())
-                    match (cur_ids, van_ids) {
-                        (.Ok(ci), .Ok(vi)) => {
-                            let cur_set: Set<str> = Set.new()
-                            for id in ci { let _ = cur_set.insert(id.clone()) }
-                            let missing: Vec<str> = []
-                            for id in vi {
-                                if !cur_set.contains(id) {
-                                    missing.push(id.clone())
-                                }
-                            }
-                            check.missing_panels = missing
-                        }
-                        (.Err(e), _) => {
-                            check.status = HudCheckStatus.Unsupported.as_str()
-                            check.detail = .Some(RepairError.message(e))
-                        }
-                        (_, .Err(e)) => {
-                            check.status = HudCheckStatus.Unsupported.as_str()
-                            check.detail = .Some(RepairError.message(e))
-                        }
-                    }
-                }
-            }
-        }
+        evaluate_hud_check(mut resources, path, mut check)
         correlate_hud_console(mut check)
         checks.push(check)
     }

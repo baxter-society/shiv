@@ -155,46 +155,58 @@ priv struct DescStep {
     nonascii: bool,
 }
 
+priv fn is_desc_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn advance_desc_skip(b: u8, mut st: DescScanState) -> bool {
+    if st.in_tag {
+        if b == 62u8 { st.in_tag = false }
+        st.i += 1u64
+        return true
+    }
+    if b == 60u8 {
+        st.in_tag = true
+        if st.written > 0u64 { st.pending_space = true }
+        st.i += 1u64
+        return true
+    }
+    if is_desc_ws(b) {
+        if st.written > 0u64 { st.pending_space = true }
+        st.i += 1u64
+        return true
+    }
+    false
+}
+
+priv fn take_desc_token(s: str, b: u8, mut st: DescScanState, max_bytes: u64) -> Option<DescStep> {
+    let space: bool = st.pending_space
+    if space {
+        if st.written + 1u64 >= max_bytes { return .None }
+        st.written += 1u64
+        st.pending_space = false
+    }
+    let start: u64 = st.i
+    if b >= 128u8 {
+        let dec = std.text.decode_char(s, start)
+        let clen: u64 = if dec.len == 0u64 { 1u64 } else { dec.len }
+        if st.written + clen > max_bytes { return .None }
+        st.written += clen
+        st.i += clen
+        return .Some(DescStep { space, start, len: clen, nonascii: true })
+    }
+    st.written += 1u64
+    st.i += 1u64
+    .Some(DescStep { space, start, len: 1u64, nonascii: false })
+}
+
 /// Step through HTML-stripped, whitespace-collapsed UTF-8 description tokens (zero heap allocs).
 priv fn next_desc_step(s: str, mut st: DescScanState, max_bytes: u64) -> Option<DescStep> {
     let n: u64 = s.len()
     while st.i < n && st.written < max_bytes {
         let b: u8 = s.byte(st.i)
-        if st.in_tag {
-            if b == 62u8 { st.in_tag = false }
-            st.i += 1u64
-            continue
-        }
-        if b == 60u8 {
-            st.in_tag = true
-            if st.written > 0u64 { st.pending_space = true }
-            st.i += 1u64
-            continue
-        }
-        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
-            if st.written > 0u64 { st.pending_space = true }
-            st.i += 1u64
-            continue
-        }
-        let space: bool = st.pending_space
-        if space {
-            if st.written + 1u64 >= max_bytes { return .None }
-            st.written += 1u64
-            st.pending_space = false
-        }
-        if b >= 128u8 {
-            let dec = std.text.decode_char(s, st.i)
-            let clen: u64 = if dec.len == 0u64 { 1u64 } else { dec.len }
-            if st.written + clen > max_bytes { return .None }
-            let start: u64 = st.i
-            st.written += clen
-            st.i += clen
-            return .Some(DescStep { space, start, len: clen, nonascii: true })
-        }
-        let start: u64 = st.i
-        st.written += 1u64
-        st.i += 1u64
-        return .Some(DescStep { space, start, len: 1u64, nonascii: false })
+        if advance_desc_skip(b, mut st) { continue }
+        return take_desc_token(s, b, mut st, max_bytes)
     }
     .None
 }
@@ -367,27 +379,78 @@ priv fn cmp_name_slab(slab: [u8], off_a: u64, len_a: u64, off_b: u64, len_b: u64
     if ia < ib { .Less } else if ia > ib { .Greater } else { .Equal }
 }
 
+priv fn compute_slab_caps(mods: [ModDto]) -> (u64, u64) {
+    let display_cap: u64 = 0u64
+    let search_cap: u64 = 0u64
+    for i in 0u64..mods.len() {
+        let m: ModDto = mods[i]
+        display_cap += m.name.len()
+        search_cap += m.name.len() + 2u64
+        if m.author is .Some(a) {
+            search_cap += a.len()
+        }
+        if m.description is .Some(d) && !d.is_empty() {
+            search_cap += desc_snippet_len(d, DESC_INDEX_MAX_BYTES)
+        }
+    }
+    (display_cap, search_cap)
+}
+
+@derive(Copy)
+priv struct SearchSpan {
+    hot_off: u64,
+    name_len: u16,
+    auth_len: u16,
+    desc_off: u32,
+    desc_len: u32,
+    na_hot: bool,
+    na_desc: bool,
+}
+
+priv fn append_mod_search_bytes(mut search_slab: Vec<u8>, m: ModDto) -> SearchSpan {
+    let hot_off: u64 = search_slab.len()
+    let na_hot: bool = push_lower_bytes(mut search_slab, m.name)
+    let name_len: u16 = sat_u16(search_slab.len() - hot_off)
+    search_slab.push(0u8)
+    let auth_start: u64 = search_slab.len()
+    let auth_len: u16 = 0u16
+    if m.author is .Some(a) {
+        if push_lower_bytes(mut search_slab, a) { na_hot = true }
+        auth_len = sat_u16(search_slab.len() - auth_start)
+    }
+    search_slab.push(0u8)
+    let desc_off: u32 = DESC_NONE
+    let desc_len: u32 = 0u32
+    let na_desc: bool = false
+    if m.description is .Some(d) && !d.is_empty() {
+        let start: u64 = search_slab.len()
+        na_desc = push_lower_desc_snippet(mut search_slab, d, DESC_INDEX_MAX_BYTES)
+        let wrote: u64 = search_slab.len() - start
+        if wrote > 0u64 {
+            desc_off = sat_u32(start)
+            desc_len = sat_u32(wrote)
+        }
+    }
+    SearchSpan { hot_off, name_len, auth_len, desc_off, desc_len, na_hot, na_desc }
+}
+
+priv fn mod_row_flags(m: ModDto, na_hot: bool, na_desc: bool) -> u16 {
+    let flags: u16 = 0u16
+    if m.downloadable { flags = flags | FLAG_DOWNLOADABLE }
+    if m.is_audio { flags = flags | FLAG_AUDIO }
+    if m.is_wip { flags = flags | FLAG_WIP }
+    if m.is_nsfw { flags = flags | FLAG_NSFW }
+    if na_hot { flags = flags | FLAG_NONASCII_HOT }
+    if na_desc { flags = flags | FLAG_NONASCII_DESC }
+    flags
+}
+
 /// Build a compact SoA `CatalogIndex` from a slice of `ModDto` entries.
 /// Slabs are pre-sized to exact byte totals so `Vec` doubling wastes zero anon pages,
 /// and indexed descriptions are capped to a stripped UTF-8-safe snippet (`<= 96` B).
 pub fn CatalogIndex.build(mods: [ModDto]) -> CatalogIndex {
     let count: u64 = mods.len()
-    let display_cap: u64 = 0u64
-    let search_cap: u64 = 0u64
-    for i in 0u64..count {
-        let m: ModDto = mods[i]
-        display_cap += m.name.len()
-        search_cap += m.name.len() + 1u64
-        if m.author is .Some(a) {
-            search_cap += a.len()
-        }
-        search_cap += 1u64
-        if m.description is .Some(d) {
-            if !d.is_empty() {
-                search_cap += desc_snippet_len(d, DESC_INDEX_MAX_BYTES)
-            }
-        }
-    }
+    let (display_cap, search_cap) = compute_slab_caps(mods)
 
     let rows: Vec<ModRow> = Vec.with_capacity<ModRow>(count)
     let display_slab: Vec<u8> = Vec.with_capacity<u8>(display_cap)
@@ -404,73 +467,26 @@ pub fn CatalogIndex.build(mods: [ModDto]) -> CatalogIndex {
 
     for i in 0u64..count {
         let m: ModDto = mods[i]
-        let hot_off: u64 = search_slab.len()
-        let na_hot: bool = push_lower_bytes(mut search_slab, m.name)
-        let name_len: u16 = sat_u16(search_slab.len() - hot_off)
-        search_slab.push(0u8)
-        let auth_start: u64 = search_slab.len()
-        let auth_len: u16 = 0u16
-        match m.author {
-            .Some(a) => {
-                if push_lower_bytes(mut search_slab, a) { na_hot = true }
-                auth_len = sat_u16(search_slab.len() - auth_start)
-            },
-            .None => (),
-        }
-        search_slab.push(0u8)
-
-        let desc_off: u32 = DESC_NONE
-        let desc_len: u32 = 0u32
-        let na_desc: bool = false
-        match m.description {
-            .Some(d) => {
-                if !d.is_empty() {
-                    let start: u64 = search_slab.len()
-                    na_desc = push_lower_desc_snippet(mut search_slab, d, DESC_INDEX_MAX_BYTES)
-                    let wrote: u64 = search_slab.len() - start
-                    if wrote > 0u64 {
-                        desc_off = sat_u32(start)
-                        desc_len = sat_u32(wrote)
-                    }
-                }
-            },
-            .None => (),
-        }
-
-        // Compute 128-bit ASCII bloom filter across name + author + description.
-        let (mlo, mhi) = compute_mask(search_slab.view_of()[hot_off..search_slab.len()])
+        let span: SearchSpan = append_mod_search_bytes(mut search_slab, m)
+        let (mlo, mhi) = compute_mask(search_slab.view_of()[span.hot_off..search_slab.len()])
         mask_lo.push(mlo)
         mask_hi.push(mhi)
-
-        // Keep original UTF-8 name in display slab for zero-copy display lookup.
         for j in 0u64..m.name.len() {
             display_slab.push(m.name.byte(j))
         }
-
         let cat_id: u16 = intern_ci(mut categories, m.category)
         let hero_id: u16 = intern_ci(mut heroes, m.hero)
-        let auth_id: u16 = intern_exact(mut authors, m.mod_author_id)
-        mod_author.push(auth_id)
-
-        let flags: u16 = 0u16
-        if m.downloadable { flags = flags | FLAG_DOWNLOADABLE }
-        if m.is_audio { flags = flags | FLAG_AUDIO }
-        if m.is_wip { flags = flags | FLAG_WIP }
-        if m.is_nsfw { flags = flags | FLAG_NSFW }
-        if na_hot { flags = flags | FLAG_NONASCII_HOT }
-        if na_desc { flags = flags | FLAG_NONASCII_DESC }
-
-        let added_ts: u32 = pack_iso_date_u32(m.remote_added_at)
+        mod_author.push(intern_exact(mut authors, m.mod_author_id))
+        let flags: u16 = mod_row_flags(m, span.na_hot, span.na_desc)
         let upd_ts: u32 = pack_iso_date_u32(m.last_updated())
-        added_keys.push(added_ts)
+        added_keys.push(pack_iso_date_u32(m.remote_added_at))
         updated_keys.push(upd_ts)
-
         rows.push(ModRow {
-            hot_off: sat_u32(hot_off),
-            name_len,
-            author_len: auth_len,
-            desc_off,
-            desc_len,
+            hot_off: sat_u32(span.hot_off),
+            name_len: span.name_len,
+            author_len: span.auth_len,
+            desc_off: span.desc_off,
+            desc_len: span.desc_len,
             downloads: sat_u32(m.download_count),
             likes: sat_u32(m.likes),
             updated_ts: upd_ts,
@@ -527,6 +543,83 @@ pub fn CatalogIndex.len(idx: CatalogIndex) -> u64 {
     idx.rows.len()
 }
 
+@derive(Copy)
+priv enum FilterMatch {
+    Any,
+    Only { id: u16 },
+    Impossible,
+}
+
+priv fn sort_order_view(idx: CatalogIndex, sort: SortKey) -> [u32] {
+    match sort {
+        .Newest => idx.by_newest.view_of(),
+        .Updated => idx.by_updated.view_of(),
+        .MostDownloaded => idx.by_downloaded.view_of(),
+        .MostLiked => idx.by_liked.view_of(),
+        .Name => idx.by_name.view_of(),
+    }
+}
+
+priv fn resolve_category_filter(idx: CatalogIndex, cat: Option<str>) -> FilterMatch {
+    let .Some(c) = cat else { return .Any }
+    if c.is_empty() { return .Any }
+    match find_interned_ci(idx.categories.view_of(), c) {
+        .Some(cid) => .Only { id: cid },
+        .None => .Impossible,
+    }
+}
+
+priv fn resolve_author_filter(idx: CatalogIndex, author_id: Option<str>) -> FilterMatch {
+    let .Some(a) = author_id else { return .Any }
+    if a.is_empty() { return .Any }
+    match find_author_exact(idx.authors.view_of(), a) {
+        .Some(aid) => .Only { id: aid },
+        .None => .Impossible,
+    }
+}
+
+priv fn row_matches_filter(f: FilterMatch, row_id: u16) -> bool {
+    match f {
+        .Any => true,
+        .Only { id } => row_id == id,
+        .Impossible => false,
+    }
+}
+
+priv fn row_matches_hero(row_hero_id: u16, hview: [u16]) -> bool {
+    if hview.is_empty() { return true }
+    for hi in 0u64..hview.len() {
+        if row_hero_id == hview[hi] { return true }
+    }
+    false
+}
+
+priv fn row_matches_search(
+    sview: [u8],
+    row: ModRow,
+    nview: [u8],
+    rare_i: u64,
+    rare_b: u8,
+) -> bool {
+    let hot_off: u64 = row.hot_off.to_u64()
+    let hot_len: u64 = row.name_len.to_u64() + 1u64 + row.author_len.to_u64()
+    if contains_lower_bytes(sview, hot_off, hot_len, nview, rare_i, rare_b) {
+        return true
+    }
+    if row.desc_off == DESC_NONE { return false }
+    contains_lower_bytes(sview, row.desc_off.to_u64(), row.desc_len.to_u64(), nview, rare_i, rare_b)
+}
+
+priv fn resolve_hero_ids(idx: CatalogIndex, heroes: [str]) -> Vec<u16> {
+    let hero_ids: Vec<u16> = []
+    for i in 0u64..heroes.len() {
+        if find_interned_ci(idx.heroes.view_of(), heroes[i]) is .Some(hid) {
+            hero_ids.push(hid)
+        }
+    }
+    hero_ids
+}
+
 /// Query matching row indices into a caller-owned reusable buffer (zero heap churn per keystroke!).
 pub fn CatalogIndex.query_into(
     idx: CatalogIndex,
@@ -534,56 +627,20 @@ pub fn CatalogIndex.query_into(
     mut out: Vec<u32>,
 ) {
     out.clear()
-    let order: [u32] = match q.sort {
-        .Newest => idx.by_newest.view_of(),
-        .Updated => idx.by_updated.view_of(),
-        .MostDownloaded => idx.by_downloaded.view_of(),
-        .MostLiked => idx.by_liked.view_of(),
-        .Name => idx.by_name.view_of(),
+    let order: [u32] = sort_order_view(idx, q.sort)
+    let cat_f: FilterMatch = resolve_category_filter(idx, q.category)
+    if cat_f is .Impossible { return }
+    let auth_f: FilterMatch = resolve_author_filter(idx, q.author_id)
+    if auth_f is .Impossible { return }
+
+    let hero_ids: Vec<u16> = if q.heroes.len() > 0u64 {
+        let ids: Vec<u16> = resolve_hero_ids(idx, q.heroes.view_of())
+        if ids.is_empty() { return }
+        ids
+    } else {
+        []
     }
 
-    // Resolve category filter once.
-    let want_cat: Option<u16> = match q.category {
-        .Some(c) => {
-            if c.is_empty() {
-                .None
-            } else {
-                let .Some(cid) = find_interned_ci(idx.categories.view_of(), c) else {
-                    return
-                }
-                .Some(cid)
-            }
-        },
-        .None => .None,
-    }
-
-    // Resolve author filter once.
-    let want_author: Option<u16> = match q.author_id {
-        .Some(a) => {
-            if a.is_empty() {
-                .None
-            } else {
-                let .Some(aid) = find_author_exact(idx.authors.view_of(), a) else {
-                    return
-                }
-                .Some(aid)
-            }
-        },
-        .None => .None,
-    }
-
-    // Resolve hero filters once.
-    let hero_ids: Vec<u16> = []
-    if q.heroes.len() > 0u64 {
-        for i in 0u64..q.heroes.len() {
-            if find_interned_ci(idx.heroes.view_of(), q.heroes[i]) is .Some(hid) {
-                hero_ids.push(hid)
-            }
-        }
-        if hero_ids.is_empty() { return }
-    }
-
-    // Prepare folded needle bytes + bloom mask once.
     let needle_str: str = match q.search {
         .Some(s) => s.trim(),
         .None => "",
@@ -605,37 +662,18 @@ pub fn CatalogIndex.query_into(
 
     let sview: [u8] = idx.search_slab.view_of()
     let nview: [u8] = needle_bytes.view_of()
-    let has_cat_f: bool = want_cat is .Some(_)
-    let target_cat: u16 = want_cat ?? INTERNED_NONE
-    let has_auth_f: bool = want_author is .Some(_)
-    let target_auth: u16 = want_author ?? INTERNED_NONE
-    let has_hero_f: bool = hero_ids.len() > 0u64
     let hview: [u16] = hero_ids.view_of()
-
     for oi in 0u64..order.len() {
         let row_id_u32: u32 = order[oi]
         let ri: u64 = row_id_u32.to_u64()
         let row: ModRow = idx.rows[ri]
-        if has_cat_f && row.cat_id != target_cat { continue }
-        if has_auth_f && idx.mod_author[ri] != target_auth { continue }
-        if has_hero_f {
-            let hero_ok: bool = for hi in 0u64..hview.len() {
-                if row.hero_id == hview[hi] { break true }
-            } else { false }
-            if !hero_ok { continue }
+        if !row_matches_filter(cat_f, row.cat_id) { continue }
+        if !row_matches_filter(auth_f, idx.mod_author[ri]) { continue }
+        if !row_matches_hero(row.hero_id, hview) { continue }
+        if has_search && ((idx.mask_lo[ri] & nlo) != nlo || (idx.mask_hi[ri] & nhi) != nhi) {
+            continue
         }
-        if has_search {
-            if (idx.mask_lo[ri] & nlo) != nlo || (idx.mask_hi[ri] & nhi) != nhi {
-                continue
-            }
-            let hot_off: u64 = row.hot_off.to_u64()
-            let hot_len: u64 = row.name_len.to_u64() + 1u64 + row.author_len.to_u64()
-            let matched: bool = contains_lower_bytes(sview, hot_off, hot_len, nview, rare_i, rare_b)
-            if !matched && row.desc_off != DESC_NONE {
-                matched = contains_lower_bytes(sview, row.desc_off.to_u64(), row.desc_len.to_u64(), nview, rare_i, rare_b)
-            }
-            if !matched { continue }
-        }
+        if has_search && !row_matches_search(sview, row, nview, rare_i, rare_b) { continue }
         out.push(row_id_u32)
     }
 }

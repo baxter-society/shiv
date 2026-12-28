@@ -34,38 +34,42 @@ priv fn ModelTextCursor.expect(mut c: ModelTextCursor, byte: u8) -> bool {
     }
 }
 
+priv fn ModelTextCursor.skip_ws_commas(mut c: ModelTextCursor) {
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        if is_ascii_ws_byte(b) || b == 44u8 {
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn ModelTextCursor.skip_block_comment(mut c: ModelTextCursor) -> bool {
+    c.pos += 2u64
+    while c.pos + 1u64 < c.text.len() {
+        if c.text.byte(c.pos) == 42u8 && c.text.byte(c.pos + 1u64) == 47u8 {
+            c.pos += 2u64
+            return true
+        }
+        c.pos += 1u64
+    }
+    false
+}
+
 priv fn ModelTextCursor.space(mut c: ModelTextCursor) -> bool {
     while true {
-        while c.pos < c.text.len() {
-            let b = c.text.byte(c.pos)
-            if is_ascii_ws_byte(b) || b == 44u8 {
-                c.pos += 1u64
-            } else {
-                break
-            }
+        c.skip_ws_commas()
+        if c.pos + 1u64 >= c.text.len() || c.text.byte(c.pos) != 47u8 {
+            return true
         }
-        if c.pos + 1u64 < c.text.len()
-            && c.text.byte(c.pos) == 47u8
-            && c.text.byte(c.pos + 1u64) == 47u8
-        {
+        let next = c.text.byte(c.pos + 1u64)
+        if next == 47u8 {
             while c.pos < c.text.len() && c.text.byte(c.pos) != 10u8 {
                 c.pos += 1u64
             }
-        } else if c.pos + 1u64 < c.text.len()
-            && c.text.byte(c.pos) == 47u8
-            && c.text.byte(c.pos + 1u64) == 42u8
-        {
-            c.pos += 2u64
-            let closed = false
-            while c.pos + 1u64 < c.text.len() {
-                if c.text.byte(c.pos) == 42u8 && c.text.byte(c.pos + 1u64) == 47u8 {
-                    c.pos += 2u64
-                    closed = true
-                    break
-                }
-                c.pos += 1u64
-            }
-            if !closed { return false }
+        } else if next == 42u8 {
+            if !c.skip_block_comment() { return false }
         } else {
             return true
         }
@@ -100,44 +104,45 @@ priv fn ModelTextCursor.quoted(mut c: ModelTextCursor) -> bool {
     false
 }
 
-priv fn ModelTextCursor.skip_value(mut c: ModelTextCursor, depth: u64) -> bool {
-    if depth > 64u64 { return false }
-    if !c.space() { return false }
-    let .Some(b) = c.peek() else { return false }
-    if b == 34u8 {
-        return c.quoted()
-    }
-    if b == 123u8 {
+priv fn ModelTextCursor.read_ident(mut c: ModelTextCursor) -> Option<str> {
+    let start = c.pos
+    while c.peek() is .Some(kb) && (is_ascii_alnum_byte(kb) || kb == 95u8 || kb == 46u8) {
         c.pos += 1u64
-        while true {
-            if !c.space() { return false }
-            if c.peek() is .Some(nb) && nb == 125u8 {
-                c.pos += 1u64
-                return true
-            }
-            let start = c.pos
-            while c.peek() is .Some(kb) && (is_ascii_alnum_byte(kb) || kb == 95u8 || kb == 46u8) {
-                c.pos += 1u64
-            }
-            if c.pos == start { return false }
-            if !c.space() || !c.expect(61u8) || !c.skip_value(depth + 1u64) {
-                return false
-            }
-        }
-        return false
     }
-    if b == 91u8 {
-        c.pos += 1u64
-        while true {
-            if !c.space() { return false }
-            if c.peek() is .Some(nb) && nb == 93u8 {
-                c.pos += 1u64
-                return true
-            }
-            if !c.skip_value(depth + 1u64) { return false }
+    if c.pos == start { return .None }
+    .Some(c.text[start..c.pos].clone())
+}
+
+priv fn ModelTextCursor.skip_object(mut c: ModelTextCursor, depth: u64) -> bool {
+    c.pos += 1u64
+    while true {
+        if !c.space() { return false }
+        if c.peek() is .Some(nb) && nb == 125u8 {
+            c.pos += 1u64
+            return true
         }
-        return false
+        if c.read_ident().is_none() { return false }
+        if !c.space() || !c.expect(61u8) || !c.skip_value(depth + 1u64) {
+            return false
+        }
     }
+    false
+}
+
+priv fn ModelTextCursor.skip_array(mut c: ModelTextCursor, depth: u64) -> bool {
+    c.pos += 1u64
+    while true {
+        if !c.space() { return false }
+        if c.peek() is .Some(nb) && nb == 93u8 {
+            c.pos += 1u64
+            return true
+        }
+        if !c.skip_value(depth + 1u64) { return false }
+    }
+    false
+}
+
+priv fn ModelTextCursor.skip_scalar(mut c: ModelTextCursor) -> bool {
     let start = c.pos
     while c.peek() is .Some(sb) {
         if is_ascii_ws_byte(sb) || sb == 44u8 || sb == 125u8 || sb == 93u8 {
@@ -152,15 +157,29 @@ priv fn ModelTextCursor.skip_value(mut c: ModelTextCursor, depth: u64) -> bool {
     c.pos > start
 }
 
+priv fn ModelTextCursor.skip_value(mut c: ModelTextCursor, depth: u64) -> bool {
+    if depth > 64u64 || !c.space() { return false }
+    let .Some(b) = c.peek() else { return false }
+    if b == 34u8 { return c.quoted() }
+    if b == 123u8 { return c.skip_object(depth) }
+    if b == 91u8 { return c.skip_array(depth) }
+    c.skip_scalar()
+}
+
+priv fn ModelTextCursor.skip_leading_xml_comment(mut c: ModelTextCursor) -> bool {
+    if c.pos >= c.text.len() || !c.text[c.pos..c.text.len()].starts_with("<!--") {
+        return true
+    }
+    let rest = c.text[c.pos..c.text.len()]
+    let end_idx = rest.find("-->") catch { NotFound => return false }
+    c.pos += end_idx + 3u64
+    true
+}
+
 /// Scan top-level `name = value` fields inside a model `m_keyValueText` object.
 pub fn model_text_root_fields(text: str) -> Option<ModelTextFields> {
     let c = ModelTextCursor { text: text.clone(), pos: 0u64 }
-    if !c.space() { return .None }
-    if c.pos < text.len() && text[c.pos..text.len()].starts_with("<!--") {
-        let rest = text[c.pos..text.len()]
-        let end_idx = rest.find("-->") catch { NotFound => return .None }
-        c.pos += end_idx + 3u64
-    }
+    if !c.space() || !c.skip_leading_xml_comment() { return .None }
     if !c.space() || !c.expect(123u8) { return .None }
     let fields: Vec<TextField> = []
     let seen: Set<str> = Set.new()
@@ -173,17 +192,11 @@ pub fn model_text_root_fields(text: str) -> Option<ModelTextFields> {
             return .Some(ModelTextFields { closing, fields })
         }
         let start = c.pos
-        while c.peek() is .Some(kb) && (is_ascii_alnum_byte(kb) || kb == 95u8 || kb == 46u8) {
-            c.pos += 1u64
-        }
-        if c.pos == start { return .None }
-        let name = text[start..c.pos].clone()
+        let .Some(name) = c.read_ident() else { return .None }
         if !c.space() || !c.expect(61u8) || !c.space() || !c.skip_value(0u64) {
             return .None
         }
-        if !seen.insert(ascii_lower(name)) {
-            return .None
-        }
+        if !seen.insert(ascii_lower(name)) { return .None }
         fields.push(TextField { name, start, end: c.pos })
     }
     .None

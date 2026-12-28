@@ -531,6 +531,45 @@ priv fn sorted_pak_vpks(m: InstalledMod) -> Vec<InstalledVpk> {
     vpks
 }
 
+priv fn verify_renumber_targets(sdir: str, numbers: [u32], held: Set<u32>, pak: u32) -> () needs { std.sys.Fs } fails { SidecarError } {
+    let seen: Set<u32> = Set.new()
+    for i in 0u64..numbers.len() {
+        if !seen.insert(numbers[i]) { fail .DuplicatePak { pak } }
+    }
+    let occupied = pak_slot_occupied(sdir) catch { e => fail .Addons { err: e } }
+    for i in 0u64..numbers.len() {
+        let n = numbers[i]
+        if occupied.contains(n) && !held.contains(n) { fail .StalePak { pak: n } }
+    }
+}
+
+priv fn build_shift_targets(
+    addons: str,
+    mods: [InstalledMod],
+    index: u64,
+    sdir: str,
+    pak: u32,
+    take: u32,
+) -> (Vec<InstalledVpk>, Vec<u32>, Set<u32>) fails { SidecarError } {
+    let ranked: Vec<InstalledVpk> = []
+    let numbers: Vec<u32> = []
+    let held: Set<u32> = Set.new()
+    for i in 0u64..mods.len() {
+        if mods[i].load_position() == std.u32.MAX || shard_dir_of(addons, mods[i]) != sdir { continue }
+        let own = i == index
+        let vpks = sorted_pak_vpks(mods[i])
+        for j in 0u64..vpks.len() {
+            let old_n = vpks[j].pak ?? 0u32
+            let _ = held.insert(old_n)
+            let next_n: u32 = if own { pak + j.to_u32() } else if old_n >= pak { old_n + take } else { old_n }
+            if next_n > PAK_CAPACITY { fail .PakPush { pak } }
+            ranked.push(vpks[j].clone())
+            numbers.push(next_n)
+        }
+    }
+    (ranked, numbers, held)
+}
+
 /// Move all VPKs of `mods[index]` to `pak` (and `pak + 1, ...`), pushing colliding paks forward.
 pub fn sidecar_set_mod_pak(
     addons: str,
@@ -541,59 +580,21 @@ pub fn sidecar_set_mod_pak(
 ) -> () needs { std.sys.Fs } fails { SidecarError } {
     if index >= mods.len() || mods[index].load_position() == std.u32.MAX { return () }
     if pak < 1u32 || pak > PAK_CAPACITY { fail .BadPak { pak } }
-    let target = mods[index]
-    let sdir = shard_dir_of(addons, target)
-    let target_vpks = sorted_pak_vpks(target)
-    let take = target_vpks.len().to_u32()
+    let sdir = shard_dir_of(addons, mods[index])
+    let take = sorted_pak_vpks(mods[index]).len().to_u32()
     if take == 0u32 { return () }
-    if pak.to_u64() + take.to_u64() - 1u64 > PAK_CAPACITY.to_u64() {
-        fail .PakPush { pak }
-    }
-    let ranked: Vec<InstalledVpk> = []
-    let numbers: Vec<u32> = []
-    let held: Set<u32> = Set.new()
-    for i in 0u64..mods.len() {
-        if mods[i].load_position() == std.u32.MAX || shard_dir_of(addons, mods[i]) != sdir {
-            continue
-        }
-        let own = i == index
-        let vpks = sorted_pak_vpks(mods[i])
-        for j in 0u64..vpks.len() {
-            let old_n = vpks[j].pak ?? 0u32
-            let _ = held.insert(old_n)
-            let next_n: u32 = if own {
-                pak + j.to_u32()
-            } else if old_n >= pak {
-                old_n + take
-            } else {
-                old_n
-            }
-            if next_n > PAK_CAPACITY { fail .PakPush { pak } }
-            ranked.push(vpks[j].clone())
-            numbers.push(next_n)
-        }
-    }
-    let seen: Set<u32> = Set.new()
-    for i in 0u64..numbers.len() {
-        if !seen.insert(numbers[i]) { fail .DuplicatePak { pak } }
-    }
-    let occupied = pak_slot_occupied(sdir) catch { e => fail .Addons { err: e } }
-    for i in 0u64..numbers.len() {
-        let n = numbers[i]
-        if occupied.contains(n) && !held.contains(n) { fail .StalePak { pak: n } }
-    }
+    if pak.to_u64() + take.to_u64() - 1u64 > PAK_CAPACITY.to_u64() { fail .PakPush { pak } }
+    let (ranked, numbers, held) = build_shift_targets(addons, mods, index, sdir, pak, take)?
+    verify_renumber_targets(sdir, numbers.view_of(), held, pak)?
     let plan = plan_renumber(ranked.view_of(), numbers.view_of()) catch { e => fail .Addons { err: e } }
     apply_moves(plan.moves.view_of(), permit) catch { e => fail .Addons { err: e } }
     update_sidecars_after_rename(sdir, plan.names.view_of())?
 }
 
-priv fn build_single_shard_reorder_plan(
-    sdir: str,
+priv fn collect_shard_pool(
     mods: [InstalledMod],
     indices: [u64],
-    pinned_paks: Map<u64, Vec<u32>>,
-    mut previews: Vec<PakRenamePreview>,
-) -> ShardReorderPlan fails { SidecarError } {
+) -> (Set<u32>, Vec<u32>, Vec<(u64, Vec<InstalledVpk>)>) fails { SidecarError } {
     let pool_set: Set<u32> = Set.new()
     let pool_sorted: Vec<u32> = []
     let mod_vpks: Vec<(u64, Vec<InstalledVpk>)> = []
@@ -608,7 +609,14 @@ priv fn build_single_shard_reorder_plan(
         mod_vpks.push((idx, vpks))
     }
     pool_sorted.sort()
+    (pool_set, pool_sorted, mod_vpks)
+}
 
+priv fn normalize_pinned_paks(
+    mod_vpks: [(u64, Vec<InstalledVpk>)],
+    pinned_paks: Map<u64, Vec<u32>>,
+    pool_set: Set<u32>,
+) -> (Set<u32>, Map<u64, Vec<u32>>) fails { SidecarError } {
     let claimed_pinned: Set<u32> = Set.new()
     let normalized_pins: Map<u64, Vec<u32>> = Map.new()
     for i in 0u64..mod_vpks.len() {
@@ -624,14 +632,49 @@ priv fn build_single_shard_reorder_plan(
         }
         normalized_pins.insert(idx, sorted)
     }
+    (claimed_pinned, normalized_pins)
+}
 
+priv fn push_rename_preview(
+    mod_rec: InstalledMod,
+    idx: u64,
+    vpk: InstalledVpk,
+    to_pak: u32,
+    mut previews: Vec<PakRenamePreview>,
+) {
+    let from_pak = vpk.pak ?? 0u32
+    if from_pak == to_pak { return () }
+    let from_name = path_basename(vpk.file)
+    let tail = if from_name.len() >= 5u64 { from_name[5u64..from_name.len()].clone() } else { "_dir.vpk" }
+    let to_name = "pak${pad_u64(to_pak.to_u64(), 2u64)}$tail"
+    let (mid, mname) = mod_display_key(mod_rec)
+    previews.push(PakRenamePreview {
+        mod_index: idx
+        mod_id: mid
+        mod_name: mname
+        from_name
+        to_name
+        from_pak
+        to_pak
+        disabled: !vpk.enabled
+        chunk_count: vpk.chunks.len()
+    })
+}
+
+priv fn build_single_shard_reorder_plan(
+    sdir: str,
+    mods: [InstalledMod],
+    indices: [u64],
+    pinned_paks: Map<u64, Vec<u32>>,
+    mut previews: Vec<PakRenamePreview>,
+) -> ShardReorderPlan fails { SidecarError } {
+    let (pool_set, pool_sorted, mod_vpks) = collect_shard_pool(mods, indices)?
+    let (claimed_pinned, normalized_pins) = normalize_pinned_paks(mod_vpks.view_of(), pinned_paks, pool_set)?
     let unlocked_pool: Vec<u32> = []
     for i in 0u64..pool_sorted.len() {
-        let n = pool_sorted[i]
-        if !claimed_pinned.contains(n) { unlocked_pool.push(n) }
+        if !claimed_pinned.contains(pool_sorted[i]) { unlocked_pool.push(pool_sorted[i]) }
     }
     let next_unlocked: u64 = 0u64
-
     let ranked_vpks: Vec<InstalledVpk> = []
     let target_paks: Vec<u32> = []
     for i in 0u64..mod_vpks.len() {
@@ -640,10 +683,7 @@ priv fn build_single_shard_reorder_plan(
         for pos in 0u64..vpks.len() {
             let vpk = vpks[pos]
             let to_pak: u32 = match pin_opt {
-                .Some(pins) => {
-                    if pos >= pins.len() { fail .InvalidReorder }
-                    pins[pos]
-                }
+                .Some(pins) => if pos < pins.len() { pins[pos] } else { fail .InvalidReorder }
                 .None => {
                     if next_unlocked >= unlocked_pool.len() { fail .InvalidReorder }
                     let v = unlocked_pool[next_unlocked]
@@ -653,24 +693,7 @@ priv fn build_single_shard_reorder_plan(
             }
             ranked_vpks.push(vpk.clone())
             target_paks.push(to_pak)
-            let from_pak = vpk.pak ?? 0u32
-            if from_pak != to_pak {
-                let from_name = path_basename(vpk.file)
-                let tail = if from_name.len() >= 5u64 { from_name[5u64..from_name.len()].clone() } else { "_dir.vpk" }
-                let to_name = "pak${pad_u64(to_pak.to_u64(), 2u64)}$tail"
-                let (mid, mname) = mod_display_key(mods[idx])
-                previews.push(PakRenamePreview {
-                    mod_index: idx
-                    mod_id: mid
-                    mod_name: mname
-                    from_name
-                    to_name
-                    from_pak
-                    to_pak
-                    disabled: !vpk.enabled
-                    chunk_count: vpk.chunks.len()
-                })
-            }
+            push_rename_preview(mods[idx], idx, vpk, to_pak, mut previews)
         }
     }
     let plan = plan_renumber(ranked_vpks.view_of(), target_paks.view_of()) catch { e => fail .Addons { err: e } }

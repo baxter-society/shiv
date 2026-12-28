@@ -162,20 +162,7 @@ priv fn has_vpk_signature(bytes: [u8]) -> bool {
         && bytes[3u64] == VPK_MAGIC_3
 }
 
-/// Unpack a CompLock pak's downloaded piece files into `dest`, verifying:
-/// compressed total length (`csize`), raw-DEFLATE inflate bound (`size`), VPK signature,
-/// exact uncompressed length (`size`), IEEE CRC-32 (`crc_wanted`), optional full SHA-256
-/// (`expected_sha256`), and optional 10-hex SHA-256 prefix in `url`.
-/// On failure any partial `dest` is removed.
-pub fn complock_unpack_pak(
-    pieces: [str],
-    dest: str,
-    crc_wanted: u32,
-    size: u64,
-    csize: u64,
-    url: str,
-    expected_sha256: Option<str>,
-) -> () needs { shiv_platform.PlatformSys, std.sys.Fs } fails { FsError } {
+priv fn validate_unpack_spec(dest: str, size: u64, csize: u64, expected_sha256: Option<str>) -> () fails { FsError } {
     if size == 0u64 || size > COMPLOCK_MAX_PART_BYTES {
         fail .InvalidInput {
             path: dest.clone()
@@ -196,13 +183,14 @@ pub fn complock_unpack_pak(
             }
         }
     }
+}
+
+priv fn read_compressed_pieces(pieces: [str], dest: str, csize: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { FsError } {
     let total_compressed: u64 = 0u64
     let piece_buf = std.bytes.Bytes.new()
     for i in 0u64..pieces.len() {
         let p = pieces[i]
-        let st = std.sys.Fs.stat(p) catch {
-            e => fail fs_err_from_io(p, e),
-        }
+        let st = std.sys.Fs.stat(p) catch { e => fail fs_err_from_io(p, e) }
         if st.len > csize || total_compressed > csize - st.len {
             fail .InvalidInput {
                 path: dest.clone()
@@ -219,47 +207,57 @@ pub fn complock_unpack_pak(
             detail: "compressed part is $total_compressed bytes, declared $csize"
         }
     }
+    piece_buf
+}
+
+priv fn fail_unpack_and_remove(dest: str, detail: str) -> () needs { std.sys.Fs } fails { FsError } {
+    let _ = remove_file_quiet(dest)
+    fail .InvalidInput { path: dest.clone(), detail: detail.clone() }
+}
+
+priv fn verify_unpacked_sha(dest: str, out: [u8], url: str, expected_sha256: Option<str>) -> () needs { std.sys.Fs } fails { FsError } {
+    let want_prefix = url_sha_prefix(url)
+    if expected_sha256.is_none() && want_prefix.is_none() { return () }
+    let hex = shiv_api.sha256_hex(out)
+    if expected_sha256 is .Some(exp) {
+        if !eq_ascii_ci(hex, exp) {
+            fail_unpack_and_remove(dest, "part SHA-256 ($hex) does not match declared SHA-256")?
+        }
+    }
+    if want_prefix is .Some(pref) {
+        if !hex.starts_with(pref) {
+            fail_unpack_and_remove(dest, "part SHA-256 does not start with $pref")?
+        }
+    }
+}
+
+/// Unpack a CompLock pak's downloaded piece files into `dest`, verifying:
+/// compressed total length (`csize`), raw-DEFLATE inflate bound (`size`), VPK signature,
+/// exact uncompressed length (`size`), IEEE CRC-32 (`crc_wanted`), optional full SHA-256
+/// (`expected_sha256`), and optional 10-hex SHA-256 prefix in `url`.
+/// On failure any partial `dest` is removed.
+pub fn complock_unpack_pak(
+    pieces: [str],
+    dest: str,
+    crc_wanted: u32,
+    size: u64,
+    csize: u64,
+    url: str,
+    expected_sha256: Option<str>,
+) -> () needs { shiv_platform.PlatformSys, std.sys.Fs } fails { FsError } {
+    validate_unpack_spec(dest, size, csize, expected_sha256)?
+    let piece_buf = read_compressed_pieces(pieces, dest, csize)?
     let out = complock_inflate(piece_buf.view_of(), size)?
     if !has_vpk_signature(out.view_of()) {
-        let _ = remove_file_quiet(dest)
-        fail .InvalidInput { path: dest.clone(), detail: "decompressed part is not a VPK" }
+        fail_unpack_and_remove(dest, "decompressed part is not a VPK")?
     }
     if out.len() != size {
-        let _ = remove_file_quiet(dest)
-        fail .InvalidInput {
-            path: dest.clone()
-            detail: "part decompressed to ${out.len()} bytes, declared $size"
-        }
+        fail_unpack_and_remove(dest, "part decompressed to ${out.len()} bytes, declared $size")?
     }
     let got_crc = std.hash.crc32(out.view_of())
     if got_crc != crc_wanted {
-        let _ = remove_file_quiet(dest)
-        fail .InvalidInput {
-            path: dest.clone()
-            detail: "part CRC mismatch: got $got_crc, declared $crc_wanted"
-        }
+        fail_unpack_and_remove(dest, "part CRC mismatch: got $got_crc, declared $crc_wanted")?
     }
-    let want_prefix = url_sha_prefix(url)
-    if expected_sha256.is_some() || want_prefix.is_some() {
-        let hex = shiv_api.sha256_hex(out.view_of())
-        if expected_sha256 is .Some(exp) {
-            if !eq_ascii_ci(hex, exp) {
-                let _ = remove_file_quiet(dest)
-                fail .InvalidInput {
-                    path: dest.clone()
-                    detail: "part SHA-256 ($hex) does not match declared SHA-256"
-                }
-            }
-        }
-        if want_prefix is .Some(pref) {
-            if !hex.starts_with(pref) {
-                let _ = remove_file_quiet(dest)
-                fail .InvalidInput {
-                    path: dest.clone()
-                    detail: "part SHA-256 does not start with $pref"
-                }
-            }
-        }
-    }
+    verify_unpacked_sha(dest, out.view_of(), url, expected_sha256)?
     write_atomic(dest, out.view_of())?
 }

@@ -269,6 +269,141 @@ priv fn end_active_match(mut state: GameState) {
     }
 }
 
+priv fn try_process_map_and_queue(trimmed: str, mut state: GameState, now_ns: u64) -> bool {
+    if parse_created_physics(trimmed) is .Some(map) {
+        apply_map(mut state, map, now_ns)
+        return true
+    }
+    if parse_map_info(trimmed) is .Some(map) {
+        if map != "start" {
+            apply_map(mut state, map, now_ns)
+            return true
+        }
+    }
+    if trimmed.contains("k_EMsgClientToGCStartMatchmaking") {
+        if state.phase == .Hideout || state.phase == .MainMenu { state.enter_queue() }
+        return true
+    }
+    if trimmed.contains("k_EMsgClientToGCStopMatchmaking") {
+        state.bot_match_pending = false
+        if state.phase == .InQueue { state.leave_queue() }
+        return true
+    }
+    if parse_lobby_lifecycle(trimmed) is .Some(created) {
+        if created { enter_match_intro_if_ready(mut state) } else { state.end_match() }
+        return true
+    }
+    if trimmed.contains("Playing Broadcast") {
+        state.enter_spectating()
+        state.hideout_loaded = false
+        return true
+    }
+    if parse_server_connect(trimmed) is .Some(addr) {
+        let low_addr: str = ascii_lower_str(addr)
+        if !low_addr.contains("loopback") {
+            state.local_server = low_addr.starts_with("127.0.0.1")
+            enter_match_intro_if_ready(mut state)
+        }
+        return true
+    }
+    false
+}
+
+priv fn apply_change_game_state(mut state: GameState, name: str, id: u32, hideout_map: bool, now_ns: u64) {
+    if state.phase == .Spectating || hideout_map || state.hideout_loaded { return }
+    if name == "matchintro" || id == 4u32 {
+        state.enter_match_intro()
+    } else if name == "gameinprogress" || name == "inprogress" || id == 7u32 {
+        state.start_match(now_ns)
+    } else if name == "postgame" || id == 6u32 {
+        state.end_match()
+    }
+}
+
+priv fn try_process_hero_and_lifecycle(trimmed: str, mut state: GameState, hideout_map: bool, now_ns: u64) -> bool {
+    if parse_loaded_hero(trimmed) is .Some(hero) {
+        if state.phase != .Hideout || state.hideout_loaded {
+            state.apply_hero_signal(normalize_hero_key(hero))
+        }
+        return true
+    }
+    if parse_client_hero_vmdl(trimmed) is .Some(hero) {
+        state.apply_hero_signal(normalize_hero_key(hero))
+        return true
+    }
+    if parse_server_disconnect(trimmed) is .Some(reason) {
+        let up: str = ascii_upper_str(reason)
+        if up.contains("EXITING") {
+            state.reset()
+        } else if !up.contains("LOOPDEACTIVATE") {
+            end_active_match(mut state)
+        }
+        return true
+    }
+    if parse_loop_mode_menu(trimmed) {
+        end_active_match(mut state)
+        return true
+    }
+    if parse_change_game_state(trimmed) is .Some((name, id)) {
+        apply_change_game_state(mut state, name, id, hideout_map, now_ns)
+        return true
+    }
+    false
+}
+
+priv fn try_process_hideout_and_shutdown(trimmed: str, mut state: GameState) -> bool {
+    if parse_hideout_lobby_state(trimmed) is .Some(lobby_id) {
+        if lobby_id == 0i64 && state.phase == .Hideout { state.clear_party() }
+        return true
+    }
+    if parse_host_activate(trimmed) is .Some(map) {
+        if is_hideout_map(ascii_lower_str(map)) { state.hideout_loaded = true }
+        return true
+    }
+    if parse_server_shutdown(trimmed) is .Some(reason) {
+        if ascii_upper_str(reason).contains("EXITING") { state.reset() }
+        return true
+    }
+    if trimmed.contains("Dispatching EventAppShutdown_t") || trimmed.contains("Source2Shutdown") {
+        state.reset()
+        return true
+    }
+    if parse_precaching_heroes(trimmed) is .Some(count) {
+        if count > 0u32 { state.hideout_loaded = false }
+        return true
+    }
+    false
+}
+
+priv fn apply_player_count(mut state: GameState, count: u32, hideout_map: bool) {
+    if state.phase == .Hideout && hideout_map && count > 0u32 {
+        state.apply_hideout_player_count(count)
+    } else if state.phase == .MatchIntro || state.phase == .InMatch {
+        if count > 0u32 && count > state.pending_player_count {
+            state.pending_player_count = count
+        }
+        if state.phase == .InMatch { try_infer_mode(mut state) }
+    }
+}
+
+priv fn try_process_players_and_bots(trimmed: str, mut state: GameState, hideout_map: bool) -> bool {
+    if parse_player_info(trimmed) is .Some(count) {
+        apply_player_count(mut state, count, hideout_map)
+        return true
+    }
+    if parse_bot_init(trimmed) {
+        if (state.phase == .MatchIntro || state.phase == .InMatch) && state.match_mode == .Unknown {
+            state.match_mode = .BotMatch
+        }
+        return true
+    }
+    if trimmed.contains("CCitadel_PlayController::StartBotMatch") {
+        state.bot_match_pending = true
+        return true
+    }
+    false
+}
+
 /// Process a single `console.log` line and update `state` in place.
 pub fn process_line(line: str, mut state: GameState, now_ns: u64 = 1u64) {
     let trimmed: str = line.trim()
@@ -287,130 +422,10 @@ pub fn process_line(line: str, mut state: GameState, now_ns: u64 = 1u64) {
         .Some(m) => is_hideout_map(m),
         .None => false,
     }
-
-    if parse_created_physics(trimmed) is .Some(map) {
-        apply_map(mut state, map, now_ns)
-        return
-    }
-    if parse_map_info(trimmed) is .Some(map) {
-        if map != "start" {
-            apply_map(mut state, map, now_ns)
-            return
-        }
-    }
-    if trimmed.contains("k_EMsgClientToGCStartMatchmaking") {
-        if state.phase == .Hideout || state.phase == .MainMenu {
-            state.enter_queue()
-        }
-        return
-    }
-    if trimmed.contains("k_EMsgClientToGCStopMatchmaking") {
-        state.bot_match_pending = false
-        if state.phase == .InQueue {
-            state.leave_queue()
-        }
-        return
-    }
-    if parse_lobby_lifecycle(trimmed) is .Some(created) {
-        if created { enter_match_intro_if_ready(mut state) } else { state.end_match() }
-        return
-    }
-    if trimmed.contains("Playing Broadcast") {
-        state.enter_spectating()
-        state.hideout_loaded = false
-        return
-    }
-    if parse_server_connect(trimmed) is .Some(addr) {
-        let low_addr: str = ascii_lower_str(addr)
-        if !low_addr.contains("loopback") {
-            state.local_server = low_addr.starts_with("127.0.0.1")
-            enter_match_intro_if_ready(mut state)
-        }
-        return
-    }
-    if parse_loaded_hero(trimmed) is .Some(hero) {
-        if state.phase != .Hideout || state.hideout_loaded {
-            state.apply_hero_signal(normalize_hero_key(hero))
-        }
-        return
-    }
-    if parse_client_hero_vmdl(trimmed) is .Some(hero) {
-        state.apply_hero_signal(normalize_hero_key(hero))
-        return
-    }
-    if parse_server_disconnect(trimmed) is .Some(reason) {
-        let up: str = ascii_upper_str(reason)
-        if up.contains("EXITING") {
-            state.reset()
-        } else if !up.contains("LOOPDEACTIVATE") {
-            end_active_match(mut state)
-        }
-        return
-    }
-    if parse_loop_mode_menu(trimmed) {
-        end_active_match(mut state)
-        return
-    }
-    if parse_change_game_state(trimmed) is .Some((name, id)) {
-        if state.phase != .Spectating && !hideout_map && !state.hideout_loaded {
-            if name == "matchintro" || id == 4u32 {
-                state.enter_match_intro()
-            } else if name == "gameinprogress" || name == "inprogress" || id == 7u32 {
-                state.start_match(now_ns)
-            } else if name == "postgame" || id == 6u32 {
-                state.end_match()
-            }
-        }
-        return
-    }
-    if parse_hideout_lobby_state(trimmed) is .Some(lobby_id) {
-        if lobby_id == 0i64 && state.phase == .Hideout {
-            state.clear_party()
-        }
-        return
-    }
-    if parse_host_activate(trimmed) is .Some(map) {
-        if is_hideout_map(ascii_lower_str(map)) {
-            state.hideout_loaded = true
-        }
-        return
-    }
-    if parse_server_shutdown(trimmed) is .Some(reason) {
-        if ascii_upper_str(reason).contains("EXITING") {
-            state.reset()
-        }
-        return
-    }
-    if trimmed.contains("Dispatching EventAppShutdown_t") || trimmed.contains("Source2Shutdown") {
-        state.reset()
-        return
-    }
-    if parse_precaching_heroes(trimmed) is .Some(count) {
-        if count > 0u32 { state.hideout_loaded = false }
-        return
-    }
-    if parse_player_info(trimmed) is .Some(count) {
-        if state.phase == .Hideout && hideout_map && count > 0u32 {
-            state.apply_hideout_player_count(count)
-        } else if state.phase == .MatchIntro || state.phase == .InMatch {
-            if count > 0u32 && count > state.pending_player_count {
-                state.pending_player_count = count
-            }
-            if state.phase == .InMatch {
-                try_infer_mode(mut state)
-            }
-        }
-        return
-    }
-    if parse_bot_init(trimmed) {
-        if (state.phase == .MatchIntro || state.phase == .InMatch) && state.match_mode == .Unknown {
-            state.match_mode = .BotMatch
-        }
-        return
-    }
-    if trimmed.contains("CCitadel_PlayController::StartBotMatch") {
-        state.bot_match_pending = true
-    }
+    if try_process_map_and_queue(trimmed, mut state, now_ns) { return }
+    if try_process_hero_and_lifecycle(trimmed, mut state, hideout_map, now_ns) { return }
+    if try_process_hideout_and_shutdown(trimmed, mut state) { return }
+    let _ = try_process_players_and_bots(trimmed, mut state, hideout_map)
 }
 
 /// Incrementally read newly appended lines starting at `offset`, returning `(lines, new_offset)`.

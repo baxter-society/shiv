@@ -43,6 +43,39 @@ pub fn describe_mixed_dependencies(deps: [MixedDependency]) -> str {
     std.text.join(parts, "; ")
 }
 
+priv fn enqueue_anim_dep_if_valid(mut pending: Vec<str>, raw: str) {
+    let .Some(norm) = source2.normalize_resource_path(raw) else { return }
+    let key = normalize_rel_path(norm)
+    if is_animation_dep_path(key) {
+        pending.push(key)
+    }
+}
+
+priv fn collect_model_anim_deps(root: source2.Kv3Value, mut pending: Vec<str>) {
+    for field in ["m_vecNmSkeletonRefs", "m_resources", "m_refAnimGroups"] {
+        let .Some(.Array(items)) = kv3_value_get_ci(root, field) else { continue }
+        for item in items {
+            if item is .String(raw) {
+                enqueue_anim_dep_if_valid(mut pending, raw)
+            }
+        }
+    }
+    if kv3_value_get_ci(root, "m_animGraph2Refs") is .Some(.Array(graphs)) {
+        for g in graphs {
+            let raw_opt: Option<str> = match g {
+                .String(s) => .Some(s.clone())
+                _ => kv3_value_get_str_ci(g, "m_hGraph")
+            }
+            if raw_opt is .Some(raw) {
+                enqueue_anim_dep_if_valid(mut pending, raw)
+            }
+        }
+    }
+    if kv3_value_get_str_ci(root, "m_skeleton") is .Some(sk) {
+        enqueue_anim_dep_if_valid(mut pending, sk)
+    }
+}
+
 /// Follow a model's animation dependency graph and report overrides from other mods.
 pub fn mixed_animation_dependencies(
     mut resources: ResourceSnapshot,
@@ -56,51 +89,11 @@ pub fn mixed_animation_dependencies(
         let cur = pending.pop() catch { NotFound { .. } => break }
         if !visited.insert(cur.clone()) { continue }
         let .Some((prov, bytes)) = resources.resolve(cur)? else { continue }
-        if prov.mod_id is .Some(mid) {
-            if mid != owner.mod_id {
-                mixed.push(MixedDependency { path: cur.clone(), mod_id: mid })
-            }
+        if prov.mod_id is .Some(mid) && mid != owner.mod_id {
+            mixed.push(MixedDependency { path: cur.clone(), mod_id: mid })
         }
-        let dec = (try decode_compiled_resource(bytes.view_of(), cur)).ok()
-        let .Some(d) = dec else { continue }
-        for field in ["m_vecNmSkeletonRefs", "m_resources", "m_refAnimGroups"] {
-            if kv3_value_get_ci(d.root, field) is .Some(.Array(items)) {
-                for item in items {
-                    if item is .String(raw) {
-                        if source2.normalize_resource_path(raw) is .Some(norm) {
-                            let key = normalize_rel_path(norm)
-                            if is_animation_dep_path(key) {
-                                pending.push(key)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if kv3_value_get_ci(d.root, "m_animGraph2Refs") is .Some(.Array(graphs)) {
-            for g in graphs {
-                let raw_opt: Option<str> = match g {
-                    .String(s) => .Some(s.clone())
-                    _ => kv3_value_get_str_ci(g, "m_hGraph")
-                }
-                if raw_opt is .Some(raw) {
-                    if source2.normalize_resource_path(raw) is .Some(norm) {
-                        let key = normalize_rel_path(norm)
-                        if is_animation_dep_path(key) {
-                            pending.push(key)
-                        }
-                    }
-                }
-            }
-        }
-        if kv3_value_get_str_ci(d.root, "m_skeleton") is .Some(sk) {
-            if source2.normalize_resource_path(sk) is .Some(norm) {
-                let key = normalize_rel_path(norm)
-                if is_animation_dep_path(key) {
-                    pending.push(key)
-                }
-            }
-        }
+        let .Some(d) = (try decode_compiled_resource(bytes.view_of(), cur)).ok() else { continue }
+        collect_model_anim_deps(d.root, mut pending)
     }
     mixed.sort_by { a, b =>
         if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }

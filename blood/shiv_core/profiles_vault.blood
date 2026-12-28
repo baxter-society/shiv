@@ -236,6 +236,34 @@ pub fn vault_materialize_blob(
     }
 }
 
+priv fn gc_prefix_dir(p_path: str, referenced: Set<str>) -> GcReport needs { std.sys.Fs } fails { VaultError } {
+    let entries = std.sys.Fs.list(p_path) catch {
+        e => fail .Io { path: p_path.clone(), detail: e.kind.message() },
+    }
+    let remaining: u64 = 0u64
+    let removed_blobs: u64 = 0u64
+    let freed_bytes: u64 = 0u64
+    for j in 0u64..entries.len() {
+        let be = entries[j]
+        if be.kind != .File { remaining += 1u64; continue }
+        let b_path = std.path.join(p_path, be.name)
+        if is_temp_blob_name(be.name) {
+            let _ = remove_file_quiet(b_path)
+            continue
+        }
+        let .Some(sha) = parse_blob_sha256_name(be.name) else { remaining += 1u64; continue }
+        if referenced.contains(sha) { remaining += 1u64; continue }
+        let len: u64 = match (try std.sys.Fs.lstat(b_path)) { .Ok(st) => st.len, .Err(_) => 0u64 }
+        std.sys.Fs.remove(b_path) catch {
+            e => fail .Io { path: b_path, detail: e.kind.message() },
+        }
+        removed_blobs += 1u64
+        freed_bytes += len
+    }
+    if remaining == 0u64 { let _ = remove_file_quiet(p_path) }
+    GcReport { removed_blobs, freed_bytes }
+}
+
 priv fn gc_impl(
     citadel: str,
     referenced: Set<str>,
@@ -247,7 +275,6 @@ priv fn gc_impl(
     if root_st.kind != .Dir {
         return GcReport { removed_blobs: 0u64, freed_bytes: 0u64 }
     }
-
     let prefixes = std.sys.Fs.list(root) catch {
         e => fail .Io { path: root, detail: e.kind.message() },
     }
@@ -257,48 +284,13 @@ priv fn gc_impl(
         let pe = prefixes[i]
         let p_path = std.path.join(root, pe.name)
         if pe.kind == .File {
-            if is_temp_blob_name(pe.name) {
-                let _ = remove_file_quiet(p_path)
-            }
+            if is_temp_blob_name(pe.name) { let _ = remove_file_quiet(p_path) }
             continue
         }
         if pe.kind != .Dir { continue }
-        let entries = std.sys.Fs.list(p_path) catch {
-            e => fail .Io { path: p_path, detail: e.kind.message() },
-        }
-        let remaining: u64 = 0u64
-        for j in 0u64..entries.len() {
-            let be = entries[j]
-            if be.kind != .File {
-                remaining += 1u64
-                continue
-            }
-            let b_path = std.path.join(p_path, be.name)
-            if is_temp_blob_name(be.name) {
-                let _ = remove_file_quiet(b_path)
-                continue
-            }
-            let .Some(sha) = parse_blob_sha256_name(be.name) else {
-                remaining += 1u64
-                continue
-            }
-            if referenced.contains(sha) {
-                remaining += 1u64
-                continue
-            }
-            let len: u64 = match (try std.sys.Fs.lstat(b_path)) {
-                .Ok(st) => st.len
-                .Err(_) => 0u64
-            }
-            std.sys.Fs.remove(b_path) catch {
-                e => fail .Io { path: b_path, detail: e.kind.message() },
-            }
-            removed_blobs += 1u64
-            freed_bytes += len
-        }
-        if remaining == 0u64 {
-            let _ = remove_file_quiet(p_path)
-        }
+        let sub = gc_prefix_dir(p_path, referenced)?
+        removed_blobs += sub.removed_blobs
+        freed_bytes += sub.freed_bytes
     }
     GcReport { removed_blobs, freed_bytes }
 }

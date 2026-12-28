@@ -302,59 +302,36 @@ pub fn route_bridge_request(
     (build_json_http_response(404u16, "Not Found", cors, bridge_error_json("Not found.")), .None)
 }
 
-/// Non-blocking poll for one incoming HTTP connection on `b`.
-/// Handles CORS preflight, `/v1/health`, and `POST /v1/builder-pak` (validating VPK magic
-/// and writing staged bytes into `stage_dir`). Returns `.Some(upload)` when a valid VPK arrives.
-pub fn BuilderBridge.poll_once(
-    b: BuilderBridge,
-    stage_dir: str,
-) -> Option<PendingBuilderUpload> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    if b.stopped { return .None }
-    let acc: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(b.listener)? }
-    let .Ok(conn) = acc else { return .None }
-    defer std.sys.Net.close_quiet(move conn)
+priv fn send_bridge_response(conn: std.os.Fd, resp: str) needs { std.sys.Net } {
+    let _ = try { let _ = std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())?; true } catch { std.sys.IoError => false }
+}
 
-    // Read HTTP request head bounded by MAX_BUILDER_HEADER_BYTES.
+priv fn read_bridge_head(conn: std.os.Fd, mut tmp: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { std.sys.Net } {
     let head_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-    let header_ready: bool = false
     for _iter in 0u64..64u64 {
         tmp.clear()
         let rd: Result<u64, std.sys.IoError> = try { std.sys.Net.recv(conn, mut tmp)? }
-        let .Ok(n) = rd else { break }
-        if n == 0u64 { break }
+        let .Ok(n) = rd else { return .None }
+        if n == 0u64 { return .None }
         head_buf.push_bytes(tmp.view_of())
         if find_bytes_4(head_buf.view_of(), 13u8, 10u8, 13u8, 10u8).is_some() {
-            header_ready = true
-            break
+            return .Some(head_buf)
         }
         if head_buf.len() >= MAX_BUILDER_HEADER_BYTES {
-            break
+            return .None
         }
     }
-    if !header_ready {
-        let resp: str = build_json_http_response(400u16, "Bad Request", .None, bridge_error_json("Incomplete or oversize HTTP header."))
-        let _ = try { let _ = std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())?; true } catch { std.sys.IoError => false }
-        return .None
-    }
-    let parsed_res: Result<ParsedHttpHeader, HttpHeaderError> = try { parse_http_header(head_buf.view_of())? }
-    let .Ok(req) = parsed_res else {
-        let resp: str = build_json_http_response(400u16, "Bad Request", .None, bridge_error_json("Malformed HTTP request."))
-        let _ = try { let _ = std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())?; true } catch { std.sys.IoError => false }
-        return .None
-    }
-    let body_prefix: Vec<u8> = req.body_prefix.clone()
-    let (resp_str, post_opt) = route_bridge_request(req, b.allowed_origin, b.token)
-    if !resp_str.is_empty() {
-        let _ = try { let _ = std.sys.Net.send(conn, std.bytes.of_str(resp_str).view_of())?; true } catch { std.sys.IoError => false }
-        return .None
-    }
-    let .Some((kind, content_len)) = post_opt else { return .None }
-    let cors: Option<str> = .Some(b.allowed_origin.clone())
+    .None
+}
 
-    // Collect full VPK body up to exact content_len (already bounded <= MAX_BUILDER_PAK_BYTES).
+priv fn read_bridge_body(
+    conn: std.os.Fd,
+    body_prefix: [u8],
+    content_len: u64,
+    mut tmp: std.bytes.Bytes,
+) -> Option<std.bytes.Bytes> needs { std.sys.Net } {
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(content_len)
-    body.push_bytes(body_prefix.view_of())
+    body.push_bytes(body_prefix)
     while body.len() < content_len {
         tmp.clear()
         let rd: Result<u64, std.sys.IoError> = try { std.sys.Net.recv(conn, mut tmp)? }
@@ -367,35 +344,70 @@ pub fn BuilderBridge.poll_once(
             body.push_bytes(tmp.view_of()[0u64..rem])
         }
     }
-    if body.len() != content_len {
-        let resp: str = build_json_http_response(400u16, "Bad Request", cors, bridge_error_json("Truncated VPK upload."))
-        let _ = try { let _ = std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())?; true } catch { std.sys.IoError => false }
-        return .None
-    }
-    let vpk_bytes: [u8] = body.view_of()
-    // Verify Valve VPK signature (0x55AA1234 LE -> 0x34, 0x12, 0xAA, 0x55).
-    if vpk_bytes.len() < 12u64
-        || vpk_bytes[0u64] != 0x34u8
-        || vpk_bytes[1u64] != 0x12u8
-        || vpk_bytes[2u64] != 0xAAu8
-        || vpk_bytes[3u64] != 0x55u8
-    {
-        let resp: str = build_json_http_response(400u16, "Bad Request", cors, bridge_error_json("Uploaded payload is not a valid VPK archive."))
-        let _ = try { let _ = std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())?; true } catch { std.sys.IoError => false }
-        return .None
-    }
+    if body.len() == content_len { .Some(body) } else { .None }
+}
 
+priv fn is_valid_vpk_magic(vpk_bytes: [u8]) -> bool {
+    vpk_bytes.len() >= 12u64
+        && vpk_bytes[0u64] == 0x34u8
+        && vpk_bytes[1u64] == 0x12u8
+        && vpk_bytes[2u64] == 0xAAu8
+        && vpk_bytes[3u64] == 0x55u8
+}
+
+priv fn stage_bridge_vpk(stage_dir: str, kind: BuilderKind, vpk_bytes: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let _ = try { std.sys.Fs.make_dir_all(stage_dir)?; true } catch { std.sys.IoError => false }
     let stamp: u64 = std.sys.Clock.now()
     let staged_path: str = std.path.join(stage_dir, "builder-${kind.as_str()}-$stamp.vpk")
     let wr: Result<(), shiv_core.FsError> = try { shiv_core.write_atomic(staged_path, vpk_bytes)? }
-    if wr is .Err(_) {
-        let resp: str = build_json_http_response(500u16, "Internal Server Error", cors, bridge_error_json("Could not stage uploaded VPK."))
-        let _ = try { let _ = std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())?; true } catch { std.sys.IoError => false }
+    if wr is .Err(_) { .None } else { .Some(staged_path) }
+}
+
+/// Non-blocking poll for one incoming HTTP connection on `b`.
+/// Handles CORS preflight, `/v1/health`, and `POST /v1/builder-pak` (validating VPK magic
+/// and writing staged bytes into `stage_dir`). Returns `.Some(upload)` when a valid VPK arrives.
+pub fn BuilderBridge.poll_once(
+    b: BuilderBridge,
+    stage_dir: str,
+) -> Option<PendingBuilderUpload> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    if b.stopped { return .None }
+    let acc: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(b.listener)? }
+    let .Ok(conn) = acc else { return .None }
+    defer std.sys.Net.close_quiet(move conn)
+
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let .Some(head_buf) = read_bridge_head(conn, mut tmp) else {
+        send_bridge_response(conn, build_json_http_response(400u16, "Bad Request", .None, bridge_error_json("Incomplete or oversize HTTP header.")))
         return .None
     }
-    let ok_resp: str = build_json_http_response(202u16, "Accepted", cors, bridge_pending_json(kind.as_str(), .None))
-    let _ = try { let _ = std.sys.Net.send(conn, std.bytes.of_str(ok_resp).view_of())?; true } catch { std.sys.IoError => false }
+    let parsed_res: Result<ParsedHttpHeader, HttpHeaderError> = try { parse_http_header(head_buf.view_of())? }
+    let .Ok(req) = parsed_res else {
+        send_bridge_response(conn, build_json_http_response(400u16, "Bad Request", .None, bridge_error_json("Malformed HTTP request.")))
+        return .None
+    }
+    let body_prefix: Vec<u8> = req.body_prefix.clone()
+    let (resp_str, post_opt) = route_bridge_request(req, b.allowed_origin, b.token)
+    if !resp_str.is_empty() {
+        send_bridge_response(conn, resp_str)
+        return .None
+    }
+    let .Some((kind, content_len)) = post_opt else { return .None }
+    let cors: Option<str> = .Some(b.allowed_origin.clone())
+
+    let .Some(body) = read_bridge_body(conn, body_prefix.view_of(), content_len, mut tmp) else {
+        send_bridge_response(conn, build_json_http_response(400u16, "Bad Request", cors, bridge_error_json("Truncated VPK upload.")))
+        return .None
+    }
+    let vpk_bytes: [u8] = body.view_of()
+    if !is_valid_vpk_magic(vpk_bytes) {
+        send_bridge_response(conn, build_json_http_response(400u16, "Bad Request", cors, bridge_error_json("Uploaded payload is not a valid VPK archive.")))
+        return .None
+    }
+    let .Some(staged_path) = stage_bridge_vpk(stage_dir, kind, vpk_bytes) else {
+        send_bridge_response(conn, build_json_http_response(500u16, "Internal Server Error", cors, bridge_error_json("Could not stage uploaded VPK.")))
+        return .None
+    }
+    send_bridge_response(conn, build_json_http_response(202u16, "Accepted", cors, bridge_pending_json(kind.as_str(), .None)))
     .Some(PendingBuilderUpload {
         kind,
         staged_path,

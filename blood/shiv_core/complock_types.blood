@@ -284,6 +284,55 @@ pub fn is_iso_date(s: str) -> bool {
         && is_ascii_digits_range(s, 8u64, 10u64)
 }
 
+priv fn json_str_or_empty(obj: view std.json.Value, key: str) -> str {
+    match obj.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+priv fn parse_hud_enhancements(root: view std.json.Value) -> Vec<HudEnhancement> {
+    let enhancements: Vec<HudEnhancement> = []
+    let .Some(arr) = root.get_view("enhancements") else { return enhancements }
+    if !arr.is_array() { return enhancements }
+    for i in 0u64..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        let id = json_str_or_empty(item, "id")
+        let title = json_str_or_empty(item, "title")
+        let desc = json_str_or_empty(item, "desc")
+        if !id.is_empty() && !title.is_empty() {
+            enhancements.push(HudEnhancement { id, title, desc })
+        }
+    }
+    enhancements
+}
+
+priv fn parse_enhanced_variants(
+    hud_val: view std.json.Value,
+    release_tag: Option<str>,
+) -> Option<(std.OrderedMap<str, Pak>, std.OrderedMap<str, u32>)> {
+    let variants: std.OrderedMap<str, Pak> = std.OrderedMap.new()
+    let variant_crcs: std.OrderedMap<str, u32> = std.OrderedMap.new()
+    let .Some(vars_val) = hud_val.get_view("variants") else { return .Some((variants, variant_crcs)) }
+    if !vars_val.is_object() { return .Some((variants, variant_crcs)) }
+    let cur = std.json.Cursor.new(std.bytes.of_str(vars_val.encode()).view_of())
+    loop () {
+        let f_opt = cur.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let flag = f.key_str() catch { std.json.Bad { .. } => return .None }
+        let raw = f.value.raw() catch { std.json.Bad { .. } => return .None }
+        let entry_val = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => return .None }
+        let .Some((p, c)) = parse_enhanced_entry(entry_val, release_tag) else { return .None }
+        variants.insert(flag.clone(), p)
+        variant_crcs.insert(flag, c)
+        continue()
+    }
+    .Some((variants, variant_crcs))
+}
+
+priv fn parse_enhanced_release_tag(root: view std.json.Value) -> Option<str> {
+    let .Some(v) = root.get_view("release_tag") else { return .None }
+    let .Some(t) = v.as_str() else { return .None }
+    if is_safe_release_tag(t) { .Some(t) } else { .None }
+}
+
 /// Parse and validate an `enhanced.json` payload.
 pub fn EnhancedHud.parse(text: str) -> Option<EnhancedHud> {
     if text.len() > COMPLOCK_MAX_ENHANCED_BYTES { return .None }
@@ -294,36 +343,10 @@ pub fn EnhancedHud.parse(text: str) -> Option<EnhancedHud> {
     let .Some(game_v) = root.get_view("game") else { return .None }
     let .Some(game) = game_v.as_str() else { return .None }
     if !is_all_ascii_digits(game) { return .None }
-    let fetched = match root.get_view("fetched") {
-        .Some(v) => v.as_str() ?? ""
-        .None => ""
-    }
-    let release_tag: Option<str> = match root.get_view("release_tag") {
-        .Some(v) => match v.as_str() {
-            .Some(t) => if is_safe_release_tag(t) { .Some(t) } else { .None }
-            .None => .None
-        }
-        .None => .None
-    }
-    let patches_sha256 = match root.get_view("patches_sha256") {
-        .Some(v) => v.as_str() ?? ""
-        .None => ""
-    }
-    let enhancements: Vec<HudEnhancement> = []
-    if (root.get_view("enhancements")) is .Some(arr) {
-        if arr.is_array() {
-            for i in 0u64..arr.len() {
-                if (arr.at_view(i)) is .Some(item) {
-                    let id = match item.get_view("id") { .Some(x) => x.as_str() ?? "", .None => "" }
-                    let title = match item.get_view("title") { .Some(x) => x.as_str() ?? "", .None => "" }
-                    let desc = match item.get_view("desc") { .Some(x) => x.as_str() ?? "", .None => "" }
-                    if !id.is_empty() && !title.is_empty() {
-                        enhancements.push(HudEnhancement { id, title, desc })
-                    }
-                }
-            }
-        }
-    }
+    let fetched = json_str_or_empty(root, "fetched")
+    let release_tag = parse_enhanced_release_tag(root)
+    let patches_sha256 = json_str_or_empty(root, "patches_sha256")
+    let enhancements = parse_hud_enhancements(root)
     let .Some(hud_val) = root.get_view("hud") else { return .None }
     let default_pak: Option<Pak> = .None
     let default_crc: Option<u32> = .None
@@ -332,27 +355,8 @@ pub fn EnhancedHud.parse(text: str) -> Option<EnhancedHud> {
         default_pak = .Some(p)
         default_crc = .Some(c)
     }
-    let variants: std.OrderedMap<str, Pak> = std.OrderedMap.new()
-    let variant_crcs: std.OrderedMap<str, u32> = std.OrderedMap.new()
-    if (hud_val.get_view("variants")) is .Some(vars_val) {
-        if vars_val.is_object() {
-            let cur = std.json.Cursor.new(std.bytes.of_str(vars_val.encode()).view_of())
-            loop () {
-                let f_opt = cur.next_field() catch { std.json.Bad { .. } => break }
-                let .Some(f) = f_opt else { break }
-                let flag = f.key_str() catch { std.json.Bad { .. } => return .None }
-                let raw = f.value.raw() catch { std.json.Bad { .. } => return .None }
-                let entry_val = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => return .None }
-                let .Some((p, c)) = parse_enhanced_entry(entry_val, release_tag) else { return .None }
-                variants.insert(flag.clone(), p)
-                variant_crcs.insert(flag, c)
-                continue()
-            }
-        }
-    }
-    if default_pak.is_none() && variants.len() == 0u64 {
-        return .None
-    }
+    let .Some((variants, variant_crcs)) = parse_enhanced_variants(hud_val, release_tag) else { return .None }
+    if default_pak.is_none() && variants.len() == 0u64 { return .None }
     .Some(EnhancedHud {
         game
         fetched
