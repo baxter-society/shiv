@@ -648,6 +648,17 @@ int32_t shiv_plat_ensure_dir(const uint8_t *p, uint64_t pl) { (void)p; (void)pl;
 
 #endif
 
+int32_t shiv_plat_tune_allocator(void) {
+#if defined(__linux__) && defined(__GLIBC__)
+    (void)mallopt(M_MMAP_THRESHOLD, 65536);
+    (void)mallopt(M_TRIM_THRESHOLD, 131072);
+    (void)mallopt(M_ARENA_MAX, 2);
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 int32_t shiv_plat_malloc_trim_zero(void) {
 #if defined(__linux__) && defined(__GLIBC__)
     return malloc_trim(0) ? 1 : 0;

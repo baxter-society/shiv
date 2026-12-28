@@ -501,14 +501,7 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
                 items
             })
         }
-        .ThumbDecoded { url, rgba, w, h, obscured } => {
-            if !obscured {
-                let img = shiv_app.RgbaImage { width: w, height: h, rgba }
-                s.browse.thumb_cache.insert(url, img)
-            }
-            s.browse.row_rev += 1u64
-        }
-        .PreviewImageDecoded { .. } | .HeroIconDecoded { .. } => {
+        .ThumbDecoded { .. } | .PreviewImageDecoded { .. } | .HeroIconDecoded { .. } => {
             s.browse.row_rev += 1u64
         }
         .QueueProgress { id, title, subtitle, progress, status, error_detail } => {
@@ -902,16 +895,26 @@ pub fn run_live_window(
     let scene = ui.Scene.open<ShellMsg>(512, vw, vh)
     let text_sys = ui.OutlineText {}
     let app = LiveApp { shell: initial, pending: EffectQueue.new() }
-    upload_builtin_textures(mut sh, mut app.shell)
     let _ = sh.set_min_size(920.0, 620.0)
     let omarchy_font: Option<str> = match app.shell.omarchy { .Some(o) => o.font.clone(), .None => .None }
     apply_font_to_window(mut sh, app.shell.prefs.font, omarchy_font)
+    if app.shell.screen is .CompLock {
+        ensure_complock_textures(mut sh, mut app.shell)
+    } else if app.shell.screen is .Crosshair {
+        ensure_crosshair_textures(mut sh, mut app.shell)
+    }
+    // Map and paint the initial frame immediately before binding IPC, spawning workers, or loading icons.
+    let first_kind = scene.step_host_with(app, mut sh, draw_live_shell)
+    let _ = sh.present(mut scene, first_kind, false)
+
+    upload_tracker_textures(mut sh, mut app.shell)
     let last_font = app.shell.prefs.font
     let last_theme = app.shell.prefs.theme
     let last_mode = app.shell.prefs.mode
     let last_pinned = app.shell.crosshair.pinned
     let last_screen = app.shell.screen
     let last_detail_open = app.shell.browse.detail.is_some()
+    let perf_catalog_requested = app.shell.screen is .Performance
 
     let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
@@ -923,9 +926,18 @@ pub fn run_live_window(
     let requested_complock_previews: Set<str> = Set.new()
     let last_desired_thumbs: Vec<(str, bool)> = []
     let last_thumb_sync_ns: u64 = 0u64
+    let last_thumb_row_rev: u64 = 0u64
+    let last_thumb_col_rev: u64 = 0u64
+    let last_thumb_scroll: u64 = std.u64.MAX
+    let last_thumb_screen = app.shell.screen
+    let last_thumb_inst_rev: u64 = 0u64
     let last_poll_ns: u64 = std.sys.Clock.now()
     let damage_anim = DamageAnimPlayer.new()
     let last_xh_hash: u64 = 0u64
+    let window_focused = true
+    let unfocused_since_ns: u64 = 0u64
+    let rest_trimmed = false
+    let had_host_event = true
 
     let core_env = snapshot_worker_env()
     let media_env = snapshot_worker_env()
@@ -942,6 +954,9 @@ pub fn run_live_window(
     }
 
     let _ = rt.dispatch(.BootLoad { api_url: ctx.api_url.clone() })
+    if perf_catalog_requested {
+        let _ = rt.dispatch(.LoadPerfCatalog)
+    }
     if initial_uri is .Some(init_link) {
         let init_cmds: Vec<WorkerCmd> = []
         dispatch_deep_link_uri(init_link, mut init_cmds, mut app.shell)
@@ -952,12 +967,16 @@ pub fn run_live_window(
 
     let running = true
     while running {
+        let needs_paint = had_host_event
+        had_host_event = false
+
         // Sync live viewport resize to ShellState.
         let vp = scene.vp()
         if vp.w > 0.0 && vp.h > 0.0 && (vp.w != app.shell.stage_w || vp.h != app.shell.stage_h) {
             app.shell.stage_w = vp.w
             app.shell.stage_h = vp.h
             scene.invalidate()
+            needs_paint = true
         }
         // Sync font, theme polarity, and always-on-top crosshair pin to native window host.
         if app.shell.prefs.font != last_font {
@@ -965,12 +984,14 @@ pub fn run_live_window(
             let of: Option<str> = match app.shell.omarchy { .Some(o) => o.font.clone(), .None => .None }
             apply_font_to_window(mut sh, last_font, of)
             scene.invalidate()
+            needs_paint = true
         }
         if app.shell.prefs.theme != last_theme || app.shell.prefs.mode != last_mode {
             last_theme = app.shell.prefs.theme
             last_mode = app.shell.prefs.mode
             sh.set_theme(tokens_theme_for(app.shell.palette()))
             scene.invalidate()
+            needs_paint = true
         }
         if app.shell.crosshair.pinned != last_pinned {
             last_pinned = app.shell.crosshair.pinned
@@ -990,6 +1011,7 @@ pub fn run_live_window(
                             let _ = rt.dispatch(move cmd)
                         }
                         scene.invalidate()
+                        needs_paint = true
                     }
                 }
                 .Ok(.None) => {}
@@ -1001,38 +1023,77 @@ pub fn run_live_window(
             emit_effects_for_msg(app.shell, .FilesDropped { paths: pending_drops.clone() }, mut app.pending.items)
             update_shell(mut app.shell, .FilesDropped { paths: pending_drops })
             scene.invalidate()
+            needs_paint = true
         }
 
-        // Release inactive GPU textures on screen/modal exit.
+        let now_ns = std.sys.Clock.now()
+
+        // Release inactive GPU textures and lazily load screen-heavy assets on transitions.
         let detail_open = app.shell.browse.detail.is_some()
         if last_detail_open && !detail_open {
             release_browse_gallery(mut sh, mut app.shell.browse)
+            needs_paint = true
         }
         last_detail_open = detail_open
         if last_screen != app.shell.screen {
             if last_screen is .CompLock && !(app.shell.screen is .CompLock) {
                 release_complock_previews(mut sh, mut app.shell.complock)
+                release_complock_textures(mut sh, mut app.shell)
+                damage_anim.set_active(false, now_ns)
                 requested_complock_previews = Set.new()
             }
+            if last_screen is .Crosshair && !(app.shell.screen is .Crosshair) {
+                release_crosshair_textures(mut sh, mut app.shell)
+                last_xh_hash = 0u64
+            }
+            if app.shell.screen is .CompLock {
+                ensure_complock_textures(mut sh, mut app.shell)
+            } else if app.shell.screen is .Crosshair {
+                ensure_crosshair_textures(mut sh, mut app.shell)
+            } else if app.shell.screen is .Performance && !perf_catalog_requested {
+                perf_catalog_requested = true
+                app.pending.items.push(.LoadPerfCatalog)
+            }
             last_screen = app.shell.screen
+            needs_paint = true
         }
 
-        // Sync live viewport-ordered missing thumbnails to the 4-thread media pool (drops scrolled-past rows instantly
-        // and periodically re-offers visible misses so transient CDN failures retry automatically after backoff).
-        let now_ns = std.sys.Clock.now()
-        let desired_thumbs = collect_visible_thumb_requests(app.shell)
-        let retry_due = !desired_thumbs.is_empty() && now_ns >= last_thumb_sync_ns && (now_ns - last_thumb_sync_ns) >= 4_500_000_000u64
-        if desired_thumbs != last_desired_thumbs || retry_due {
-            last_desired_thumbs = desired_thumbs.clone()
-            last_thumb_sync_ns = now_ns
-            rt.set_visible_thumbs(desired_thumbs)
+        // Sync viewport-ordered missing thumbnails only when viewport/revisions change or retry backoff expires.
+        let retry_due = !last_desired_thumbs.is_empty() && now_ns >= last_thumb_sync_ns && (now_ns - last_thumb_sync_ns) >= 4_500_000_000u64
+        let thumb_sync_dirty = app.shell.screen != last_thumb_screen
+            || app.shell.browse.row_rev != last_thumb_row_rev
+            || app.shell.browse.col_rev != last_thumb_col_rev
+            || app.shell.browse.scroll_first != last_thumb_scroll
+            || app.shell.installed.load_order_rev != last_thumb_inst_rev
+            || retry_due
+        if thumb_sync_dirty {
+            let desired_thumbs = collect_visible_thumb_requests(app.shell)
+            last_thumb_screen = app.shell.screen
+            last_thumb_row_rev = app.shell.browse.row_rev
+            last_thumb_col_rev = app.shell.browse.col_rev
+            last_thumb_scroll = app.shell.browse.scroll_first
+            last_thumb_inst_rev = app.shell.installed.load_order_rev
+            if desired_thumbs != last_desired_thumbs || retry_due {
+                last_desired_thumbs = desired_thumbs.clone()
+                last_thumb_sync_ns = now_ns
+                rt.set_visible_thumbs(desired_thumbs)
+            }
         }
         queue_complock_previews(app.shell, mut requested_complock_previews, mut app.pending.items)
         let pane_scrolled = apply_pending_pane_scroll(mut scene, mut app.shell, now_ns)
         let toast_dismissed = app.shell.toast.tick(now_ns)
-        if now_ns >= last_poll_ns && (now_ns - last_poll_ns) >= 2_000_000_000u64 {
+        let poll_interval_ns: u64 = if window_focused { 5_000_000_000u64 } else { 30_000_000_000u64 }
+        if now_ns >= last_poll_ns && (now_ns - last_poll_ns) >= poll_interval_ns {
             last_poll_ns = now_ns
             app.pending.items.push(.PollGameRunning)
+        }
+
+        // Trim RAM and off-screen GPU textures once the window has rested unfocused for 3 seconds.
+        if !window_focused && !rest_trimmed && now_ns >= unfocused_since_ns + 3_000_000_000u64 {
+            rt.trim_idle_caches()
+            trim_offscreen_thumbs(mut sh, mut app.shell, mut requested_thumbs)
+            let _ = shiv_platform.malloc_trim_zero()
+            rest_trimmed = true
         }
 
         let staged = app.pending.take_all()
@@ -1045,6 +1106,7 @@ pub fn run_live_window(
         let pending_thumbs: Vec<(str, shiv_app.RgbaImage, bool)> = []
         let got_any_ev = false
         let heroes_loaded = false
+        let should_trim_heap = false
         let drained: u64 = 0u64
         while drained < 64u64 {
             let .Some(ev) = rt.try_recv_event() else { break }
@@ -1052,8 +1114,8 @@ pub fn run_live_window(
             got_any_ev = true
             match move ev {
                 .ThumbDecoded { url, rgba, w, h, obscured } => {
-                    pending_thumbs.push((url.clone(), shiv_app.RgbaImage { width: w, height: h, rgba: rgba.clone() }, obscured))
-                    apply_worker_event(mut app.shell, .ThumbDecoded { url, rgba, w, h, obscured })
+                    pending_thumbs.push((url, shiv_app.RgbaImage { width: w, height: h, rgba }, obscured))
+                    app.shell.browse.row_rev += 1u64
                 }
                 .PreviewImageDecoded { url, rgba, w, h } => {
                     let img = shiv_app.RgbaImage { width: w, height: h, rgba }
@@ -1069,8 +1131,19 @@ pub fn run_live_window(
                     heroes_loaded = true
                     apply_worker_event(mut app.shell, .HeroIconsLoaded { urls })
                 }
+                .CatalogLoaded { mods, etag, from_cache, notice } => {
+                    should_trim_heap = true
+                    apply_worker_event(mut app.shell, .CatalogLoaded { mods, etag, from_cache, notice })
+                }
+                .BootCompleted { game_root, catalog_count, installed_count, profile_count } => {
+                    should_trim_heap = true
+                    apply_worker_event(mut app.shell, .BootCompleted { game_root, catalog_count, installed_count, profile_count })
+                }
                 other => apply_worker_event(mut app.shell, move other)
             }
+        }
+        if should_trim_heap {
+            let _ = shiv_platform.malloc_trim_zero()
         }
         if heroes_loaded {
             let hero_cmds: Vec<WorkerCmd> = []
@@ -1093,30 +1166,56 @@ pub fn run_live_window(
             }
         }
 
-        // Only decode & animate bundled CompLock damage WebPs while visible and Deadlock is not running.
-        let want_damage_anim = (app.shell.screen is .CompLock) && app.shell.complock.section.shows_base() && !app.shell.game_running
+        // Only decode & animate bundled CompLock damage WebPs while focused, visible, and Deadlock is not running.
+        let want_damage_anim = window_focused && (app.shell.screen is .CompLock) && app.shell.complock.section.shows_base() && !app.shell.game_running
         damage_anim.set_active(want_damage_anim, now_ns)
         let anim_changed = damage_anim.step_uploads(now_ns, mut sh, mut app.shell)
         if got_any_ev || anim_changed || toast_dismissed || xh_changed || pane_scrolled {
             scene.invalidate()
+            needs_paint = true
         }
 
-        let kind = scene.step_host_with(app, mut sh, draw_live_shell)
-        let _ = sh.present(mut scene, kind, false)
+        if needs_paint || scene.wants_frame_now() {
+            let kind = scene.step_host_with(app, mut sh, draw_live_shell)
+            let _ = sh.present(mut scene, kind, false)
+        }
         let wait_ms: u64 = if scene.wants_frame_now() || rt.has_inflight() {
             16u64
         } else if damage_anim.is_active() {
             damage_anim.next_frame_wait_ms(now_ns)
+        } else if !window_focused && !rest_trimmed {
+            3_000u64
+        } else if window_focused {
+            2_000u64
         } else {
-            250u64
+            5_000u64
         }
         if app.shell.toast.visible {
             let rem = std.num.max<u64>(50u64, app.shell.toast.remaining_ms(now_ns))
             wait_ms = std.num.min<u64>(wait_ms, rem)
         }
+        for ei in 0u64..32u64 {
+            ev_buf[ei].kind = 0u32
+        }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
         if !sh.poll_inputs_with(wait_ms, mut into, mut scene, mut app, text_sys, draw_live_shell, on_live_shell) {
             running = false
+        }
+        let poll_ns = std.sys.Clock.now()
+        for ei in 0u64..32u64 {
+            let ek = ev_buf[ei].kind
+            if ek == 0u32 { break }
+            had_host_event = true
+            if ek == ui.engine.EV_FOCUS {
+                window_focused = true
+                rest_trimmed = false
+            } else if ek == ui.engine.EV_BLUR {
+                if window_focused {
+                    window_focused = false
+                    unfocused_since_ns = poll_ns
+                    rest_trimmed = false
+                }
+            }
         }
         if scene.quit {
             running = false
@@ -1127,10 +1226,8 @@ pub fn run_live_window(
     damage_anim.set_active(false, 0u64)
     release_browse_gallery(mut sh, mut app.shell.browse)
     release_complock_previews(mut sh, mut app.shell.complock)
-    if app.shell.textures.crosshair_reticle is .Some(rid) {
-        sh.release_image(rid)
-        app.shell.textures.crosshair_reticle = .None
-    }
+    release_complock_textures(mut sh, mut app.shell)
+    release_crosshair_textures(mut sh, mut app.shell)
     match move ipc_listener {
         .Some(l) => l.close()
         .None => {}

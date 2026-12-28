@@ -28,17 +28,28 @@ pub fn worker_submission_kind(tag: u8) -> shiv_api.SubmissionKind {
     }
 }
 
-/// Index catalog DTOs by `dto.id` for remote-ID and install-metadata lookup.
+/// Index compact catalog lookup metadata by `dto.id` (without duplicating descriptions or galleries).
 pub fn worker_index_catalog(mut state: WorkerState, mods: [shiv_api.ModDto]) {
+    let idx: Map<str, CatalogLookupEntry> = Map.new()
     for i in 0u64..mods.len() {
         let m = mods[i]
         if !m.id.is_empty() {
-            state.catalog_by_id.insert(m.id.clone(), m.clone())
+            idx.insert(m.id.clone(), CatalogLookupEntry {
+                name: m.name.clone()
+                remote_id: m.remote_id.clone()
+                kind_tag: worker_kind_tag(m)
+                version: match m.files_updated_at { .Some(v) => .Some(v.clone()), .None => m.remote_updated_at.clone() }
+                thumb_url: shiv_app.thumb_url(m)
+                hero: m.hero.clone()
+                category: m.category.clone()
+                is_nsfw: m.is_nsfw
+            })
         }
     }
+    state.catalog_by_id = idx
 }
 
-/// Resolve `(SubmissionKind, remote_id)` preferring explicit hints and indexed catalog DTOs over ULID `mod_id`.
+/// Resolve `(SubmissionKind, remote_id)` preferring explicit hints and indexed catalog entries over ULID `mod_id`.
 pub fn worker_resolve_target(
     mod_id: str,
     remote_id_hint: str,
@@ -51,7 +62,7 @@ pub fn worker_resolve_target(
         remote_id_hint.trim().clone()
     } else {
         match dto_opt {
-            .Some(dto) if !dto.remote_id.trim().is_empty() => dto.remote_id.trim().clone()
+            .Some(entry) if !entry.remote_id.trim().is_empty() => entry.remote_id.trim().clone()
             _ => fb_rid
         }
     }
@@ -59,7 +70,7 @@ pub fn worker_resolve_target(
         worker_submission_kind(kind_tag)
     } else {
         match dto_opt {
-            .Some(dto) => worker_submission_kind(worker_kind_tag(dto))
+            .Some(entry) => worker_submission_kind(entry.kind_tag)
             .None => fb_kind
         }
     }
@@ -190,7 +201,6 @@ pub fn worker_exec_boot_load(
         }
         worker_emit_config_loaded(paths, ctx, emit)
         worker_exec_load_registries(ctx, emit)
-        worker_exec_load_perf_catalog(ctx, emit)
         worker_exec_reload_launch_options(ctx, emit)
         let xh_dir_opt = worker_steam_deadlock_user_dir(ctx, .None)
         let udir_res = worker_effective_user_dir(ctx)
@@ -204,7 +214,6 @@ pub fn worker_exec_boot_load(
             emit(.CrosshairLoaded { cfg, presets })
         }
     } else {
-        worker_exec_load_perf_catalog(ctx, emit)
         worker_exec_reload_launch_options(ctx, emit)
     }
 
@@ -219,6 +228,7 @@ pub fn worker_exec_boot_load(
         }
     }
 
+    let _ = shiv_platform.malloc_trim_zero()
     emit(.BootCompleted { game_root: found_root, catalog_count: cat_count, installed_count: inst_count, profile_count: prof_count })
 }
 
@@ -254,24 +264,39 @@ pub fn worker_exec_refresh_catalog(
             let count = all_mods.len()
             let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
             emit(.CatalogLoaded { mods: all_mods, etag: resp.etag, from_cache: false, notice: .Some("Synced ${count_noun(count, "catalog mod", "catalog mods")}$suffix.") })
+            let _ = shiv_platform.malloc_trim_zero()
         }
         .Ok(.None) => {
+            let has_enabled_reg = false
+            if worker_resolve_paths(ctx) is .Ok(paths) {
+                if (try shiv_core.Registry.load(paths)) is .Ok(reg) {
+                    for i in 0u64..reg.sources.len() {
+                        if reg.sources[i].enabled {
+                            has_enabled_reg = true
+                            break
+                        }
+                    }
+                }
+            }
             let merged_any = false
-            if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
-                    let all_mods = cached.mods
-                    let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
-                    worker_index_catalog(mut state, all_mods.view_of())
-                    if extra > 0u64 {
-                        merged_any = true
-                        let count = all_mods.len()
-                        emit(.CatalogLoaded { mods: all_mods, etag: cached.etag, from_cache: true, notice: .Some("Catalog up to date (${count_noun(count, "mod", "mods")}, incl. $extra from custom registries).") })
+            if has_enabled_reg {
+                if worker_effective_cache_dir(ctx) is .Some(cdir) {
+                    if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
+                        let all_mods = cached.mods
+                        let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
+                        worker_index_catalog(mut state, all_mods.view_of())
+                        if extra > 0u64 {
+                            merged_any = true
+                            let count = all_mods.len()
+                            emit(.CatalogLoaded { mods: all_mods, etag: cached.etag, from_cache: true, notice: .Some("Catalog up to date (${count_noun(count, "mod", "mods")}, incl. $extra from custom registries).") })
+                        }
                     }
                 }
             }
             if !merged_any {
                 emit(.Notice { message: "Catalog is already up to date." })
             }
+            let _ = shiv_platform.malloc_trim_zero()
         }
         .Err(err) => {
             if worker_effective_cache_dir(ctx) is .Some(cdir) {
@@ -368,14 +393,14 @@ pub fn worker_exec_install_catalog_mod(
     }
     defer { guard.release() }
     let meta = match state.catalog_by_id.lookup(mod_id) {
-        .Some(dto) => shiv_core.InstallMeta {
+        .Some(entry) => shiv_core.InstallMeta {
             mod_id: mod_id.clone()
-            name: if !dto.name.trim().is_empty() { dto.name.clone() } else { safe_name }
-            version: match dto.files_updated_at.clone() { .Some(v) => .Some(v), .None => dto.remote_updated_at.clone() }
-            thumbnail_url: shiv_app.thumb_url(dto)
-            nsfw: .Some(dto.is_nsfw)
-            hero: dto.hero.clone()
-            category: dto.category.clone()
+            name: if !entry.name.trim().is_empty() { entry.name.clone() } else { safe_name }
+            version: entry.version.clone()
+            thumbnail_url: entry.thumb_url.clone()
+            nsfw: .Some(entry.is_nsfw)
+            hero: entry.hero.clone()
+            category: entry.category.clone()
             source: .Some("gamebanana")
         }
         .None => shiv_core.InstallMeta { mod_id: mod_id.clone(), name: safe_name }
