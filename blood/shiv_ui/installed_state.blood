@@ -120,6 +120,9 @@ pub struct ReorderModalState {
     pub rows: Vec<ReorderRow> = []
     pub initial_rows: Vec<ReorderRow> = []
     pub previews: Vec<shiv_core.PakRenamePreview> = []
+    pub dragging_mod_id: Option<str> = .None
+    pub drag_origin_idx: Option<u64> = .None
+    pub pre_drag_rows: Vec<ReorderRow> = []
     pub busy: bool = false
     pub error: Option<str> = .None
 }
@@ -217,6 +220,10 @@ pub enum InstalledMsg {
     OpenReorderModal
     ReorderMoveUp { idx: u64 }
     ReorderMoveDown { idx: u64 }
+    ReorderDragStart { idx: u64 }
+    ReorderDragMove { dy: f32, row_h: f32 }
+    ReorderDragEnd
+    ReorderDragCancel
     ReorderToggleLock { idx: u64 }
     ReorderReset
     ReorderApply
@@ -512,13 +519,71 @@ priv fn find_entry_by_id(entries: [InstalledEntry], mod_id: str) -> Option<Insta
     .None
 }
 
-priv fn swap_reorder_rows(mut rm: ReorderModalState, a: u64, b: u64) {
-    if a >= rm.rows.len() || b >= rm.rows.len() || a == b { return }
-    if rm.rows[a].locked || rm.rows[b].locked { return }
-    let tmp = rm.rows[a].clone()
-    rm.rows[a] = rm.rows[b].clone()
-    rm.rows[b] = tmp
-    rm.previews = reorder_compute_previews(rm.rows.view_of())
+/// Reorder `from_idx` to `to_idx` while keeping every locked row pinned at its original index.
+pub fn move_reorder_row_preserving_locked(
+    rows: [ReorderRow],
+    from_idx: u64,
+    to_idx: u64,
+) -> Vec<ReorderRow> {
+    let n = rows.len()
+    if from_idx >= n || to_idx >= n || from_idx == to_idx || rows[from_idx].locked {
+        let copy: Vec<ReorderRow> = []
+        for i in 0u64..n { copy.push(rows[i].clone()) }
+        return copy
+    }
+    let unlocked: Vec<ReorderRow> = []
+    let u_from: u64 = 0u64
+    let before_to: u64 = 0u64
+    let thru_to: u64 = 0u64
+    for i in 0u64..n {
+        if !rows[i].locked {
+            if i == from_idx { u_from = unlocked.len() }
+            if i < to_idx { before_to += 1u64 }
+            if i <= to_idx { thru_to += 1u64 }
+            unlocked.push(rows[i].clone())
+        }
+    }
+    if unlocked.len() <= 1u64 {
+        let copy: Vec<ReorderRow> = []
+        for i in 0u64..n { copy.push(rows[i].clone()) }
+        return copy
+    }
+    let max_u = unlocked.len() - 1u64
+    let u_to = if to_idx < from_idx {
+        std.num.min<u64>(before_to, max_u)
+    } else {
+        if thru_to == 0u64 { 0u64 } else { std.num.min<u64>(thru_to - 1u64, max_u) }
+    }
+    let moved = unlocked[u_from].clone()
+    let without: Vec<ReorderRow> = []
+    for i in 0u64..unlocked.len() {
+        if i != u_from { without.push(unlocked[i].clone()) }
+    }
+    let reordered: Vec<ReorderRow> = []
+    for i in 0u64..without.len() {
+        if i == u_to { reordered.push(moved.clone()) }
+        reordered.push(without[i].clone())
+    }
+    if u_to >= without.len() {
+        reordered.push(moved)
+    }
+    let out: Vec<ReorderRow> = []
+    let ui: u64 = 0u64
+    for i in 0u64..n {
+        if rows[i].locked {
+            out.push(rows[i].clone())
+        } else {
+            out.push(reordered[ui].clone())
+            ui += 1u64
+        }
+    }
+    out
+}
+
+priv fn clear_reorder_drag(mut rm: ReorderModalState) {
+    rm.dragging_mod_id = .None
+    rm.drag_origin_idx = .None
+    rm.pre_drag_rows = []
 }
 
 /// Handle an `InstalledMsg` (pure state transitions; all I/O is dispatched via workers).
@@ -797,8 +862,21 @@ pub fn update_installed(
         .ReorderMoveUp { idx } => {
             if s.modal is .Reorder { state: rm } {
                 let next_rm = rm.clone()
-                if idx > 0u64 {
-                    swap_reorder_rows(mut next_rm, idx, idx - 1u64)
+                clear_reorder_drag(mut next_rm)
+                if idx < next_rm.rows.len() && !next_rm.rows[idx].locked {
+                    let target: Option<u64> = .None
+                    let k = idx
+                    while k > 0u64 {
+                        k -= 1u64
+                        if !next_rm.rows[k].locked {
+                            target = .Some(k)
+                            break
+                        }
+                    }
+                    if target is .Some(to_idx) {
+                        next_rm.rows = move_reorder_row_preserving_locked(next_rm.rows.view_of(), idx, to_idx)
+                        next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
+                    }
                 }
                 s.modal = .Reorder { state: next_rm }
             }
@@ -806,15 +884,75 @@ pub fn update_installed(
         .ReorderMoveDown { idx } => {
             if s.modal is .Reorder { state: rm } {
                 let next_rm = rm.clone()
-                if idx + 1u64 < next_rm.rows.len() {
-                    swap_reorder_rows(mut next_rm, idx, idx + 1u64)
+                clear_reorder_drag(mut next_rm)
+                if idx < next_rm.rows.len() && !next_rm.rows[idx].locked {
+                    let target: Option<u64> = .None
+                    for k in (idx + 1u64)..next_rm.rows.len() {
+                        if !next_rm.rows[k].locked {
+                            target = .Some(k)
+                            break
+                        }
+                    }
+                    if target is .Some(to_idx) {
+                        next_rm.rows = move_reorder_row_preserving_locked(next_rm.rows.view_of(), idx, to_idx)
+                        next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
+                    }
                 }
+                s.modal = .Reorder { state: next_rm }
+            }
+        }
+        .ReorderDragStart { idx } => {
+            if s.modal is .Reorder { state: rm } {
+                let next_rm = rm.clone()
+                if idx < next_rm.rows.len() && !next_rm.rows[idx].locked && !next_rm.busy {
+                    next_rm.dragging_mod_id = .Some(next_rm.rows[idx].mod_id.clone())
+                    next_rm.drag_origin_idx = .Some(idx)
+                    next_rm.pre_drag_rows = next_rm.rows.clone()
+                }
+                s.modal = .Reorder { state: next_rm }
+            }
+        }
+        .ReorderDragMove { dy, row_h } => {
+            if s.modal is .Reorder { state: rm } {
+                let next_rm = rm.clone()
+                if next_rm.drag_origin_idx is .Some(origin) && !next_rm.pre_drag_rows.is_empty() {
+                    let step = std.num.max(24.0, row_h + 6.0)
+                    let raw_f = dy / step
+                    let delta_i = if raw_f >= 0.0 {
+                        (raw_f + 0.5).to_i64()
+                    } else {
+                        (raw_f - 0.5).to_i64()
+                    }
+                    let max_i = (next_rm.pre_drag_rows.len() - 1u64).to_i64()
+                    let target_i = std.num.clamp<i64>(origin.to_i64() + delta_i, 0i64, max_i)
+                    next_rm.rows = move_reorder_row_preserving_locked(next_rm.pre_drag_rows.view_of(), origin, target_i.to_u64())
+                    next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
+                }
+                s.modal = .Reorder { state: next_rm }
+            }
+        }
+        .ReorderDragEnd => {
+            if s.modal is .Reorder { state: rm } {
+                let next_rm = rm.clone()
+                clear_reorder_drag(mut next_rm)
+                s.modal = .Reorder { state: next_rm }
+            }
+        }
+        .ReorderDragCancel => {
+            if s.modal is .Reorder { state: rm } {
+                let next_rm = rm.clone()
+                if !next_rm.pre_drag_rows.is_empty() {
+                    next_rm.rows = next_rm.pre_drag_rows.clone()
+                    next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
+                }
+                clear_reorder_drag(mut next_rm)
                 s.modal = .Reorder { state: next_rm }
             }
         }
         .ReorderToggleLock { idx } => {
             if s.modal is .Reorder { state: rm } {
                 let next_rm = rm.clone()
+                clear_reorder_drag(mut next_rm)
                 if idx < next_rm.rows.len() {
                     next_rm.rows[idx].locked = !next_rm.rows[idx].locked
                     next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
@@ -825,6 +963,7 @@ pub fn update_installed(
         .ReorderReset => {
             if s.modal is .Reorder { state: rm } {
                 let next_rm = rm.clone()
+                clear_reorder_drag(mut next_rm)
                 next_rm.rows = next_rm.initial_rows.clone()
                 next_rm.previews = []
                 next_rm.error = .None

@@ -322,8 +322,8 @@ pub fn worker_exec_start_builder_bridge(
         .Some(b) => { let _ = b.close() }
         .None => {}
     }
-    // Pass strict origin (`https://deadlockconfig.com`), NOT full URL with `/hpbars` path!
-    let allowed_origin = shiv_api.origin_of(kind.base_url()) ?? "https://deadlockconfig.com"
+    // Pass strict origin (`https://baxter-society.github.io`), NOT full URL with `/complock/hpbars/` path!
+    let allowed_origin = shiv_api.origin_of(kind.base_url()) ?? shiv_app.MIRROR_ORIGIN
     let bridge_opt: Option<shiv_app.BuilderBridge> = try { .Some(shiv_app.BuilderBridge.bind(allowed_origin)?) } catch {
         std.sys.IoError { .. } => {
             emit(.ErrorToast { context: "Builder bridge", detail: "I/O error binding loopback listener" })
@@ -353,12 +353,80 @@ pub fn worker_exec_start_builder_bridge(
     }
 }
 
-pub fn worker_exec_restore_builder_pak(kind: shiv_app.BuilderKind, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    let mod_id = match kind {
-        .HpBars => shiv_core.COMPLOCK_LEGACY_HPBAR_ID
-        .Hitsound => shiv_core.COMPLOCK_LEGACY_HITSOUND_ID
+/// Install a staged `.vpk` received from the `baxter-society.github.io/complock` builder bridge
+/// under canonical CompLock metadata (`complock-hpbars` / `complock-hitsound`) when recognized.
+pub fn worker_install_builder_upload(
+    paths: shiv_core.GamePaths,
+    staged_path: str,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let insp = shiv_core.complock_inspect_vpk(staged_path, .None)
+    let (mod_id, name): (str, str) = match insp.builder_pak {
+        .Some(.HpBars { .. }) => ("complock-hpbars", "CompLock HP Bars")
+        .Some(.Hitsound) => ("complock-hitsound", "CompLock Hitsound")
+        .None => {
+            worker_install_local_one(paths, staged_path, ctx, mut state, emit)
+            return
+        }
     }
-    worker_exec_restore_mod_backup(mod_id, ctx, emit)
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            emit(.ErrorToast { context: "Builder install lock", detail: e.message() })
+            return
+        }
+    }
+    defer { guard.release() }
+    let thumb_url: Option<str> = match load_complock_pack_for_installed() {
+        .Some(pk) => {
+            let (t, _) = complock_installed_meta_for(pk, mod_id, name)
+            t
+        }
+        .None => .None
+    }
+    let meta = shiv_core.InstallMeta {
+        mod_id: mod_id.clone()
+        name: name.clone()
+        version: .Some("custom")
+        thumbnail_url: thumb_url
+        category: .Some("CompLock")
+        source: .Some(shiv_core.COMPLOCK_MIRROR_SITE)
+    }
+    let limits = shiv_platform.ArchiveLimits.default()
+    let has_existing = match (try shiv_core.sidecar_read(paths.addons, mod_id)) {
+        .Ok(.Some(_)) => true
+        _ => false
+    }
+    let res = if has_existing {
+        try shiv_core.replace_installed_mod(paths.addons, mod_id, staged_path, meta, limits, guard.permit())
+    } else {
+        try shiv_core.install_from_path(paths.addons, staged_path, meta, limits, guard.permit())
+    }
+    match res {
+        .Ok(_) => {
+            let msg = "Installed custom $name."
+            emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+            worker_record_activity(ctx, .Installed, name, msg, .Some(mod_id.clone()), .Some(paths.addons.clone()))
+            worker_emit_installed_reload(paths.addons, .Some(msg), emit)
+        }
+        .Err(e) => emit(.ErrorToast { context: "Builder install", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_restore_builder_pak(kind: shiv_app.BuilderKind, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let (primary_id, legacy_id): (str, str) = match kind {
+        .HpBars => ("complock-hpbars", shiv_core.COMPLOCK_LEGACY_HPBAR_ID)
+        .Hitsound => ("complock-hitsound", shiv_core.COMPLOCK_LEGACY_HITSOUND_ID)
+    }
+    if worker_resolve_paths(ctx) is .Ok(paths) {
+        if shiv_core.latest_backup(paths.addons, primary_id).is_some() {
+            worker_exec_restore_mod_backup(primary_id, ctx, emit)
+            return
+        }
+    }
+    worker_exec_restore_mod_backup(legacy_id, ctx, emit)
 }
 
 pub fn worker_exec_load_perf_catalog(ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {

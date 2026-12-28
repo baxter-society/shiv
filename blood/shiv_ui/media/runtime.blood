@@ -9,6 +9,8 @@ priv const MEDIA_PREVIEW_MAX_BYTES: u64 = 10u64 * 1024u64 * 1024u64
 priv const MEDIA_RAM_CACHE_BYTES: u64 = 32_000_000u64
 priv const MEDIA_PRIORITY_CAP: u64 = 96u64
 priv const MEDIA_PRUNE_EVERY_WRITES: u64 = 64u64
+priv const MEDIA_TRANSIENT_RETRY_NS: u64 = 4_000_000_000u64
+priv const MEDIA_MAX_AUTO_RETRIES: u32 = 3u32
 
 /// Environment variables snapshotted onto background worker threads via `std.sys.Env.Fixed`.
 pub fn snapshot_worker_env() -> std.sys.EnvMap needs { std.sys.Env } {
@@ -203,6 +205,8 @@ priv struct MediaQueueState {
     priority_cmds: Vec<MediaCmd>
     inflight: Set<str>
     ram_thumbs: shiv_app.ThumbCache
+    thumb_retry_after: Map<str, u64>
+    thumb_fail_count: Map<str, u32>
     failed_previews: Map<str, u64>
     failed_heroes: Map<str, u64>
     writes_since_prune: u64
@@ -214,6 +218,8 @@ priv fn MediaQueueState.new() -> MediaQueueState {
         priority_cmds: []
         inflight: Set.new()
         ram_thumbs: shiv_app.ThumbCache.new(MEDIA_RAM_CACHE_BYTES)
+        thumb_retry_after: Map.new()
+        thumb_fail_count: Map.new()
         failed_previews: Map.new()
         failed_heroes: Map.new()
         writes_since_prune: 0u64
@@ -365,7 +371,11 @@ priv fn take_next_media_item(
                 ti += 1u64
                 continue
             }
-            if q.ram_thumbs.has_failed(ckey, now_ns) {
+            let retry_waiting = match q.thumb_retry_after.lookup(ckey) {
+                .Some(until_ns) => now_ns < until_ns
+                .None => false
+            }
+            if retry_waiting || q.ram_thumbs.has_failed(ckey, now_ns) {
                 let next_vis: Vec<(str, bool)> = []
                 for j in 0u64..q.visible_thumbs.len() {
                     if j != ti { next_vis.push(q.visible_thumbs[j].clone()) }
@@ -492,6 +502,8 @@ priv fn media_worker_entry(move arg: MediaThreadArg)
                                         let _ = q.inflight.remove(key)
                                         if resident_opt is .Some(img) {
                                             q.ram_thumbs.insert(key.clone(), img.clone())
+                                            let _ = q.thumb_retry_after.remove(key)
+                                            let _ = q.thumb_fail_count.remove(key)
                                             emit_img = .Some(img)
                                         } else {
                                             q.ram_thumbs.record_failure(key, done_ns)
@@ -511,7 +523,14 @@ priv fn media_worker_entry(move arg: MediaThreadArg)
                                 .Err(err) => {
                                     std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
                                         let _ = q.inflight.remove(key)
-                                        q.ram_thumbs.record_failure(key, done_ns)
+                                        let tries = (q.thumb_fail_count.lookup(key) ?? 0u32) + 1u32
+                                        q.thumb_fail_count.insert(key.clone(), tries)
+                                        if tries <= MEDIA_MAX_AUTO_RETRIES {
+                                            q.thumb_retry_after.insert(key.clone(), done_ns + MEDIA_TRANSIENT_RETRY_NS)
+                                        } else {
+                                            let _ = q.thumb_retry_after.remove(key)
+                                            q.ram_thumbs.record_failure(key, done_ns)
+                                        }
                                     })
                                     if !is_stopping(wake) {
                                         let _ = ev_tx.try_send(.ActivityAdded { level: .Warn, message: "Thumbnail fetch failed ($url): ${worker_format_api_error(err)}" })

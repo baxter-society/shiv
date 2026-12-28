@@ -838,3 +838,166 @@ test "Bug E: CompLock Installed thumbnails hydrate and position_locked defaults 
         assert saw_hud && saw_part && saw_norm
     }
 }
+
+priv fn lf_draw_installed(st: InstalledState, mut v: ui.View<InstalledMsg>) {
+    draw_installed(st, resolve_palette(.BrassNoir, .Dark, true, .None), .En, mut v, Map.new(), Map.new(), Map.new(), true, 1220.0)
+}
+
+priv fn lf_on_installed(mut st: InstalledState, move msg: InstalledMsg, move cmds: ui.Cmds<InstalledMsg>) -> ui.Cmds<InstalledMsg> {
+    update_installed(mut st, move msg, mut cmds)
+    move cmds
+}
+
+priv fn lf_draw_complock(st: CompLockState, mut v: ui.View<CompLockMsg>) {
+    draw_complock(st, resolve_palette(.BrassNoir, .Dark, true, .None), .En, mut v, UiTextures {})
+}
+
+test "Browse grid thumb collector uses content_w columns and revealed NSFW fetches clear" {
+    let s = state_for_scene(.None, 1280.0, 800.0)
+    s.boot = .Live
+    s.screen = .Browse
+    s.settings.nav_layout = .Sidebar
+    s.prefs.sidebar_collapsed = false
+    s.browse.status = .Ready
+    s.browse.view_mode = .Grid
+    s.browse.hide_nsfw = false
+    s.browse.mods = []
+    for i in 0u64..40u64 {
+        s.browse.mods.push(shiv_api.ModDto {
+            remote_id: "$i"
+            id: "gb-$i"
+            name: "Mod $i"
+            thumbnail_url: .Some("https://example.com/g-$i.png")
+            is_nsfw: i == 15u64
+        })
+    }
+    browse_rebuild_index(mut s.browse)
+    // At stage_w=1280 with sidebar open, content_w=1060 -> 3 columns, so row 5 starts at flat index 15 (not 20).
+    let cw = shell_content_width(s)
+    assert browse_grid_columns(cw) == 3u64
+    s.browse.scroll_first = 5u64
+    let req_obsc = collect_visible_thumb_requests(s)
+    assert !req_obsc.is_empty()
+    assert req_obsc[0].0 == "https://example.com/g-15.png"
+    assert req_obsc[0].1
+
+    // Once revealed, the same NSFW mod requests un-obscured pixels into thumb_slots.
+    let _ = s.browse.revealed_nsfw.insert("gb-15")
+    let req_clear = collect_visible_thumb_requests(s)
+    assert !req_clear.is_empty()
+    assert req_clear[0].0 == "https://example.com/g-15.png"
+    assert !req_clear[0].1
+}
+
+test "Reorder modal supports drag-and-drop while keeping locked CompLock rows pinned" {
+    let r0 = ReorderRow { mod_id: "gb-a", name: "Alpha", shard: 1u32, pak_numbers: [1u32], enabled: true, locked: false, initial_locked: false, file_name: "pak01_dir.vpk" }
+    let r1 = ReorderRow { mod_id: "cl-hp", name: "CompLock HP Bars", shard: 1u32, pak_numbers: [2u32], enabled: true, locked: true, initial_locked: true, file_name: "pak02_dir.vpk" }
+    let r2 = ReorderRow { mod_id: "gb-b", name: "Beta", shard: 1u32, pak_numbers: [3u32], enabled: true, locked: false, initial_locked: false, file_name: "pak03_dir.vpk" }
+    let rows: Vec<ReorderRow> = [r0, r1, r2]
+
+    // Pure helper keeps locked row pinned at index 1 while moving unlocked gb-b above it.
+    let moved = move_reorder_row_preserving_locked(rows.view_of(), 2u64, 0u64)
+    assert moved[0].mod_id == "gb-b"
+    assert moved[1].mod_id == "cl-hp" && moved[1].locked
+    assert moved[2].mod_id == "gb-a"
+
+    // Headless ui.Scene drag gesture over the row's left body ("lhs").
+    let ins = InstalledState {}
+    ins.modal = .Reorder {
+        state: ReorderModalState {
+            rows: rows.clone()
+            initial_rows: rows
+            previews: []
+        }
+    }
+    let sc = ui.Scene.open<InstalledMsg>(256u64, 1440.0, 900.0)
+    sc.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(ins, mut sh, ui.OutlineText {}, lf_draw_installed)
+    let root_id = ui.Id.root().child("installed-root").child("reorder-modal").child("center").child("sheet").child("panes").child("left-scroll").child("rows")
+    let beta_lhs_id = root_id.child("rr-gb-b").child("lhs")
+    let bi = sc.slab.shown.find(beta_lhs_id) ?? 999999u64
+    assert bi < sc.slab.shown.presented.len()
+    let br = sc.slab.shown.presented[bi]
+    let bx = br.x + br.w * 0.5
+    let by = br.y + br.h * 0.5
+
+    let _ = sc.input_with(mut ins, ui.Input.Down { x: bx, y: by }, lf_draw_installed, lf_on_installed)
+    let _ = sc.input_with(mut ins, ui.Input.Move { x: bx, y: by - (br.h + 6.0) * 2.0 }, lf_draw_installed, lf_on_installed)
+    let _ = sc.input_with(mut ins, ui.Input.Up { x: bx, y: by - (br.h + 6.0) * 2.0 }, lf_draw_installed, lf_on_installed)
+
+    if ins.modal is .Reorder { state: rm } {
+        assert rm.rows[0].mod_id == "gb-b"
+        assert rm.rows[1].mod_id == "cl-hp" && rm.rows[1].locked
+        assert rm.rows[2].mod_id == "gb-a"
+        assert !rm.previews.is_empty()
+        assert rm.dragging_mod_id is .None
+    } else {
+        assert false
+    }
+
+    // Locked row refuses drag start and stays fixed.
+    let hp_lhs_id = root_id.child("rr-cl-hp").child("lhs")
+    let hi = sc.slab.shown.find(hp_lhs_id) ?? 999999u64
+    assert hi < sc.slab.shown.presented.len()
+    let hr = sc.slab.shown.presented[hi]
+    let _ = sc.input_with(mut ins, ui.Input.Down { x: hr.x + hr.w * 0.5, y: hr.y + hr.h * 0.5 }, lf_draw_installed, lf_on_installed)
+    if ins.modal is .Reorder { state: rm2 } {
+        assert rm2.dragging_mod_id is .None
+    }
+}
+
+test "CompLock configurators point to baxter-society mirror and never duplicate HP Bars" {
+    assert shiv_app.MIRROR_ORIGIN == "https://baxter-society.github.io"
+    assert shiv_app.BuilderKind.HpBars.base_url() == "https://baxter-society.github.io/complock/hpbars/"
+    assert shiv_app.BuilderKind.Hitsound.base_url() == "https://baxter-society.github.io/complock/hitsound/"
+
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let pk_opt = load_complock_pack_for_installed()
+        let .Some(pk) = pk_opt else {
+            assert false
+            return
+        }
+        let cs = complock_new()
+        complock_apply_pack_load(mut cs, pk, Map.new(), .None, .None)
+        cs.section = .All
+
+        let sc = ui.Scene.open<CompLockMsg>(512u64, 1440.0, 900.0)
+        sc.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(cs, mut sh, ui.OutlineText {}, lf_draw_complock)
+
+        // Duplicate top HP Bars card ("b-hp") must be gone; Hitsound card ("b-hs") stays.
+        let body = ui.Id.root().child("complock-root").child("complock-main").child("body").child("content")
+        let dup_hp = body.child("builders-card").child("bgrid").child("b-hp")
+        assert sc.slab.shown.find(dup_hp).is_none()
+        let hs_card = body.child("builders-card").child("b-hs")
+        assert sc.slab.shown.find(hs_card).is_some()
+
+        // Inline HP Bars configurator button exists inside the single hpbars option row.
+        let groups: Vec<shiv_core.ComplockGroup> = match cs.pack {
+            .Some(p) => p.data.groups.clone()
+            .None => []
+        }
+        let vis_gi: u64 = 0u64
+        let hp_oi: u64 = 0u64
+        let found_hp = false
+        for gi in 0u64..groups.len() {
+            let gid = groups[gi].id
+            if gid == "visibility" {
+                vis_gi = gi
+            }
+        }
+        for oi in 0u64..cs.options.len() {
+            if cs.options[oi].id == "hpbars" {
+                hp_oi = oi
+                found_hp = true
+                break
+            }
+        }
+        assert found_hp
+        let hp_btn = body.child("grp-$vis_gi").child("opt-$hp_oi").child("hpbar-cfg").child("hp-cfg-btn")
+        assert sc.slab.shown.find(hp_btn).is_some()
+    }
+}
