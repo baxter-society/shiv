@@ -1,8 +1,8 @@
 # Engineering Core (`Exemplar` Profile)
 
-This document is Shiv's project-agnostic rule core on **Blood `v0.0.24`** (run
-inside `nix develop`, which pins Blood `v0.0.24` and `blood-ui` `wgpu-native
-v29.0.1.1` via `grisetio/blood-nix` `999e0a1`). Project-specific invariants,
+This document is Shiv's project-agnostic rule core on **Blood `v0.0.26`** (run
+inside `nix develop`, which pins Blood `v0.0.26` via `grisetio/blood-nix`
+`39f16cf`; active Linux renderer is EGL 1.5 / GLES 3.0). Project-specific invariants,
 gates, and bug-to-enforcer tables live in `AGENTS.md` and `docs/code-quality.md`.
 
 ## Profiles
@@ -59,7 +59,7 @@ gates, and bug-to-enforcer tables live in `AGENTS.md` and `docs/code-quality.md`
 - Tests assert invariants across generated or boundary inputs (`pkg/verify`, property tests) rather than only hand-computed examples.
 - Every PR answers: *What did you prove?* (mandatory) — and under `Exemplar`: *What did you make faster? What did you make smaller?* (honest "not a target of this PR; existing gates unchanged" is valid when proof is a correctness/security gate).
 
-## Blood `v0.0.24` Performance & C-Shim Discipline
+## Blood `v0.0.26` Performance & C-Shim Discipline
 
 - **Zero-allocation hot paths.** Guard tight pure helpers with `@budget(max_heap_allocs: 0)` tests and prefer contiguous SoA slabs (`CatalogIndex`'s 36 B `ModRow`), byte/string views, `Bytes`, and `@derive(Copy)` value types over cloning in loops.
 - **No floating-point drift on periodic FX.** Drive looping animations with integer modulo arithmetic rather than accumulating `f32` phase deltas.
