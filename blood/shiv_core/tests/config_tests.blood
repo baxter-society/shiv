@@ -68,9 +68,6 @@ test "autoexec parse build and atomic save" {
         assert(parsed.commands[0u64] == "fps_max 0")
         assert(parsed.commands[1u64] == "rate 1000000")
         assert(parsed.crosshair == .Some("citadel_crosshair_pip_gap -2"))
-        let manual = autoexec_manual_commands(parsed)
-        assert(manual.len() == 2u64)
-        assert(manual[1u64] == "echo https://example.com")
 
         let rebuilt = autoexec_build(parsed)
         let reparsed = autoexec_parse(rebuilt)
@@ -165,23 +162,12 @@ test "crosshair convars share codes presets and hero settings" {
             pip_outline_border: 2.0
             disable_hero_specific_crosshairs: true
         }
-        let map = crosshair_to_convar_map(cfg)
-        let .Some(back) = crosshair_from_convar_map(map) else { assert(false); return }
-        assert(crosshair_config_eq(back, cfg))
-
         let code = crosshair_encode_local(cfg)
         assert(code.starts_with("DL1."))
         let base = CrosshairConfig { disable_hero_specific_crosshairs: true }
         let decoded = crosshair_decode_local(code, base) catch { _ => { assert(false); return } }
         assert(decoded.width == 6.0 && decoded.gap == -3.0 && decoded.color.g == 220u8)
         assert(decoded.disable_hero_specific_crosshairs)
-
-        assert(crosshair_is_share_code("DL.AQC_x1mcAQK4NAKEAgIOAQWik5vGAgIF"))
-        assert(!crosshair_is_share_code("DL.short"))
-
-        let vcfg = "\"convars\" { \"citadel_crosshair_dot_size\" \"8.301266\" \"citadel_crosshair_pip_border\" \"false\" }"
-        let .Some(parsed) = crosshair_parse_machine_convars(vcfg) else { assert(false); return }
-        assert(parsed.dot_size == 8.3 && parsed.pip_outline_border == 0.0)
 
         let dir = std.r#test.TempDir.with_prefix("shiv-ch-")?
         defer { std.r#test.TempDir.close_quiet(move dir) }
@@ -270,19 +256,28 @@ test "perf catalog presets and gameinfo roundtrip" {
             ConfigEntry { path: ["ConVars", "fps_max"], value: .None },
         ]
         perf_apply(paths, edits.view_of()) catch { _ => { assert(false); return } }
-        let diff = perf_diff_from_original(paths) catch { _ => { assert(false); return } }
-        assert(diff.len() == 2u64)
+        let after_apply = perf_read_current(paths) catch { _ => { assert(false); return } }
+        assert(after_apply.len() == 1u64 && after_apply[0u64].value == .Some("0"))
 
         // Restore stock via apply_from_original([]).
         perf_apply_from_original(paths, []) catch { _ => { assert(false); return } }
-        let after_restore = perf_diff_from_original(paths) catch { _ => { assert(false); return } }
-        assert(after_restore.is_empty())
         let cur = perf_read_current(paths) catch { _ => { assert(false); return } }
         assert(cur.len() == 2u64)
+        assert(cur[0u64].value == .Some("1") && cur[1u64].value == .Some("400"))
     }
 }
 
 // --- CompLock tests (URL validation, Ed25519 verification, watch, meta) ---
+
+priv fn complock_slot_of(name: str) -> Option<u32> {
+    if !name.starts_with("pak") || !name.ends_with("_dir.vpk") || name.len() != 13u64 {
+        return .None
+    }
+    if !is_ascii_digits_range(name, 3u64, 5u64) { return .None }
+    let digits = slice_str_safe(name, 3u64, 5u64)
+    let n = std.num.parse_u64(digits) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(n.to_u32())
+}
 
 test "complock urls ed25519 and watch validation" {
     assert(complock_part_url("/dl/pack/hud.abcdef0123.z") == .Some("https://github.com/baxter-society/complock/releases/latest/download/hud.abcdef0123.z"))
@@ -298,73 +293,15 @@ test "complock urls ed25519 and watch validation" {
     let pk_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
     let sig_hex = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
     let empty: Vec<u8> = []
-    assert(verify_pack_signature_hex(empty.view_of(), sig_hex, pk_hex))
+    assert((try shiv_api.verify_ed25519_hex(pk_hex, empty.view_of(), sig_hex)).is_ok())
     let tampered: Vec<u8> = [1u8]
-    assert(!verify_pack_signature_hex(tampered.view_of(), sig_hex, pk_hex))
+    assert((try shiv_api.verify_ed25519_hex(pk_hex, tampered.view_of(), sig_hex)).is_err())
 
     // Bad base64 signature rejected cleanly.
     assert(!verify_pack_signature(empty.view_of(), "not-a-valid-sig"))
-
-    // Watch check detects missing pak and unmapped gameinfo changes.
-    let gi_a = "\"GameInfo\" { \"SceneSystem\" { \"VolumetricFog\" \"1\" \"Foo\" \"1\" } \"ConVars\" { \"r_shadows\" \"1\" } }"
-    let gi_b = "\"GameInfo\" { \"SceneSystem\" { \"VolumetricFog\" \"0\" \"Foo\" \"2\" } \"ConVars\" { \"r_shadows\" \"0\" } }"
-    let changes = complock_check_gameinfo_unmapped_changes(gi_b, gi_a)
-    assert(changes.len() == 1u64)
-
-    let pack_bad = "{\"option\":[{\"id\":\"opt1\",\"pak\":\"missing_pak\"}],\"files\":{}}"
-    let problems = complock_check_pack(pack_bad, gi_a, pack_bad)
-    let saw_missing = false
-    for i in 0u64..problems.len() {
-        if problems[i] is .MissingPak { .. } { saw_missing = true }
-    }
-    assert(saw_missing)
-}
-
-// --- CompLock raw-DEFLATE inflate via shiv_platform.inflate_raw ---
-
-test "complock assemble crc32 and verify_decompressed" {
-    let part_a: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8]
-    let part_b: Vec<u8> = [10u8, 20u8, 30u8, 40u8]
-    let joined = complock_assemble([part_a, part_b])
-    assert(joined.len() == 8u64)
-    assert(joined[0u64] == 0x34u8 && joined[3u64] == 0x55u8 && joined[7u64] == 40u8)
-    let crc = complock_crc32(joined.view_of())
-    assert(complock_verify_decompressed(joined.view_of(), crc, 8u64))
-    assert(!complock_verify_decompressed(joined.view_of(), crc, 7u64))
-    assert(!complock_verify_decompressed(joined.view_of(), crc + 1u32, 8u64))
 }
 
 // --- Hermetic Steam userdata & localconfig.vdf LaunchOptions tests ---
-
-test "crosshair_user_dir_for resolves override, loginusers, and userdata fallback" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("shiv-xh-steam-")?
-        defer { std.r#test.TempDir.close_quiet(move dir) }
-        let steam = dir.path()
-
-        // Explicit account override always wins.
-        let ov = crosshair_user_dir_for(steam, .Some(9999u32)) catch { _ => { assert(false); return } }
-        assert(ov == std.path.join(std.path.join(std.path.join(steam, "userdata"), "9999"), LAUNCH_DEADLOCK_APP_ID))
-
-        // No loginusers and no userdata -> NoSteamAccount error.
-        assert((try crosshair_user_dir_for(steam, .None)).is_err())
-
-        // Create two accounts in userdata, rank via loginusers.vdf most_recent.
-        let acc1_dir = std.path.join(std.path.join(std.path.join(steam, "userdata"), "1111"), LAUNCH_DEADLOCK_APP_ID)
-        let acc2_dir = std.path.join(std.path.join(std.path.join(steam, "userdata"), "2222"), LAUNCH_DEADLOCK_APP_ID)
-        ensure_dir(acc1_dir) catch { _ => { assert(false); return } }
-        ensure_dir(acc2_dir) catch { _ => { assert(false); return } }
-        let cfg_dir = std.path.join(steam, "config")
-        ensure_dir(cfg_dir) catch { _ => { assert(false); return } }
-        let id64_1 = STEAM_ID64_BASE + 1111u64
-        let id64_2 = STEAM_ID64_BASE + 2222u64
-        let login_vdf = "\"users\"\n{\n\t\"$id64_1\"\n\t{\n\t\t\"AccountName\"\t\t\"alpha\"\n\t\t\"PersonaName\"\t\t\"Alpha\"\n\t\t\"MostRecent\"\t\t\"0\"\n\t\t\"Timestamp\"\t\t\"100\"\n\t}\n\t\"$id64_2\"\n\t{\n\t\t\"AccountName\"\t\t\"beta\"\n\t\t\"PersonaName\"\t\t\"Beta\"\n\t\t\"MostRecent\"\t\t\"1\"\n\t\t\"Timestamp\"\t\t\"200\"\n\t}\n}\n"
-        std.sys.write_text(std.path.join(cfg_dir, "loginusers.vdf"), login_vdf)?
-
-        let resolved = crosshair_user_dir_for(steam, .None) catch { _ => { assert(false); return } }
-        assert(resolved == acc2_dir)
-    }
-}
 
 test "launch_options_status_in_dirs and launch_options_write_in_dirs roundtrip with Steam-running guard" {
     provide { std.sys.Host } {

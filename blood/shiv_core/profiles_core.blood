@@ -91,18 +91,6 @@ pub struct ProfileSummary {
 }
 
 @derive(Eq, Show)
-pub struct ProfileDiff {
-    pub added: Vec<ProfileModEntry> = []
-    pub removed: Vec<ProfileModEntry> = []
-    pub toggled: Vec<(ProfileModEntry, bool)> = []
-    pub gameinfo_differs: bool = false
-}
-
-pub fn ProfileDiff.is_empty(d: ProfileDiff) -> bool {
-    d.added.is_empty() && d.removed.is_empty() && d.toggled.is_empty() && !d.gameinfo_differs
-}
-
-@derive(Eq, Show)
 pub struct PortableOrigin {
     pub submission_id: u64
     pub file_id: Option<u64> = .None
@@ -114,18 +102,6 @@ pub struct PortableOrigin {
 @derive(Eq, Show)
 pub struct PortableExport {
     pub doc: ModProfileDoc
-    pub warnings: Vec<str>
-}
-
-@derive(Eq, Show)
-pub enum ImportedProfileEntry {
-    Staged { mod_id: str, display_name: str, enabled: bool, expected_sha256: Option<str> }
-    Vault { record: LocalModRecord, enabled: bool }
-}
-
-@derive(Eq, Show)
-pub struct ImportedProfileResult {
-    pub profile: Profile
     pub warnings: Vec<str>
 }
 
@@ -153,15 +129,6 @@ priv fn strip_disabled_ext(name: str) -> str {
     } else {
         name.clone()
     }
-}
-
-priv fn shard_inputs_for(addons: str) -> Vec<ShardInput> needs { std.sys.Fs } {
-    let shards = existing_shards(addons)
-    let out: Vec<ShardInput> = []
-    for i in 0u64..shards.len() {
-        out.push(ShardInput { shard: shards[i].shard, path: shards[i].path.clone() })
-    }
-    out
 }
 
 priv fn acquire_install_guard(addons: str) -> InstallGuard needs { std.sys.Fs } fails { ProfileError } {
@@ -514,17 +481,6 @@ priv fn apply_target_gameinfo(paths: GamePaths, target_id: str) -> () needs { st
 // Public profile lifecycle API
 // ============================================================================
 
-pub fn profiles_supported() -> bool { true }
-
-pub fn profiles_is_set_up(paths: GamePaths) -> bool needs { std.sys.Fs } {
-    match (try store_read_state(paths)) {
-        .Ok(.Some(_)) => true
-        _ => legacy_has_link(paths)
-    }
-}
-
-pub fn profile_manifest_path(paths: GamePaths, id: str) -> Option<str> { store_profile_file(paths, id) }
-
 pub fn profile_folder_of(paths: GamePaths, id: str) -> Option<str> needs { std.sys.Fs } {
     if !is_safe_profile_id(id) { return .None }
     match (try store_read_state(paths)) {
@@ -765,23 +721,6 @@ pub fn profiles_load(paths: GamePaths) -> Profiles needs { std.sys.Clock, std.sy
     load_with_permit(paths, .None)?
 }
 
-pub fn profiles_sync_active(paths: GamePaths) -> () needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
-    let g = acquire_install_guard(paths.addons)?
-    let p = g.permit()
-    let res = try {
-        let profiles = load_with_permit(paths, .Some(p))?
-        let _ = capture_live_into_profile(paths, profiles.active, p)?
-    }
-    g.release()
-    res?
-}
-
-pub fn profiles_check_new_name(paths: GamePaths, name: str) -> str needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
-    let clean = clean_profile_name(name)?
-    check_name_free(profiles_load(paths)?, clean, .None)?
-    clean
-}
-
 priv fn save_new_profile(
     paths: GamePaths,
     id: str,
@@ -881,29 +820,6 @@ pub fn profiles_rename(
     res?
 }
 
-pub fn profiles_update(
-    paths: GamePaths,
-    id: str,
-    name: str,
-    description: Option<str>,
-) -> Profile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
-    let clean = clean_profile_name(name)?
-    let clean_desc = clean_profile_desc(description)?
-    let g = acquire_install_guard(paths.addons)?
-    let res = try {
-        let profiles = load_with_permit(paths, .Some(g.permit()))?
-        let current = find_profile(profiles, id)?
-        check_name_free(profiles, clean, .Some(id.clone()))?
-        let doc = store_read_profile_doc(paths, id)?
-        doc.profile.name = clean.clone()
-        doc.profile.description = clean_desc.clone()
-        store_write_profile_doc(paths, id, doc)?
-        Profile { id: id.clone(), name: clean, description: clean_desc, created_at: current.created_at, last_used: current.last_used }
-    }
-    g.release()
-    res?
-}
-
 pub fn profiles_delete(
     paths: GamePaths,
     id: str,
@@ -930,16 +846,6 @@ pub fn profiles_delete(
             }
         }
     }
-    g.release()
-    res?
-}
-
-pub fn profiles_switch(
-    paths: GamePaths,
-    id: str,
-) -> () needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
-    let g = acquire_install_guard(paths.addons)?
-    let res = try profiles_switch_with_permit(paths, id, g.permit())
     g.release()
     res?
 }
@@ -1035,129 +941,6 @@ pub fn profiles_set_mod_enabled(
 }
 
 // ============================================================================
-// Staging & transactional import commit
-// ============================================================================
-
-pub fn profiles_staging_dir(paths: GamePaths) -> str needs { std.sys.Clock, std.sys.Fs } fails { ProfileError } {
-    let parent = store_profiles_dir(paths)
-    ensure_dir(parent) catch { e => fail .Io { path: parent, detail: e.message() } }
-    let secs = unix_now_secs()
-    for seq in 0u64..256u64 {
-        let candidate = std.path.join(parent, ".import-$secs-$seq")
-        if !path_exists(candidate) {
-            ensure_dir(candidate) catch { e => fail .Io { path: candidate, detail: e.message() } }
-            return candidate
-        }
-    }
-    fail .Io { path: parent, detail: "could not allocate unique staging directory" }
-}
-
-priv fn is_valid_staged_dir(paths: GamePaths, staged: str) -> bool needs { std.sys.Fs } {
-    let leaf = path_basename(staged)
-    let sparent = path_parent(staged) ?? ""
-    trim_end_slashes(sparent) == trim_end_slashes(store_profiles_dir(paths))
-        && leaf.starts_with(".import-")
-        && is_plain_filename(leaf)
-        && is_plain_real_dir(staged)
-}
-
-pub fn profiles_discard_staged(paths: GamePaths, staged: str) -> () needs { std.sys.Fs } fails { ProfileError } {
-    if !is_valid_staged_dir(paths, staged) {
-        if !path_exists(staged) { return () }
-        fail .Io { path: staged.clone(), detail: "refusing to discard non-staging directory" }
-    }
-    remove_dir_all_readonly(staged) catch { e => fail .Io { path: staged.clone(), detail: e.message() } }
-}
-
-pub fn profiles_commit_staged_with_description(
-    paths: GamePaths,
-    staged: str,
-    name: str,
-    description: Option<str>,
-) -> Profile needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
-    let clean = clean_profile_name(name)?
-    let clean_desc = clean_profile_desc(description)?
-    let g = acquire_install_guard(paths.addons)?
-    let res = try {
-        check_name_free(load_with_permit(paths, .Some(g.permit()))?, clean, .None)?
-        if !is_valid_staged_dir(paths, staged) { fail .Unknown }
-        let mods = ingest_shards_into_records(profile_citadel_dir(paths)?, shard_inputs_for(staged).view_of(), .Move)?
-        let prof = save_new_profile(paths, unique_profile_id(paths, clean), clean, clean_desc, mods, .None)?
-        remove_dir_all_readonly(staged) catch { e => fail .Io { path: staged.clone(), detail: e.message() } }
-        prof
-    }
-    g.release()
-    res?
-}
-
-pub fn profiles_commit_imported_profile(
-    paths: GamePaths,
-    staged: str,
-    name: str,
-    description: Option<str>,
-    entries: [ImportedProfileEntry],
-    gameinfo: Option<ProfileGameinfo>,
-) -> ImportedProfileResult needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
-    let clean = clean_profile_name(name)?
-    let clean_desc = clean_profile_desc(description)?
-    let g = acquire_install_guard(paths.addons)?
-    let res = try {
-        check_name_free(load_with_permit(paths, .Some(g.permit()))?, clean, .None)?
-        if !is_valid_staged_dir(paths, staged) { fail .Unknown }
-        let citadel = profile_citadel_dir(paths)?
-        let staged_recs = ingest_shards_into_records(citadel, shard_inputs_for(staged).view_of(), .Move)?
-        let by_id: Map<str, LocalModRecord> = Map.new()
-        for i in 0u64..staged_recs.len() { by_id.insert(staged_recs[i].mod_id.clone(), staged_recs[i].clone()) }
-        let final_mods: Vec<LocalModRecord> = []
-        let seen: Set<str> = Set.new()
-        let warnings: Vec<str> = []
-        for i in 0u64..entries.len() {
-            match entries[i] {
-                .Staged { mod_id, display_name, enabled, expected_sha256 } => {
-                    if (by_id.remove(mod_id)) is .Some(rec) {
-                        if seen.insert(rec.mod_id.clone()) {
-                            rec.enabled = enabled
-                            if expected_sha256 is .Some(exp) {
-                                let actual = if rec.blobs.is_empty() { "" } else { rec.blobs[0u64].dir_blob.clone() }
-                                if !eq_ascii_ci(actual, exp) { warnings.push("$display_name: sha256 mismatch") }
-                            }
-                            final_mods.push(rec)
-                        }
-                    }
-                }
-                .Vault { record, enabled } => {
-                    let ok = !record.blobs.is_empty()
-                    for b in 0u64..record.blobs.len() {
-                        match vault_blob_path(citadel, record.blobs[b].dir_blob) {
-                            .Some(p) => if !is_file_path(p) { ok = false }
-                            .None => ok = false
-                        }
-                    }
-                    if !ok {
-                        warnings.push("${record.name}: skipped (Vault blob missing)")
-                        continue
-                    }
-                    if seen.insert(record.mod_id.clone()) {
-                        let rec = record.clone()
-                        rec.enabled = enabled
-                        for b in 0u64..rec.blobs.len() {
-                            rec.blobs[b].pak_number = 0u32
-                            rec.blobs[b].shard = 1u32
-                        }
-                        final_mods.push(rec)
-                    }
-                }
-            }
-        }
-        let prof = save_new_profile(paths, unique_profile_id(paths, clean), clean, clean_desc, final_mods, gameinfo)?
-        remove_dir_all_readonly(staged) catch { e => fail .Io { path: staged.clone(), detail: e.message() } }
-        ImportedProfileResult { profile: prof, warnings }
-    }
-    g.release()
-    res?
-}
-
-// ============================================================================
 // Profile summary, diff, and mod count
 // ============================================================================
 
@@ -1175,27 +958,6 @@ priv fn sort_summary_entries(mut mods: Vec<ProfileModEntry>) {
         if pa != pb { return pa.cmp(pb) }
         ascii_lower(a.name).cmp(ascii_lower(b.name))
     }
-}
-
-pub fn profile_diff_summaries(base: ProfileSummary, target: ProfileSummary) -> ProfileDiff {
-    let base_by_id: Map<str, ProfileModEntry> = Map.new()
-    for i in 0u64..base.mods.len() { base_by_id.insert(base.mods[i].mod_id.clone(), base.mods[i].clone()) }
-    let target_ids: Set<str> = Set.new()
-    for i in 0u64..target.mods.len() { let _ = target_ids.insert(target.mods[i].mod_id.clone()) }
-    let added: Vec<ProfileModEntry> = []
-    let toggled: Vec<(ProfileModEntry, bool)> = []
-    for i in 0u64..target.mods.len() {
-        let m = target.mods[i]
-        match base_by_id.lookup(m.mod_id) {
-            .None => added.push(m.clone())
-            .Some(bm) => if bm.enabled != m.enabled { toggled.push((m.clone(), bm.enabled)) }
-        }
-    }
-    let removed: Vec<ProfileModEntry> = []
-    for i in 0u64..base.mods.len() {
-        if !target_ids.contains(base.mods[i].mod_id) { removed.push(base.mods[i].clone()) }
-    }
-    ProfileDiff { added, removed, toggled, gameinfo_differs: base.gameinfo != target.gameinfo }
 }
 
 priv fn summary_from_live(paths: GamePaths, gameinfo: Option<ProfileGameinfo>) -> ProfileSummary needs { std.sys.Fs } {
@@ -1407,38 +1169,4 @@ pub fn export_portable_selected(
     ext.integrity = integrity
     out.set_shiv_extension(ext) catch { e => fail .ModProfile { err: e } }
     PortableExport { doc: modprofile_strip_local_for_export(out, include_gameinfo, include_crosshair), warnings }
-}
-
-pub fn export_interchange_profile(
-    paths: GamePaths,
-    id: str,
-    dest: str,
-    profile_name: Option<str>,
-    profiles: Vec<InterchangeProfile>,
-    crosshairs: Vec<InterchangeCrosshair>,
-    remote_of: |str| -> Option<RemoteRef>,
-) -> ExportReport needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
-    if path_exists(std.path.join(dest, INTERCHANGE_MANIFEST)) { fail .Interchange { err: .DestinationExists { path: dest.clone() } } }
-    let .Some(state) = store_read_state(paths)? else {
-        if id == DEFAULT_PROFILE_ID {
-            return interchange_export_into_with_extras(paths.addons, dest, profile_name, profiles, crosshairs, remote_of) catch { e => fail .Interchange { err: e } }
-        }
-        fail .Unknown
-    }
-    if state.active == id {
-        return interchange_export_into_with_extras(paths.addons, dest, profile_name, profiles, crosshairs, remote_of) catch { e => fail .Interchange { err: e } }
-    }
-    let tmp_dir = materialize_doc_into_temp(profile_citadel_dir(paths)?, store_read_profile_doc(paths, id)?)?
-    let res = try interchange_export_into_with_extras(tmp_dir, dest, profile_name, profiles, crosshairs, remote_of)
-    let _ = remove_dir_all_quiet(tmp_dir)
-    match res { .Ok(report) => report, .Err(e) => fail .Interchange { err: e } }
-}
-
-/// Reconcile `citadel/addons` against the currently active profile's manifest.
-pub fn profiles_materialize_active(
-    paths: GamePaths,
-    permit: InstallPermit,
-) -> () needs { std.sys.Clock, std.sys.Fs, shiv_platform.PlatformSys } fails { ProfileError } {
-    let profiles = load_with_permit(paths, .Some(permit))?
-    materialize_profile(paths, profiles.active, permit)?
 }

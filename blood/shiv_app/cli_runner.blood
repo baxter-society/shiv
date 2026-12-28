@@ -1,8 +1,8 @@
 /// Headless CLI command formatting & dispatch seam.
 ///
 /// Decoupled from `shiv_core` and `shiv_repair` via clean data snapshots (`CliStatusSnapshot`,
-/// `CliModInfo`, `CliProfileInfo`, etc.) and `CliHooks` so Wave 2 merge plugs the real
-/// backend implementations straight in without modifying CLI parsing or output formatting.
+/// `CliModInfo`, `CliProfileInfo`, etc.) so backend implementations plug straight in
+/// without modifying CLI parsing or output formatting.
 namespace shiv_app
 
 /// Installed mod row displayed by `shiv list` / targeted by `enable`/`disable`/`remove`.
@@ -90,29 +90,6 @@ pub fn CliOutcome.ok(stdout: str = "") -> CliOutcome {
 /// Failing outcome with exit status 1 and stderr message.
 pub fn CliOutcome.err(stderr: str, code: u8 = 1u8) -> CliOutcome {
     CliOutcome { exit_code: code, stdout: "", stderr: stderr.clone() }
-}
-
-/// Injectable handler seam connecting `shiv_app.cli_runner` to `shiv_core` + `shiv_repair`
-/// during Wave 2 merge (or stub/test adapters during Wave 2 parallel porting).
-pub struct CliHooks {
-    pub on_launch: fn(Option<str>, bool, bool) -> Result<str, str>,
-    pub on_status: fn() -> Result<CliStatusSnapshot, str>,
-    pub on_list: fn(bool) -> Result<(Vec<CliModInfo>, Vec<CliConflictPair>), str>,
-    pub on_set_enabled: fn(str, bool) -> Result<str, str>,
-    pub on_remove: fn(str) -> Result<str, str>,
-    pub on_install: fn(str, Option<str>) -> Result<str, str>,
-    pub on_repair: fn(bool) -> Result<(u64, u64, Vec<CliRepairItem>, u64), str>,
-    pub on_update: fn() -> Result<str, str>,
-    pub on_self_update: fn(bool) -> Result<str, str>,
-    pub on_complock_status: fn() -> Result<(str, str, Vec<CliComplockItem>), str>,
-    pub on_complock_update: fn() -> Result<str, str>,
-    pub on_profiles_list: fn() -> Result<Vec<CliProfileInfo>, str>,
-    pub on_profiles_switch: fn(str) -> Result<str, str>,
-    pub on_profile_export_code: fn(str, bool, bool) -> Result<str, str>,
-    pub on_profile_export_file: fn(str, str, bool, bool) -> Result<str, str>,
-    pub on_profile_import: fn(str, Option<str>) -> Result<str, str>,
-    pub on_rpc: fn() -> CliOutcome,
-    pub on_launch_with_command: fn(Vec<str>) -> CliOutcome,
 }
 
 priv fn format_pak_slot(n: u32) -> str {
@@ -308,12 +285,6 @@ pub fn find_profile_id(profiles: [CliProfileInfo], target: str) -> Result<str, s
     .Err("profile not found: $needle")
 }
 
-/// Return a validated archive basename, falling back to `"mod.zip"`.
-pub fn safe_archive_name(raw: str) -> str {
-    let t: str = raw.trim()
-    if shiv_api.is_safe_basename(t) { t } else { "mod.zip" }
-}
-
 /// True when `raw` looks like a `.modprofile` / `.json` file path rather than a share code or URL.
 pub fn looks_like_profile_path(raw: str) -> bool {
     let t: str = raw.trim()
@@ -324,114 +295,5 @@ pub fn looks_like_profile_path(raw: str) -> bool {
     match path_extension(t) {
         .Some(ext) => eq_ascii_ci(ext, "modprofile") || eq_ascii_ci(ext, "json"),
         .None => false,
-    }
-}
-
-priv fn wrap_str_outcome(r: Result<str, str>) -> CliOutcome {
-    match r {
-        .Ok(msg) => CliOutcome.ok(msg),
-        .Err(e) => CliOutcome.err(e),
-    }
-}
-
-/// Dispatch a parsed `CliCommand` through the injected `CliHooks` backend seam.
-pub fn dispatch_cli_command(cmd: CliCommand, hooks: CliHooks) -> CliOutcome {
-    match cmd {
-        .Launch { profile, vanilla, no_fix } => {
-            let f = hooks.on_launch
-            wrap_str_outcome(f(profile.clone(), vanilla, no_fix))
-        },
-        .Status => {
-            let f = hooks.on_status
-            match f() {
-                .Ok(snap) => CliOutcome.ok(format_status_output(snap)),
-                .Err(e) => CliOutcome.err(e.clone()),
-            }
-        },
-        .List { conflicts } => {
-            let f = hooks.on_list
-            match f(conflicts) {
-                .Ok((mods, pairs)) => CliOutcome.ok(format_mod_list_output(mods.view_of(), pairs.view_of(), conflicts)),
-                .Err(e) => CliOutcome.err(e.clone()),
-            }
-        },
-        .Enable { target } => {
-            let f = hooks.on_set_enabled
-            wrap_str_outcome(f(target.clone(), true))
-        },
-        .Disable { target } => {
-            let f = hooks.on_set_enabled
-            wrap_str_outcome(f(target.clone(), false))
-        },
-        .Remove { target } => {
-            let f = hooks.on_remove
-            wrap_str_outcome(f(target.clone()))
-        },
-        .Install { source, file } => {
-            let f = hooks.on_install
-            wrap_str_outcome(f(source.clone(), file.clone()))
-        },
-        .Repair { apply } => {
-            let f = hooks.on_repair
-            match f(apply) {
-                .Ok((build, scanned, items, applied)) => CliOutcome.ok(format_repair_output(build, scanned, items.view_of(), applied)),
-                .Err(e) => CliOutcome.err(e.clone()),
-            }
-        },
-        .Update => {
-            let f = hooks.on_update
-            wrap_str_outcome(f())
-        },
-        .SelfUpdate { check } => {
-            let f = hooks.on_self_update
-            wrap_str_outcome(f(check))
-        },
-        .ComplockStatus => {
-            let f = hooks.on_complock_status
-            match f() {
-                .Ok((hdr, gi, items)) => CliOutcome.ok(format_complock_status_output(hdr, gi, items.view_of())),
-                .Err(e) => CliOutcome.err(e.clone()),
-            }
-        },
-        .ComplockUpdate => {
-            let f = hooks.on_complock_update
-            wrap_str_outcome(f())
-        },
-        .ProfilesList => {
-            let f = hooks.on_profiles_list
-            match f() {
-                .Ok(list) => CliOutcome.ok(format_profiles_output(list.view_of())),
-                .Err(e) => CliOutcome.err(e.clone()),
-            }
-        },
-        .ProfilesSwitch { target } => {
-            let f = hooks.on_profiles_switch
-            wrap_str_outcome(f(target.clone()))
-        },
-        .ProfileExportCode { target, include_gameinfo, include_crosshair } => {
-            let f = hooks.on_profile_export_code
-            match f(target.clone(), include_gameinfo, include_crosshair) {
-                .Ok(code) => CliOutcome.ok("$code\n"),
-                .Err(e) => CliOutcome.err(e.clone()),
-            }
-        },
-        .ProfileExportFile { target, path, include_gameinfo, include_crosshair } => {
-            let f = hooks.on_profile_export_file
-            wrap_str_outcome(f(target.clone(), path.clone(), include_gameinfo, include_crosshair))
-        },
-        .ProfileImport { source, name } => {
-            let f = hooks.on_profile_import
-            wrap_str_outcome(f(source.clone(), name.clone()))
-        },
-        .Rpc => {
-            let f = hooks.on_rpc
-            let r: CliOutcome = f()
-            r.clone()
-        },
-        .LaunchWithCommand(cmd_args) => {
-            let f = hooks.on_launch_with_command
-            let r: CliOutcome = f(cmd_args.clone())
-            r.clone()
-        },
     }
 }

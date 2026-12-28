@@ -6,8 +6,6 @@ pub const VPK_SIGNATURE: u32 = 0x55aa_1234
 /// Archive index indicating entry body bytes reside inline in the `_dir.vpk` file.
 pub const IN_DIR_FILE: u16 = 0x7fff
 
-priv const HASH_CHUNK_SIZE: u64 = 1_048_576
-
 /// Stateful cursor parser over a VPK header and directory tree buffer.
 pub struct VpkParser {
     priv buffer: Vec<u8>
@@ -46,24 +44,6 @@ pub fn VpkParser.parse_bytes(buffer: [u8], options: VpkParseOptions) -> VpkParse
     let buf: Vec<u8> = Vec.with_capacity<u8>(buffer.len)
     buf.push_bytes(buffer)
     VpkParser.parse(move buf, options)?
-}
-
-/// Parses only the directory entries from an in-memory VPK buffer.
-pub fn VpkParser.parse_directory(buffer: [u8]) -> Vec<VpkEntry> fails { VpkError } {
-    let buf: Vec<u8> = Vec.with_capacity<u8>(buffer.len)
-    buf.push_bytes(buffer)
-    let parser: VpkParser = VpkParser.new(move buf)
-    let header: VpkHeader = parse_header_cursor(mut parser)?
-    let tree_start: u64 = parser.cursor
-    parse_directory_tree_entries(mut parser, tree_start, header.tree_length.to_u64())?
-}
-
-/// Parses only the fixed header from an in-memory byte slice.
-pub fn VpkParser.parse_header_slice(buffer: [u8]) -> VpkHeader fails { VpkError } {
-    let buf: Vec<u8> = Vec.with_capacity<u8>(buffer.len)
-    buf.push_bytes(buffer)
-    let parser: VpkParser = VpkParser.new(move buf)
-    parse_header_cursor(mut parser)?
 }
 
 /// Reads only the VPK header + directory tree from a file on disk, returning entries.
@@ -122,29 +102,6 @@ pub fn VpkParser.read_entry_from_open_file(
     .Some(out)
 }
 
-/// Reads directory metadata and the inline preload bytes of each entry without loading archive payloads.
-pub fn VpkParser.parse_directory_with_preload_from_file(path: str) -> Vec<(VpkEntry, Vec<u8>)> needs { std.sys.Fs } fails { VpkError } {
-    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail io_err(e) }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    let dir_bytes: Vec<u8> = read_directory_bytes(fd)?
-    let parser: VpkParser = VpkParser.new(move dir_bytes)
-    let header: VpkHeader = parse_header_cursor(mut parser)?
-    let tree_start: u64 = parser.cursor
-    let with_offsets: Vec<(VpkEntry, u64)> = parse_directory_tree_with_offsets(mut parser, tree_start, header.tree_length.to_u64())?
-    let out: Vec<(VpkEntry, Vec<u8>)> = Vec.with_capacity<(VpkEntry, Vec<u8>)>(with_offsets.len())
-    let buf: [u8] = parser.buffer.view_of()
-    for i in 0..with_offsets.len() {
-        let (entry, offset) = with_offsets[i]
-        let end: u64 = offset + entry.preload_bytes.to_u64()
-        let preload: Vec<u8> = Vec.with_capacity<u8>(entry.preload_bytes.to_u64())
-        if entry.preload_bytes > 0 {
-            preload.push_bytes(buf[offset..end])
-        }
-        out.push((entry.clone(), preload))
-    }
-    out
-}
-
 /// Reads only the fixed header (12 bytes for v1, 28 bytes for v2).
 /// A file with fewer than 4 bytes, or a valid signature but a short header,
 /// fails with `VpkError.BufferTooSmall`.
@@ -166,34 +123,6 @@ pub fn VpkParser.header_from_file(path: str) -> VpkHeader needs { std.sys.Fs } f
     }
     let parser: VpkParser = VpkParser.new(move buf)
     parse_header_cursor(mut parser)?
-}
-
-/// Parses a VPK on disk, hashing its contents in 1 MiB chunks so memory stays
-/// proportional to the directory tree instead of the whole file.
-pub fn VpkParser.parse_file(path: str, options: VpkParseOptions) -> VpkParsed needs { std.sys.Fs } fails { VpkError } {
-    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail io_err(e) }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    let (_, header, entries) = parse_directory_of(fd)?
-    let hashes: ContentHashes = content_hashes_of_fd(fd)?
-    build_parsed(header, entries, move hashes, options)
-}
-
-/// Parses a VPK on disk from its header and directory tree alone, leaving
-/// `fingerprint.sha256` and `fingerprint.fast_hash` empty and `dir_sha256` as `.None`.
-pub fn VpkParser.parse_file_without_content_hashes(path: str, options: VpkParseOptions) -> VpkParsed needs { std.sys.Fs } fails { VpkError } {
-    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail io_err(e) }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    let (_, header, entries) = parse_directory_of(fd)?
-    let file_size: u64 = std.sys.Fs.size(fd) catch { e => fail io_err(e) }
-    let hashes: ContentHashes = ContentHashes { size: file_size, fast_hash: "", sha256: "" }
-    let opts: VpkParseOptions = VpkParseOptions {
-        include_full_file_hash: false,
-        file_path: options.file_path.clone(),
-        last_modified: options.last_modified.clone(),
-        include_merkle: options.include_merkle,
-        include_entries: options.include_entries,
-    }
-    build_parsed(header, entries, move hashes, opts)
 }
 
 priv fn parse_directory_of(fd: std.os.Fd) -> (VpkParser, VpkHeader, Vec<VpkEntry>) needs { std.sys.Fs } fails { VpkError } {
@@ -653,26 +582,6 @@ priv fn content_hashes_of_bytes(bytes: [u8]) -> ContentHashes {
     sha.update(bytes)
     ContentHashes {
         size: bytes.len,
-        fast_hash: fmt_hex_u64(xx.finish()),
-        sha256: hex_lower_32(sha.finish()),
-    }
-}
-
-priv fn content_hashes_of_fd(fd: std.os.Fd) -> ContentHashes needs { std.sys.Fs } fails { VpkError } {
-    let file_size: u64 = std.sys.Fs.size(fd) catch { e => fail io_err(e) }
-    let xx: std.hash.Xxh64 = std.hash.Xxh64.new(0)
-    let sha: std.crypto.Sha256 = std.crypto.Sha256.new()
-    let offset: u64 = 0
-    while offset < file_size {
-        let rem: u64 = file_size - offset
-        let want: u64 = if rem < HASH_CHUNK_SIZE { rem } else { HASH_CHUNK_SIZE }
-        let chunk: Vec<u8> = std.sys.Fs.read_exact_at(fd, offset, want) catch { e => fail io_err(e) }
-        xx.update(chunk.view_of())
-        sha.update(chunk.view_of())
-        offset += want
-    }
-    ContentHashes {
-        size: file_size,
         fast_hash: fmt_hex_u64(xx.finish()),
         sha256: hex_lower_32(sha.finish()),
     }

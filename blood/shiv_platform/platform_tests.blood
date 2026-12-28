@@ -59,6 +59,11 @@ priv fn finish_tar(mut out: Vec<u8>) {
     for _ in 0..1024 { out.push(0u8) }
 }
 
+priv fn enqueue_dropped_uri_list(raw: str) -> () needs { PlatformSys } fails { Error } {
+    let rc = PlatformSys.drop_push_uri_list(std.bytes.of_str(raw))
+    check_code(rc)?
+}
+
 priv fn make_zip_bytes(path: str, body: str) -> Vec<u8> fails { zip.Error } {
     let arch = zip.Archive.new()
     arch.put(path, std.bytes.of_str(body), .Deflated)?
@@ -127,13 +132,10 @@ test "archive lists and extracts zip entries from memory and file" {
         let zip_path = std.path.join(tmp.path(), "test.zip")
         std.sys.Fs.write(zip_path, zbytes)?
 
-        let entries = list_archive_bytes(zbytes, ArchiveLimits.default())?
+        let entries = list_archive_file(zip_path, ArchiveLimits.default())?
         assert entries.len() == 1u64
         assert entries[0].path == "mods/hello.txt"
         assert !entries[0].is_dir
-
-        let extracted = extract_archive_entry_bytes(zbytes, "mods/hello.txt", ArchiveLimits.default())?
-        assert std.text.from_utf8(extracted)? == "hello from blood zip"
 
         let dst = std.path.join(tmp.path(), "out")
         extract_archive_all(zip_path, dst, ArchiveLimits.default())?
@@ -159,17 +161,29 @@ test "archive rejects traversal paths, absolute paths, symlinks, and hardlinks" 
     push_tar_entry(mut t_hl, "hard.txt", 49u8, "other.txt", [])
     finish_tar(mut t_hl)
 
-    provide { PlatformSys } {
-        let r1 = try list_archive_bytes(t_trav, ArchiveLimits.default())
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_plat_reject_")?
+        defer tmp.close_quiet()
+
+        let p_trav = std.path.join(tmp.path(), "trav.tar")
+        let p_abs = std.path.join(tmp.path(), "abs.tar")
+        let p_sym = std.path.join(tmp.path(), "sym.tar")
+        let p_hl = std.path.join(tmp.path(), "hl.tar")
+        std.sys.Fs.write(p_trav, t_trav)?
+        std.sys.Fs.write(p_abs, t_abs)?
+        std.sys.Fs.write(p_sym, t_sym)?
+        std.sys.Fs.write(p_hl, t_hl)?
+
+        let r1 = try list_archive_file(p_trav, ArchiveLimits.default())
         assert r1 is .Err(.PathTraversal)
 
-        let r2 = try list_archive_bytes(t_abs, ArchiveLimits.default())
+        let r2 = try list_archive_file(p_abs, ArchiveLimits.default())
         assert r2 is .Err(.PathTraversal)
 
-        let r3 = try list_archive_bytes(t_sym, ArchiveLimits.default())
+        let r3 = try list_archive_file(p_sym, ArchiveLimits.default())
         assert r3 is .Err(.ForbiddenType)
 
-        let r4 = try list_archive_bytes(t_hl, ArchiveLimits.default())
+        let r4 = try list_archive_file(p_hl, ArchiveLimits.default())
         assert r4 is .Err(.ForbiddenType)
     }
 }
@@ -181,23 +195,30 @@ test "archive enforces entry count and decompressed byte budgets" {
     arch.put("b.bin", std.bytes.of_str("second"), .Deflated)?
     let zbytes = arch.to_bytes()
 
-    provide { PlatformSys } {
-        let r_entries = try list_archive_bytes(zbytes, ArchiveLimits { max_entries: 1u64, max_total_bytes: 1048576u64 })
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_plat_budget_")?
+        defer tmp.close_quiet()
+
+        let zip_path = std.path.join(tmp.path(), "budget.zip")
+        std.sys.Fs.write(zip_path, zbytes)?
+        let dst = std.path.join(tmp.path(), "out")
+
+        let r_entries = try list_archive_file(zip_path, ArchiveLimits { max_entries: 1u64, max_total_bytes: 1048576u64 })
         assert r_entries is .Err(.TooManyEntries)
 
-        let r_bomb = try list_archive_bytes(zbytes, ArchiveLimits { max_entries: 10u64, max_total_bytes: 1024u64 })
+        let r_bomb = try list_archive_file(zip_path, ArchiveLimits { max_entries: 10u64, max_total_bytes: 1024u64 })
         assert r_bomb is .Err(.TooLarge)
 
-        let r_extract = try extract_archive_entry_bytes(zbytes, "a.bin", ArchiveLimits { max_entries: 10u64, max_total_bytes: 1024u64 })
+        let r_extract = try extract_archive_all(zip_path, dst, ArchiveLimits { max_entries: 10u64, max_total_bytes: 1024u64 })
         assert r_extract is .Err(.TooLarge)
 
-        let r_zero_entries = try list_archive_bytes(zbytes, ArchiveLimits { max_entries: 0u64, max_total_bytes: 1024u64 })
+        let r_zero_entries = try list_archive_file(zip_path, ArchiveLimits { max_entries: 0u64, max_total_bytes: 1024u64 })
         assert r_zero_entries is .Err(.InvalidArg)
 
-        let r_zero_bytes = try list_archive_bytes(zbytes, ArchiveLimits { max_entries: 10u64, max_total_bytes: 0u64 })
+        let r_zero_bytes = try list_archive_file(zip_path, ArchiveLimits { max_entries: 10u64, max_total_bytes: 0u64 })
         assert r_zero_bytes is .Err(.InvalidArg)
 
-        let r_zero_extract = try extract_archive_entry_bytes(zbytes, "a.bin", ArchiveLimits { max_entries: 10u64, max_total_bytes: 0u64 })
+        let r_zero_extract = try extract_archive_all(zip_path, dst, ArchiveLimits { max_entries: 10u64, max_total_bytes: 0u64 })
         assert r_zero_extract is .Err(.InvalidArg)
     }
 }
@@ -215,6 +236,24 @@ test "inflate_raw decodes bounded raw DEFLATE stream" {
         let zero = try inflate_raw(raw, 0u64)
         assert zero is .Err(.InvalidArg)
     }
+}
+
+@derive(Copy, Eq, Show)
+priv struct MemoryStats {
+    rss_kb: u64
+    pss_kb: u64
+    anon_kb: u64
+    vm_hwm_kb: u64
+}
+
+priv fn self_memory_stats() -> MemoryStats needs { PlatformSys } fails { Error } {
+    let rss_kb: u64 = 0u64
+    let pss_kb: u64 = 0u64
+    let anon_kb: u64 = 0u64
+    let vm_hwm_kb: u64 = 0u64
+    let rc = PlatformSys.self_mem_stats(mut rss_kb, mut pss_kb, mut anon_kb, mut vm_hwm_kb)
+    check_code(rc)?
+    MemoryStats { rss_kb, pss_kb, anon_kb, vm_hwm_kb }
 }
 
 test "single_instance_socket_path creates private per-UID dir and PlatformSys is shareable" {
@@ -323,6 +362,16 @@ test "AF_UNIX IPC server/client and Discord framing roundtrip" {
     }
 }
 
+priv fn parse_omarchy_colors(
+    src: str,
+    name: Option<str>,
+    generation: Option<str>,
+) -> Option<OmarchyTheme> {
+    let kv = parse_flat_kv(src)
+    let font = kv.lookup("font")
+    build_omarchy_theme(kv, name.clone(), generation.clone(), move font)
+}
+
 test "omarchy theme parser and candidate directory fallback" {
     let src = "# comment\n[ignored]\nmode = \"dark\"\nbackground = \"#1a1b26\"\nforeground = \"#c0caf5\"\naccent = \"#7aa2f7\" # inline\nfont = \"JetBrainsMono Nerd Font\"\n"
     let kv = parse_flat_kv(src)
@@ -415,24 +464,32 @@ test "archive extracts tar entries including nested dirs and rejects drive lette
         let tmp = std.r#test.TempDir.with_prefix("shiv_plat_tar_")?
         defer tmp.close_quiet()
 
-        let entries = list_archive_bytes(t_ok, ArchiveLimits.default())?
+        let tar_path = std.path.join(tmp.path(), "ok.tar")
+        std.sys.Fs.write(tar_path, t_ok)?
+        let entries = list_archive_file(tar_path, ArchiveLimits.default())?
         assert entries.len() == 2u64
         assert entries[0].is_dir
         assert entries[1].path == "nested/mod.vpk"
 
-        let one = extract_archive_entry_bytes(t_ok, "nested/mod.vpk", ArchiveLimits.default())?
-        assert std.text.from_utf8(one)? == "vpk-payload"
-
-        let tar_path = std.path.join(tmp.path(), "ok.tar")
-        std.sys.Fs.write(tar_path, t_ok)?
         let dst = std.path.join(tmp.path(), "extracted")
         extract_archive_all(tar_path, dst, ArchiveLimits.default())?
         assert std.sys.Fs.read_text(std.path.join(dst, "nested/mod.vpk"))? == "vpk-payload"
 
-        assert (try list_archive_bytes(t_drive, ArchiveLimits.default())) is .Err(.PathTraversal)
-        assert (try list_archive_bytes(t_bs_trav, ArchiveLimits.default())) is .Err(.PathTraversal)
-        assert (try list_archive_bytes(t_ctrl, ArchiveLimits.default())) is .Err(.PathTraversal)
-        assert (try list_archive_bytes(t_fifo, ArchiveLimits.default())) is .Err(.ForbiddenType)
+        let p_drive = std.path.join(tmp.path(), "drive.tar")
+        let p_bs_trav = std.path.join(tmp.path(), "bs_trav.tar")
+        let p_ctrl = std.path.join(tmp.path(), "ctrl.tar")
+        let p_fifo = std.path.join(tmp.path(), "fifo.tar")
+        let p_bad = std.path.join(tmp.path(), "bad.tar")
+        std.sys.Fs.write(p_drive, t_drive)?
+        std.sys.Fs.write(p_bs_trav, t_bs_trav)?
+        std.sys.Fs.write(p_ctrl, t_ctrl)?
+        std.sys.Fs.write(p_fifo, t_fifo)?
+        std.sys.Fs.write(p_bad, std.bytes.of_str("not an archive at all"))?
+
+        assert (try list_archive_file(p_drive, ArchiveLimits.default())) is .Err(.PathTraversal)
+        assert (try list_archive_file(p_bs_trav, ArchiveLimits.default())) is .Err(.PathTraversal)
+        assert (try list_archive_file(p_ctrl, ArchiveLimits.default())) is .Err(.PathTraversal)
+        assert (try list_archive_file(p_fifo, ArchiveLimits.default())) is .Err(.ForbiddenType)
 
         let over = try extract_archive_all(tar_path, std.path.join(tmp.path(), "over"), ArchiveLimits { max_entries: 10u64, max_total_bytes: 4u64 })
         assert over is .Err(.TooLarge)
@@ -440,7 +497,7 @@ test "archive extracts tar entries including nested dirs and rejects drive lette
 
         let missing = try list_archive_file(std.path.join(tmp.path(), "nope.tar"), ArchiveLimits.default())
         assert missing is .Err(.NotFound)
-        let bad = try list_archive_bytes(std.bytes.of_str("not an archive at all"), ArchiveLimits.default())
+        let bad = try list_archive_file(p_bad, ArchiveLimits.default())
         assert bad is .Err(.Archive)
     }
 }

@@ -1,5 +1,109 @@
 namespace source2
 
+priv const BLOCK_TYPE_MDAT: [u8; 4] = [77u8, 68u8, 65u8, 84u8]
+
+priv fn write_i32_le(mut out: Vec<u8>, off: u64, v: i32) {
+    write_u32_le(mut out, off, v.to_u32())
+}
+
+priv fn write_u64_le(mut out: Vec<u8>, off: u64, v: u64) {
+    write_u32_le(mut out, off, (v & 0xFFFFFFFFu64).to_u32())
+    write_u32_le(mut out, off + 4u64, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn kv3_decompress_sized(input: [u8], compression: u32, size_unc: u64, size_comp: u64) -> Vec<u8> fails { DecodeError } {
+    if compression == 0u32 {
+        let take_len: u64 = if size_unc < input.len() { size_unc } else { input.len() }
+        return copy_slice(input, 0u64, take_len)
+    }
+    if compression == 1u32 {
+        if size_comp > input.len() { fail .Kv3("LZ4 input underrun") }
+        return kv3_lz4_decompress_exact(input[0..size_comp], size_unc)?
+    }
+    if compression == 2u32 {
+        if size_comp > input.len() { fail .Kv3("ZSTD input underrun") }
+        return kv3_zstd_decompress(input[0..size_comp], size_unc)?
+    }
+    fail .Kv3Compression(compression)
+}
+
+priv fn kv3_usize_at(b: [u8], o: u64) -> u64 fails { DecodeError } {
+    let _e: u64 = checked_end(b.len(), o, 4u64)?
+    i32_to_u64_checked(read_i32_le(b, o))?
+}
+
+priv fn kv3_rewrap_uncompressed(block: [u8]) -> Vec<u8> fails { DecodeError } {
+    if block.len() < 24u64 {
+        fail .Truncated(0u64, 24u64, block.len())
+    }
+    let magic: u32 = read_u32_le(block, 0u64)
+    let version: u32 = magic & 0xFFu32
+    if (magic & 0xFFFFFF00u32) != 0x4B563300u32 || version < 1u32 || version > 5u32 {
+        fail .UnsupportedKv3(magic)
+    }
+    let compression: u32 = read_u32_le(block, 20u64)
+    if compression == 0u32 {
+        return copy_slice(block, 0u64, block.len())
+    }
+    if version < 4u32 {
+        fail .Kv3("re-wrap supports only KV3 v4/v5")
+    }
+    if block.len() < 72u64 {
+        fail .Truncated(0u64, 72u64, block.len())
+    }
+    if read_i32_le(block, 56u64) != 0 {
+        fail .Kv3("re-wrap does not support a binary-blob section (not engine-loadable uncompressed)")
+    }
+    if version == 5u32 {
+        if block.len() < 120u64 { fail .Truncated(0u64, 120u64, block.len()) }
+        let unc1: u64 = kv3_usize_at(block, 72u64)?
+        let comp1: u64 = kv3_usize_at(block, 76u64)?
+        let unc2: u64 = kv3_usize_at(block, 80u64)?
+        let comp2: u64 = kv3_usize_at(block, 84u64)?
+        let b2_start: u64 = checked_end(block.len(), 120u64, comp1)?
+        let b2_end: u64 = checked_end(block.len(), b2_start, comp2)?
+        let buf1: Vec<u8> = kv3_decompress_sized(block[120u64..b2_start], compression, unc1, comp1)?
+        let buf2: Vec<u8> = kv3_decompress_sized(block[b2_start..b2_end], compression, unc2, comp2)?
+        let out: Vec<u8> = copy_slice(block, 0u64, 120u64)
+        write_u32_le(mut out, 20u64, 0u32)
+        write_u16_le(mut out, 26u64, 0u16)
+        write_i32_le(mut out, 52u64, read_i32_le(block, 48u64))
+        write_u32_le(mut out, 68u64, 0u32)
+        write_i32_le(mut out, 76u64, read_i32_le(block, 72u64))
+        write_i32_le(mut out, 84u64, read_i32_le(block, 80u64))
+        append_bytes(mut out, buf1.view_of())
+        append_bytes(mut out, buf2.view_of())
+        return out
+    }
+    let size_unc: u64 = kv3_usize_at(block, 48u64)?
+    let size_comp: u64 = kv3_usize_at(block, 52u64)?
+    let buf: Vec<u8> = kv3_decompress_sized(block[72u64..block.len()], compression, size_unc, size_comp)?
+    let out: Vec<u8> = copy_slice(block, 0u64, 72u64)
+    write_u32_le(mut out, 20u64, 0u32)
+    write_u16_le(mut out, 26u64, 0u16)
+    write_i32_le(mut out, 52u64, read_i32_le(block, 48u64))
+    write_u32_le(mut out, 68u64, 0u32)
+    append_bytes(mut out, buf.view_of())
+    out
+}
+
+priv fn is_blobbed_lz4_v5(block: [u8]) -> bool {
+    block.len() >= 120u64
+        && (read_u32_le(block, 0u64) & 0xFFu32) == 5u32
+        && read_u32_le(block, 20u64) == 1u32
+        && read_i32_le(block, 56u64) != 0
+}
+
+priv fn kv3_lz4_compress(raw: [u8]) -> Vec<u8> fails { DecodeError } {
+    lz4.compress_block(raw) catch {
+        _ => fail .Kv3Lz4("LZ4 block compress failed")
+    }
+}
+
+priv fn kv3_pair(key: str, move value: Kv3Value) -> Kv3Pair {
+    Kv3Pair { key: key.clone(), value: move value }
+}
+
 priv fn make_test_v5_kv3(compression: u32, aux_raw: [u8], main_raw: [u8], aux_counts: [i32; 4], main_counts: [i32; 4], main_obj: i32, count_types: i32, blobs: [Vec<u8>]) -> Vec<u8> fails { DecodeError } {
     let aux_comp: Vec<u8> = if compression == 0u32 {
         copy_slice(aux_raw, 0u64, aux_raw.len())
@@ -176,49 +280,6 @@ priv fn make_test_rerl_block(refs: [RerlRef]) -> Vec<u8> {
     data
 }
 
-priv fn make_test_mesh_kv3(materials: [str]) -> Vec<u8> fails { DecodeError } {
-    let draws: Vec<Kv3Value> = []
-    for i in 0u64..materials.len() {
-        let dp: Vec<Kv3Pair> = [
-            kv3_pair("m_material", .String(materials[i].clone())),
-            kv3_pair("m_nStartIndex", .Int(0)),
-            kv3_pair("m_nIndexCount", .Int(300)),
-        ]
-        draws.push(.Object(move dp))
-    }
-    let sop: Vec<Kv3Pair> = [kv3_pair("m_drawCalls", .Array(move draws))]
-    let rootp: Vec<Kv3Pair> = [kv3_pair("m_sceneObjects", .Array([.Object(move sop)]))]
-    kv3_encode(.Object(move rootp), Kv3Format.zero())?
-}
-
-test "resource_id matches Appleby reference vectors for every tail length" {
-    assert(resource_id("a.vmat")? == 0xe2c938c2debbd292u64)
-    assert(resource_id("ab.vmat")? == 0xa8560f3a6ee5e6efu64)
-    assert(resource_id("abc.vmat")? == 0x55ee217bb53c57edu64)
-    assert(resource_id("abcd.vmat")? == 0x00880fc0681372d9u64)
-    assert(resource_id("abcde.vmat")? == 0xc2cd36fcc77d25fdu64)
-    assert(resource_id("abcdef.vmat")? == 0x5fa8c3ef679b0f77u64)
-    assert(resource_id("abcdefg.vmat")? == 0x13c8af424ec4cd25u64)
-    assert(resource_id("abcdefgh.vmat")? == 0x67fdbac5c679fe66u64)
-}
-
-test "resource_id matches Deadlock RERL vectors and rejects non-canonical paths" {
-    assert(resource_id("models/npc/trooper/materials/candle_trooper_body.vmat")? == 0x34f4fa62067f3ed9u64)
-    assert(resource_id("materials/default/default_black_mask_tga_e7be3cc.vtex")? == 0x1fb058b82ca87a2du64)
-    assert(resource_id("materials/default/default_color_tga_96b3aa03.vtex")? == 0xb4aab7e7abcf3e44u64)
-    assert(resource_id("materials/default/default_mask_tga_344101f8.vtex")? == 0xb75c378598977cd0u64)
-    assert(resource_id("panorama/images/hud/abilities/ratking/ratking_nibble_psd.vtex")? == 0xe8a2fcce188abbe0u64)
-
-    let bad: [str; 15] = [
-        "", "a", "a.", ".vmat", "/a.vmat", "a//b.vmat", "./a.vmat", "../a.vmat",
-        "a/../b.vmat", "a/./b.vmat", "A.vmat", "a\\b.vmat", "c:/a.vmat", "a.vmat_c", "a\nb.vmat",
-    ]
-    for i in 0u64..bad.len() {
-        let r: Result<u64, VpkManagerError> = try { resource_id(bad[i])? }
-        assert(r.is_err())
-    }
-}
-
 test "resource parse rebuild preserves neighbors and rejects tails and bad v4 types" {
     let b0: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
     let b1: Vec<u8> = [9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8]
@@ -322,24 +383,49 @@ test "kv3 v4 encode decode roundtrip and preserving metadata" {
     assert(pstats.narrow_numbers == 3u64)
     assert(pstats.unsupported_v4_types == 0u64)
     assert(kv3_encoding_preserved(pval, penc, pact))
-
-    let arr_val: Kv3Value = .Array([.Double(0.0), .Double(2.5)])
-    let arr_enc: Kv3Encoding = Kv3Encoding {
-        datatype: NODE_ARRAY_TYPED,
-        flag: 0u8,
-        children: .Array([Kv3Encoding.leaf(NODE_DOUBLE_ZERO, 4u8), Kv3Encoding.leaf(NODE_DOUBLE_ZERO, 4u8)]),
-    }
-    let fail_arr: Result<Vec<u8>, DecodeError> = try { kv3_encode_preserving(arr_val, arr_enc, Kv3Format.zero())? }
-    assert(fail_arr.is_err())
-    kv3_normalize_numeric_array_encoding(arr_val, mut arr_enc)?
-    let ok_arr: Vec<u8> = kv3_encode_preserving(arr_val, arr_enc, Kv3Format.zero())?
-    let (adec, aact) = kv3_decode_preserving(ok_arr.view_of())?
-    assert(kv3_value_eq(adec, arr_val))
-    assert(kv3_encoding_preserved(arr_val, arr_enc, aact))
 }
 
-test "kv3 v5 lz4 and zstd decode rewrap and patch roundtrip" {
-    // 1. LZ4 v5 (no blobs): decode, rewrap, and patch every field kind
+priv fn kv3_encoding_preserved(value: Kv3Value, expected: Kv3Encoding, actual: Kv3Encoding) -> bool {
+    if actual.datatype != kv3_preserved_datatype(value, expected.datatype) || actual.flag != expected.flag {
+        return false
+    }
+    match value {
+        .Array(values) => {
+            let .Array(exp_items) = expected.children else { return false }
+            let .Array(act_items) = actual.children else { return false }
+            if values.len() != exp_items.len() || values.len() != act_items.len() { return false }
+            for i in 0..values.len() {
+                if !kv3_encoding_preserved(values[i], exp_items[i], act_items[i]) { return false }
+            }
+            true
+        },
+        .Object(values) => {
+            let .Object(exp_fields) = expected.children else { return false }
+            let .Object(act_fields) = actual.children else { return false }
+            if values.len() != act_fields.len() { return false }
+            for i in 0..values.len() {
+                let name: str = values[i].key
+                if name != act_fields[i].key { return false }
+                let exp_idx: Option<u64> = .None
+                for j in 0..exp_fields.len() {
+                    if exp_fields[j].key == name {
+                        exp_idx = .Some(j)
+                        break
+                    }
+                }
+                let .Some(j) = exp_idx else { return false }
+                if !kv3_encoding_preserved(values[i].value, exp_fields[j].encoding, act_fields[i].encoding) { return false }
+            }
+            true
+        },
+        _ => {
+            (expected.children is .None) && (actual.children is .None)
+        },
+    }
+}
+
+test "kv3 v5 lz4 and zstd decode and rewrap roundtrip" {
+    // 1. LZ4 v5 (no blobs): decode and rewrap
     let v5_lz4: Vec<u8> = make_test_v5_object_sample(1u32, false)?
     let dec_lz4: Kv3Value = kv3_decode(v5_lz4.view_of())?
     assert(((dec_lz4.get_cloned("count") ?? .Null).as_int() ?? 0) == 42)
@@ -348,20 +434,7 @@ test "kv3 v5 lz4 and zstd decode rewrap and patch roundtrip" {
     assert(read_u32_le(raw_rewrap.view_of(), 20u64) == 0u32)
     assert(kv3_value_eq(kv3_decode(raw_rewrap.view_of())?, dec_lz4))
 
-    let p1: Vec<u8> = kv3_set_scalars(v5_lz4.view_of(), [Kv3ScalarEdit { path: [.Key("count")], value: 99 }])?
-    let p2: Vec<u8> = kv3_set_doubles(p1.view_of(), [Kv3DoubleEdit { path: [.Key("weight")], value: 9.5 }])?
-    let p3: Vec<u8> = kv3_set_floats(p2.view_of(), [Kv3FloatEdit { path: [.Key("radius")], value: 2.25f32 }])?
-    let p4: Vec<u8> = kv3_set_bools(p3.view_of(), [Kv3BoolEdit { path: [.Key("enabled")], value: false }])?
-    let p5: Vec<u8> = kv3_set_strings(p4.view_of(), [Kv3StringEdit { path: [.Key("name")], value: "alt" }])?
-    let p6: Vec<u8> = kv3_set_strings_adding(p5.view_of(), [Kv3StringEdit { path: [.Key("name")], value: "brand_new_string" }])?
-    let final_dec: Kv3Value = kv3_decode(p6.view_of())?
-    assert(((final_dec.get_cloned("count") ?? .Null).as_int() ?? 0) == 99)
-    assert(((final_dec.get_cloned("weight") ?? .Null).as_f64() ?? 0.0) == 9.5)
-    assert(((final_dec.get_cloned("radius") ?? .Null).as_f64() ?? 0.0) == 2.25)
-    assert(((final_dec.get_cloned("enabled") ?? .Null).as_bool() ?? true) == false)
-    assert(((final_dec.get_cloned("name") ?? .Null).as_str() ?? "") == "brand_new_string")
-
-    // 2. Blobbed LZ4 v5 (chained dict frames): rewrap refused, decode & set_blob work
+    // 2. Blobbed LZ4 v5 (chained dict frames): rewrap refused, decode works
     let v5_blob_lz4: Vec<u8> = make_test_v5_object_sample(1u32, true)?
     assert(is_blobbed_lz4_v5(v5_blob_lz4.view_of()))
     let refused: Result<Vec<u8>, DecodeError> = try { kv3_rewrap_uncompressed(v5_blob_lz4.view_of())? }
@@ -370,14 +443,6 @@ test "kv3 v5 lz4 and zstd decode rewrap and patch roundtrip" {
     let orig_b2: Vec<u8> = std.bytes.of_str("alpha-beta-gamma-SECOND-BLOB-payload")
     match bdec.get_cloned("blob2") ?? .Null {
         .Binary(b) => assert(bytes_eq(b.view_of(), orig_b2.view_of())),
-        _ => assert(false),
-    }
-    let new_b2: Vec<u8> = std.bytes.of_str("replaced-longer-blob-payload-with-extra-bytes-123456")
-    let blob_patched: Vec<u8> = kv3_set_blob(v5_blob_lz4.view_of(), orig_b2.view_of(), new_b2.view_of())?
-    assert(is_blobbed_lz4_v5(blob_patched.view_of()))
-    let bdec2: Kv3Value = kv3_decode(blob_patched.view_of())?
-    match bdec2.get_cloned("blob2") ?? .Null {
-        .Binary(b) => assert(bytes_eq(b.view_of(), new_b2.view_of())),
         _ => assert(false),
     }
 
@@ -397,7 +462,7 @@ test "kv3 v5 lz4 and zstd decode rewrap and patch roundtrip" {
     }
 }
 
-test "pack_directory and VpkArchive roundtrip with overlay fallback and path safety" {
+test "pack_directory and VpkArchive roundtrip with path safety" {
     assert(normalize_resource_path("models/hero/body.vmdl_c").is_some())
     assert(normalize_resource_path("models\\hero\\body.vmdl_c") == .Some("models/hero/body.vmdl_c"))
     assert(normalize_resource_path("../escape.txt").is_none())
@@ -413,53 +478,41 @@ test "pack_directory and VpkArchive roundtrip with overlay fallback and path saf
         let root: str = tmp.path()
         let src: str = std.path.join(root, "src")
         let nested: str = std.path.join(src, "materials/hero")
-        let ov: str = std.path.join(root, "overlay")
-        let ov_nested: str = std.path.join(ov, "materials/hero")
-        let out_dir: str = std.path.join(root, "extracted")
         let vpk_path: str = std.path.join(root, "pak01_dir.vpk")
-        let fb_src: str = std.path.join(root, "fb_src")
-        let fb_vpk: str = std.path.join(root, "fb_dir.vpk")
 
         std.sys.Fs.make_dir_all(nested)?
-        std.sys.Fs.make_dir_all(ov_nested)?
-        std.sys.Fs.make_dir_all(fb_src)?
 
         std.sys.Fs.write(std.path.join(src, "root.txt"), std.bytes.of_str("root-data"))?
         std.sys.Fs.write(std.path.join(nested, "body.vmat_c"), std.bytes.of_str("packed-body"))?
         std.sys.Fs.write(std.path.join(nested, "empty.bin"), [])?
-        std.sys.Fs.write(std.path.join(ov_nested, "body.vmat_c"), std.bytes.of_str("overlay-body"))?
-        std.sys.Fs.write(std.path.join(fb_src, "shared.txt"), std.bytes.of_str("from-fallback"))?
 
         let packed_n: u64 = pack_directory(src, vpk_path)?
         assert(packed_n == 3u64)
-        let fb_n: u64 = pack_directory(fb_src, fb_vpk)?
-        assert(fb_n == 1u64)
 
         let arch: VpkArchive = VpkArchive.open(vpk_path)?
         assert(arch.list_entries().len() == 3u64)
         assert(bytes_eq(arch.extract_entry("materials/hero/body.vmat_c")?.view_of(), std.bytes.of_str("packed-body").view_of()))
         assert(bytes_eq(arch.extract_entry("root.txt")?.view_of(), std.bytes.of_str("root-data").view_of()))
         assert(arch.extract_entry("materials/hero/empty.bin")?.len() == 0u64)
-        let too_big: Result<Vec<u8>, Source2Error> = try { arch.extract_entry_limited("root.txt", 4u64)? }
-        assert(too_big.is_err())
-        assert(arch.extract_all_to(out_dir)? == 3u64)
-        assert(std.sys.Fs.read_text(std.path.join(out_dir, "materials/hero/body.vmat_c"))? == "packed-body")
-
-        let fb: VpkArchive = VpkArchive.open(fb_vpk)?
-        let arch2: VpkArchive = VpkArchive.open_with_overlay(vpk_path, .Some(ov))?
-        arch2 = arch2.with_fallbacks([move fb]).with_preview_report()
-        assert(bytes_eq(arch2.extract_entry("materials/hero/body.vmat_c")?.view_of(), std.bytes.of_str("overlay-body").view_of()))
-        assert(bytes_eq(arch2.extract_entry("shared.txt")?.view_of(), std.bytes.of_str("from-fallback").view_of()))
-        let missing: Result<Vec<u8>, Source2Error> = try { arch2.extract_entry("nope.txt")? }
-        assert(missing.is_err())
-        let rep: PreviewReport = arch2.preview_report()
-        assert(rep.dependencies.len() == 2u64)
-        assert(rep.issues.len() == 1u64)
-        assert(rep.issues[0u64].kind == .MissingDependency)
     }
 }
 
-test "material_repair references drawn_materials and hide_draw_calls" {
+priv fn make_test_mesh_kv3(materials: [str]) -> Vec<u8> fails { DecodeError } {
+    let draws: Vec<Kv3Value> = []
+    for i in 0u64..materials.len() {
+        let dp: Vec<Kv3Pair> = [
+            kv3_pair("m_material", .String(materials[i].clone())),
+            kv3_pair("m_nStartIndex", .Int(0)),
+            kv3_pair("m_nIndexCount", .Int(300)),
+        ]
+        draws.push(.Object(move dp))
+    }
+    let sop: Vec<Kv3Pair> = [kv3_pair("m_drawCalls", .Array(move draws))]
+    let rootp: Vec<Kv3Pair> = [kv3_pair("m_sceneObjects", .Array([.Object(move sop)]))]
+    kv3_encode(.Object(move rootp), Kv3Format.zero())?
+}
+
+test "material_repair references" {
     let rerl_init: Vec<u8> = make_test_rerl_block([RerlRef { id: 100u64, path: "materials/a.vmat" }])
     let model: Vec<u8> = build_resource([
         ResourceBlockInput { kind: BLOCK_TYPE_MDAT, data: make_test_mesh_kv3(["materials/body.vmat", "materials/hat.vmat"])? },
@@ -472,59 +525,4 @@ test "material_repair references drawn_materials and hide_draw_calls" {
     assert(refs.len() == 1u64)
     assert(refs[0u64].id == 100u64)
     assert(refs[0u64].path == "materials/a.vmat")
-
-    let model2: Vec<u8> = mr_add_references(model.view_of(), [RerlRef { id: 200u64, path: "materials/b.vmat" }])?
-    assert(mr_references(model2.view_of())?.len() == 2u64)
-    let conflict: Result<Vec<u8>, RepairError> = try { mr_add_references(model2.view_of(), [RerlRef { id: 999u64, path: "materials/a.vmat" }])? }
-    assert(conflict.is_err())
-    let collision: Result<Vec<u8>, RepairError> = try { mr_add_references(model2.view_of(), [RerlRef { id: 100u64, path: "materials/c.vmat" }])? }
-    assert(collision.is_err())
-
-    let drawn: Vec<str> = mr_drawn_materials(model.view_of())?
-    assert(drawn.len() == 2u64)
-    assert(drawn[0u64] == "materials/body.vmat")
-    assert(drawn[1u64] == "materials/hat.vmat")
-
-    let hidden_opt: Option<Vec<u8>> = hide_draw_calls(model.view_of(), ["Materials\\Hat.vmat_c"])?
-    let .Some(hidden) = hidden_opt else { assert(false); return }
-    let hr: Resource = resource_parse(hidden.view_of())?
-    let m0: Kv3Value = kv3_decode(hr.get_block_by_index(0u64) ?? b"")?
-    let d0: Kv3Value = ((m0.get_cloned("m_sceneObjects") ?? .Null).as_array_view() ?? [])[0u64].get_cloned("m_drawCalls") ?? .Null
-    let d0a: [Kv3Value] = d0.as_array_view() ?? []
-    assert(((d0a[0u64].get_cloned("m_nIndexCount") ?? .Null).as_int() ?? -1) == 300)
-    assert(((d0a[1u64].get_cloned("m_nIndexCount") ?? .Null).as_int() ?? -1) == 0)
-    assert(bytes_eq(hr.get_block_by_index(1u64) ?? b"", [1u8, 2u8, 3u8]))
-
-    let untouched: Option<Vec<u8>> = hide_draw_calls(model.view_of(), ["materials/absent.vmat"])?
-    assert(untouched.is_none())
-}
-
-test "audio mp3_params parses CBR frames skips ID3v2 and rejects non-audio" {
-    let stream: Vec<u8> = []
-    for _ in 0u64..43u64 {
-        let f: Vec<u8> = Vec.filled<u8>(417u64, 0u8)
-        f[0u64] = 0xFFu8
-        f[1u64] = 0xFBu8
-        f[2u64] = 0x90u8
-        f[3u64] = 0x00u8
-        append_bytes(mut stream, f.view_of())
-    }
-    assert(is_mp3(stream.view_of()))
-    let params: VsndParams = mp3_params(stream.view_of(), false)?
-    assert(params.rate == 44100u32)
-    assert(params.channels == 2u32)
-    assert(params.sample_count == 43u32 * 1152u32)
-    assert(!params.looped)
-
-    let with_id3: Vec<u8> = [73u8, 68u8, 51u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8]
-    push_zeros(mut with_id3, 10u64)
-    append_bytes(mut with_id3, stream.view_of())
-    assert(is_mp3(with_id3.view_of()))
-    let p2: VsndParams = mp3_params(with_id3.view_of(), true)?
-    assert(p2.sample_count == 43u32 * 1152u32)
-    assert(p2.looped)
-
-    assert(!is_mp3(std.bytes.of_str("this is not audio at all").view_of()))
-    let bad: Result<VsndParams, VpkManagerError> = try { mp3_params(std.bytes.of_str("not mp3").view_of(), false)? }
-    assert(bad.is_err())
 }

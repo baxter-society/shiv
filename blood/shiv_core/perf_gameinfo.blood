@@ -237,49 +237,6 @@ priv fn collect_scalar_entries(doc: kv_parser.SourceDocument) -> Vec<ConfigEntry
     out
 }
 
-priv fn collect_commented_off_paths(
-    text: str,
-    doc: kv_parser.SourceDocument,
-) -> Vec<Vec<str>> {
-    let objs: Vec<(Vec<str>, u64, u64)> = []
-    for i in 0u64..doc.sites.len() {
-        let s = doc.sites[i]
-        if s.path.len() < 2u64 { continue }
-        match s.kind {
-            .Object { open, close } => {
-                objs.push((s.path.slice(1u64, s.path.len()), open, close))
-            }
-            .Scalar { .. } => ()
-        }
-    }
-    let out: Vec<Vec<str>> = []
-    let lines = perf_split_lines(text)
-    for i in 0u64..lines.len() {
-        let line = lines[i]
-        let trimmed = line.content.trim()
-        if !trimmed.starts_with(PERF_OFF_TAG) { continue }
-        let rest = trimmed[PERF_OFF_TAG.len()..trimmed.len()]
-        let .Some((key, _, _)) = perf_parse_entry_line(rest) else { continue }
-        let best_depth: u64 = 0u64
-        let best_parent: Option<Vec<str>> = .None
-        for j in 0u64..objs.len() {
-            let (p, o, c) = objs[j]
-            if !eq_ascii_ci(p[0u64], "FileSystem") && line.start > o && line.start < c {
-                if p.len() >= best_depth {
-                    best_depth = p.len()
-                    best_parent = .Some(p.clone())
-                }
-            }
-        }
-        if best_parent is .Some(parent) {
-            let full = parent.clone()
-            full.push(key)
-            out.push(full)
-        }
-    }
-    out
-}
-
 /// Apply `entries` to `gameinfo.gi` atomically with `.shiv-orig` and rolling `.bak` backups.
 pub fn perf_apply(
     paths: GamePaths,
@@ -350,63 +307,6 @@ pub fn perf_restore_original(paths: GamePaths) -> bool needs { std.sys.Fs } fail
     true
 }
 
-/// Compute the minimal set of `ConfigEntry` edits needed to reproduce live `gameinfo.gi`
-/// starting from `gameinfo.gi.shiv-orig`.
-pub fn perf_diff_from_original(paths: GamePaths) -> Vec<ConfigEntry> needs { std.sys.Fs } fails { PerfError } {
-    let path = gi_resolve(paths.gameinfo)?
-    let orig_path = "${path}$PERF_ORIGINAL_SUFFIX"
-    if !path_exists(orig_path) { return [] }
-    let orig_text = gi_read_utf8(orig_path)?
-    let live_text = gi_read_utf8(path)?
-    let orig_doc = kv_parser.SourceDocument.parse(orig_text, complock_kv_options()) catch {
-        e => fail .Unparsable { path: orig_path, reason: std.text.show(e) },
-    }
-    let live_doc = kv_parser.SourceDocument.parse(live_text, complock_kv_options()) catch {
-        e => fail .Unparsable { path, reason: std.text.show(e) },
-    }
-    let orig_entries = collect_scalar_entries(orig_doc)
-    let live_entries = collect_scalar_entries(live_doc)
-    let orig_idx: Map<str, u64> = Map.new()
-    for i in 0u64..orig_entries.len() {
-        orig_idx.insert(config_path_key(orig_entries[i].path.view_of()), i)
-    }
-    let live_idx: Map<str, u64> = Map.new()
-    for i in 0u64..live_entries.len() {
-        live_idx.insert(config_path_key(live_entries[i].path.view_of()), i)
-    }
-    let diff: Vec<ConfigEntry> = []
-    let emitted: Set<str> = Set.new()
-    for i in 0u64..live_entries.len() {
-        let le = live_entries[i]
-        let key = config_path_key(le.path.view_of())
-        let lval = le.value ?? ""
-        let changed = match orig_idx.lookup(key) {
-            .Some(oi) => !perf_values_equal(orig_entries[oi].value ?? "", lval)
-            .None => true
-        }
-        if changed {
-            let _ = emitted.insert(key)
-            diff.push(le.clone())
-        }
-    }
-    for i in 0u64..orig_entries.len() {
-        let oe = orig_entries[i]
-        let key = config_path_key(oe.path.view_of())
-        if !live_idx.contains(key) && emitted.insert(key) {
-            diff.push(ConfigEntry { path: oe.path.clone(), value: .None })
-        }
-    }
-    let commented = collect_commented_off_paths(live_text, live_doc)
-    for i in 0u64..commented.len() {
-        let p = commented[i]
-        let key = config_path_key(p.view_of())
-        if !live_idx.contains(key) && emitted.insert(key) {
-            diff.push(ConfigEntry { path: p.clone(), value: .None })
-        }
-    }
-    diff
-}
-
 /// Apply `entries` on top of `.shiv-orig` (or live `gameinfo.gi` if `.shiv-orig` is absent),
 /// preserving live `FileSystem/SearchPaths`. Passing `[]` restores stock settings cleanly.
 pub fn perf_apply_from_original(
@@ -444,24 +344,4 @@ pub fn perf_apply_from_original(
         let _ = write_atomic_quiet(path, std.bytes.of_str(live_text).view_of())
         fail err
     }
-}
-
-/// Validate that `perf_apply_from_original` would succeed without touching disk.
-pub fn perf_check_apply_from_original(
-    paths: GamePaths,
-    entries: [ConfigEntry],
-) -> () needs { std.sys.Fs } fails { PerfError } {
-    if cfg_vanilla_active(paths) { fail .VanillaActive }
-    let path = gi_resolve(paths.gameinfo)?
-    let live_text = gi_read_utf8(path)?
-    let orig_path = "${path}$PERF_ORIGINAL_SUFFIX"
-    let base_text = if path_exists(orig_path) {
-        gi_read_utf8(orig_path)?
-    } else if entries.len() == 0u64 {
-        return ()
-    } else {
-        live_text.clone()
-    }
-    let edited = perf_edit_gameinfo(path, base_text, entries)?
-    let _ = preserve_live_search_paths(path, live_text, path, edited)?
 }

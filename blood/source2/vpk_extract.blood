@@ -208,40 +208,6 @@ pub fn VpkArchive.open(vpk_path: str) -> VpkArchive needs { std.sys.Fs } fails {
     }
 }
 
-/// Open a VPK archive with an optional unpacked overlay directory shadowing it.
-pub fn VpkArchive.open_with_overlay(vpk_path: str, overlay_dir: Option<str>) -> VpkArchive needs { std.sys.Fs } fails { Source2Error } {
-    let archive: VpkArchive = VpkArchive.open(vpk_path)?
-    if overlay_dir is .Some(dir) {
-        let st_opt: Option<std.sys.Stat> = (try { std.sys.Fs.stat(dir)? }).ok()
-        if st_opt is .Some(st) {
-            if st.kind is .Dir {
-                archive.overlay_dir = .Some(dir.clone())
-            }
-        }
-    }
-    archive
-}
-
-/// Attach lower-priority fallback archives to read missing resources from.
-pub fn VpkArchive.with_fallbacks(move archive: VpkArchive, move fallbacks: Vec<VpkArchive>) -> VpkArchive {
-    archive.fallbacks = move fallbacks
-    archive
-}
-
-/// Enable bounded preview evidence tracking on this archive instance.
-pub fn VpkArchive.with_preview_report(move archive: VpkArchive) -> VpkArchive {
-    archive.evidence = .Some(PreviewEvidence.new())
-    archive
-}
-
-/// Snapshot the collected preview report for this archive.
-pub fn VpkArchive.preview_report(archive: VpkArchive) -> PreviewReport {
-    match archive.evidence {
-        .Some(ev) => ev.snapshot(),
-        .None => PreviewReport.empty(),
-    }
-}
-
 priv fn vpk_overlay_path(archive: VpkArchive, entry_path: str) -> Option<str> needs { std.sys.Fs } {
     let .Some(dir) = archive.overlay_dir else { return .None }
     let .Some(rel) = sanitize_relative(entry_path) else { return .None }
@@ -271,13 +237,6 @@ pub fn VpkArchive.contains_entry(archive: VpkArchive, entry_path: str) -> bool n
         if archive.fallbacks[i].contains_entry(entry_path) { return true }
     }
     false
-}
-
-/// Return `true` if this archive holds an entry with inline directory preload bytes.
-pub fn VpkArchive.has_preload_bytes(archive: VpkArchive, entry_path: str) -> bool {
-    let key: str = ascii_lower(replace_backslashes(entry_path))
-    let .Some(idx) = archive.entry_index.lookup(key) else { return false }
-    archive.entries[idx].preload_bytes > 0u16
 }
 
 /// Identify the actual byte source for `entry_path` without reading its payload.
@@ -470,89 +429,4 @@ pub fn VpkArchive.extract_entry(mut archive: VpkArchive, entry_path: str) -> Vec
     let nf: Source2Error = .EntryNotFound(entry_path.clone())
     vpk_record_err(mut archive, entry_path, nf)
     fail nf
-}
-
-/// Extract `entry_path`, rejecting entries larger than `max_bytes` before allocation.
-pub fn VpkArchive.extract_entry_limited(mut archive: VpkArchive, entry_path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { Source2Error } {
-    if vpk_overlay_path(archive, entry_path) is .Some(ov) {
-        let st: std.sys.Stat = std.sys.Fs.stat(ov) catch {
-            std.sys.IoError { .. } => fail .Io("failed to stat overlay entry: $ov")
-        }
-        if st.len > max_bytes {
-            let e: Source2Error = .Vpk("entry exceeds preview byte limit: $entry_path")
-            vpk_record_err(mut archive, entry_path, e)
-            fail e
-        }
-        let bytes: Vec<u8> = std.sys.Fs.read(ov) catch {
-            std.sys.IoError { .. } => fail .Io("failed to read overlay entry: $ov")
-        }
-        if bytes.len() > max_bytes {
-            let e: Source2Error = .Vpk("entry exceeds preview byte limit: $entry_path")
-            vpk_record_err(mut archive, entry_path, e)
-            fail e
-        }
-        vpk_record_ok(mut archive, entry_path)
-        return bytes
-    }
-    let key: str = ascii_lower(replace_backslashes(entry_path))
-    if archive.entry_index.lookup(key) is .Some(idx) {
-        let entry: VpkEntryInfo = archive.entries[idx]
-        if entry.preload_bytes.to_u64() + entry.entry_length.to_u64() > max_bytes {
-            let e: Source2Error = .Vpk("entry exceeds preview byte limit: $entry_path")
-            vpk_record_err(mut archive, entry_path, e)
-            fail e
-        }
-        let bytes: Vec<u8> = vpk_read_entry_bytes(archive, entry)?
-        vpk_record_ok(mut archive, entry_path)
-        return bytes
-    }
-    for i in 0..archive.fallbacks.len() {
-        if archive.fallbacks[i].contains_entry(entry_path) {
-            let bytes: Vec<u8> = archive.fallbacks[i].extract_entry_limited(entry_path, max_bytes)?
-            vpk_record_ok(mut archive, entry_path)
-            return bytes
-        }
-    }
-    let nf: Source2Error = .EntryNotFound(entry_path.clone())
-    vpk_record_err(mut archive, entry_path, nf)
-    fail nf
-}
-
-priv fn vpk_write_entry(archive: VpkArchive, entry: VpkEntryInfo, dest_dir: str) -> u64 needs { std.sys.Fs } fails { Source2Error } {
-    let .Some(rel) = sanitize_relative(entry.full_path) else { return 0u64 }
-    let out_path: str = std.path.join(dest_dir, rel)
-    let data: Vec<u8> = vpk_read_entry_bytes(archive, entry)?
-    let parent_opt: Option<str> = (try { std.path.parent(out_path)? }).ok()
-    if parent_opt is .Some(p) {
-        if !p.is_empty() {
-            std.sys.Fs.make_dir_all(p) catch {
-                std.sys.IoError { .. } => fail .Io("failed to create directory: $p")
-            }
-        }
-    }
-    std.sys.Fs.write(out_path, data) catch {
-        std.sys.IoError { .. } => fail .Io("failed to write extracted file: $out_path")
-    }
-    1u64
-}
-
-/// Extract all safe entries of this archive under `dest_dir`, returning count written.
-pub fn VpkArchive.extract_all_to(archive: VpkArchive, dest_dir: str) -> u64 needs { std.sys.Fs } fails { Source2Error } {
-    let written: u64 = 0u64
-    for i in 0..archive.entries.len() {
-        written += vpk_write_entry(archive, archive.entries[i], dest_dir)?
-    }
-    written
-}
-
-/// Extract only the named entries (case-insensitive) under `dest_dir`, returning count written.
-pub fn VpkArchive.extract_entries_to(archive: VpkArchive, dest_dir: str, entry_paths: [str]) -> u64 needs { std.sys.Fs } fails { Source2Error } {
-    let written: u64 = 0u64
-    for i in 0..entry_paths.len() {
-        let key: str = ascii_lower(replace_backslashes(entry_paths[i]))
-        if archive.entry_index.lookup(key) is .Some(idx) {
-            written += vpk_write_entry(archive, archive.entries[idx], dest_dir)?
-        }
-    }
-    written
 }

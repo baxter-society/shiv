@@ -177,6 +177,89 @@ test "scan reports corrupt vpk as notChecked and skips disabled mods during appl
     }
 }
 
+@derive(Eq, Show)
+priv struct SavedFile {
+    path: str
+    bytes: Option<Vec<u8>>
+    modified_ns: Option<i64>
+}
+
+priv fn test_same_file_path(folder: str, name: str, path: str) -> bool {
+    let .Some(file) = path_file_name(path) else { return false }
+    if file != name { return false }
+    let parent = path_parent_opt(path) ?? ""
+    std.path.normalize(folder) == std.path.normalize(parent)
+}
+
+priv fn saved_file(backup: str, path: str) -> Option<SavedFile> needs { std.sys.Fs } fails { RepairError } {
+    let index_path = std.path.join(backup, "repair.json")
+    let raw = read_regular_bytes_limited(index_path, 16u64 * 1024u64 * 1024u64) catch {
+        e => fail .BackupRestoreFailed(RepairError.message(e))
+    }
+    let text = std.text.from_utf8(raw) catch {
+        _ => fail .BackupRestoreFailed("Backup index is not valid UTF-8")
+    }
+    let index = std.json.decode<RepairBackupIndex>(text) catch {
+        e => fail .BackupRestoreFailed("Invalid backup index: $e")
+    }
+    for entry in index.entries {
+        let name = bare_file_name(entry.name)?
+        if !test_same_file_path(entry.target, name, path) { continue }
+        let bytes: Option<Vec<u8>> = if entry.existed {
+            let src = std.path.join(std.path.join(backup, "files"), name)
+            let data = std.sys.Fs.read(src) catch {
+                e => fail .Io("Failed to read backed-up file $src: $e")
+            }
+            .Some(data)
+        } else {
+            .None
+        }
+        return .Some(SavedFile {
+            path: std.path.join(entry.target, name),
+            bytes,
+            modified_ns: entry.modified_ns,
+        })
+    }
+    .None
+}
+
+priv fn profile_health_file_name(profile: str) -> str {
+    let trimmed = profile.trim()
+    if trimmed.is_empty() || trimmed == "default" {
+        return "mod-health.json"
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 16u64)
+    out.push_str("mod-health-")
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    out.push_str(".json")
+    out.to_str() catch { std.Malformed { .. } => "mod-health.json" }
+}
+
+priv fn save_profile_health_for(app_data: str, profile: str, ph: ProfileHealth) -> () needs { std.sys.Fs } fails { RepairError } {
+    let path = std.path.join(app_data, profile_health_file_name(profile))
+    let text = std.json.encode(ph)
+    write_atomic_text(path, text)?
+}
+
+priv fn load_profile_health(app_data: str, profile: str) -> ProfileHealth needs { std.sys.Fs } {
+    let path = std.path.join(app_data, profile_health_file_name(profile))
+    let .Ok(raw) = (try read_regular_bytes_limited(path, 8u64 * 1024u64 * 1024u64)) else { return ProfileHealth.empty() }
+    let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => return ProfileHealth.empty() }
+    std.json.decode<ProfileHealth>(text) catch { std.json.Bad { .. } => ProfileHealth.empty() }
+}
+
 test "repair_backup avoids same-second staging collision, ignores symlinks, and supports skip/saved_file" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("shiv-rep-bkp-")?

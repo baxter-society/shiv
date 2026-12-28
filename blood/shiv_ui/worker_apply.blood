@@ -354,7 +354,8 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
                 s.toast.show(n, .Info)
             }
         }
-        .ProfilesLoaded { profiles, active_id, notice } => {
+        .ProfilesLoaded { profiles, active_id, notice, available } => {
+            s.profiles.availability = if available { .Ready } else { .NotSetUp }
             s.profiles.profiles = profiles
             let vault_bytes: u64 = 0u64
             for i in 0u64..s.profiles.profiles.len() {
@@ -432,9 +433,10 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
                 }
             }
         }
-        .CrosshairLoaded { cfg, presets } => {
+        .CrosshairLoaded { cfg, presets, origin } => {
             s.crosshair.config = cfg
             s.crosshair.presets = presets
+            s.crosshair.origin = origin
             s.crosshair.dirty = false
             crosshair_refresh_code(mut s.crosshair)
         }
@@ -510,6 +512,10 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             }
             s.installed.load_order_rev += 1u64
         }
+        .SelfUpdateVerifying { version } => {
+            s.updater.phase = .Verifying { version }
+            s.updater.toast_dismissed = false
+        }
         .SelfUpdateReady { version, notes, ready_to_restart, up_to_date, error } => {
             if error is .Some(msg) {
                 s.updater.phase = .Failed { message: msg }
@@ -520,6 +526,17 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             } else if up_to_date {
                 s.updater.phase = .UpToDate
             } else if version is .Some(ver) {
+                if shiv_app.parse_release_notes(ver, notes) is .Some(rel) {
+                    let exists = for i in 0u64..s.settings.changelog_releases.len() {
+                        if s.settings.changelog_releases[i].version == rel.version {
+                            s.settings.changelog_releases[i] = rel.clone()
+                            break true
+                        }
+                    } else { false }
+                    if !exists {
+                        s.settings.changelog_releases.push(rel)
+                    }
+                }
                 s.updater.phase = .Available { version: ver, notes }
                 s.updater.toast_dismissed = false
             }
@@ -535,12 +552,10 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             s.browse.status = .Error { detail: detail.clone() }
             s.toast.show(detail, .Danger)
         }
-        .GameRunningChanged { running } => {
+        .GameRunningChanged { running, vanilla } => {
             sync_game_running_flags(mut s, running)
             if running {
-                if !(s.launch.activity is .VanillaRunning) {
-                    s.launch.activity = .Running
-                }
+                s.launch.activity = if vanilla { .VanillaRunning } else { .Running }
             } else if s.launch.activity is .Running || s.launch.activity is .VanillaRunning {
                 s.launch.activity = .Idle
             }
@@ -634,10 +649,31 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
         .ConflictsReportScanned { report } => {
             s.installed.conflict_report = .Some(report)
         }
-        .ProfileSharePreview { name: _, total_mods: _, resolved_mods, in_vault, unresolvable, has_gameinfo: _, has_crosshair: _, raw_input: _, is_file: _, error } => {
+        .ProfileSharePreview { name, total_mods, resolved_mods, in_vault, unresolvable, has_gameinfo, has_crosshair, raw_input: _, is_file: _, error } => {
             if error is .Some(e) {
                 s.toast.show(e, .Danger)
             } else {
+                let rows: Vec<ImportPreviewRow> = []
+                let dl_count = if resolved_mods >= in_vault { resolved_mods - in_vault } else { 0u64 }
+                for i in 0u64..in_vault {
+                    rows.push(ImportPreviewRow { name: "Vault mod ${i + 1u64}", status: .InVault })
+                }
+                for i in 0u64..dl_count {
+                    rows.push(ImportPreviewRow { name: "Download mod ${i + 1u64}", status: .Exact })
+                }
+                for i in 0u64..unresolvable {
+                    rows.push(ImportPreviewRow { name: "Missing mod ${i + 1u64}", status: .Unresolvable })
+                }
+                s.profiles.import_preview = .Some(ImportPreviewState {
+                    schema: "mp1"
+                    target_name: if name.is_empty() { "$total_mods mods" } else { name }
+                    rows
+                    download_count: dl_count
+                    vault_count: in_vault
+                    unresolvable_count: unresolvable
+                    gameinfo_preset: if has_gameinfo { .Some("CompLock") } else { .None }
+                    has_crosshair
+                })
                 s.toast.show("Preview ready: $resolved_mods resolved ($in_vault in Vault, $unresolvable missing).", .Info)
             }
         }
@@ -722,10 +758,11 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
         .HeroIconsLoaded { urls } => {
             s.browse.hero_icon_urls = urls
         }
-        .RegistriesLoaded { registries, gamebanana_enabled } => {
+        .RegistriesLoaded { registries, gamebanana_enabled, source_filter } => {
             s.settings.registries_count = registries.len()
             s.browse.registries = registries
             s.browse.gamebanana_enabled = gamebanana_enabled
+            s.browse.active_source = source_filter
         }
         .RegistryReviewed { url, name, origins, error } => {
             if error is .Some(e) {
@@ -757,7 +794,7 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
 
 priv fn is_prefs_saving_msg(msg: ShellMsg) -> bool {
     match msg {
-        .ToggleSidebar | .ToggleQuickPolarity => true
+        .ToggleSidebar => true
         .Browse { msg: bmsg } => bmsg is .ToggleViewMode
         .Settings { msg: smsg } => match smsg {
             .SetColorMode { .. }
@@ -766,8 +803,7 @@ priv fn is_prefs_saving_msg(msg: ShellMsg) -> bool {
             | .ToggleSidebarCollapsed
             | .ToggleBrowseListView
             | .ThemePickerCommit { .. }
-            | .ThemePickerCommitActive
-            | .ResetPrefs => true
+            | .ThemePickerCommitActive => true
             _ => false
         }
         _ => false
@@ -777,10 +813,7 @@ priv fn is_prefs_saving_msg(msg: ShellMsg) -> bool {
 priv fn is_app_settings_saving_msg(msg: ShellMsg) -> bool {
     match msg {
         .Browse { msg: bmsg } => bmsg is .ToggleFavorite { .. }
-        .CompLock { msg: cmsg } => match cmsg {
-            .SelectHudChoice { .. } | .ToggleGroup { .. } | .TogglePreview { .. } | .ToggleHudGallery => true
-            _ => false
-        }
+        .CompLock { msg: cmsg } => cmsg is .SelectHudChoice { .. }
         .Updater { msg: umsg } => umsg is .SkipVersion { .. }
         .Settings { msg: smsg } => match smsg {
             .SetNavLayout { .. }
@@ -790,7 +823,6 @@ priv fn is_app_settings_saving_msg(msg: ShellMsg) -> bool {
             | .ToggleAutoRepair
             | .ToggleCloseOnLaunch
             | .GamePathChanged { .. }
-            | .LaunchOptionsChanged { .. }
             | .PickSteamAccount { .. }
             | .ApplySteamIdOverride
             | .ResetSteamIdOverride
@@ -995,6 +1027,9 @@ pub fn run_live_window(
                     let raw = (try stream.recv(4096u64, 50u32)).ok() ?? []
                     stream.close()
                     if (try std.text.from_utf8(raw)) is .Ok(uri) {
+                        if uri.trim() == "shiv://focus" {
+                            let _ = shiv_app.try_raise_compositor_window(std.sys.Process.pid())
+                        }
                         let ipc_cmds: Vec<WorkerCmd> = []
                         dispatch_deep_link_uri(uri, mut ipc_cmds, mut app.shell)
                         for cmd in move ipc_cmds {
@@ -1099,7 +1134,7 @@ pub fn run_live_window(
             rt.trim_idle_caches()
             trim_offscreen_thumbs(mut sh, mut app.shell, mut requested_thumbs)
             let _ = shiv_platform.suspend_idle_gpu()
-            let _ = shiv_platform.malloc_trim_zero()
+            let _ = shiv_app.release_freed_memory()
             rest_trimmed = true
         }
         if window_focused && !fg_scratch_trimmed && !damage_anim.is_active() && !scene.wants_frame_now()
@@ -1182,7 +1217,7 @@ pub fn run_live_window(
             }
         }
         if should_trim_heap {
-            let _ = shiv_platform.malloc_trim_zero()
+            let _ = shiv_app.release_freed_memory()
         }
         if heroes_loaded {
             let hero_cmds: Vec<WorkerCmd> = []
@@ -1209,7 +1244,11 @@ pub fn run_live_window(
         let want_damage_anim = window_focused && (app.shell.screen is .CompLock) && app.shell.complock.section.shows_base() && !app.shell.game_running
         damage_anim.set_active(want_damage_anim, now_ns)
         let anim_changed = damage_anim.step_uploads(now_ns, mut sh, mut app.shell)
-        if got_any_ev || anim_changed || toast_dismissed || xh_changed || pane_scrolled {
+        let theme_tick_pending = app.shell.settings.theme_picker is .Open { hover_timer_ms, .. } && hover_timer_ms > 0u32
+        if theme_tick_pending {
+            update_shell(mut app.shell, .Settings { msg: .ThemePickerTick { dt_ms: 16u32 } })
+        }
+        if got_any_ev || anim_changed || toast_dismissed || xh_changed || pane_scrolled || theme_tick_pending {
             scene.invalidate()
             needs_paint = true
         }
@@ -1220,7 +1259,7 @@ pub fn run_live_window(
             last_paint_ns = now_ns
             fg_scratch_trimmed = false
         }
-        let wait_ms: u64 = if scene.wants_frame_now() || (rt.has_inflight() && worker_wake.is_none()) || drained == 64u64 {
+        let wait_ms: u64 = if scene.wants_frame_now() || theme_tick_pending || (rt.has_inflight() && worker_wake.is_none()) || drained == 64u64 {
             16u64
         } else if damage_anim.is_active() {
             damage_anim.next_frame_wait_ms(now_ns)
@@ -1283,6 +1322,10 @@ pub fn run_live_window(
                 rest_trimmed = false
                 scene.invalidate()
             } else if ek == ui.engine.EV_BLUR {
+                if app.shell.drag_hovering {
+                    update_shell(mut app.shell, .ClearDropOverlay)
+                    scene.invalidate()
+                }
                 if window_focused {
                     window_focused = false
                     unfocused_since_ns = poll_ns

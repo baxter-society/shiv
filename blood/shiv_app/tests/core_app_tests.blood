@@ -3,6 +3,8 @@
 /// math, pack store, game locator, SerialWriter, Wayland IPC, Omarchy, and CLI runner.
 namespace shiv_app
 
+priv const DESCRIBE_MAX_CHARS: u64 = 12_000u64
+
 // ---------------------------------------------------------------------------
 // 1. CLI parsing (all 20+ subcommands, aliases, errors, UI/headless flags)
 // ---------------------------------------------------------------------------
@@ -156,8 +158,6 @@ test "link_target classifies pages, downloads, 1-click links, and rejects spoofe
     assert classify("https://deadlocker.net/mod/../x") is .Err(_)
 
     assert is_manager_uri("gb1click:https://gamebanana.com/dl/9,Mod,650634")
-    assert is_hierarchical_manager_uri("gb1click://Mod,42,1")
-    assert !is_hierarchical_manager_uri("gb1click:https://gamebanana.com/dl/9,Mod,650634")
     assert classify("DLMM:https://gamebanana.com/dl/1,mod,2")
         == .Ok(.Some(.ManagerInstall { archive_url: "https://gamebanana.com/dl/1", kind: .Mod, mod_id: .Some("2") }))
     assert classify("dlmm:https://evil.com/x,mod,1") is .Err(_)
@@ -189,14 +189,28 @@ test "link_target classifies pages, downloads, 1-click links, and rejects spoofe
 // 3. Source filter
 // ---------------------------------------------------------------------------
 
+priv fn source_filter_save_fs(file: str, key: SourceKey) -> bool needs { std.sys.Fs } {
+    let content: str = "${key.encode()}\n"
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(file, std.bytes.of_str(content))?
+    }
+    wr.is_ok()
+}
+
+priv fn gamebanana_enabled_save_fs(file: str, enabled: bool) -> bool needs { std.sys.Fs } {
+    let content: str = if enabled { "true\n" } else { "false\n" }
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(file, std.bytes.of_str(content))?
+    }
+    wr.is_ok()
+}
+
 test "source_filter roundtrips and persists atomically" {
     let s1: AddedSourceRef = AddedSourceRef { origin: "https://example.org", source_id: "ex", name: "Example Mods" }
     let k1: SourceKey = SourceKey.of(s1)
     assert SourceKey.decode("${k1.encode()}\n") == k1
     assert SourceKey.decode("catalog\n") == .Catalog
     assert SourceKey.decode("source\t\tx") == .All
-    assert k1.shows_source(s1)
-    assert !k1.shows_catalog()
 
     let gone: SourceKey = .Added { origin: "https://gone.example", source_id: "gone" }
     let opts: SourceOptions = SourceOptions.new(1234u64, [(s1, 3u64)], gone, true)
@@ -205,7 +219,6 @@ test "source_filter roundtrips and persists atomically" {
     assert opts.labels[1u64] == "GameBanana (1,234)"
     assert opts.labels[2u64] == "Example Mods (3)"
     assert opts.labels[3u64] == "gone (not loaded)"
-    assert opts.index_of(gone) == 3u64
 
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("shiv-sf-")?
@@ -227,15 +240,15 @@ test "source_filter roundtrips and persists atomically" {
 // ---------------------------------------------------------------------------
 
 test "describe strips html, bbcode, scripts, entities, and format controls" {
-    assert to_plain_text("Old.<br><br><ul><li>One</li><li>Two</li></ul>")
+    assert to_plain_text_limited("Old.<br><br><ul><li>One</li><li>Two</li></ul>", DESCRIBE_MAX_CHARS)
         == "Old.\n\n\u{2022} One\n\u{2022} Two"
-    assert to_plain_text("<h1><iframe src=\"x\"></iframe></h1><i>Voices</i><script>bad()</script> ok<!-- c -->!")
+    assert to_plain_text_limited("<h1><iframe src=\"x\"></iframe></h1><i>Voices</i><script>bad()</script> ok<!-- c -->!", DESCRIBE_MAX_CHARS)
         == "Voices ok!"
-    assert to_plain_text("Tom &amp; Jerry&nbsp;&lt;3 &#x2014; &rarr;")
+    assert to_plain_text_limited("Tom &amp; Jerry&nbsp;&lt;3 &#x2014; &rarr;", DESCRIBE_MAX_CHARS)
         == "Tom & Jerry <3 \u{2014} \u{2192}"
-    assert to_plain_text("[b]Bold[/b] [url=https://x.test]site[/url] [img]u[/img] [WIP]")
+    assert to_plain_text_limited("[b]Bold[/b] [url=https://x.test]site[/url] [img]u[/img] [WIP]", DESCRIBE_MAX_CHARS)
         == "Bold site [WIP]"
-    assert to_plain_text("safe\u{202e}txt.exe\u{202c} a\u{200b}b \u{feff}z\u{ad}")
+    assert to_plain_text_limited("safe\u{202e}txt.exe\u{202c} a\u{200b}b \u{feff}z\u{ad}", DESCRIBE_MAX_CHARS)
         == "safetxt.exe ab z"
     assert compact_blurb("<h1>Title</h1><p>First.</p><SCRIPT>bad()</SCRIPT>", 200u64)
         == .Some("Title First.")
@@ -244,17 +257,7 @@ test "describe strips html, bbcode, scripts, entities, and format controls" {
         == "Line one\u{2026}"
 }
 
-test "changelog parses keep-a-changelog and release notes" {
-    let md: str = "# Changelog\n\n## [Unreleased]\n## [0.25.0](https://example.com) - 2026-12-11\n\n### Features\n- *(ui,core)* add `Settings` [guide](https://example.com)\n\n### Fixes\n- **launcher:** handle spaces\n"
-    let parsed: Vec<ChangelogRelease> = parse_keep_a_changelog(md)
-    assert parsed.len() == 1u64
-    assert parsed[0u64].version == "0.25.0"
-    assert parsed[0u64].date == .Some("2026-12-11")
-    assert parsed[0u64].sections[0u64].items[0u64]
-        == ChangelogItem { scope: .Some("ui,core"), summary: "add Settings guide" }
-    assert parsed[0u64].sections[1u64].items[0u64]
-        == ChangelogItem { scope: .Some("launcher"), summary: "handle spaces" }
-
+test "changelog parses release notes" {
     assert parse_release_notes("v0.26.0", "   \n ") == .None
     let .Some(rel) = parse_release_notes("v0.26.0", "### Features\n- *(browse)* add **scroll**") else { assert false }
     assert rel.version == "0.26.0"
@@ -265,7 +268,6 @@ test "format counts and sizes consistently" {
     assert fmt_count(0u64) == "0"
     assert fmt_count(999u64) == "999"
     assert fmt_count(1_234_567u64) == "1,234,567"
-    assert fmt_count_with_suffix(1_234_567u64, "downloads") == "1,234,567 downloads"
     assert fmt_mb(1_500_000u64) == "1.5 MB"
     assert fmt_size(.None) == "Size unknown"
     assert fmt_size(.Some(0u64)) == "Size unknown"
@@ -281,12 +283,12 @@ test "format counts and sizes consistently" {
 // ---------------------------------------------------------------------------
 
 test "update_target classifies all channels and swaps binary cleanly" {
-    assert detect_target_from("/repo/target/release/shiv", .None, false) == .Dev
-    assert detect_target_from("/nix/store/abc-shiv/bin/shiv", .None, false) == .Managed(.Nix)
-    assert detect_target_from("/app/bin/shiv", .None, true) == .Managed(.Flatpak)
-    assert detect_target_from("/usr/bin/shiv", .None, false) == .Managed(.Distro)
-    assert detect_target_from("/Applications/Shiv.app/Contents/MacOS/shiv", .None, false) == .Managed(.MacApp)
-    assert detect_target_from("/tmp/mount/shiv", .Some("/opt/Shiv.AppImage"), false) == .Swap("/opt/Shiv.AppImage")
+    assert detect_target_from_flags("/repo/target/release/shiv", .None, UpdateEnvFlags {}) == .Dev
+    assert detect_target_from_flags("/nix/store/abc-shiv/bin/shiv", .None, UpdateEnvFlags {}) == .Managed(.Nix)
+    assert detect_target_from_flags("/app/bin/shiv", .None, UpdateEnvFlags { flatpak_id: true }) == .Managed(.Flatpak)
+    assert detect_target_from_flags("/usr/bin/shiv", .None, UpdateEnvFlags {}) == .Managed(.Distro)
+    assert detect_target_from_flags("/Applications/Shiv.app/Contents/MacOS/shiv", .None, UpdateEnvFlags {}) == .Managed(.MacApp)
+    assert detect_target_from_flags("/tmp/mount/shiv", .Some("/opt/Shiv.AppImage"), UpdateEnvFlags {}) == .Swap("/opt/Shiv.AppImage")
     assert detect_target_from_flags("/snap/shiv/1/bin/shiv", .None, UpdateEnvFlags { snap: true }) == .Managed(.Distro)
     assert detect_target_from_flags("C:/Shiv/shiv.exe", .None, UpdateEnvFlags { has_uninstaller: true }) == .Installer
 
@@ -352,62 +354,15 @@ test "complock_calc fov math, fps gain, and manifest resolution" {
     assert man.total_bytes == 900_000u64
     assert man.convar_count == 3u64
     assert man.paks[0u64].title == "HUD++ Enhanced"
-    assert option_gameinfo_active(
-        opt,
-        .None,
-        [ConfigEntry { path: ["ConVars", "cl_disable_ragdolls"], value: .Some("1") }],
-    )
-}
-
-test "pack_store backoff, warm cache, and pinned urls" {
-    assert is_pinned_complock_url("${shiv_api.COMPLOCK_MIRROR_ORIGIN}/meta.json")
-    assert !is_pinned_complock_url("https://evil.example/meta.json")
-    assert !is_pinned_complock_url("http://deadlockconfig.com/meta.json")
-
-    let store: PackStore = PackStore.new(PackSnapshot {})
-    assert store.refresh_due(1_000_000_000u64)
-    assert store.begin_refresh()
-    assert !store.begin_refresh()
-    store.fail_refresh(1_000_000_000u64)
-    assert store.is_offline()
-    assert !store.refresh_due(10_000_000_000u64)
-    assert store.refresh_due(40_000_000_000u64)
-
-    let live: PackSnapshot = PackSnapshot {
-        origin: .Live,
-        game_build: "6860",
-        requires_shiv: .Some("99.0.0"),
-    }
-    store.finish_refresh(live, 50_000_000_000u64)
-    assert !store.is_offline()
-    assert !store.warm_from_cached(PackSnapshot { origin: .Cached })
-    store.set_latest_release(.Some("v98.0.0"))
-    assert !store.needs_update()
-    store.set_latest_release(.Some("v99.0.0"))
-    assert store.needs_update()
+    let opt_on: Vec<ConfigEntry> = option_gameinfo_entries(opt, .None, true)
+    assert opt_on.len() == 1u64
+    assert opt_on[0u64].path == ["ConVars", "cl_disable_ragdolls"]
+    assert opt_on[0u64].value == .Some("true")
 }
 
 // ---------------------------------------------------------------------------
-// 6. Runtime SerialWriter, GameLocator, Wayland IPC, Omarchy, CliRunner
+// 6. Wayland IPC & CliRunner
 // ---------------------------------------------------------------------------
-
-test "serial_writer coalesces superseded keys and writes atomically" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("shiv-sw-")?
-        defer { std.r#test.TempDir.close_quiet(move dir) }
-        let target: str = std.path.join(dir.path(), "settings.json")
-        let w: SerialWriter = SerialWriter.new()
-        w.enqueue_text("cfg", target, "v1")
-        w.enqueue_text("cfg", target, "v2")
-        w.enqueue_text("cfg", target, "v3")
-        assert w.pending_count() == 1u64
-        assert w.coalesced_count() == 2u64
-        let errs: Vec<(str, str)> = w.flush_all_fs()
-        assert errs.is_empty()
-        assert w.completed_count() == 1u64
-        assert std.sys.Fs.read_text(target)? == "v3"
-    }
-}
 
 test "ipc pure helpers validate hyprland, sway, and niri messages" {
     let paths: Vec<str> = hyprland_socket_paths(.Some("/run/user/1000"), "abc_123")
@@ -426,7 +381,7 @@ test "ipc pure helpers validate hyprland, sway, and niri messages" {
     assert build_niri_focus_request(42u64) == "{\"Action\":{\"FocusWindow\":{\"id\":42}}}\n"
 }
 
-test "cli_runner formats outputs, resolves mods, and dispatches via CliHooks" {
+test "cli_runner formats outputs and resolves mods" {
     let mods: Vec<CliModInfo> = [
         CliModInfo { mod_id: .Some("gb-1"), name: "Haze Skin", version: .Some("1.0"), enabled: true, slots: [1u32] },
         CliModInfo { mod_id: .Some("gb-2"), name: "Audio Pack", version: .Some("2.0"), enabled: false, slots: [2u32] },
@@ -440,14 +395,6 @@ test "cli_runner formats outputs, resolves mods, and dispatches via CliHooks" {
     assert list_txt.contains("[off] pak02  Audio Pack")
     assert looks_like_profile_path("my.modprofile.json")
     assert !looks_like_profile_path("mp1:abc123")
-    assert safe_archive_name("../evil.zip") == "mod.zip"
-    assert safe_archive_name("cool.vpk") == "cool.vpk"
-}
-
-test "omarchy wrapper parses hex and kv via shiv_platform" {
-    assert parse_omarchy_hex("#ff00aa").is_some()
-    let kv: Map<str, str> = parse_omarchy_kv("accent = \"#ff00aa\"\n")
-    assert kv.lookup("accent") == .Some("#ff00aa")
 }
 
 @budget(max_heap_allocs: 0)

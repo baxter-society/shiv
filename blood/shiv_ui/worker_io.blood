@@ -148,13 +148,6 @@ pub fn execute_worker_cmd(
         // Boot & discovery
         .BootLoad { api_url } => worker_exec_boot_load(api_url, mut ctx, mut state, emit)
         .RefreshCatalog { force } => worker_exec_refresh_catalog(force, ctx, mut state, emit)
-        .LoadGameState => {
-            let .Some(paths) = worker_require_paths(ctx, "Game discovery", emit) else { return true }
-            worker_emit_game_detected(paths, ctx, emit)
-            worker_emit_installed_reload(paths.addons, .None, emit)
-            worker_emit_profiles_reload(paths, .None, emit)
-            worker_emit_config_loaded(paths, ctx, emit)
-        }
         .RefreshOmarchyTheme => {
             let scheme = shiv_app.detect_color_scheme()
             let omarchy = shiv_app.load_omarchy_theme()
@@ -250,20 +243,26 @@ pub fn execute_worker_cmd(
         }
         .InstallCatalogMod { mod_id, url, file_name, remote_id, kind_tag } => worker_exec_install_catalog_mod(move mod_id, url, file_name, ctx, mut state, emit, remote_id, kind_tag)
         .InstallSelectedFiles { mod_id, files, replace_existing } => worker_exec_install_selected_files(mod_id, files.view_of(), replace_existing, ctx, mut state, emit)
-        .LoadRegistries => worker_exec_load_registries(ctx, emit)
         .ReviewRegistry { url } => worker_exec_review_registry(url, ctx, emit)
         .ConfirmRegistry { url } | .AddRegistry { url } => worker_exec_add_registry(url, ctx, emit)
         .ToggleRegistry { id, enabled } => worker_exec_toggle_registry(id, enabled, ctx, emit)
         .RemoveRegistry { id } => worker_exec_remove_registry(id, ctx, emit)
         .SetGameBananaEnabled { enabled } => {
+            if worker_gamebanana_enabled_path(ctx) is .Some(gb_path) {
+                let _ = shiv_app.gamebanana_enabled_save_to(gb_path, enabled)
+            }
             emit(.Notice { message: if enabled { "GameBanana catalog enabled." } else { "GameBanana catalog hidden." } })
             worker_exec_load_registries(ctx, emit)
+        }
+        .SetBrowseSource { source } => {
+            if worker_source_filter_path(ctx) is .Some(sf_path) {
+                let _ = shiv_app.source_filter_save_to(sf_path, source)
+            }
         }
 
         // Installed & conflicts
         .SetModEnabled { mod_id, enabled } => worker_exec_set_mod_enabled(mod_id, enabled, ctx, emit)
         .BulkSetModEnabled { mod_ids, enabled } => worker_exec_bulk_set_mod_enabled(mod_ids.view_of(), enabled, ctx, emit)
-        .UninstallMod { mod_id } => worker_exec_uninstall_mod(mod_id, ctx, emit)
         .BulkUninstallMods { mod_ids } => worker_exec_bulk_uninstall_mods(mod_ids.view_of(), ctx, emit)
         .UpdateOneMod { mod_id, remote_id, kind_tag } => worker_exec_update_one_mod(mod_id, ctx, mut state, emit, remote_id, kind_tag)
         .OpenAddonsFolder => {
@@ -285,29 +284,11 @@ pub fn execute_worker_cmd(
             let .Some(paths) = worker_require_paths(ctx, "Install", emit) else { return true }
             worker_install_local_one(paths, path, ctx, mut state, emit)
         }
-        .PickAndInstallFiles => {
-            let .Some(paths) = worker_require_paths(ctx, "File picker", emit) else { return true }
-            let start = ctx.user_dir ?? paths.root
-            match (try shiv_platform.open_files("Install mod archives", start, ["vpk", "zip", "7z", "rar"], true)) {
-                .Ok(files) => for i in 0u64..files.len() { worker_install_local_one(paths, files[i], ctx, mut state, emit) }
-                .Err(e) => emit(.ErrorToast { context: "File picker", detail: "$e" })
-            }
-        }
-        .ReorderMods { ordered_ids } => worker_exec_apply_reorder(ordered_ids.view_of(), [], ctx, emit)
         .ApplyReorder { ordered_ids, locked_changes } => worker_exec_apply_reorder(ordered_ids.view_of(), locked_changes.view_of(), ctx, emit)
         .PrioritizeMod { loser_id, winner_id } => worker_exec_prioritize_mod(loser_id, winner_id, ctx, emit)
         .SaveModEdit { mod_id, name, notes, target_pak, locked } => worker_exec_save_mod_edit(mod_id, name, notes, target_pak, locked, ctx, emit)
         .LinkModGameBanana { mod_id, url } => worker_exec_link_mod_gb(mod_id, url, ctx, emit)
         .RestoreModBackup { mod_id } => worker_exec_restore_mod_backup(mod_id, ctx, emit)
-        .ResolveHeroConflict { action, mod_id, conflict_id } => {
-            if action == "disable_other" {
-                worker_exec_set_mod_enabled(conflict_id, false, ctx, emit)
-            } else if action == "prioritize" {
-                worker_exec_prioritize_mod(mod_id, conflict_id, ctx, emit)
-            } else {
-                worker_exec_set_mod_enabled(mod_id, false, ctx, emit)
-            }
-        }
         .CheckModUpdates => {
             let .Some(paths) = worker_require_paths(ctx, "Update check", emit) else { return true }
             let sidecars = match (try shiv_core.sidecar_list_all(paths.addons)) {
@@ -435,6 +416,9 @@ pub fn execute_worker_cmd(
                 .None => {}
             }
         }
+        .DiscardBuilderUpload { kind, staged_path, byte_len } => {
+            let _ = shiv_app.discard_pending_upload(shiv_app.PendingBuilderUpload { kind, staged_path, byte_len })
+        }
         .AcceptBuilderUpload { staged_path } => {
             let .Some(paths) = worker_require_paths(ctx, "Builder upload", emit) else { return true }
             worker_install_builder_upload(paths, staged_path, ctx, mut state, emit)
@@ -522,12 +506,6 @@ pub fn execute_worker_cmd(
         .CommitProfileShareImport { name, code_or_path, is_file, apply_gameinfo, apply_crosshair } => {
             worker_exec_commit_profile_import(name, code_or_path, is_file, apply_gameinfo, apply_crosshair, ctx, mut state, emit)
         }
-        .ImportProfileCode { code, name } => worker_exec_commit_profile_import(name, code, false, false, false, ctx, mut state, emit)
-        .ImportProfileFile { name } => match (try shiv_platform.open_files("Import profile", ctx.user_dir ?? ".", ["json"], false)) {
-            .Ok(files) if !files.is_empty() => worker_exec_commit_profile_import(name, files[0], true, false, false, ctx, mut state, emit)
-            .Ok(_) => {}
-            .Err(e) => emit(.ErrorToast { context: "Import file", detail: "$e" })
-        }
         .ExportInterchange { id } => worker_exec_export_interchange(id, ctx, emit)
         .PickInterchangeBundle => match (try shiv_platform.pick_folder("Select Interchange bundle folder", ctx.user_dir ?? ".")) {
             .Ok(.Some(dir)) => worker_exec_import_interchange(dir, "", ctx, emit)
@@ -613,19 +591,6 @@ pub fn execute_worker_cmd(
             }
         }
         .WriteLaunchOptionsNow { options } => worker_exec_write_launch_options_now(options, ctx, emit)
-        .SetVanillaMode { enabled } => {
-            let .Some(paths) = worker_require_paths(ctx, "Vanilla mode", emit) else { return true }
-            let res: Result<(), shiv_core.FsError> = if enabled { try shiv_core.vanilla_enable(paths) } else { try shiv_core.vanilla_restore(paths) }
-            match res {
-                .Ok(()) => {
-                    worker_emit_game_detected(paths, ctx, emit)
-                    let msg = if enabled { "Vanilla mode enabled." } else { "Modded mounts restored." }
-                    emit(.ActivityAdded { level: .Ok, message: msg.clone() })
-                    emit(.Notice { message: msg })
-                }
-                .Err(e) => emit(.ErrorToast { context: "Vanilla mode", detail: e.message() })
-            }
-        }
         .ApplyCrosshair { cfg } => worker_exec_apply_crosshair(cfg, ctx, emit)
         .CopyCrosshairCode { cfg } => worker_exec_write_clipboard(shiv_core.crosshair_encode_local(cfg), emit)
         .PasteCrosshairCode => match (try shiv_platform.clipboard_read()) {
@@ -828,14 +793,6 @@ pub fn execute_worker_cmd(
         .CheckSelfUpdate => exec_self_update(false, ctx, emit)
         .ApplySelfUpdate => exec_self_update(true, ctx, emit)
         .RestartUpdatedApp => worker_exec_restart_updated_app(emit)
-        .ToggleRpc { enabled } => {
-            let settings = match worker_effective_settings_path(ctx) {
-                .Ok(sp) => shiv_core.settings_load_from(sp).discord_rpc
-                .Err(_) => shiv_core.DiscordRpcSettings {}
-            }
-            settings.enabled = enabled
-            worker_exec_sync_rpc(settings, .None, ctx, mut state, emit)
-        }
         .SyncRpc { settings, account_id } => worker_exec_sync_rpc(settings, account_id, ctx, mut state, emit)
         .PeekDanger { for_configs } => {
             let .Some(paths) = worker_require_paths(ctx, "Danger peek", emit) else { return true }
@@ -867,7 +824,6 @@ pub fn execute_worker_cmd(
                 .Err(e) => emit(.ErrorToast { context: "Delete all mods", detail: e.message() })
             }
         }
-        .RestoreDangerBackup => worker_exec_reset_all_configs(.None, ctx, emit)
         .ResetAllConfigs { account_id } => worker_exec_reset_all_configs(account_id, ctx, emit)
         .CancelQueueItem { id } => {
             let _ = state.cancelled_queue_ids.insert(id)

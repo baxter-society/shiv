@@ -278,11 +278,14 @@ pub fn worker_exec_boot_load(
         if udir_res is .Ok(udir) {
             let presets = shiv_core.crosshair_load_presets_from(std.path.join(udir, "crosshair-presets.json"))
             let xh_dir = xh_dir_opt ?? udir
-            let cfg = match (try shiv_core.crosshair_load_state(paths, xh_dir)) {
-                .Ok(loaded) => loaded.config ?? shiv_core.crosshair_default_config()
-                .Err(_) => shiv_core.crosshair_default_config()
+            let (cfg, origin): (shiv_core.CrosshairConfig, CrosshairOrigin) = match (try shiv_core.crosshair_load_state(paths, xh_dir)) {
+                .Ok(loaded) => match loaded.config {
+                    .Some(c) => (c, .LoadedGame)
+                    .None => (shiv_core.crosshair_default_config(), .NotLoaded)
+                }
+                .Err(_) => (shiv_core.crosshair_default_config(), .LoadFailed)
             }
-            emit(.CrosshairLoaded { cfg, presets })
+            emit(.CrosshairLoaded { cfg, presets, origin })
         }
     } else {
         worker_exec_reload_launch_options(ctx, emit)
@@ -299,7 +302,7 @@ pub fn worker_exec_boot_load(
         }
     }
 
-    let _ = shiv_platform.malloc_trim_zero()
+    let _ = shiv_app.release_freed_memory()
     emit(.BootCompleted { game_root: found_root, catalog_count: cat_count, installed_count: inst_count, profile_count: prof_count })
 }
 
@@ -355,7 +358,7 @@ pub fn worker_exec_refresh_catalog(
             let count = all_mods.len()
             let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
             emit(.CatalogLoaded { mods: all_mods, etag: resp.etag, from_cache: false, notice: .Some("Synced ${count_noun(count, "catalog mod", "catalog mods")}$suffix.") })
-            let _ = shiv_platform.malloc_trim_zero()
+            let _ = shiv_app.release_freed_memory()
         }
         .Ok(.None) => {
             let has_enabled_reg = false
@@ -392,7 +395,7 @@ pub fn worker_exec_refresh_catalog(
             if !merged_any {
                 emit(.Notice { message: "Catalog is already up to date." })
             }
-            let _ = shiv_platform.malloc_trim_zero()
+            let _ = shiv_app.release_freed_memory()
         }
         .Err(err) => {
             if worker_effective_cache_dir(ctx) is .Some(cdir) {
@@ -407,7 +410,7 @@ pub fn worker_exec_refresh_catalog(
                     }
                     let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
                     emit(.CatalogLoaded { mods: all_mods, etag: cached.etag, from_cache: true, notice: .Some("Offline: showing cached catalog$suffix.") })
-                    let _ = shiv_platform.malloc_trim_zero()
+                    let _ = shiv_app.release_freed_memory()
                     return
                 }
             }
@@ -501,7 +504,7 @@ pub fn worker_exec_install_catalog_mod(
     let meta = match worker_lookup_catalog_entry(state, mod_id) {
         .Some(entry) => shiv_core.InstallMeta {
             mod_id: mod_id.clone()
-            name: if !entry.name.trim().is_empty() { entry.name.clone() } else { safe_name }
+            name: if !entry.name.trim().is_empty() { entry.name.clone() } else { safe_name.clone() }
             version: entry.version.clone()
             thumbnail_url: entry.thumb_url.clone()
             nsfw: .Some(entry.is_nsfw)
@@ -509,8 +512,9 @@ pub fn worker_exec_install_catalog_mod(
             category: entry.category.clone()
             source: .Some("gamebanana")
         }
-        .None => shiv_core.InstallMeta { mod_id: mod_id.clone(), name: safe_name }
+        .None => shiv_core.InstallMeta { mod_id: mod_id.clone(), name: safe_name.clone() }
     }
+    emit(.QueueProgress { id: qid, title: mod_id.clone(), subtitle: "Extracting $safe_name...", progress: 0.75, status: .Extracting, error_detail: "" })
     match (try shiv_core.install_from_path(paths.addons, tmp_path, meta, shiv_platform.ArchiveLimits.default(), guard.permit())) {
         .Ok(res) => {
             if (try shiv_core.sync_shard_mounts(paths)) is .Err(e) {
@@ -679,10 +683,37 @@ pub fn worker_exec_fetch_hero_icons(emit: |move WorkerEvent| -> ()) needs { std.
     }
 }
 
+pub fn worker_source_filter_path(ctx: WorkerContext) -> Option<str> needs { std.sys.Env } {
+    match worker_effective_user_dir(ctx) {
+        .Ok(d) => .Some(std.path.join(d, "source-filter.txt"))
+        .Err(_) => .None
+    }
+}
+
+pub fn worker_gamebanana_enabled_path(ctx: WorkerContext) -> Option<str> needs { std.sys.Env } {
+    match worker_effective_user_dir(ctx) {
+        .Ok(d) => .Some(std.path.join(d, "gamebanana-enabled.txt"))
+        .Err(_) => .None
+    }
+}
+
+priv fn worker_load_browse_source_prefs(ctx: WorkerContext) -> (bool, shiv_app.SourceKey) needs { std.sys.Env, std.sys.Fs } {
+    let gb_enabled = match worker_gamebanana_enabled_path(ctx) {
+        .Some(p) => shiv_app.gamebanana_enabled_load_from(p)
+        .None => true
+    }
+    let src_filter: shiv_app.SourceKey = match worker_source_filter_path(ctx) {
+        .Some(p) => shiv_app.source_filter_load_from(p)
+        .None => shiv_app.SourceKey.All
+    }
+    (gb_enabled, src_filter)
+}
+
 pub fn worker_exec_load_registries(ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
     let .Ok(paths) = worker_resolve_paths(ctx) else { return }
+    let (gb_enabled, src_filter) = worker_load_browse_source_prefs(ctx)
     if (try shiv_core.Registry.load(paths)) is .Ok(reg) {
-        emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: true })
+        emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: gb_enabled, source_filter: src_filter })
     }
 }
 
@@ -744,7 +775,8 @@ pub fn worker_exec_add_registry(url: str, ctx: WorkerContext, emit: |move Worker
     }
     match (try reg.save()) {
         .Ok(()) => {
-            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: true })
+            let (gb_enabled, src_filter) = worker_load_browse_source_prefs(ctx)
+            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: gb_enabled, source_filter: src_filter })
             emit(.Notice { message: "Added registry '${desc.name}'." })
             if worker_effective_cache_dir(ctx) is .Some(cdir) {
                 if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
@@ -782,7 +814,8 @@ pub fn worker_exec_toggle_registry(id: str, enabled: bool, ctx: WorkerContext, e
     }
     match (try reg.save()) {
         .Ok(()) => {
-            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: true })
+            let (gb_enabled, src_filter) = worker_load_browse_source_prefs(ctx)
+            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: gb_enabled, source_filter: src_filter })
             emit(.Notice { message: if enabled { "Enabled registry '$id'." } else { "Disabled registry '$id'." } })
             if worker_effective_cache_dir(ctx) is .Some(cdir) {
                 if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
@@ -819,7 +852,8 @@ pub fn worker_exec_remove_registry(id: str, ctx: WorkerContext, emit: |move Work
     }
     match (try reg.save()) {
         .Ok(()) => {
-            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: true })
+            let (gb_enabled, src_filter) = worker_load_browse_source_prefs(ctx)
+            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: gb_enabled, source_filter: src_filter })
             emit(.Notice { message: "Removed registry '$id'." })
             if worker_effective_cache_dir(ctx) is .Some(cdir) {
                 if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {

@@ -6,6 +6,14 @@ priv fn vp_stock_gameinfo() -> str {
     "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame\t\t\t\tcitadel/addons\n\t\t\tGame\t\t\t\tcitadel\n\t\t\tGame\t\t\t\tcore\n\t\t}\n\t}\n\tConVars\n\t{\n\t\tr_shadows\t\t1\n\t\tfps_max\t\t400\n\t}\n}\n"
 }
 
+priv fn test_vault_verify_blob(citadel: str, sha256: str) -> bool needs { std.sys.Fs } fails { VaultError } {
+    let .Some(blob) = vault_blob_path(citadel, sha256) else { return false }
+    let data = std.sys.Fs.read(blob) catch {
+        e => fail .Io { path: blob, detail: e.kind.message() },
+    }
+    shiv_api.sha256_hex(data.view_of()) == sha256
+}
+
 priv fn vp_game(tmp: std.r#test.TempDir) -> GamePaths needs { std.sys.Fs } fails { std.sys.IoError } {
     let root = std.path.join(tmp.path(), "Deadlock")
     let gp = GamePaths.from_root(root)
@@ -29,20 +37,19 @@ test "vault rejects corrupt blob, non-regular dir, and cleans temp files on gc" 
         let src = std.path.join(tmp.path(), "mod.vpk")
         std.sys.Fs.write(src, std.bytes.of_str("original-bytes"))?
         let meta = vault_ingest_copy(citadel, src)?
-        assert vault_verify_blob(citadel, meta.sha256)?
+        assert test_vault_verify_blob(citadel, meta.sha256)?
 
         // Corrupt stored blob -> verify returns false.
         let .Some(bpath) = vault_blob_path(citadel, meta.sha256) else { assert false; return }
         std.sys.Fs.write(bpath, std.bytes.of_str("tampered-bytes"))?
-        assert !(vault_verify_blob(citadel, meta.sha256)?)
+        assert !(test_vault_verify_blob(citadel, meta.sha256)?)
 
         // Temp file under blobs root and prefix dir is removed by GC.
         let root = vault_blobs_root(citadel)
         let stale_tmp = std.path.join(root, ".orphan.shiv-123.tmp")
         std.sys.Fs.write(stale_tmp, std.bytes.of_str("tmp"))?
         let empty_refs: Set<str> = Set.new()
-        let rep = vault_gc_report(citadel, empty_refs)?
-        assert rep.removed_blobs == 1u64
+        vault_gc(citadel, empty_refs)?
         assert !path_exists(stale_tmp)
         assert !path_exists(bpath)
     }
@@ -100,14 +107,18 @@ test "perf_apply_from_original preserves overflow shard mounts and restores stoc
         let gi_mod = std.sys.Fs.read_text(gp.gameinfo)?
         assert gi_mod.contains("citadel/addons2")
         assert gi_mod.contains("r_shadows")
-        assert perf_diff_from_original(gp)?.len() == 1u64
+        let cur_mod = perf_read_current(gp)?
+        assert cur_mod.len() == 2u64
+        assert cur_mod[0u64].value == .Some("0") && cur_mod[1u64].value == .Some("400")
 
         // Apply empty entries from original (what profile switch to stock uses) -> restores ConVar, keeps addons2 mount.
         perf_apply_from_original(gp, [])?
         let gi_stock = std.sys.Fs.read_text(gp.gameinfo)?
         assert gi_stock.contains("citadel/addons")
         assert gi_stock.contains("citadel/addons2")
-        assert perf_diff_from_original(gp)?.is_empty()
+        let cur_stock = perf_read_current(gp)?
+        assert cur_stock.len() == 2u64
+        assert cur_stock[0u64].value == .Some("1") && cur_stock[1u64].value == .Some("400")
     }
 }
 
@@ -172,8 +183,9 @@ test "interchange v1 roundtrip preserves disabled state, adopts unmanaged vpks, 
         let exp = interchange_export_into_with_extras(src_addons, bundle, .Some("MySet"), [], [xhair], { _ => .None })?
         assert exp.exported.len() == 1u64
 
-        let imported_xh = interchange_import_crosshair(bundle)?
-        assert imported_xh is .Some(m) && m.lookup("citadel_crosshair_pip_gap") == .Some("-2")
+        let loaded = interchange_read_manifest(bundle)?
+        assert loaded.doc.crosshairs.len() == 1u64
+        assert loaded.doc.crosshairs[0u64].convars.lookup("citadel_crosshair_pip_gap") == .Some("-2")
 
         // Pre-seed identical unmanaged VPK in dst -> import adopts instead of duplicating!
         write_atomic(std.path.join(dst_addons, "pak05_dir.vpk"), payload.view_of())?

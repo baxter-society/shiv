@@ -142,7 +142,10 @@ test "backup rejects path traversal and duplicate names" {
     let root = tmp.path()
     let backups = std.path.join(root, "b")
     for bad in ["../pak01_dir.vpk", "sub/pak01_dir.vpk", ""] {
-        let r = try create_repair_backup(root, backups, [bad.clone()])
+        let targets: Vec<BackupTarget> = [
+            BackupTarget { dir: root.clone(), file: bad.clone() },
+        ]
+        let r = try create_backup_set(backups, targets.view_of(), [])
         assert r is .Err(.InvalidInput(_))
     }
     let dup: Vec<BackupTarget> = [
@@ -154,7 +157,7 @@ test "backup rejects path traversal and duplicate names" {
   }
 }
 
-test "backup v1 index restores via legacy path and refuses overwrite" {
+test "backup v1 index is rejected by restore_backup_set" {
   provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
     let tmp = std.r#test.TempDir.with_prefix("shiv-repair-v1-")?
     defer { std.r#test.TempDir.close_quiet(move tmp) }
@@ -167,14 +170,6 @@ test "backup v1 index restores via legacy path and refuses overwrite" {
 
     let r = try restore_backup_set(bdir)
     assert r is .Err(.BackupRestoreFailed(_))
-
-    let addons = std.path.join(root, "addons")
-    restore_repair_backup(bdir, addons)?
-    assert std.sys.Fs.read_text(std.path.join(addons, "pak01_dir.vpk"))? == "v1-data"
-
-    // Refuses to overwrite existing file.
-    let r2 = try restore_repair_backup(bdir, addons)
-    assert r2 is .Err(.BackupRestoreFailed(_))
   }
 }
 
@@ -229,7 +224,10 @@ test "mod health status matrix covers all choices" {
     assert needs.status(.Unset) is .NeedsUpdate
     assert needs.status(.Enabled) is .NeedsUpdate
 
-    let uncov = ModFindings.uncovered()
+    let uncov = ModFindings {
+        repairs: 0u32, warnings: 0u32, needs_update: false,
+        fix_symptoms: [], remaining_symptoms: [], covered: false, scope_incomplete: false,
+    }
     assert uncov.status(.Unset) is .NotCovered
 }
 
@@ -342,9 +340,9 @@ test "vdata semantics extracts references and detects unknown classes" {
     assert refs[1].table == ABILITIES_VDATA_PATH
 
     let cur_root: source2.Kv3Value = .Object([source2.Kv3Pair { key: "base", value: source2.kv3_value_clone(hero) }])
-    assert vdata_known_class_and_enums(hero, cur_root)
+    assert vdata_unsupported_definition(hero, cur_root).is_none()
     let bad: source2.Kv3Value = .Object([source2.Kv3Pair { key: "_class", value: .String("Unknown_t") }])
-    assert !vdata_known_class_and_enums(bad, cur_root)
+    assert vdata_unsupported_definition(bad, cur_root).is_some()
 }
 
 // ============================================================================
@@ -357,6 +355,23 @@ test "model_text_root_fields scans assignments and ignores comments" {
     assert parsed.fields.len() == 2u64
     assert model_text_field(parsed, "citadelcamerasettings_t").is_some()
     assert model_text_field(parsed, "missing").is_none()
+}
+
+priv fn model_missing_camera_interface(model: source2.Kv3Value, current: source2.Kv3Value) -> bool {
+    let .Some(cur_text) = model_kv_text(current) else { return false }
+    let .Some(cur_fields) = model_text_root_fields(cur_text) else { return false }
+    if model_text_field(cur_fields, "CitadelCameraSettings_t").is_none() {
+        return false
+    }
+    match model_kv_text(model) {
+        .Some(t) if !t.trim().is_empty() => {
+            match model_text_root_fields(t) {
+                .Some(mf) => model_text_field(mf, "CitadelCameraSettings_t").is_none()
+                .None => false
+            }
+        }
+        _ => true
+    }
 }
 
 test "repair_model_camera restores missing CitadelCameraSettings_t" {

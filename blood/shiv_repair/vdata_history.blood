@@ -3,10 +3,7 @@
 /// raw-LZMA2-to-XZ decoding via `pkg/xz`, baseline matching, and signed cache helpers.
 namespace shiv_repair
 
-pub const VDATA_HISTORY_ASSET_NAME: str = "vdata-history.bin.lzma2"
-pub const VDATA_HISTORY_SIG_NAME: str = "vdata-history.bin.lzma2.minisig"
 pub const MAX_VDATA_HISTORY_PACKED_BYTES: u64 = 16u64 * 1024u64 * 1024u64
-pub const MAX_VDATA_HISTORY_SIG_BYTES: u64 = 1024u64
 priv const MAX_VDATA_HISTORY_RAW_BYTES: u64 = 32u64 * 1024u64 * 1024u64
 priv const MAX_VDATA_HISTORY_DICT_BYTES: u32 = 32u32 * 1024u32 * 1024u32
 
@@ -223,76 +220,6 @@ pub fn decode_packed_lzma2(packed: [u8]) -> VdataHistoryIndex fails { RepairErro
         e => fail .InvalidInput("Failed to decompress VData history LZMA2 stream: $e")
     }
     VdataHistoryIndex.from_bytes(raw.view_of())?
-}
-
-/// True when both `cache_path` and `sig_path` are regular files within bounds
-/// and `verify` accepts the cached payload under the cached signature.
-pub fn has_valid_signed_vdata_history(
-    cache_path: str,
-    sig_path: str,
-    verify: ([u8], str) -> bool,
-) -> bool needs { std.sys.Fs } {
-    let .Some(sig) = read_cached_sig(sig_path) else { return false }
-    let .Ok(bytes) = (try read_regular_bytes_limited(cache_path, MAX_VDATA_HISTORY_PACKED_BYTES)) else { return false }
-    verify(bytes.view_of(), sig)
-}
-
-/// Remove `cache_path` and `sig_path` if either exists without a valid signature.
-pub fn remove_unverified_vdata_history(
-    cache_path: str,
-    sig_path: str,
-    verify: ([u8], str) -> bool,
-) needs { std.sys.Fs } {
-    if (path_exists(cache_path) || path_exists(sig_path))
-        && !has_valid_signed_vdata_history(cache_path, sig_path, verify)
-    {
-        let _rm_cache: bool = match (try std.sys.Fs.remove(cache_path)) { .Ok(_) => true, .Err(_) => false }
-        let _rm_sig: bool = match (try std.sys.Fs.remove(sig_path)) { .Ok(_) => true, .Err(_) => false }
-    }
-}
-
-/// Synchronize `cache_path` and `sig_path` against a remote signature.
-/// Returns `true` when a new verified cache was written.
-pub fn sync_signed_vdata_history_at(
-    cache_path: str,
-    sig_path: str,
-    fetch_sig: || -> Result<str, RepairError>,
-    fetch_packed: || -> Result<Vec<u8>, RepairError>,
-    verify: ([u8], str) -> bool,
-) -> bool needs { std.sys.Fs } fails { RepairError } {
-    let raw_sig = fetch_sig()?
-    let remote_sig = raw_sig.trim()
-    if remote_sig.is_empty() || remote_sig.len() > MAX_VDATA_HISTORY_SIG_BYTES {
-        fail .InvalidInput("VData history signature is empty or exceeds size limit")
-    }
-    if read_cached_sig(sig_path) is .Some(cached_sig) {
-        if cached_sig == remote_sig {
-            let cached = try read_regular_bytes_limited(cache_path, MAX_VDATA_HISTORY_PACKED_BYTES)
-            if cached is .Ok(bytes) {
-                if verify(bytes.view_of(), remote_sig) {
-                    return false
-                }
-            }
-        }
-    }
-    let packed = fetch_packed()?
-    if packed.len() > MAX_VDATA_HISTORY_PACKED_BYTES {
-        fail .InvalidInput("VData history download is ${packed.len()} bytes, above limit $MAX_VDATA_HISTORY_PACKED_BYTES")
-    }
-    if !verify(packed.view_of(), remote_sig) {
-        fail .InvalidInput("VData history signature verification failed")
-    }
-    let _ = decode_packed_lzma2(packed.view_of())?
-    write_atomic_bytes(cache_path, packed.view_of())?
-    write_atomic_text(sig_path, remote_sig)?
-    true
-}
-
-priv fn read_cached_sig(sig_path: str) -> Option<str> needs { std.sys.Fs } {
-    let .Ok(raw) = (try read_regular_bytes_limited(sig_path, MAX_VDATA_HISTORY_SIG_BYTES)) else { return .None }
-    let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => return .None }
-    let trimmed = text.trim()
-    if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
 priv struct VdhReader {
@@ -721,26 +648,6 @@ pub fn VdataHistoryIndex.observed_string_field(
     let vf = value_fp_hex(.String(value.clone()), true)
     let pair = "$bk:$vf"
     idx.observed_strings.contains(pair) || idx.fallback_strings.contains(pair)
-}
-
-/// True when the matched baseline contains `row_name`.
-pub fn VdataBaselineMatch.contains_row(m: VdataBaselineMatch, row_name: str) -> bool {
-    m.rows.contains(row_key_hex(row_name))
-}
-
-/// True when `value` matches the baseline row fingerprint for `row_name`.
-pub fn VdataBaselineMatch.row_matches(m: VdataBaselineMatch, row_name: str, value: source2.Kv3Value) -> bool {
-    m.rows.get_cloned(row_key_hex(row_name)) is .Some(known) && known == value_fp_hex(value, true)
-}
-
-/// True when `value` matches the baseline field fingerprint for `(row_name, path)`.
-pub fn VdataBaselineMatch.field_matches(
-    m: VdataBaselineMatch,
-    row_name: str,
-    path: [source2.Kv3Seg],
-    value: source2.Kv3Value,
-) -> bool {
-    m.fields.get_cloned(field_key_hex(row_name, path)) is .Some(known) && known == value_fp_hex(value, true)
 }
 
 priv fn apply_fp_changes(mut target: Map<str, str>, changes: [FingerprintChange]) {

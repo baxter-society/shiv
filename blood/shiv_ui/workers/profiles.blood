@@ -113,9 +113,19 @@ pub fn worker_collect_profile_cards(paths: shiv_core.GamePaths) -> Result<(Vec<P
 }
 
 pub fn worker_emit_profiles_reload(paths: shiv_core.GamePaths, move notice: Option<str>, emit: |move WorkerEvent| -> ()) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } {
+    let vault_initialized = shiv_core.is_dir_path(shiv_core.vault_blobs_root(paths.citadel_dir()))
     match worker_collect_profile_cards(paths) {
-        .Ok((profiles, active_id)) => emit(.ProfilesLoaded { profiles, active_id, notice: move notice })
-        .Err(e) => emit(.ErrorToast { context: "Profiles reload", detail: e })
+        .Ok((profiles, active_id)) => {
+            let available = vault_initialized || !profiles.is_empty()
+            emit(.ProfilesLoaded { profiles, active_id, notice: move notice, available })
+        }
+        .Err(e) => {
+            if !vault_initialized {
+                emit(.ProfilesLoaded { profiles: [], active_id: "", notice: move notice, available: false })
+            } else {
+                emit(.ErrorToast { context: "Profiles reload", detail: e })
+            }
+        }
     }
 }
 
@@ -229,31 +239,13 @@ priv fn worker_exec_upload_dmm_share(
         }
     }
     let payload = shiv_core.dmm_share_payload_from_doc(exp.doc)
-    let mods_json: Vec<str> = []
-    for i in 0u64..payload.mods.len() {
-        let m = payload.mods[i]
-        mods_json.push("{\"remoteId\":${std.json.encode(m.remote_id)}}")
-    }
-    let body = "{\"version\":3,\"name\":${std.json.encode(payload.profile_name)},\"mods\":[${std.text.join(mods_json, ",")}]}"
-    let url = "${ctx.api_url}/v2/profiles"
-    let hdrs: Vec<shiv_api.HeaderPair> = [
-        shiv_api.HeaderPair { name: "User-Agent", value: "shiv/${ctx.app_version}" },
-    ]
-    match (try shiv_api.http_post_json_bounded(url, body, hdrs.view_of(), 1_048_576u64, ctx.allow_http)) {
-        .Ok(reply) => {
-            let parsed_id: Option<str> = match (try std.json.Value.parse_bytes(reply.body.view_of())) {
-                .Ok(root) => root.get_view("id").and_then { move v => v.as_str() }
-                .Err(_) => .None
+    let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+    match (try client.share_profile(payload.profile_name, payload.mods, payload.load_order)) {
+        .Ok(share_id) => {
+            if (try shiv_platform.clipboard_write(share_id)) is .Err(e) {
+                emit(.ActivityAdded { level: .Warn, message: "Clipboard copy failed: $e" })
             }
-            match parsed_id {
-                .Some(share_id) if !share_id.trim().is_empty() => {
-                    if (try shiv_platform.clipboard_write(share_id)) is .Err(e) {
-                        emit(.ActivityAdded { level: .Warn, message: "Clipboard copy failed: $e" })
-                    }
-                    emit(.ProfileExported { id: id.clone(), code: .Some(share_id.clone()), path: .None, notice: "Uploaded DMM share ID: $share_id (copied to clipboard)." })
-                }
-                _ => emit(.ErrorToast { context: "DMM share", detail: "server did not return a profile share ID" })
-            }
+            emit(.ProfileExported { id: id.clone(), code: .Some(share_id.clone()), path: .None, notice: "Uploaded DMM share ID: $share_id (copied to clipboard)." })
         }
         .Err(err) => emit(.ErrorToast { context: "DMM share", detail: worker_format_api_error(err) })
     }
@@ -266,7 +258,7 @@ priv fn decode_profile_input_doc(
 ) -> Result<shiv_core.ModProfileDoc, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let trimmed = raw.trim()
     if is_file || shiv_core.is_regular_file(trimmed) {
-        return try { .Ok(shiv_core.modprofile_read_file(trimmed)?) } catch { e => .Err(e.message()) }
+        return try { .Ok(shiv_core.migrate_read_modprofile_document(trimmed)?) } catch { e => .Err(e.message()) }
     }
     match shiv_core.classify_share_input(trimmed) {
         .Mp1Code { code } => try { .Ok(shiv_core.modprofile_decode_share_code(code)?) } catch { e => .Err(e.message()) }
@@ -488,13 +480,8 @@ priv fn worker_exec_commit_profile_import(
     if apply_crosshair {
         if doc.grimoire_extension() is .Some(ext) {
             if ext.crosshair is .Some(gxh) {
-                let clamped = gxh.clamped()
                 let xh_dir = worker_steam_deadlock_user_dir(ctx, .None) ?? (worker_effective_user_dir(ctx).ok() ?? ".")
-                let cfg = shiv_core.crosshair_default_config()
-                cfg.gap = clamped.gap
-                cfg.height = clamped.height
-                cfg.width = clamped.width
-                cfg.pip_opacity = clamped.pip_opacity
+                let cfg = gxh.to_crosshair_config()
                 if (try shiv_core.crosshair_apply(paths, xh_dir, cfg)) is .Err(e) {
                     emit(.ActivityAdded { level: .Warn, message: "Profile crosshair apply failed: ${e.message()}" })
                 }

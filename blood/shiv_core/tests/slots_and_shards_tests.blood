@@ -3,6 +3,113 @@
 /// cross-shard reorder/uninstall, and `replace_installed_mod`.
 namespace shiv_core
 
+priv fn place_vpk_groups_copy(
+    addons: str,
+    groups: [ExtractedVpkGroup],
+    meta: InstallMeta,
+    permit: InstallPermit,
+) -> InstallResult needs { std.sys.Fs } fails { InstallError } {
+    validate_mod_id(meta.mod_id) catch {
+        e => fail .Sidecar { err: e },
+    }
+    if groups.len() == 0u64 {
+        fail .NoVpks
+    }
+    let alloc = pak_slot_allocate_shard_slots(addons, groups.len(), permit) catch {
+        e => fail .Addons { err: e },
+    }
+    ensure_dir(alloc.dir) catch {
+        e => fail .Io { path: alloc.dir.clone(), detail: e.message() },
+    }
+    let placed_files: Vec<str> = []
+    let vpk_names: Vec<str> = []
+    let stamps: Vec<Stamp> = []
+    for i in 0u64..groups.len() {
+        let g = groups[i].clone()
+        let slot_str = pad_u64(alloc.slots[i].to_u64(), 2u64)
+        let dir_name = "pak${slot_str}_dir.vpk"
+        let dst_dir_vpk = std.path.join(alloc.dir, dir_name)
+        copy_file_atomic(g.dir_vpk, dst_dir_vpk) catch {
+            e => {
+                for f in placed_files { let _ = remove_file_quiet(f) }
+                fail .Io { path: dst_dir_vpk.clone(), detail: e.message() }
+            }
+        }
+        placed_files.push(dst_dir_vpk.clone())
+        let group_files: Vec<str> = [dst_dir_vpk]
+        for j in 0u64..g.chunks.len() {
+            let dst_ch = std.path.join(alloc.dir, "pak${slot_str}_${pad_u64(j, 3u64)}.vpk")
+            copy_file_atomic(g.chunks[j], dst_ch) catch {
+                e => {
+                    for f in placed_files { let _ = remove_file_quiet(f) }
+                    fail .Io { path: dst_ch.clone(), detail: e.message() }
+                }
+            }
+            placed_files.push(dst_ch.clone())
+            group_files.push(dst_ch)
+        }
+        let st = Stamp.of_files(group_files.view_of()) catch {
+            e => {
+                for f in placed_files { let _ = remove_file_quiet(f) }
+                fail .Sidecar { err: e }
+            }
+        }
+        stamps.push(st)
+        vpk_names.push(dir_name)
+    }
+    let sc = Sidecar {
+        mod_id: meta.mod_id.clone()
+        name: meta.name.clone()
+        version: meta.version.clone()
+        version_label: meta.version_label.clone()
+        thumbnail_url: meta.thumbnail_url.clone()
+        vpks: vpk_names
+        nsfw: meta.nsfw
+        hero: meta.hero.clone()
+        category: meta.category.clone()
+        notes: meta.notes.clone()
+        source: meta.source.clone()
+        stamps: .Some(stamps)
+        unverified: meta.unverified
+        files: meta.files.clone()
+        position_locked: meta.position_locked
+    }
+    sidecar_write(alloc.dir, sc) catch {
+        e => {
+            for f in placed_files { let _ = remove_file_quiet(f) }
+            fail .Sidecar { err: e }
+        }
+    }
+    let conflicts: Vec<Sidecar> = []
+    if (meta.hero) is .Some(hero) {
+        if (try list_mods_across_shards(addons)) is .Ok(all_mods) {
+            conflicts = sidecar_conflicts(all_mods.view_of(), meta.mod_id, hero, meta.category)
+        }
+    }
+    if is_live_addons_dir(addons) {
+        if path_parent(addons) is .Some(citadel) {
+            let gameinfo = std.path.join(citadel, "gameinfo.gi")
+            if is_file_path(gameinfo) {
+                let root = path_parent(citadel).and_then { move g => path_parent(g) } ?? citadel.clone()
+                let gp = GamePaths {
+                    root
+                    addons: addons.clone()
+                    gameinfo
+                    autoexec: std.path.join(std.path.join(citadel, "cfg"), "autoexec.cfg")
+                }
+                let _ = try sync_shard_mounts(gp)
+            }
+        }
+    }
+    InstallResult {
+        sidecar: sc
+        shard: alloc.shard
+        placed_dir: alloc.dir
+        placed_files
+        conflicts
+    }
+}
+
 priv fn ss_stock_gameinfo() -> str {
     "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame\t\t\t\tcitadel\n\t\t\tGame\t\t\t\tcore\n\t\t}\n\t}\n}\n"
 }
@@ -62,32 +169,6 @@ priv fn ss_minimal_vpk(payload: str) -> Vec<u8> {
     out
 }
 
-test "sidecar_set_pak refuses stale sidecar slot and keeps mod record intact" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("shiv-stale-setpak-")?
-        defer tmp.close_quiet()
-        let addons = std.path.join(tmp.path(), "addons")
-        ensure_dir(addons)?
-
-        // Stale sidecar still claims pak01_dir.vpk even though the file was deleted.
-        sidecar_write(addons, Sidecar { mod_id: "gone", name: "Gone", vpks: ["pak01_dir.vpk"] })?
-        write_atomic(std.path.join(addons, "pak02_dir.vpk"), ss_minimal_vpk("keep").view_of())?
-        sidecar_write(addons, Sidecar { mod_id: "keep", name: "Keep", vpks: ["pak02_dir.vpk"] })?
-
-        let vpks = list_addons(addons)?
-        assert vpks.len() == 1u64
-        let guard = InstallGuard.acquire(addons)?
-        let res = try sidecar_set_pak(addons, vpks[0u64], 1u32, guard.permit())
-        guard.release()
-        assert res is .Err(.StalePak { pak: 1u32 })
-
-        let keep_sc = sidecar_read(addons, "keep")?
-        assert keep_sc is .Some(s) && s.vpks == ["pak02_dir.vpk"]
-        assert path_exists(std.path.join(addons, "pak02_dir.vpk"))
-        assert !path_exists(std.path.join(addons, "pak01_dir.vpk"))
-    }
-}
-
 test "sidecar_set_mod_pak shifts colliding mods and rejects stale or out-of-range slots" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("shiv-setmodpak-")?
@@ -127,7 +208,7 @@ test "overflow shards mount gameinfo, detect missing mount, reorder inside shard
         let gp = GamePaths.from_root(root)
         ensure_dir(gp.addons)?
         write_atomic(gp.gameinfo, std.bytes.of_str(ss_stock_gameinfo()).view_of())?
-        assert fix_addons_mount(gp)?
+        assert sync_shard_mounts(gp)?
 
         // Fill shard 1 to 99 paks.
         for n in 1u32..=PAK_CAPACITY {
@@ -179,7 +260,7 @@ test "overflow shards mount gameinfo, detect missing mount, reorder inside shard
         let all = list_mods_across_shards(gp.addons)?
         assert all.len() == 101u64
         let guard2 = InstallGuard.acquire(gp.addons)?
-        let mv = try move_mod(gp.addons, all.view_of(), 100u64, .Top, guard2.permit())
+        let mv = try sidecar_set_mod_pak(gp.addons, all.view_of(), 100u64, 1u32, guard2.permit())
         let del = try uninstall_mod(gp.addons, "m100", guard2.permit())
         guard2.release()
         mv?
@@ -236,7 +317,8 @@ test "multi-vpk install, chunked disable/enable toggle, and staged overflow isol
         assert path_exists(std.path.join(gp.addons, "pak01_000.vpk"))
 
         // Staged profile overflow creates .shards/addons2, never sibling addons2.
-        let staged = profiles_staging_dir(gp)?
+        let staged = std.path.join(store_profiles_dir(gp), ".import-test-0")
+        ensure_dir(staged)?
         for n in 1u32..=PAK_CAPACITY {
             write_atomic(std.path.join(staged, "pak${pad_u64(n.to_u64(), 2u64)}_dir.vpk"), ss_minimal_vpk("s").view_of())?
         }

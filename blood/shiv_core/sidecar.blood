@@ -271,43 +271,6 @@ pub fn sidecar_adopt(
     sc
 }
 
-/// Update `notes` on an existing sidecar (clearing when empty/whitespace).
-pub fn sidecar_set_notes(
-    addons: str,
-    mod_id: str,
-    notes: Option<str>,
-) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
-    let .Some(sc) = sidecar_read(addons, mod_id)? else {
-        fail .NotAdoptable
-    }
-    let clean: Option<str> = match notes {
-        .Some(n) => if n.trim().is_empty() { .None } else { .Some(n.clone()) }
-        .None => .None
-    }
-    sc.notes = clean
-    sidecar_write(addons, sc.clone())?
-    sc
-}
-
-/// Change display name and notes on an existing sidecar in place.
-pub fn sidecar_edit(
-    addons: str,
-    mod_id: str,
-    name: str,
-    notes: Option<str>,
-) -> Sidecar needs { std.sys.Fs } fails { SidecarError } {
-    let .Some(sc) = sidecar_read(addons, mod_id)? else {
-        fail .NotAdoptable
-    }
-    sc.name = name.trim()
-    sc.notes = match notes {
-        .Some(n) => if n.trim().is_empty() { .None } else { .Some(n.clone()) }
-        .None => .None
-    }
-    sidecar_write(addons, sc.clone())?
-    sc
-}
-
 /// Set or clear `position_locked` on an existing sidecar.
 pub fn sidecar_set_position_locked(
     addons: str,
@@ -322,54 +285,10 @@ pub fn sidecar_set_position_locked(
     sc
 }
 
-/// Record that `mod_id`'s download had no checksum to verify.
-pub fn mark_unverified(addons: str, mod_id: str) -> () needs { std.sys.Fs } fails { SidecarError } {
-    let .Some(sc) = sidecar_read(addons, mod_id)? else { return () }
-    if sc.unverified == .Some(true) { return () }
-    sc.unverified = .Some(true)
-    sidecar_write(addons, sc)?
-}
-
-/// Record downloaded archive file names on `mod_id`'s sidecar.
-/// When `append` is true, appends new non-empty unique names; otherwise replaces the list.
-pub fn record_files(
-    addons: str,
-    mod_id: str,
-    files: [str],
-    append: bool,
-) -> () needs { std.sys.Fs } fails { SidecarError } {
-    let .Some(sc) = sidecar_read(addons, mod_id)? else { return () }
-    let merged: Vec<str> = if append { sc.files.clone() ?? [] } else { [] }
-    for i in 0u64..files.len() {
-        let trimmed = files[i].trim()
-        if trimmed.is_empty() || merged.contains(trimmed) { continue }
-        merged.push(trimmed)
-    }
-    let next: Option<Vec<str>> = if merged.is_empty() { .None } else { .Some(merged) }
-    if sc.files == next { return () }
-    sc.files = next
-    sidecar_write(addons, sc)?
-}
-
 /// Return the shard directory holding `m` (falling back to `addons`).
 pub fn shard_dir_of(addons: str, m: InstalledMod) -> str {
     if !m.vpks.is_empty() {
         if (path_parent(m.vpks[0u64].file)) is .Some(dir) {
-            return dir
-        }
-    }
-    addons.clone()
-}
-
-/// Find which shard directory under `addons` holds `mod_id`'s sidecar (falling back to `addons`).
-pub fn find_mod_dir(addons: str, mod_id: str) -> str needs { std.sys.Fs } {
-    if ((try sidecar_read(addons, mod_id))) is .Ok(.Some(_)) {
-        return addons.clone()
-    }
-    let extra = overflow_shards(addons)
-    for i in 0u64..extra.len() {
-        let dir = extra[i].path.clone()
-        if ((try sidecar_read(dir, mod_id))) is .Ok(.Some(_)) {
             return dir
         }
     }
@@ -521,82 +440,6 @@ pub fn sidecar_conflicts(
     out
 }
 
-/// Apply a reorder plan: rename VPKs under `InstallPermit` and update sidecar `vpks` lists.
-pub fn sidecar_reorder(
-    addons: str,
-    order: [InstalledVpk],
-    permit: InstallPermit,
-) -> ReorderPlan needs { std.sys.Fs } fails { SidecarError } {
-    let plan = plan_reorder(order) catch {
-        e => fail .Addons { err: e },
-    }
-    apply_moves(plan.moves.view_of(), permit) catch {
-        e => fail .Addons { err: e },
-    }
-    update_sidecars_after_rename(addons, plan.names.view_of())?
-    plan
-}
-
-/// Move one mod's VPK(s) to a target pak number (pushing others forward within `1..=99`).
-pub fn sidecar_set_pak(
-    addons: str,
-    target_vpk: InstalledVpk,
-    new_pak: u32,
-    permit: InstallPermit,
-) -> ReorderPlan needs { std.sys.Fs } fails { SidecarError } {
-    if new_pak < 1u32 || new_pak > PAK_CAPACITY {
-        fail .BadPak { pak: new_pak }
-    }
-    let vpks = list_addons(addons) catch {
-        e => fail .Addons { err: e },
-    }
-    let occupied = pak_slot_occupied(addons) catch {
-        e => fail .Addons { err: e },
-    }
-    let ranked: Vec<InstalledVpk> = []
-    let numbers: Vec<u32> = []
-    let held: Set<u32> = Set.new()
-    let moved_found = false
-    for i in 0u64..vpks.len() {
-        if (vpks[i].pak) is .Some(old_n) {
-            let _ = held.insert(old_n)
-        }
-        if vpks[i].file == target_vpk.file {
-            ranked.push(vpks[i].clone())
-            numbers.push(new_pak)
-            moved_found = true
-        } else if (vpks[i].pak) is .Some(old_n) {
-            ranked.push(vpks[i].clone())
-            numbers.push(old_n)
-        }
-    }
-    if !moved_found { fail .InvalidReorder }
-    if occupied.contains(new_pak) && !held.contains(new_pak) {
-        fail .StalePak { pak: new_pak }
-    }
-    // Ensure uniqueness: if new_pak collided with an existing mod, shift past occupied/planned slots.
-    for i in 0u64..numbers.len() {
-        if ranked[i].file != target_vpk.file && numbers[i] == new_pak {
-            let next_n = new_pak + 1u32
-            while next_n <= PAK_CAPACITY && (occupied.contains(next_n) || numbers.contains(next_n)) {
-                next_n += 1u32
-            }
-            if next_n > PAK_CAPACITY {
-                fail .PakPush { pak: new_pak }
-            }
-            numbers[i] = next_n
-        }
-    }
-    let plan = plan_renumber(ranked.view_of(), numbers.view_of()) catch {
-        e => fail .Addons { err: e },
-    }
-    apply_moves(plan.moves.view_of(), permit) catch {
-        e => fail .Addons { err: e },
-    }
-    update_sidecars_after_rename(addons, plan.names.view_of())?
-    plan
-}
-
 /// Update every sidecar in `addons` whose `vpks` contains an old name from `names`.
 pub fn update_sidecars_after_rename(
     addons: str,
@@ -625,15 +468,6 @@ pub fn update_sidecars_after_rename(
             sidecar_write(addons, sc)?
         }
     }
-}
-
-/// Direction or target index for `move_mod`.
-@derive(Copy, Eq, Show)
-pub enum Move {
-    Up
-    Down
-    Top
-    To { index: u64 }
 }
 
 /// One planned pak file rename produced by `plan_reorder_mods` or `apply_reorder`.
@@ -679,56 +513,6 @@ priv fn sorted_pak_vpks(m: InstalledMod) -> Vec<InstalledVpk> {
     }
     vpks.sort_by { a, b => (a.pak ?? std.u32.MAX).cmp(b.pak ?? std.u32.MAX) }
     vpks
-}
-
-/// Move `mods[index]` in the load order within its shard by renumbering paks and updating sidecars.
-pub fn move_mod(
-    addons: str,
-    mods: [InstalledMod],
-    index: u64,
-    to: Move,
-    permit: InstallPermit,
-) -> () needs { std.sys.Fs } fails { SidecarError } {
-    if index >= mods.len() { return () }
-    let target_mod = mods[index]
-    if target_mod.load_position() == std.u32.MAX { return () }
-    let sdir = shard_dir_of(addons, target_mod)
-    let order_indices: Vec<u64> = []
-    let from_pos: Option<u64> = .None
-    for i in 0u64..mods.len() {
-        if mods[i].load_position() == std.u32.MAX { continue }
-        if shard_dir_of(addons, mods[i]) != sdir { continue }
-        if i == index { from_pos = .Some(order_indices.len()) }
-        order_indices.push(i)
-    }
-    let .Some(from) = from_pos else { return () }
-    if order_indices.is_empty() { return () }
-    let last = order_indices.len() - 1u64
-    let target: u64 = match to {
-        .Up => if from > 0u64 { from - 1u64 } else { 0u64 }
-        .Down => if from < last { from + 1u64 } else { last }
-        .Top => 0u64
-        .To { index: n } => if n > last { last } else { n }
-    }
-    if target == from { return () }
-    let moved_idx = order_indices[from]
-    let next_order: Vec<u64> = []
-    for i in 0u64..order_indices.len() {
-        if i == from { continue }
-        if i == target && target < from { next_order.push(moved_idx) }
-        next_order.push(order_indices[i])
-        if i == target && target > from { next_order.push(moved_idx) }
-    }
-    let flat: Vec<InstalledVpk> = []
-    for i in 0u64..next_order.len() {
-        let vpks = sorted_pak_vpks(mods[next_order[i]])
-        for j in 0u64..vpks.len() {
-            flat.push(vpks[j].clone())
-        }
-    }
-    let plan = plan_reorder(flat.view_of()) catch { e => fail .Addons { err: e } }
-    apply_moves(plan.moves.view_of(), permit) catch { e => fail .Addons { err: e } }
-    update_sidecars_after_rename(sdir, plan.names.view_of())?
 }
 
 /// Move all VPKs of `mods[index]` to `pak` (and `pak + 1, ...`), pushing colliding paks forward.

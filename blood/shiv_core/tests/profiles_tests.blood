@@ -46,7 +46,7 @@ test "vault ingest dedup materialize copy gc and integrity" {
         assert m1 == m2
         assert m1.size_bytes == payload.len()
         assert vault_disk_usage(citadel) == payload.len()
-        assert vault_verify_blob(citadel, m1.sha256)?
+        assert test_vault_verify_blob(citadel, m1.sha256)?
 
         // Atomic copy materialization & CoW isolation check (pure std.sys.Fs; PlatformSys reflink tested in shiv_platform).
         let .Some(blob_path) = vault_blob_path(citadel, m1.sha256) else {
@@ -64,7 +64,7 @@ test "vault ingest dedup materialize copy gc and integrity" {
         let repl = std.bytes.of_str("replacement content")
         write_atomic(mat_a, repl.view_of())?
         assert std.sys.Fs.read_text(mat_b)? == "vpk payload bytes for deduplication"
-        assert vault_verify_blob(citadel, m1.sha256)?
+        assert test_vault_verify_blob(citadel, m1.sha256)?
 
         // Ingest move deduplicates and deletes source.
         let mv_src = std.path.join(tmp.path(), "mv.vpk")
@@ -77,9 +77,7 @@ test "vault ingest dedup materialize copy gc and integrity" {
         // GC removes only unreferenced blob.
         let refs: Set<str> = Set.new()
         let _ = refs.insert(m1.sha256.clone())
-        let rep = vault_gc_report(citadel, refs)?
-        assert rep.removed_blobs == 1u64
-        assert rep.freed_bytes == mv_bytes.len()
+        vault_gc(citadel, refs)?
         assert vault_disk_usage(citadel) == payload.len()
     }
 }
@@ -98,7 +96,6 @@ test "profiles store capture summary diff staging and safety checks" {
             category: .Some("HUD")
         })?
 
-        assert profiles_supported()
         assert is_safe_profile_id("sweaty-setup")
         assert !is_safe_profile_id("../escape")
         assert !is_safe_profile_id("state")
@@ -122,24 +119,6 @@ test "profiles store capture summary diff staging and safety checks" {
         assert profile_mod_count(paths, DEFAULT_PROFILE_ID) == 1u64
         assert profile_mod_count(paths, "empty") == 0u64
         assert !store_collect_all_referenced_blobs(paths)?.is_empty()
-
-        // Summary and diff via pure `profile_diff_summaries`.
-        let s_def = ProfileSummary {
-            total_mods: 1u64
-            enabled_mods: 1u64
-            total_bytes: 13u64
-            mods: [ProfileModEntry { mod_id: "gb-12345", name: "Clean HUD", enabled: true, pak_numbers: [1u32], size_bytes: 13u64 }]
-        }
-        let s_empty = ProfileSummary { total_mods: 0u64, enabled_mods: 0u64, total_bytes: 0u64, mods: [] }
-        let diff = profile_diff_summaries(s_empty, s_def)
-        assert diff.added.len() == 1u64
-        assert !diff.is_empty()
-
-        // Staging lifecycle.
-        let staged = profiles_staging_dir(paths)?
-        assert is_dir_path(staged)
-        profiles_discard_staged(paths, staged)?
-        assert !path_exists(staged)
     }
 }
 
@@ -162,10 +141,7 @@ test "modprofile json and mp1 share code roundtrip with trust checks" {
                 thumbnail_url: .Some("https://evil.example/track.png")
             })
         })
-        doc.set_grimoire_extension(GrimoireExtension {
-            crosshair: .Some(GrimoireCrosshair.default())
-            autoexec_commands: ["fps_max 240"]
-        })?
+        doc.extensions_json = "{\"grimoire\":{\"crosshair\":{\"color\":{\"r\":0,\"g\":255,\"b\":0},\"outlineColor\":{\"r\":0,\"g\":0,\"b\":0},\"gap\":0,\"pipGapStatic\":false,\"width\":2,\"height\":10,\"pipOpacity\":1,\"pipOutlineBorder\":1,\"pipOutlineGap\":1,\"pipOutlineOpacity\":0.7,\"dotSize\":4,\"dotOpacity\":0.7,\"dotOutlineBorder\":2,\"dotOutlineGap\":2,\"dotOutlineOpacity\":0.7,\"disableHeroSpecificCrosshairs\":false},\"autoexecCommands\":[\"fps_max 240\"]}}"
 
         let code = modprofile_encode_share_code(doc, .Full)?
         assert code.starts_with(MODPROFILE_SHARE_PREFIX)
@@ -207,11 +183,11 @@ test "interchange v1 bundle export inspect import and path traversal rejection" 
             vpks: ["pak01_dir.vpk"]
         })?
 
-        let exp = interchange_export_into(src_addons, bundle, { _ => .None })?
+        let exp = interchange_export_into_with_extras(src_addons, bundle, .None, [], [], { _ => .None })?
         assert exp.exported.len() == 1u64
-        let prev = interchange_inspect(bundle)?
-        assert prev.mod_count == 1u64
-        assert prev.enabled_count == 0u64
+        let loaded = interchange_read_manifest(bundle)?
+        assert loaded.doc.mods.len() == 1u64
+        assert !loaded.doc.mods[0u64].enabled
 
         // Bundle path traversal must be refused.
         assert interchange_bundle_file(bundle, "../escape").is_none()
@@ -228,31 +204,8 @@ test "interchange v1 bundle export inspect import and path traversal rejection" 
     }
 }
 
-test "migrate decodes gzip zlib raw deflate mp1 codes and detects managers" {
+test "migrate detects external managers" {
     provide { std.sys.Host } {
-        let json = std.bytes.of_str("{\"name\":\"Sweaty Comp\",\"mods\":[{\"id\":12345,\"name\":\"No Hats\"},{\"remoteId\":\"999\",\"type\":\"Sound\",\"enabled\":false}]}")
-        let gz = std.compress.gzip.compress(json.view_of())
-        let gz_code = "mp1:${base64url_nopad_encode(gz.view_of())}"
-        let parsed = migrate_decode_mp1_code(gz_code)?
-        assert parsed.name == .Some("Sweaty Comp")
-        assert parsed.mods.len() == 2u64
-        assert parsed.mods[0u64].remote_id == "12345"
-        assert !parsed.mods[0u64].is_audio
-        assert parsed.mods[1u64].remote_id == "999"
-        assert parsed.mods[1u64].is_audio
-        assert !parsed.mods[1u64].enabled
-
-        let zl = std.compress.deflate.deflate_zlib(json.view_of())
-        let zl_code = "MP1:${base64url_nopad_encode(zl.view_of())}"
-        assert migrate_decode_mp1_code(zl_code)? == parsed
-
-        let df = std.compress.deflate.deflate(json.view_of())
-        let df_code = "mp1:${base64url_nopad_encode(df.view_of())}"
-        assert migrate_decode_mp1_code(df_code)? == parsed
-
-        assert ((try migrate_decode_mp1_code("not-mp1"))) is .Err(.InvalidPrefix)
-        assert ((try migrate_decode_mp1_code("mp1:!!!"))) is .Err(.BadBase64)
-
         let tmp = std.r#test.TempDir.with_prefix("shiv-mig-")?
         defer tmp.close_quiet()
         let dmm = std.path.join(tmp.path(), "dmm")
@@ -262,10 +215,6 @@ test "migrate decodes gzip zlib raw deflate mp1 codes and detects managers" {
         std.sys.Fs.write(std.path.join(dmm, "pak01_dir.vpk"), std.bytes.of_str("vpk"))?
         let mp = std.path.join(grimoire, "comp.modprofile")
         std.sys.Fs.write(mp, std.bytes.of_str("{\"n\":\"Comp\",\"m\":[{\"m\":\"777\"}]}"))?
-        let prof = migrate_read_modprofile_file(mp)?
-        assert prof.name == .Some("Comp")
-        assert prof.mods.len() == 1u64
-
         let found = migrate_detect_managers_in([
             ManagerCandidate { kind: .Dmm, root: dmm }
             ManagerCandidate { kind: .Grimoire, root: grimoire }

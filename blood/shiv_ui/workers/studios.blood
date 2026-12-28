@@ -466,22 +466,24 @@ pub fn worker_exec_reload_launch_options(ctx: WorkerContext, emit: |move WorkerE
     }
     let accounts = worker_discover_steam_accounts(ctx)
     let account_label = if accounts.is_empty() { "Not detected" } else { accounts[0].display_label() }
-    let localcfg_opt = worker_steam_localconfig_path(ctx, .None)
-    let (in_steam, steam_found) = match localcfg_opt {
-        .Some(p) => {
-            let txt_opt: Option<str> = try std.sys.Fs.read_text(p)
-            match txt_opt {
-                .Some(txt) => (shiv_core.read_launch_options_vdf(txt) ?? "", true)
-                .None => ("", true)
-            }
-        }
+    let status = if ctx.steam_root is .Some(sr) {
+        let dirs: [str; 1] = [sr.trim().clone()]
+        shiv_core.launch_options_status_in_dirs(dirs, .None, shiv_core.is_steam_running())
+    } else if ctx.isolated {
+        let empty: [str] = []
+        shiv_core.launch_options_status_in_dirs(empty, .None, false)
+    } else {
+        shiv_core.launch_options_status(.None)
+    }
+    let (in_steam, steam_found) = match status.lookup {
+        .Some(lk) => (lk.current_value ?? "", true)
         .None => ("", false)
     }
     let in_sync = shiv_core.launch_options_matches_saved(saved, in_steam, false)
     emit(.LaunchOptionsStatusLoaded {
         in_steam
         in_sync
-        steam_running: shiv_core.is_steam_running()
+        steam_running: status.steam_running
         steam_found
         account_label
     })
@@ -497,23 +499,20 @@ pub fn worker_exec_write_launch_options_now(options: str, ctx: WorkerContext, em
             emit(.ActivityAdded { level: .Warn, message: "Settings save failed: ${e.message()}" })
         }
     }
-    let .Some(cfg_path) = worker_steam_localconfig_path(ctx, .None) else {
-        emit(.ErrorToast { context: "Launch options", detail: "could not locate Steam localconfig.vdf" })
-        return
+    let wr_res = if ctx.steam_root is .Some(sr) {
+        let dirs: [str; 1] = [sr.trim().clone()]
+        try shiv_core.launch_options_write_in_dirs(dirs, clean, .None, shiv_core.is_steam_running())
+    } else if ctx.isolated {
+        let empty: [str] = []
+        try shiv_core.launch_options_write_in_dirs(empty, clean, .None, false)
+    } else {
+        try shiv_core.launch_options_write(clean, .None)
     }
-    let raw_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
-    let .Some(raw) = raw_opt else {
-        emit(.ErrorToast { context: "Launch options", detail: "could not read Steam localconfig.vdf" })
-        return
-    }
-    match (try shiv_core.patch_launch_options_vdf(raw, clean)) {
-        .Ok(patched) => match (try shiv_core.write_atomic(cfg_path, std.bytes.of_str(patched).view_of())) {
-            .Ok(()) => {
-                emit(.Notice { message: "Wrote LaunchOptions to Steam localconfig.vdf." })
-                worker_record_activity(ctx, .SettingsApplied, "Steam Launch Options", "Wrote LaunchOptions to localconfig.vdf", .Some("launch_options"), .None)
-                worker_exec_reload_launch_options(ctx, emit)
-            }
-            .Err(e) => emit(.ErrorToast { context: "Launch options", detail: e.message() })
+    match wr_res {
+        .Ok(_) => {
+            emit(.Notice { message: "Wrote LaunchOptions to Steam localconfig.vdf." })
+            worker_record_activity(ctx, .SettingsApplied, "Steam Launch Options", "Wrote LaunchOptions to localconfig.vdf", .Some("launch_options"), .None)
+            worker_exec_reload_launch_options(ctx, emit)
         }
         .Err(e) => emit(.ErrorToast { context: "Launch options", detail: e.message() })
     }
@@ -550,10 +549,14 @@ pub fn worker_exec_import_crosshair_from_game(ctx: WorkerContext, emit: |move Wo
     match (try shiv_core.crosshair_load_state(paths, xh_dir)) {
         .Ok(loaded) => {
             let cfg = loaded.config ?? shiv_core.crosshair_default_config()
-            emit(.CrosshairLoaded { cfg, presets })
+            let origin: CrosshairOrigin = if loaded.config.is_some() { .LoadedGame } else { .NotLoaded }
+            emit(.CrosshairLoaded { cfg, presets, origin })
             emit(.Notice { message: "Imported crosshair settings from Deadlock." })
         }
-        .Err(e) => emit(.ErrorToast { context: "Crosshair import", detail: e.message() })
+        .Err(e) => {
+            emit(.CrosshairLoaded { cfg: shiv_core.crosshair_default_config(), presets, origin: .LoadFailed })
+            emit(.ErrorToast { context: "Crosshair import", detail: e.message() })
+        }
     }
 }
 

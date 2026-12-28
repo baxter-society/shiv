@@ -404,46 +404,6 @@ pub fn worker_exec_bulk_set_mod_enabled(mod_ids: [str], enabled: bool, ctx: Work
     worker_emit_installed_reload(paths.addons, .Some(msg), emit)
 }
 
-pub fn worker_exec_uninstall_mod(mod_id: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    let .Some(paths) = worker_require_paths(ctx, "Uninstall", emit) else { return }
-    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
-        .Ok(g) => move g
-        .Err(e) => {
-            emit(.ErrorToast { context: "Uninstall lock", detail: e.message() })
-            return
-        }
-    }
-    defer { guard.release() }
-    match (try shiv_core.uninstall_mod(paths.addons, mod_id, guard.permit())) {
-        .Ok(true) => {
-            emit(.ActivityAdded { level: .Ok, message: "Uninstalled $mod_id." })
-            worker_record_activity(ctx, .Removed, mod_id, "Uninstalled mod", .Some(mod_id.clone()), .Some(paths.addons.clone()))
-            worker_emit_installed_reload(paths.addons, .Some("Uninstalled $mod_id."), emit)
-        }
-        .Ok(false) => {
-            // Support removing unmanaged `file:<stem>` VPKs directly.
-            if worker_find_vpks_for_mod(paths.addons, mod_id) is .Ok(vpks) {
-                for i in 0u64..vpks.len() {
-                    if (try std.sys.Fs.remove(vpks[i].file)) is .Err(e) {
-                        emit(.ErrorToast { context: "Uninstall", detail: e.kind.message() })
-                        return
-                    }
-                    for c in vpks[i].chunks {
-                        if (try std.sys.Fs.remove(c)) is .Err(e) {
-                            emit(.ActivityAdded { level: .Warn, message: "Failed removing chunk $c: ${e.kind.message()}" })
-                        }
-                    }
-                }
-                emit(.ActivityAdded { level: .Ok, message: "Removed $mod_id." })
-                worker_emit_installed_reload(paths.addons, .Some("Removed $mod_id."), emit)
-            } else {
-                emit(.ErrorToast { context: "Uninstall", detail: "mod '$mod_id' not found" })
-            }
-        }
-        .Err(e) => emit(.ErrorToast { context: "Uninstall", detail: e.message() })
-    }
-}
-
 pub fn worker_exec_bulk_uninstall_mods(mod_ids: [str], ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
     let .Some(paths) = worker_require_paths(ctx, "Bulk uninstall", emit) else { return }
     let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
@@ -526,19 +486,77 @@ pub fn worker_exec_apply_reorder(
             emit(.ActivityAdded { level: .Warn, message: "Lock update failed for $mid: ${e.message()}" })
         }
     }
-    let ordered_vpks: Vec<shiv_core.InstalledVpk> = []
-    for i in 0u64..ordered_ids.len() {
-        if worker_find_vpk_for_mod(paths.addons, ordered_ids[i]) is .Ok(v) {
-            ordered_vpks.push(v)
+    let mods = match (try shiv_core.list_mods_across_shards(paths.addons)) {
+        .Ok(ms) => ms
+        .Err(e) => {
+            emit(.ErrorToast { context: "Reorder", detail: e.message() })
+            return
         }
     }
-    if ordered_vpks.is_empty() {
+    let movable_indices: Vec<u64> = []
+    let pinned_paks: Map<u64, Vec<u32>> = Map.new()
+    for i in 0u64..mods.len() {
+        if mods[i].load_position() == std.u32.MAX { continue }
+        movable_indices.push(i)
+        let is_locked = match mods[i].sidecar {
+            .Some(sc) => sc.position_locked == .Some(true)
+            .None => false
+        }
+        if is_locked {
+            let pins: Vec<u32> = []
+            for j in 0u64..mods[i].vpks.len() {
+                if mods[i].vpks[j].pak is .Some(pk) {
+                    pins.push(pk)
+                }
+            }
+            if pins.len() == mods[i].vpks.len() {
+                pins.sort()
+                pinned_paks.insert(i, pins)
+            }
+        }
+    }
+    if movable_indices.is_empty() {
         worker_emit_installed_reload(paths.addons, .Some("Saved load-order lock changes."), emit)
         return
     }
-    match (try shiv_core.sidecar_reorder(paths.addons, ordered_vpks.view_of(), guard.permit())) {
+    let desired_indices: Vec<u64> = []
+    let seen_idx: Set<u64> = Set.new()
+    for oi in 0u64..ordered_ids.len() {
+        let want_id = ordered_ids[oi]
+        for mi in 0u64..movable_indices.len() {
+            let idx = movable_indices[mi]
+            if seen_idx.contains(idx) { continue }
+            let matched = match mods[idx].sidecar {
+                .Some(sc) => sc.mod_id == want_id
+                .None => {
+                    let any = false
+                    for vi in 0u64..mods[idx].vpks.len() {
+                        let bn = shiv_core.path_basename(mods[idx].vpks[vi].file)
+                        if bn == want_id || "file:$bn" == want_id { any = true; break }
+                    }
+                    any
+                }
+            }
+            if matched {
+                let _ = seen_idx.insert(idx)
+                desired_indices.push(idx)
+                break
+            }
+        }
+    }
+    for mi in 0u64..movable_indices.len() {
+        let idx = movable_indices[mi]
+        if seen_idx.insert(idx) {
+            desired_indices.push(idx)
+        }
+    }
+    if (try shiv_core.plan_reorder_mods(paths.addons, mods.view_of(), desired_indices.view_of(), pinned_paks)) is .Err(e) {
+        emit(.ErrorToast { context: "Reorder", detail: e.message() })
+        return
+    }
+    match (try shiv_core.apply_reorder(paths.addons, mods.view_of(), desired_indices.view_of(), pinned_paks, guard.permit())) {
         .Ok(_) => {
-            emit(.ActivityAdded { level: .Ok, message: "Reordered ${ordered_vpks.len()} mod(s)." })
+            emit(.ActivityAdded { level: .Ok, message: "Reordered ${desired_indices.len()} mod(s)." })
             worker_emit_installed_reload(paths.addons, .Some("Saved new load order."), emit)
         }
         .Err(e) => emit(.ErrorToast { context: "Reorder", detail: e.message() })
@@ -592,10 +610,17 @@ pub fn worker_exec_save_mod_edit(
     if target_pak is .Some(pak_num) {
         if (try shiv_core.InstallGuard.acquire(paths.addons)) is .Ok(guard) {
             defer { guard.release() }
-            if worker_find_vpk_for_mod(paths.addons, mod_id) is .Ok(vpk) {
-                if (try shiv_core.sidecar_set_pak(paths.addons, vpk, pak_num, guard.permit())) is .Err(e) {
-                    emit(.ErrorToast { context: "Set pak slot", detail: e.message() })
-                    return
+            if (try shiv_core.list_mods_across_shards(paths.addons)) is .Ok(mods) {
+                let target_idx: Option<u64> = for i in 0u64..mods.len() {
+                    if mods[i].sidecar is .Some(sc) && sc.mod_id == mod_id {
+                        break .Some(i)
+                    }
+                } else { .None }
+                if target_idx is .Some(idx) {
+                    if (try shiv_core.sidecar_set_mod_pak(paths.addons, mods.view_of(), idx, pak_num, guard.permit())) is .Err(e) {
+                        emit(.ErrorToast { context: "Set pak slot", detail: e.message() })
+                        return
+                    }
                 }
             }
         }
