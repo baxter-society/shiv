@@ -1190,6 +1190,106 @@ pub fn check_no_stub_queue_handlers(root: str) -> Vec<str> needs { std.sys.Fs } 
     errors
 }
 
+priv fn scan_hermetic_worker_test_file(rel: str, text: str, mut errors: Vec<str>) {
+    let lines = text.lines()
+    let calls_worker = false
+    let in_ctx = false
+    let ctx_depth: i64 = 0i64
+    let ctx_start_line: u64 = 0u64
+    let ctx_has_isolated = false
+    let host_leak_line: u64 = 0u64
+    let host_leak_name = ""
+
+    for i in 0u64..lines.len() {
+        let lineno = i + 1u64
+        let code = strip_line_comment_keep_strings(lines[i])
+        let bare = strip_comments_and_strings(lines[i])
+
+        if bare.contains("execute_worker_cmd(")
+            || bare.contains("mx_run(")
+            || bare.contains("run_cmd_collect(")
+            || bare.contains("inv_exec_collect(")
+        {
+            calls_worker = true
+        }
+        if host_leak_line == 0u64 {
+            if bare.contains("std.sys.Host") {
+                host_leak_line = lineno
+                host_leak_name = "std.sys.Host"
+            } else if bare.contains("std.sys.SystemEnv") {
+                host_leak_line = lineno
+                host_leak_name = "std.sys.SystemEnv"
+            }
+        }
+
+        if !in_ctx {
+            if (try bare.find("WorkerContext")) is .Ok(pos) {
+                let brace_pos = pos + 13u64
+                while brace_pos < bare.len() && is_ws_byte(bare.byte(brace_pos)) {
+                    brace_pos += 1u64
+                }
+                if brace_pos < bare.len() && bare.byte(brace_pos) == 123u8 {
+                    in_ctx = true
+                    ctx_start_line = lineno
+                    ctx_depth = 0i64
+                    ctx_has_isolated = code.contains("isolated: true")
+                    for j in brace_pos..bare.len() {
+                        let b = bare.byte(j)
+                        if b == 123u8 { ctx_depth += 1i64 }
+                        else if b == 125u8 {
+                            ctx_depth -= 1i64
+                            if ctx_depth == 0i64 {
+                                if !ctx_has_isolated {
+                                    errors.push("$rel:$ctx_start_line: `WorkerContext` literal in test must set `isolated: true`")
+                                }
+                                in_ctx = false
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if code.contains("isolated: true") { ctx_has_isolated = true }
+            for j in 0u64..bare.len() {
+                let b = bare.byte(j)
+                if b == 123u8 { ctx_depth += 1i64 }
+                else if b == 125u8 {
+                    ctx_depth -= 1i64
+                    if ctx_depth == 0i64 {
+                        if !ctx_has_isolated {
+                            errors.push("$rel:$ctx_start_line: `WorkerContext` literal in test must set `isolated: true`")
+                        }
+                        in_ctx = false
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if calls_worker && host_leak_line > 0u64 {
+        errors.push("$rel:$host_leak_line: worker test must not provide `$host_leak_name`; use `std.sim.SimEnvStore, std.sim.SimSysEnv`")
+    }
+}
+
+/// Guard 11: Enforce hermetic `WorkerContext { isolated: true }` and `SimSysEnv` in `shiv_ui` tests.
+pub fn check_hermetic_worker_tests(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let tests_dir = join_path(root, "blood/shiv_ui/tests")
+    if !is_dir(tests_dir) { return errors }
+    let blood_exts: [str; 1] = [".blood"]
+    let files: Vec<str> = []
+    collect_files_rec_exts(tests_dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+    for path in files {
+        let base = (try std.path.file_name(path)).ok() ?? ""
+        if !base.ends_with("_tests.blood") { continue }
+        let rel = std.path.relative(root, path)
+        let text = read_text_opt(path) ?? continue
+        scan_hermetic_worker_test_file(rel, text, mut errors)
+    }
+    errors
+}
+
 /// Run every guardrail check against `root` and return separated `errors` and Phase 6 `debt`.
 pub fn run_all_checks(root: str) -> GuardReport needs { std.sys.Fs } {
     let report = GuardReport {}
@@ -1207,6 +1307,7 @@ pub fn run_all_checks(root: str) -> GuardReport needs { std.sys.Fs } {
     Vec.append_move(mut report.errors, move check_no_unguarded_repair_rename(root))
     Vec.append_move(mut report.errors, move check_worker_cmd_matrix_coverage(root))
     Vec.append_move(mut report.errors, move check_no_stub_queue_handlers(root))
+    Vec.append_move(mut report.errors, move check_hermetic_worker_tests(root))
     Vec.append_move(mut report.errors, move check_private_strings(root))
     check_blood_file_sizes(root, mut report)
     check_blood_folder_shapes(root, mut report)

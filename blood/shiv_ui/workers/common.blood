@@ -2,13 +2,15 @@
 /// Steam userdata lookup, and persistent `activity.json` recording.
 namespace shiv_ui
 
-/// Resolve Deadlock `GamePaths`, honoring `SHIV_GAME_ROOT`, `ctx.game_root`,
-/// `settings.json`'s `game_path_override`, and auto-detection via `shiv_core.locate()`.
+/// Resolve Deadlock `GamePaths`, honoring `SHIV_GAME_ROOT` (unless isolated), `ctx.game_root`,
+/// `settings.json`'s `game_path_override`, and auto-detection via `shiv_core.locate()` (unless isolated).
 pub fn worker_resolve_paths(ctx: WorkerContext) -> Result<shiv_core.GamePaths, str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("SHIV_GAME_ROOT") is .Some(env_root) {
-        let trimmed = env_root.trim()
-        if !trimmed.is_empty() {
-            return try { .Ok(shiv_core.validate_root(trimmed)?) } catch { e => .Err(e.message()) }
+    if !ctx.isolated {
+        if std.sys.Env.var("SHIV_GAME_ROOT") is .Some(env_root) {
+            let trimmed = env_root.trim()
+            if !trimmed.is_empty() {
+                return try { .Ok(shiv_core.validate_root(trimmed)?) } catch { e => .Err(e.message()) }
+            }
         }
     }
     if ctx.game_root is .Some(root) {
@@ -25,6 +27,9 @@ pub fn worker_resolve_paths(ctx: WorkerContext) -> Result<shiv_core.GamePaths, s
                 return try { .Ok(shiv_core.validate_root(trimmed)?) } catch { e => .Err(e.message()) }
             }
         }
+    }
+    if ctx.isolated {
+        return .Err("isolated context has no game_root configured")
     }
     try { .Ok(shiv_core.locate()?) } catch { e => .Err(e.message()) }
 }
@@ -45,6 +50,7 @@ pub fn worker_require_paths(
 
 pub fn worker_effective_settings_path(ctx: WorkerContext) -> Result<str, str> needs { std.sys.Env } {
     if ctx.settings_path is .Some(p) && !p.trim().is_empty() { return .Ok(p.trim().clone()) }
+    if ctx.isolated { return .Err("isolated context has no settings_path configured") }
     match shiv_core.settings_default_path() {
         .Some(p) => .Ok(p)
         .None => .Err("could not determine settings file path")
@@ -53,11 +59,13 @@ pub fn worker_effective_settings_path(ctx: WorkerContext) -> Result<str, str> ne
 
 pub fn worker_effective_cache_dir(ctx: WorkerContext) -> Option<str> needs { std.sys.Env } {
     if ctx.cache_dir is .Some(d) && !d.trim().is_empty() { return .Some(d.trim().clone()) }
+    if ctx.isolated { return .None }
     shiv_core.cache_dir()
 }
 
 pub fn worker_effective_user_dir(ctx: WorkerContext) -> Result<str, str> needs { std.sys.Env } {
     if ctx.user_dir is .Some(d) && !d.trim().is_empty() { return .Ok(d.trim().clone()) }
+    if ctx.isolated { return .Err("isolated context has no user_dir configured") }
     match shiv_core.settings_dir() {
         .Some(d) => .Ok(d)
         .None => .Err("could not determine user config directory")
@@ -70,7 +78,7 @@ pub fn worker_activity_path(ctx: WorkerContext) -> Option<str> needs { std.sys.E
             let dir = shiv_core.path_parent(sp) ?? "."
             .Some(std.path.join(dir, "activity.json"))
         }
-        .Err(_) => shiv_core.activity_default_path()
+        .Err(_) => if ctx.isolated { .None } else { shiv_core.activity_default_path() }
     }
 }
 
@@ -204,6 +212,35 @@ pub fn worker_find_steam_root() -> Option<str> needs { std.sys.Env, std.sys.Fs }
     .None
 }
 
+/// Resolve the active Steam root for `ctx`, never falling back to the host when `ctx.isolated`.
+pub fn worker_find_steam_root_in(ctx: WorkerContext) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if ctx.steam_root is .Some(sr) {
+        let trimmed = sr.trim()
+        if !trimmed.is_empty() {
+            return if shiv_core.is_dir_path(std.path.join(trimmed, "userdata")) {
+                .Some(trimmed.clone())
+            } else {
+                .None
+            }
+        }
+    }
+    if ctx.isolated { return .None }
+    worker_find_steam_root()
+}
+
+/// Discover Steam accounts for `ctx`, never scanning host Steam directories when `ctx.isolated`.
+pub fn worker_discover_steam_accounts(ctx: WorkerContext) -> Vec<shiv_core.SteamAccount> needs { std.sys.Env, std.sys.Fs } {
+    if ctx.steam_root is .Some(sr) {
+        let trimmed = sr.trim()
+        if !trimmed.is_empty() {
+            let dirs: [str; 1] = [trimmed.clone()]
+            return shiv_core.discover_steam_accounts_in(dirs)
+        }
+    }
+    if ctx.isolated { return [] }
+    shiv_core.discover_steam_accounts()
+}
+
 /// Resolve the active Steam3 account ID from explicit override, Settings override, or Steam accounts.
 pub fn worker_resolve_steam_account_id(
     ctx: WorkerContext,
@@ -218,7 +255,7 @@ pub fn worker_resolve_steam_account_id(
             }
         }
     }
-    let accounts = shiv_core.discover_steam_accounts()
+    let accounts = worker_discover_steam_accounts(ctx)
     if !accounts.is_empty() {
         return .Some(accounts[0].account_id)
     }
@@ -230,7 +267,7 @@ pub fn worker_steam_deadlock_user_dir(
     ctx: WorkerContext,
     account_override: Option<u32> = .None,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let .Some(steam_root) = worker_find_steam_root() else { return .None }
+    let .Some(steam_root) = worker_find_steam_root_in(ctx) else { return .None }
     let .Some(acct_id) = worker_resolve_steam_account_id(ctx, account_override) else { return .None }
     let candidate = std.path.join(std.path.join(std.path.join(steam_root, "userdata"), "$acct_id"), shiv_core.LAUNCH_DEADLOCK_APP_ID)
     if shiv_core.is_dir_path(candidate) {
@@ -248,21 +285,21 @@ pub fn worker_steam_localconfig_path(
     ctx: WorkerContext,
     account_override: Option<u32> = .None,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let .Some(steam_root) = worker_find_steam_root() else { return .None }
+    let .Some(steam_root) = worker_find_steam_root_in(ctx) else { return .None }
     let .Some(acct_id) = worker_resolve_steam_account_id(ctx, account_override) else { return .None }
     let p = std.path.join(std.path.join(std.path.join(steam_root, "userdata"), "$acct_id"), "config/localconfig.vdf")
     if shiv_core.is_regular_file(p) { .Some(p) } else { .None }
 }
 
 /// Emit `GameDetected` with live running state, vanilla state, URI handler status, and Steam account label.
-pub fn worker_emit_game_detected(paths: shiv_core.GamePaths, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
-    let accounts = shiv_core.discover_steam_accounts()
+pub fn worker_emit_game_detected(paths: shiv_core.GamePaths, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let accounts = worker_discover_steam_accounts(ctx)
     let steam_lbl = if accounts.is_empty() { "Not detected" } else { accounts[0].display_label() }
     emit(.GameDetected {
         root: paths.root.clone()
         running: shiv_core.running_at(paths.root)
         vanilla: shiv_core.vanilla_is_active(paths)
-        uri_registered: shiv_core.is_uri_handler_registered()
+        uri_registered: if ctx.isolated { false } else { shiv_core.is_uri_handler_registered() }
         steam_label: steam_lbl
     })
 }

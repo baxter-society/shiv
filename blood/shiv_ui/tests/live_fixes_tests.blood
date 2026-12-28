@@ -86,7 +86,8 @@ test "Bug 2: Browse wheel scroll advances rows and LRU eviction drops oldest key
 }
 
 test "Bug 3: Registry.load reads <game_root>/shiv-sources.json and falls back to legacy .shiv/sources.json" {
-    provide { std.sys.Host } {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
         let tmp = std.r#test.TempDir.with_prefix("shiv-reg-path-")?
         defer tmp.close_quiet()
         let gp = shiv_core.GamePaths.from_root(tmp.path())
@@ -217,7 +218,7 @@ test "Bug 9: complock_rebuild_diff reports 0 pending changes when disk matches p
     assert cs.stage_status is .Clean
 
     // Also verify against the real bundled CompLock pack (~150+ entries).
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
         let pack_opt = load_real_complock_pack()
         assert pack_opt is .Some(_)
         let .Some(pack) = pack_opt else { return }
@@ -379,4 +380,114 @@ test "Bug 11 & 12: Crosshair resolution updates layout/pixels and dot is circula
     let dx = (ret_r.x + ret_r.w * 0.5) - (st_r2.x + st_r2.w * 0.5)
     let dy = (ret_r.y + ret_r.h * 0.5) - (st_r2.y + st_r2.h * 0.5)
     assert dx.abs() < 1.0 && dy.abs() < 1.0
+}
+
+test "Hermetic safety: isolated WorkerContext never touches decoy HOME Steam or Deadlock" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-hermetic-decoy-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        let decoy_home = std.path.join(root, "decoy-home")
+        let decoy_data = std.path.join(decoy_home, ".local/share")
+        let decoy_steam = std.path.join(decoy_data, "Steam")
+        let decoy_dl = std.path.join(decoy_steam, "steamapps/common/Deadlock")
+        let decoy_citadel = std.path.join(decoy_dl, "game/citadel")
+        let decoy_addons = std.path.join(decoy_citadel, "addons")
+        let decoy_steam_cfg = std.path.join(decoy_steam, "config")
+        let decoy_ud_cfg = std.path.join(decoy_steam, "userdata/64826869/config")
+        let decoy_xh_cfg = std.path.join(decoy_steam, "userdata/64826869/1422450/remote/cfg")
+        let decoy_apps = std.path.join(decoy_data, "applications")
+
+        std.sys.Fs.make_dir_all(decoy_addons)?
+        std.sys.Fs.make_dir_all(decoy_steam_cfg)?
+        std.sys.Fs.make_dir_all(decoy_ud_cfg)?
+        std.sys.Fs.make_dir_all(decoy_xh_cfg)?
+        std.sys.Fs.make_dir_all(decoy_apps)?
+
+        let gi_path = std.path.join(decoy_citadel, "gameinfo.gi")
+        let vpk_path = std.path.join(decoy_addons, "pak01_dir.vpk")
+        let lu_path = std.path.join(decoy_steam_cfg, "loginusers.vdf")
+        let lc_path = std.path.join(decoy_ud_cfg, "localconfig.vdf")
+        let xh_path = std.path.join(decoy_xh_cfg, "citadel_hero_settings.lst")
+        let desktop_path = std.path.join(decoy_apps, "shiv-uri.desktop")
+
+        let gi_sentinel = "\"GameInfo\" { \"CompLockSentinel\" \"1\" }\n"
+        let vpk_sentinel = "SENTINEL_VPK_DO_NOT_DELETE"
+        let lu_sentinel = "\"users\"\n{\n\t\"76561198025092597\"\n\t{\n\t\t\"AccountName\"\t\t\"decoy\"\n\t\t\"PersonaName\"\t\t\"Decoy\"\n\t\t\"MostRecent\"\t\t\"1\"\n\t}\n}\n"
+        let lc_sentinel = "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"1422450\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"-keep-me\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n"
+        let xh_sentinel = "{ base = { crosshair_color_r = \"123\" } heroes = {} }\n"
+        let desktop_sentinel = "[Desktop Entry]\nName=DecoyShiv\n"
+
+        std.sys.Fs.write(gi_path, std.bytes.of_str(gi_sentinel))?
+        std.sys.Fs.write(vpk_path, std.bytes.of_str(vpk_sentinel))?
+        std.sys.Fs.write(lu_path, std.bytes.of_str(lu_sentinel))?
+        std.sys.Fs.write(lc_path, std.bytes.of_str(lc_sentinel))?
+        std.sys.Fs.write(xh_path, std.bytes.of_str(xh_sentinel))?
+        std.sys.Fs.write(desktop_path, std.bytes.of_str(desktop_sentinel))?
+
+        std.sim.EnvCtrl.set("HOME", decoy_home)
+        std.sim.EnvCtrl.set("XDG_CONFIG_HOME", std.path.join(decoy_home, ".config"))
+        std.sim.EnvCtrl.set("XDG_DATA_HOME", decoy_data)
+        std.sim.EnvCtrl.set("XDG_CACHE_HOME", std.path.join(decoy_home, ".cache"))
+        std.sim.EnvCtrl.set("XDG_STATE_HOME", std.path.join(decoy_home, ".local/state"))
+        std.sim.EnvCtrl.set("XDG_RUNTIME_DIR", std.path.join(decoy_home, "run"))
+
+        let work_root = std.path.join(root, "work")
+        std.sys.Fs.make_dir_all(std.path.join(work_root, "game/citadel/addons"))?
+        std.sys.Fs.make_dir_all(std.path.join(work_root, "game/citadel/cfg"))?
+        std.sys.Fs.write(std.path.join(work_root, "game/citadel/gameinfo.gi"), std.bytes.of_str("\"GameInfo\" {}\n"))?
+        let work_settings = std.path.join(root, "settings.json")
+        let work_cache = std.path.join(root, "cache")
+        let work_user = std.path.join(root, "user")
+        std.sys.Fs.make_dir_all(work_cache)?
+        std.sys.Fs.make_dir_all(work_user)?
+
+        let ctx = WorkerContext {
+            game_root: .Some(work_root)
+            settings_path: .Some(work_settings)
+            cache_dir: .Some(work_cache)
+            user_dir: .Some(work_user)
+            isolated: true
+            allow_http: true
+        }
+        let state = WorkerState.new()
+        defer { state.close() }
+
+        let _ = execute_worker_cmd(.ResetGamePath, mut ctx, mut state) { move _ => {} }
+        assert ctx.game_root is .None
+        assert worker_resolve_paths(ctx) is .Err(_)
+        let _ = execute_worker_cmd(.RescanSteam, mut ctx, mut state) { move _ => {} }
+        let _ = execute_worker_cmd(.ToggleUriHandler { register: false }, mut ctx, mut state) { move _ => {} }
+        let _ = execute_worker_cmd(.DeleteAllMods, mut ctx, mut state) { move _ => {} }
+        let _ = execute_worker_cmd(.RestoreDangerBackup, mut ctx, mut state) { move _ => {} }
+        let _ = execute_worker_cmd(.ResetAllConfigs { account_id: .None }, mut ctx, mut state) { move _ => {} }
+        let _ = execute_worker_cmd(.ApplyCrosshair { cfg: shiv_core.crosshair_default_config() }, mut ctx, mut state) { move _ => {} }
+        let _ = execute_worker_cmd(.WriteLaunchOptionsNow { options: "-overwrite" }, mut ctx, mut state) { move _ => {} }
+
+        assert std.sys.Fs.exists(gi_path)?
+        assert std.sys.Fs.read_text(gi_path)? == gi_sentinel
+        assert std.sys.Fs.exists(vpk_path)?
+        assert std.sys.Fs.read_text(vpk_path)? == vpk_sentinel
+        assert std.sys.Fs.exists(lu_path)?
+        assert std.sys.Fs.read_text(lu_path)? == lu_sentinel
+        assert std.sys.Fs.exists(lc_path)?
+        assert std.sys.Fs.read_text(lc_path)? == lc_sentinel
+        assert std.sys.Fs.exists(xh_path)?
+        assert std.sys.Fs.read_text(xh_path)? == xh_sentinel
+        assert std.sys.Fs.exists(desktop_path)?
+        assert std.sys.Fs.read_text(desktop_path)? == desktop_sentinel
+    }
 }
