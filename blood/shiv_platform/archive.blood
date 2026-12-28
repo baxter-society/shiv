@@ -70,6 +70,78 @@ pub fn list_archive_file(path: str, limits: ArchiveLimits) -> Vec<ArchiveEntry> 
     parse_listing(text)
 }
 
+priv fn is_safe_zip_entry_path(raw: str) -> bool {
+    if raw.is_empty() || raw.starts_with("/") || raw.starts_with("\\") { return false }
+    if raw.len() >= 2u64 && raw.byte(1u64) == 58u8 {
+        let b0 = raw.byte(0u64)
+        if (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) { return false }
+    }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return false }
+    }
+    let norm = raw.replace("\\", "/")
+    let segs = norm.split("/")
+    for i in 0u64..segs.len() {
+        if segs[i] == ".." { return false }
+    }
+    true
+}
+
+priv fn zip_opts_from_limits(data_len: u64, limits: ArchiveLimits) -> zip.Options {
+    let max_arch = if data_len > limits.max_total_bytes { data_len } else { limits.max_total_bytes }
+    zip.Options {
+        max_entries: limits.max_entries
+        max_archive_bytes: max_arch
+        max_entry_bytes: limits.max_total_bytes
+        max_inflated_bytes: limits.max_total_bytes
+        max_inflate_bytes: limits.max_total_bytes
+    }
+}
+
+priv fn map_zip_error(e: zip.Error) -> Error {
+    match e {
+        .TooManyEntries { .. } => .TooManyEntries
+        .ArchiveTooLarge { .. } | .EntryTooLarge { .. } | .AggregateTooLarge { .. } | .InflatedTooLarge { .. } => .TooLarge
+        .Missing => .NotFound
+        .Unsupported { .. } => .Unsupported
+        _ => .Archive
+    }
+}
+
+priv fn zip_list_bytes_pure(data: [u8], limits: ArchiveLimits) -> Vec<ArchiveEntry> fails { Error } {
+    let arch = zip.Archive.from_bytes_with(data, zip_opts_from_limits(data.len(), limits)) catch {
+        e => fail map_zip_error(e),
+    }
+    let ents = arch.entries()
+    let out: Vec<ArchiveEntry> = []
+    for i in 0u64..ents.len() {
+        let ent = ents[i]
+        if !is_safe_zip_entry_path(ent.path) { fail .PathTraversal }
+        out.push(ArchiveEntry {
+            path: ent.path.clone()
+            size: ent.uncompressed_size
+            is_dir: ent.path.ends_with("/")
+        })
+    }
+    out
+}
+
+priv fn zip_extract_entry_bytes_pure(data: [u8], entry_path: str, limits: ArchiveLimits) -> Vec<u8> fails { Error } {
+    if !is_safe_zip_entry_path(entry_path) { fail .PathTraversal }
+    let opts = zip_opts_from_limits(data.len(), limits)
+    let arch = zip.Archive.from_bytes_with(data, opts) catch {
+        e => fail map_zip_error(e),
+    }
+    let ents = arch.entries()
+    for i in 0u64..ents.len() {
+        if !is_safe_zip_entry_path(ents[i].path) { fail .PathTraversal }
+    }
+    arch.bytes(entry_path, opts) catch {
+        e => fail map_zip_error(e),
+    }
+}
+
 pub fn list_archive_bytes(data: [u8], limits: ArchiveLimits) -> Vec<ArchiveEntry> needs { PlatformSys } fails { Error } {
     if limits.max_entries == 0u64 || limits.max_total_bytes == 0u64 { fail .InvalidArg }
     let tok: u64 = 0u64
@@ -81,6 +153,9 @@ pub fn list_archive_bytes(data: [u8], limits: ArchiveLimits) -> Vec<ArchiveEntry
         mut tok,
         mut len,
     )
+    if rc == SHIV_ERR_UNSUPPORTED {
+        return zip_list_bytes_pure(data, limits)?
+    }
     check_code(rc)?
     let text = take_buf_str(tok, len)?
     parse_listing(text)
@@ -133,16 +208,31 @@ pub fn extract_archive_entry_bytes(
         mut tok,
         mut len,
     )
+    if rc == SHIV_ERR_UNSUPPORTED {
+        return zip_extract_entry_bytes_pure(data, entry_path, limits)?
+    }
     check_code(rc)?
     take_buf(tok, len)?
 }
 
 /// Bounded raw-DEFLATE (`-MAX_WBITS`) decompression for CompLock pack parts.
+/// Falls back to pure-Blood `std.compress.deflate.inflate_raw` on platforms without zlib.
 pub fn inflate_raw(src: [u8], max_out: u64) -> Vec<u8> needs { PlatformSys } fails { Error } {
     if max_out == 0u64 { fail .InvalidArg }
     let tok: u64 = 0u64
     let len: u64 = 0u64
     let rc = PlatformSys.zlib_inflate_raw(src, max_out, mut tok, mut len)
+    if rc == SHIV_ERR_UNSUPPORTED {
+        return std.compress.deflate.inflate_raw(src, max_out) catch {
+            e => {
+                let msg = std.text.show(e)
+                if msg.contains("Limit") || msg.contains("TooLarge") {
+                    fail .TooLarge
+                }
+                fail .Archive
+            }
+        }
+    }
     check_code(rc)?
     take_buf(tok, len)?
 }

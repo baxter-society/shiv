@@ -1,0 +1,456 @@
+name: PR Preview Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to attach preview artifacts to (optional; auto-detected from branch if empty)"
+        required: false
+        type: string
+        default: ""
+      platforms:
+        description: "Target platforms to build"
+        required: false
+        type: choice
+        default: "linux-and-windows"
+        options:
+          - linux-and-windows
+          - all
+          - linux
+          - windows
+          - macos
+      publish_to_pr:
+        description: "Publish artifacts to a rolling pr-<N>-preview prerelease and post/update PR comment"
+        required: false
+        type: boolean
+        default: true
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-preview-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.24"
+  BLOOD_LINUX_SHA256: "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"
+  BLOOD_WINDOWS_SHA256: "4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2"
+  BLOOD_MACOS_SHA256: "092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7"
+  WGPU_VERSION: "v29.0.1.1"
+  WGPU_LINUX_SHA256: "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+
+jobs:
+  resolve:
+    name: Resolve target PR & platforms
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'build-preview' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      should_run: ${{ steps.meta.outputs.should_run }}
+      pr_number: ${{ steps.meta.outputs.pr_number }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      run_linux: ${{ steps.meta.outputs.run_linux }}
+      run_windows: ${{ steps.meta.outputs.run_windows }}
+      run_macos: ${{ steps.meta.outputs.run_macos }}
+      publish_to_pr: ${{ steps.meta.outputs.publish_to_pr }}
+      remove_label: ${{ steps.meta.outputs.remove_label }}
+    steps:
+      - name: Determine PR metadata and platform matrix
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_PUBLISH: ${{ inputs.publish_to_pr }}
+          PR_EVENT_NUM: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          pr_num=""
+          commit_sha="$GITHUB_SHA"
+          remove_label="false"
+          publish="true"
+          platforms="linux-and-windows"
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            pr_num="$PR_EVENT_NUM"
+            commit_sha="$PR_HEAD_SHA"
+            remove_label="true"
+            publish="true"
+            platforms="linux-and-windows"
+          else
+            platforms="${INPUT_PLATFORMS:-linux-and-windows}"
+            publish="${INPUT_PUBLISH:-true}"
+            pr_num="${INPUT_PR:-}"
+            if [[ -z "$pr_num" ]]; then
+              pr_num=$(gh pr list --repo "$REPO" --head "$REF_NAME" --state open --json number --jq '.[0].number // ""')
+            fi
+          fi
+
+          if [[ -n "$pr_num" && ! "$pr_num" =~ ^[0-9]+$ ]]; then
+            echo "Invalid PR number: $pr_num" >&2
+            exit 1
+          fi
+
+          if [[ -z "$pr_num" ]]; then
+            publish="false"
+          fi
+
+          run_linux="false"
+          run_windows="false"
+          run_macos="false"
+          case "$platforms" in
+            linux-and-windows) run_linux="true"; run_windows="true" ;;
+            all) run_linux="true"; run_windows="true"; run_macos="true" ;;
+            linux) run_linux="true" ;;
+            windows) run_windows="true" ;;
+            macos) run_macos="true" ;;
+            *) echo "Unknown platforms selection: $platforms" >&2; exit 1 ;;
+          esac
+
+          short_sha="${commit_sha:0:7}"
+          {
+            echo "should_run=true"
+            echo "pr_number=$pr_num"
+            echo "commit_sha=$commit_sha"
+            echo "short_sha=$short_sha"
+            echo "run_linux=$run_linux"
+            echo "run_windows=$run_windows"
+            echo "run_macos=$run_macos"
+            echo "publish_to_pr=$publish"
+            echo "remove_label=$remove_label"
+          } >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build Linux preview (x86_64)
+    needs: resolve
+    if: needs.resolve.outputs.should_run == 'true' && needs.resolve.outputs.run_linux == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang lld pkg-config unzip \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libfontconfig1-dev libharfbuzz-dev \
+            libvulkan-dev libarchive-dev libzstd-dev zlib1g-dev libdbus-1-dev
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/$archive"
+          echo "${BLOOD_LINUX_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.local/blood"
+          chmod +x "$HOME/.local/blood/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Install wgpu-native ${{ env.WGPU_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="wgpu-linux-x86_64-release.zip"
+          url="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/${archive}"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/$archive"
+          echo "${WGPU_LINUX_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$HOME/.local/wgpu-native"
+          unzip -q "$RUNNER_TEMP/$archive" -d "$HOME/.local/wgpu-native"
+
+      - name: Build and package Linux preview
+        env:
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          SHORT_SHA: ${{ needs.resolve.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          chmod +x blood/scripts/ui-cc.sh
+          mkdir -p target
+          BLOOD_HOST_CC=clang BLOOD_CC="$PWD/blood/scripts/ui-cc.sh" \
+            blood build shiv_ui.main --release -o target/shiv
+          strip -o target/shiv-stripped target/shiv
+          label="${PR_NUMBER:+pr${PR_NUMBER}}${PR_NUMBER:-$SHORT_SHA}"
+          pkg="shiv-${label}-linux-x86_64.tar.gz"
+          stage="$RUNNER_TEMP/pkg-linux"
+          mkdir -p "$stage/assets"
+          install -m755 target/shiv-stripped "$stage/shiv"
+          install -m644 "$HOME/.local/wgpu-native/lib/libwgpu_native.so" "$stage/libwgpu_native.so"
+          cp -r blood/shiv_ui/assets "$stage/ui-assets"
+          cp -r blood/shiv_core/assets/. "$stage/assets/"
+          cp -r blood/shiv_repair/assets/. "$stage/assets/"
+          cat > "$stage/shiv-run" << 'EOF'
+          #!/bin/sh
+          set -eu
+          dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          export LD_LIBRARY_PATH="$dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export SHIV_UI_ASSETS_DIR="${SHIV_UI_ASSETS_DIR:-$dir/ui-assets}"
+          export SHIV_ASSETS_DIR="${SHIV_ASSETS_DIR:-$dir/assets}"
+          export SHIV_REPAIR_ASSETS_DIR="${SHIV_REPAIR_ASSETS_DIR:-$dir/assets}"
+          exec "$dir/shiv" "$@"
+          EOF
+          chmod +x "$stage/shiv-run"
+          mkdir -p "$RUNNER_TEMP/dist-linux"
+          tar -czf "$RUNNER_TEMP/dist-linux/$pkg" -C "$stage" shiv libwgpu_native.so ui-assets assets shiv-run
+          (cd "$RUNNER_TEMP/dist-linux" && sha256sum "$pkg" > "$pkg.sha256")
+          ls -lh "$RUNNER_TEMP/dist-linux"
+
+      - name: Upload Linux preview artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-preview-linux
+          path: ${{ runner.temp }}/dist-linux/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows preview (x86_64)
+    needs: resolve
+    if: needs.resolve.outputs.should_run == 'true' && needs.resolve.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $url = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/$archive"
+          $zipPath = Join-Path $env:RUNNER_TEMP $archive
+          Invoke-WebRequest -Uri $url -OutFile $zipPath
+          $got = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $env:BLOOD_WINDOWS_SHA256) {
+            throw "Blood Windows SHA256 mismatch: expected $env:BLOOD_WINDOWS_SHA256, got $got"
+          }
+          $dest = Join-Path $env:RUNNER_TEMP "blood"
+          Expand-Archive -Path $zipPath -DestinationPath $dest -Force
+          $bloodExe = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found inside $archive" }
+          $bloodExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build and package Windows preview
+        env:
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          SHORT_SHA: ${{ needs.resolve.outputs.short_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $devShell = Join-Path $vsPath "Common7\Tools\Launch-VsDevShell.ps1"
+              if (Test-Path $devShell) {
+                & $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+              }
+            }
+          }
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            $llvmBin = "C:\Program Files\LLVM\bin"
+            if (Test-Path $llvmBin) { $env:PATH = "$llvmBin;$env:PATH" }
+          }
+          blood --version
+          blood check kv_parser vpk_parser source2 shiv_platform shiv_api shiv_core shiv_repair shiv_app shiv_ui shiv_tool
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          blood build shiv_ui.main --release -o target/shiv.exe
+
+          $label = if ($env:PR_NUMBER) { "pr$($env:PR_NUMBER)" } else { $env:SHORT_SHA }
+          $pkg = "shiv-$label-windows-x86_64.zip"
+          $stage = Join-Path $env:RUNNER_TEMP "pkg-windows"
+          $dist = Join-Path $env:RUNNER_TEMP "dist-windows"
+          New-Item -ItemType Directory -Force -Path "$stage\assets", $dist | Out-Null
+          Copy-Item "target\shiv.exe" "$stage\shiv.exe" -Force
+          Copy-Item "blood\shiv_ui\assets" "$stage\ui-assets" -Recurse -Force
+          Copy-Item "blood\shiv_core\assets\*" "$stage\assets\" -Recurse -Force
+          Copy-Item "blood\shiv_repair\assets\*" "$stage\assets\" -Recurse -Force
+          @(
+            "Shiv PR preview build ($label, commit $env:SHORT_SHA)"
+            ""
+            "Extract the whole zip folder and run shiv.exe (keep ui-assets\ and assets\ next to it)."
+            "Note: This preview uses Win32/D3D12/DirectWrite with pure-Blood ZIP extraction."
+            ".7z/.rar archives and Discord IPC are Linux-only in this preview."
+          ) | Set-Content -Path "$stage\README.txt" -Encoding utf8
+
+          $zipOut = Join-Path $dist $pkg
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipOut -Force
+          $hash = (Get-FileHash -Path $zipOut -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $pkg" | Set-Content -Path "$zipOut.sha256" -Encoding ascii
+          Get-ChildItem $dist | Format-Table Name, Length
+
+      - name: Upload Windows preview artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-preview-windows
+          path: ${{ runner.temp }}/dist-windows/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS preview (arm64)
+    needs: resolve
+    if: needs.resolve.outputs.should_run == 'true' && needs.resolve.outputs.run_macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/$archive"
+          echo "${BLOOD_MACOS_SHA256}  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.local/blood"
+          chmod +x "$HOME/.local/blood/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Build and package macOS preview
+        env:
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          SHORT_SHA: ${{ needs.resolve.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          blood build shiv_ui.main --release -o target/shiv
+          label="${PR_NUMBER:+pr${PR_NUMBER}}${PR_NUMBER:-$SHORT_SHA}"
+          pkg="shiv-${label}-macos-arm64.tar.gz"
+          stage="$RUNNER_TEMP/pkg-macos"
+          mkdir -p "$stage/assets" "$RUNNER_TEMP/dist-macos"
+          install -m755 target/shiv "$stage/shiv"
+          cp -r blood/shiv_ui/assets "$stage/ui-assets"
+          cp -r blood/shiv_core/assets/. "$stage/assets/"
+          cp -r blood/shiv_repair/assets/. "$stage/assets/"
+          tar -czf "$RUNNER_TEMP/dist-macos/$pkg" -C "$stage" shiv ui-assets assets
+          (cd "$RUNNER_TEMP/dist-macos" && shasum -a 256 "$pkg" > "$pkg.sha256")
+          ls -lh "$RUNNER_TEMP/dist-macos"
+
+      - name: Upload macOS preview artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-preview-macos
+          path: ${{ runner.temp }}/dist-macos/*
+          if-no-files-found: error
+
+  publish-pr-artifacts:
+    name: Attach preview artifacts to PR
+    needs: [resolve, build-linux, build-windows, build-macos]
+    if: >-
+      !failure() &&
+      !cancelled() &&
+      needs.resolve.outputs.should_run == 'true' &&
+      needs.resolve.outputs.publish_to_pr == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Download built preview artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: pr-preview-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish rolling prerelease and update PR comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          COMMIT_SHA: ${{ needs.resolve.outputs.commit_sha }}
+          SHORT_SHA: ${{ needs.resolve.outputs.short_sha }}
+          REMOVE_LABEL: ${{ needs.resolve.outputs.remove_label }}
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          tag="pr-${PR_NUMBER}-preview"
+          title="PR #${PR_NUMBER} Preview (${SHORT_SHA})"
+          release_notes="$RUNNER_TEMP/notes.md"
+          {
+            echo "Manual test builds for PR #${PR_NUMBER} at commit \`${SHORT_SHA}\`."
+            echo ""
+            echo "These prerelease builds are unsigned test artifacts for trying changes before merge."
+            echo ""
+            echo "### SHA-256"
+            echo '```text'
+            cat dist/*.sha256
+            echo '```'
+          } > "$release_notes"
+
+          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${REPO}/git/refs/tags/${tag}" -f sha="$COMMIT_SHA" -F force=true >/dev/null 2>&1 || true
+            gh release edit "$tag" --repo "$REPO" --title "$title" --notes-file "$release_notes" --prerelease
+            gh release upload "$tag" dist/* --repo "$REPO" --clobber
+          else
+            gh release create "$tag" dist/* --repo "$REPO" --target "$COMMIT_SHA" --title "$title" --notes-file "$release_notes" --prerelease
+          fi
+
+          comment_file="$RUNNER_TEMP/pr-comment.md"
+          {
+            echo "<!-- shiv-pr-preview-artifacts -->"
+            echo "### PR Preview Artifacts (\`${SHORT_SHA}\`)"
+            echo ""
+            echo "Pre-release: [\`${tag}\`](https://github.com/${REPO}/releases/tag/${tag})"
+            echo ""
+            echo "| File | Size | SHA-256 |"
+            echo "| --- | --- | --- |"
+            for f in dist/*; do
+              [[ "$f" == *.sha256 ]] && continue
+              name="$(basename "$f")"
+              size="$(du -h "$f" | cut -f1)"
+              sha="$(awk '{print $1}' "${f}.sha256" 2>/dev/null || sha256sum "$f" | awk '{print $1}')"
+              echo "| [\`${name}\`](https://github.com/${REPO}/releases/download/${tag}/${name}) | ${size} | \`${sha:0:16}…\` |"
+            done
+            echo ""
+            echo "- **Linux:** extract tarball and run \`./shiv-run\`."
+            echo "- **Windows:** extract zip and run \`shiv.exe\` (keep \`ui-assets\\\` and \`assets\\\` beside it; pure-Blood ZIP extraction is active)."
+            echo "- Rebuild anytime by adding the \`build-preview\` label or running **Actions -> PR Preview Artifacts**."
+          } > "$comment_file"
+
+          existing_id=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq '.[] | select(.body | contains("<!-- shiv-pr-preview-artifacts -->")) | .id' | tail -n1)
+          if [[ -n "$existing_id" ]]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${existing_id}" -F body=@"$comment_file" >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file "$comment_file"
+          fi
+
+          if [[ "$REMOVE_LABEL" == "true" ]]; then
+            gh pr edit "$PR_NUMBER" --repo "$REPO" --remove-label build-preview || true
+          fi

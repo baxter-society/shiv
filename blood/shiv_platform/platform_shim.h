@@ -18,6 +18,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #if defined(__unix__) || defined(__APPLE__)
 #include <dirent.h>
 #include <fcntl.h>
@@ -58,7 +68,7 @@ extern char **environ;
 #define SHIV_MAX_MEM_ARCHIVE    (512u * 1024u * 1024u)
 #define SHIV_COPY_BUF_BYTES     (64u * 1024u)
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
 #define SHIV_HIDDEN __attribute__((visibility("hidden")))
 #else
 #define SHIV_HIDDEN
@@ -79,5 +89,7 @@ SHIV_HIDDEN void shiv_plat_i_bb_free(ByteBuf *b);
 SHIV_HIDDEN char *shiv_plat_i_cstr(const uint8_t *s, uint64_t len, uint64_t max_len);
 /// Writes all `n` bytes, retrying EINTR. Callers writing to pipes must mask SIGPIPE themselves.
 SHIV_HIDDEN bool shiv_plat_i_write_all(int fd, const uint8_t *buf, size_t n);
+/// Pure scheme validator implemented in platform_shim.c.
+int32_t shiv_plat_validate_url(const uint8_t *url, uint64_t len);
 
 #endif // SHIV_PLATFORM_SHIM_H

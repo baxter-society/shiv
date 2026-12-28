@@ -429,7 +429,9 @@ int32_t shiv_plat_unix_unlink(const uint8_t *path, uint64_t len) {
 
 #else // Windows stubs
 
+#if !defined(_WIN32)
 int32_t shiv_plat_ensure_private_dir(const uint8_t *p, uint64_t l) { (void)p; (void)l; return SHIV_ERR_UNSUPPORTED; }
+#endif
 uint32_t shiv_plat_geteuid(void) { return 0u; }
 int32_t shiv_plat_unix_listen(const uint8_t *p, uint64_t l, uint64_t *o) { (void)p; (void)l; (void)o; return SHIV_ERR_UNSUPPORTED; }
 int32_t shiv_plat_unix_accept(uint64_t l, uint32_t t, uint64_t *o) { (void)l; (void)t; (void)o; return SHIV_ERR_UNSUPPORTED; }
@@ -631,7 +633,7 @@ int32_t shiv_plat_ensure_dir(const uint8_t *path, uint64_t path_len) {
     return rc;
 }
 
-#else
+#elif !defined(_WIN32)
 
 int32_t shiv_plat_write_atomic(const uint8_t *p, uint64_t pl, const uint8_t *d, uint64_t dl) {
     (void)p; (void)pl; (void)d; (void)dl; return SHIV_ERR_UNSUPPORTED;
@@ -732,18 +734,24 @@ extern uint64_t blood_linux_drain_file_drops(uint8_t *out, uint64_t cap) __attri
 
 #if defined(__unix__) || defined(__APPLE__)
 static pthread_mutex_t g_drop_mu = PTHREAD_MUTEX_INITIALIZER;
+#elif defined(_WIN32)
+static SRWLOCK g_drop_mu = SRWLOCK_INIT;
 #endif
 static ByteBuf g_drop_queue = { 0 };
 
 static inline void drop_lock(void) {
 #if defined(__unix__) || defined(__APPLE__)
     pthread_mutex_lock(&g_drop_mu);
+#elif defined(_WIN32)
+    AcquireSRWLockExclusive(&g_drop_mu);
 #endif
 }
 
 static inline void drop_unlock(void) {
 #if defined(__unix__) || defined(__APPLE__)
     pthread_mutex_unlock(&g_drop_mu);
+#elif defined(_WIN32)
+    ReleaseSRWLockExclusive(&g_drop_mu);
 #endif
 }
 

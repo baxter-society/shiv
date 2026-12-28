@@ -718,6 +718,56 @@ pub fn list_vpks_in_archive(
     out
 }
 
+priv fn extract_zip_vpks_pure_blood(
+    archive_path: str,
+    dst_dir: str,
+    limits: shiv_platform.ArchiveLimits,
+) -> Vec<str> needs { std.sys.Fs } fails { InstallError } {
+    let raw = read_regular_bytes_limited(archive_path, limits.max_total_bytes) catch {
+        e => fail .Io { path: archive_path.clone(), detail: e.message() },
+    }
+    let opts = zip.Options {
+        max_entries: limits.max_entries
+        max_archive_bytes: limits.max_total_bytes
+        max_entry_bytes: limits.max_total_bytes
+        max_inflated_bytes: limits.max_total_bytes
+        max_inflate_bytes: limits.max_total_bytes
+    }
+    let arch = zip.Archive.from_bytes_with(raw.view_of(), opts) catch {
+        e => fail .Archive { detail: std.text.show(e) },
+    }
+    let ents = arch.entries()
+    let vpk_names: Vec<str> = []
+    for i in 0u64..ents.len() {
+        let ep = ents[i].path
+        if !is_safe_archive_entry_path(ep) {
+            fail .PathTraversal { path: ep.clone() }
+        }
+        if ep.ends_with("/") { continue }
+        if ascii_lower(ep).ends_with(".vpk") {
+            vpk_names.push(ep.clone())
+        }
+    }
+    if vpk_names.is_empty() {
+        fail .NoVpks
+    }
+    let out: Vec<str> = []
+    for i in 0u64..vpk_names.len() {
+        let ep = vpk_names[i]
+        let bytes = arch.bytes(ep, opts) catch {
+            e => fail .Archive { detail: std.text.show(e) },
+        }
+        let rel = slash_normalize(ep)
+        let full = std.path.join(dst_dir, rel)
+        write_atomic(full, bytes.view_of()) catch {
+            e => fail .Io { path: full.clone(), detail: e.message() },
+        }
+        out.push(full)
+    }
+    out.sort()
+    out
+}
+
 /// Extract all files from `archive_path` into `dst_dir` with bounded limits and
 /// return the sorted absolute paths of all extracted `.vpk` files.
 pub fn extract_archive_vpks(
@@ -739,12 +789,25 @@ pub fn extract_archive_vpks(
         }
         return [dst]
     }
-    let vpk_entries = list_vpks_in_archive(archive_path, limits)?
+    let vpk_entries = match (try list_vpks_in_archive(archive_path, limits)) {
+        .Ok(v) => v
+        .Err(e) => {
+            if kind == .Zip && std.text.show(e).contains("Unsupported") {
+                return extract_zip_vpks_pure_blood(archive_path, dst_dir, limits)?
+            }
+            fail e
+        }
+    }
     if vpk_entries.is_empty() {
         fail .NoVpks
     }
     shiv_platform.extract_archive_all(archive_path, dst_dir, limits) catch {
-        e => fail .Archive { detail: std.text.show(e) },
+        e => {
+            if kind == .Zip && e == .Unsupported {
+                return extract_zip_vpks_pure_blood(archive_path, dst_dir, limits)?
+            }
+            fail .Archive { detail: std.text.show(e) }
+        }
     }
     let out: Vec<str> = []
     for i in 0u64..vpk_entries.len() {

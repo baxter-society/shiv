@@ -25,6 +25,8 @@ typedef struct {
 
 #if defined(__unix__) || defined(__APPLE__)
 static pthread_mutex_t g_buf_mu = PTHREAD_MUTEX_INITIALIZER;
+#elif defined(_WIN32)
+static SRWLOCK g_buf_mu = SRWLOCK_INIT;
 #endif
 static ShivBufSlot g_buf_slots[SHIV_BUF_SLOTS];
 static uint64_t    g_buf_gen = 1u;
@@ -32,12 +34,16 @@ static uint64_t    g_buf_gen = 1u;
 static inline void buf_lock(void) {
 #if defined(__unix__) || defined(__APPLE__)
     pthread_mutex_lock(&g_buf_mu);
+#elif defined(_WIN32)
+    AcquireSRWLockExclusive(&g_buf_mu);
 #endif
 }
 
 static inline void buf_unlock(void) {
 #if defined(__unix__) || defined(__APPLE__)
     pthread_mutex_unlock(&g_buf_mu);
+#elif defined(_WIN32)
+    ReleaseSRWLockExclusive(&g_buf_mu);
 #endif
 }
 
@@ -795,7 +801,7 @@ int32_t shiv_plat_zlib_inflate_raw(
     return shiv_plat_i_buf_store(out.data, (uint64_t)out.len, out_tok, out_len);
 }
 
-#else // Non-Linux stubs for archive/zlib
+#elif !defined(_WIN32) // Non-Linux, non-Windows stubs for archive/zlib
 
 int32_t shiv_plat_archive_list_file(const uint8_t *p, uint64_t pl, uint64_t me, uint64_t mb, uint64_t *ot, uint64_t *ol) {
     (void)p; (void)pl; (void)me; (void)mb; (void)ot; (void)ol; return SHIV_ERR_UNSUPPORTED;
@@ -1227,7 +1233,7 @@ int32_t shiv_plat_clipboard_read(uint64_t *out_tok, uint64_t *out_len) {
     return shiv_plat_i_buf_store(out.data, (uint64_t)out.len, out_tok, out_len);
 }
 
-#else // Non-Linux stubs
+#elif !defined(_WIN32) // Non-Linux, non-Windows stubs
 
 int32_t shiv_plat_open_url(const uint8_t *url, uint64_t len) {
     int32_t v = shiv_plat_validate_url(url, len);

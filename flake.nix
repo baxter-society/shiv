@@ -54,6 +54,7 @@
         "blood/shiv_ui/tests/complock_parity_tests.blood"
         "blood/shiv_ui/tests/crosshair_parity_tests.blood"
         "blood/shiv_ui/tests/i18n_tests.blood"
+        "blood/shiv_ui/tests/live_fixes_tests.blood"
         "blood/shiv_ui/tests/media_runtime_tests.blood"
         "blood/shiv_ui/tests/parity_invariants_tests.blood"
         "blood/shiv_ui/tests/screen_audit_tests.blood"
