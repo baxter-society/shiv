@@ -4,10 +4,8 @@ let
   system = pkgs.stdenv.hostPlatform.system;
   bloodPkg = inputs.blood-nix.packages.${system}.blood;
   bloodLld = bloodPkg.lld;
-  bloodUi = inputs.blood-nix.packages.${system}.blood-ui;
 
   uiLibs = lib.optionals isLinux [
-    bloodUi
     pkgs.fontconfig
     pkgs.freetype
     pkgs.harfbuzz
@@ -18,7 +16,7 @@ let
     pkgs.zlib
     pkgs.libarchive
     pkgs.dbus
-    pkgs.vulkan-loader
+    pkgs.libglvnd
   ];
 
   uiRuntimePath = lib.makeLibraryPath (map lib.getLib uiLibs);
@@ -30,7 +28,7 @@ let
         "-isystem ${lib.getDev pkgs.freetype}/include/freetype2"
         "-DUI_LINUX_HAS_SHELL=1"
         "-DUI_LINUX_HAS_TEXT=1"
-        "-DUI_LINUX_HAS_WGPU=1"
+        "-DUI_LINUX_HAS_GLES=1"
       ]
       ++ map (p: "-isystem ${lib.getDev p}/include") uiLibs
     );
@@ -59,13 +57,11 @@ in
       pkgs.clang
       pkgs.pkg-config
       pkgs.libwebp
-      pkgs.vulkan-tools
     ];
 
   env = {
     BLOOD_NIX_SKILL = "${bloodPkg.skill}";
   } // lib.optionalAttrs isLinux {
-    INCLUDE = "${lib.getDev bloodUi}/include";
     PKG_CONFIG_PATH = uiPkgConfigPath;
     NIX_CFLAGS_COMPILE = uiCFlags;
     NIX_LDFLAGS = uiLdFlags;

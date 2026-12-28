@@ -40,6 +40,12 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #  if defined(UI_LINUX_HAS_WAYLAND_PROTO) && __has_include("third_party/text-input-unstable-v3-client-protocol.h")
 #    define UI_LINUX_HAS_TEXT_INPUT 1
 #  endif
+#  if !defined(UI_LINUX_HAS_GLES) && defined(__linux__) && (!defined(UI_LINUX_HAS_WGPU) || UI_LINUX_HAS_WGPU)
+#    define UI_LINUX_HAS_GLES 1
+#  endif
+#  if !defined(UI_LINUX_HAS_WGPU) && defined(UI_LINUX_HAS_GLES) && UI_LINUX_HAS_GLES
+#    define UI_LINUX_HAS_WGPU 1
+#  endif
 #  if !defined(UI_LINUX_HAS_WGPU) && __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)
 #    define UI_LINUX_HAS_WGPU 1
 #  endif
@@ -59,6 +65,9 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #endif
 #ifndef UI_LINUX_HAS_TEXT_INPUT
 #  define UI_LINUX_HAS_TEXT_INPUT 0
+#endif
+#ifndef UI_LINUX_HAS_GLES
+#  define UI_LINUX_HAS_GLES 0
 #endif
 #ifndef UI_LINUX_HAS_WGPU
 #  define UI_LINUX_HAS_WGPU 0
@@ -130,7 +139,7 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 #define UI_RUN_OVERLAY  0x80u
 // QuadInst.flags, ImageInst.flags and StrokeInst.meta[2]: this bit puts the instance on the overlay layer.
 #define UI_FLAG_OVERLAY 4u
-#define UI_ATLAS_DIM    2048u
+#define UI_ATLAS_DIM    1024u
 // The most pixels a side the Linux host asks a GPU for, in an image or a window.
 #define UI_MAX_IMAGE_DIM 16384u
 #define UI_NO_CLIP      0xFFFFFFFFu
@@ -196,8 +205,8 @@ typedef struct {
     uint32_t      xcb_window;
 } UiSurface;
 
-// GPU (wgpu_linux.c, for shell_linux.c): instanced quads, glyphs, strokes and images through the
-// WGSL port of mac/shaders.metal.inc, into a Vulkan swapchain or an offscreen target.
+// GPU (gles_linux.c, for shell_linux.c): direct-dlopen EGL 1.5 + GLES 3.0 instanced renderer
+// with wl_shm CPU-boot support and blur VRAM trim (eglTerminate + static wl_shm snapshot).
 typedef struct UiGpu UiGpu;
 // Borrowed for this call only, on the presenting thread. Encode additional
 // commands here; the UI host owns submission and the target. Headless only. A hooked draw clears to transparent black.
@@ -207,6 +216,15 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx);
 uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
 
 UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
+// Optional lazy Wayland boot: defers EGL/GLES3 initialization until the first real frame draw.
+UiGpu   *ui_gpu_create_lazy(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
+// Suspends EGL/GLES3 on blur: optionally reads back a premultiplied BGRA8 (Wayland ARGB8888 LE)
+// snapshot into *out_px (caller frees with free()), destroys context/surface, and calls eglTerminate.
+bool     ui_gpu_suspend_to_shm(UiGpu *g, uint8_t **out_px, uint32_t *out_w, uint32_t *out_h, uint32_t *out_stride);
+// Resumes EGL/GLES3 after ui_gpu_suspend_to_shm (no-op if already active).
+bool     ui_gpu_resume(UiGpu *g);
+// Whether EGL/GLES3 is currently initialized and active (false while lazy or suspended).
+bool     ui_gpu_is_active(const UiGpu *g);
 // The most pixels a side this GPU makes an image or a window; UI_MAX_IMAGE_DIM before there is one.
 uint32_t ui_gpu_max_dim(const UiGpu *g);
 // Called once after the native backend chooses an alpha-capable window, before first present.

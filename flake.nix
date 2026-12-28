@@ -16,12 +16,11 @@
 
     runtimeDeps = pkgs:
       nixpkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
-        blood-nix.packages.${pkgs.stdenv.hostPlatform.system}.blood-ui
         zstd
         zlib
         libarchive
         dbus.lib
-        vulkan-loader
+        libglvnd
       ]);
 
     shivPackage = system: let
@@ -135,7 +134,6 @@
           pkgs.python3
           pkgs.just
           pkgs.libwebp
-          pkgs.vulkan-tools
         ];
       };
     });

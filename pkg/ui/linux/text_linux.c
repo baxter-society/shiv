@@ -228,6 +228,27 @@ static bool fc_find_for_char(uint32_t codepoint, FaceFile *out) {
     return true;
 }
 
+// Shared resolved system-face table so gles_text_measure.c reuses text_linux.c's Fontconfig
+// matches instead of repeating FcInit() and 8x FcFontMatch() on startup.
+__attribute__((visibility("hidden")))
+bool blood_linux_text_get_sys_face(const UiText *t, uint32_t slot, char *out_path, size_t out_path_cap, int *out_index) {
+    if (!t || slot >= UI_FACE_USER || !out_path || out_path_cap == 0u || !out_index) return false;
+    if (!t->faces[slot].set) return false;
+    int nw = snprintf(out_path, out_path_cap, "%s", t->faces[slot].path);
+    if (nw <= 0 || (size_t)nw >= out_path_cap) return false;
+    *out_index = t->faces[slot].index;
+    return true;
+}
+
+__attribute__((visibility("hidden")))
+bool blood_linux_text_get_base_fallback(const UiText *t, char *out_path, size_t out_path_cap, int *out_index) {
+    if (!t || t->fallback_count == 0u || !t->fallbacks[0].set || !out_path || out_path_cap == 0u || !out_index) return false;
+    int nw = snprintf(out_path, out_path_cap, "%s", t->fallbacks[0].path);
+    if (nw <= 0 || (size_t)nw >= out_path_cap) return false;
+    *out_index = t->fallbacks[0].index;
+    return true;
+}
+
 static void forget_glyphs(UiText *t) {
     memset(t->glyphs, 0, sizeof(t->glyphs));
     memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);

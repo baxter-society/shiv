@@ -3,12 +3,12 @@
 #
 # Blood clears CPATH/C_INCLUDE_PATH and invokes the C compiler with a sanitized
 # environment. Replay host dev-shell flags, expand `@response-file` arguments,
-# and locate wgpu-native v29 + FreeType + HarfBuzz + libarchive + zlib + libdbus-1.
+# and locate FreeType + HarfBuzz + libarchive + zlib + libdbus-1.
+# EGL/GLES3/wayland-egl are loaded dynamically via dlopen at runtime (zero link deps).
 set -eu
 cc="${BLOOD_HOST_CC:-clang}"
-wgpu="${SHIV_WGPU_PREFIX:-$HOME/.local/wgpu-native}"
 
-flags="${NIX_CFLAGS_COMPILE:-}"
+flags="${NIX_CFLAGS_COMPILE:-} -DUI_LINUX_HAS_GLES=1"
 libs="-larchive -lz -ldbus-1"
 
 if [ -z "${NIX_BUILD_TOP:-}" ]; then
@@ -31,28 +31,6 @@ if [ -z "${NIX_BUILD_TOP:-}" ]; then
             break
         fi
     done
-    for dir in /nix/store/*-mesa-*/lib; do
-        if [ -f "$dir/libvulkan_lvp.so" ] || [ -f "$dir/libvulkan.so.1" ]; then
-            libs="$libs -L$dir"
-            break
-        fi
-    done
-    for dir in /nix/store/*-vulkan-loader-*/lib; do
-        if [ -f "$dir/libvulkan.so.1" ] && file -L "$dir/libvulkan.so.1" | grep -q "64-bit"; then
-            libs="$libs -L$dir -Wl,-rpath,$dir -Wl,--no-as-needed -l:libvulkan.so.1"
-            break
-        fi
-    done
-fi
-
-if [ -n "${SHIV_WGPU_INCLUDE:-}" ] && [ -f "$SHIV_WGPU_INCLUDE/webgpu/webgpu.h" ]; then
-    flags="$flags -DUI_LINUX_HAS_WGPU=1 -isystem $SHIV_WGPU_INCLUDE"
-    if [ -n "${SHIV_WGPU_LIB:-}" ] && [ -d "$SHIV_WGPU_LIB" ]; then
-        libs="$libs -L$SHIV_WGPU_LIB -Wl,-rpath,$SHIV_WGPU_LIB"
-    fi
-elif [ -f "$wgpu/include/webgpu/webgpu.h" ]; then
-    flags="$flags -DUI_LINUX_HAS_WGPU=1 -isystem $wgpu/include"
-    libs="$libs -L$wgpu/lib -Wl,-rpath,$wgpu/lib"
 fi
 
 if command -v pkg-config >/dev/null 2>&1; then

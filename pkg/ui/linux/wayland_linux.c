@@ -9,6 +9,7 @@ UI_LINUX_DEP_LIB("wayland-client");
 #endif
 
 #include <signal.h>
+#include <sys/syscall.h>
 
 #include "protocols/wlr-layer-shell-unstable-v1-client-protocol.h"
 // The host and its standalone smoke driver both build this backend via shell_linux.c.
@@ -35,11 +36,73 @@ typedef struct {
     LinuxShell *shell;
     struct zwlr_layer_shell_v1 *manager;
     struct zwlr_layer_surface_v1 *surface;
+    struct wl_shm *shm;
     LayerRequest request;
     uint32_t requested_w, requested_h;
     bool closed;
+    bool activated;
+    bool pending_activated;
+    bool saw_activated;
+    bool shm_boot_attached;
     char app_id[256]; // from the opening title: later titles do not rename the app
 } WaylandRegistry;
+
+static void shm_buf_release(void *d, struct wl_buffer *b) {
+    (void)d;
+    wl_buffer_destroy(b);
+}
+static const struct wl_buffer_listener shm_buf_l = { .release = shm_buf_release };
+
+extern long syscall(long number, ...);
+
+static bool wayland_attach_shm_frame(
+    LinuxShell *s, WaylandRegistry *reg,
+    const uint8_t *bgra, uint32_t w, uint32_t h, uint32_t stride
+) {
+    if (!s || !reg || !reg->shm || !s->wl_surf || w == 0u || h == 0u) return false;
+    int32_t bs = s->wl_buffer_scale > 0 ? s->wl_buffer_scale : 1;
+    if ((w % (uint32_t)bs) != 0u || (h % (uint32_t)bs) != 0u) return false;
+    uint32_t row_stride = bgra ? stride : (w * 4u);
+    if (row_stride < w * 4u) return false;
+    size_t sz = (size_t)row_stride * (size_t)h;
+    if (sz == 0u || sz > 256u * 1024u * 1024u) return false;
+    int fd = -1;
+#ifdef SYS_memfd_create
+    fd = (int)syscall(SYS_memfd_create, "shiv-wl-shm", 1u /* MFD_CLOEXEC */);
+#endif
+    if (fd < 0) return false;
+    if (ftruncate(fd, (off_t)sz) != 0) { close(fd); return false; }
+    uint8_t *map = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) { close(fd); return false; }
+    if (bgra) {
+        memcpy(map, bgra, sz);
+    } else if (s->is_panel) {
+        memset(map, 0, sz);
+    } else {
+        uint8_t r = s->theme_light ? 236u : 22u;
+        uint8_t g = s->theme_light ? 236u : 22u;
+        uint8_t b = s->theme_light ? 236u : 24u;
+        uint32_t px = 0xFF000000u | ((uint32_t)r << 16u) | ((uint32_t)g << 8u) | (uint32_t)b;
+        uint32_t *dst = (uint32_t *)map;
+        size_t n = (size_t)w * (size_t)h;
+        for (size_t i = 0u; i < n; i++) dst[i] = px;
+    }
+    munmap(map, sz);
+    struct wl_shm_pool *pool = wl_shm_create_pool(reg->shm, fd, (int32_t)sz);
+    close(fd);
+    if (!pool) return false;
+    uint32_t fmt = s->is_panel ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888;
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, (int32_t)w, (int32_t)h, (int32_t)row_stride, fmt);
+    wl_shm_pool_destroy(pool);
+    if (!buf) return false;
+    wl_buffer_add_listener(buf, &shm_buf_l, NULL);
+    wl_surface_attach(s->wl_surf, buf, 0, 0);
+    if (s->wl_comp_ver >= 4u) wl_surface_damage_buffer(s->wl_surf, 0, 0, (int32_t)w, (int32_t)h);
+    else wl_surface_damage(s->wl_surf, 0, 0, (int32_t)(w / (uint32_t)bs), (int32_t)(h / (uint32_t)bs));
+    wl_surface_commit(s->wl_surf);
+    if (s->wl_dpy) (void)wl_display_flush(s->wl_dpy);
+    return true;
+}
 
 static WaylandRegistry *wayland_registry(const LinuxShell *s) {
     return s->wl_reg ? wl_registry_get_user_data(s->wl_reg) : NULL;
@@ -1022,13 +1085,17 @@ static const struct xdg_wm_base_listener wm_l = { .ping = wm_ping };
 static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states) {
     (void)t;
     LinuxShell *s = d;
+    WaylandRegistry *reg = wayland_registry(s);
     s->pending_w = w;
     s->pending_h = h;
     s->pending_full = false;
+    bool pend_act = false;
     const uint32_t *st;
     wl_array_for_each(st, states) {
         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
+        if (*st == XDG_TOPLEVEL_STATE_ACTIVATED) pend_act = true;
     }
+    if (reg) reg->pending_activated = pend_act;
 }
 static void top_close(void *d, struct xdg_toplevel *t) {
     (void)t;
@@ -1043,12 +1110,27 @@ static uint32_t wayland_points(const LinuxShell *s, uint32_t size) {
 
 static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     LinuxShell *s = d;
+    WaylandRegistry *reg = wayland_registry(s);
     xdg_surface_ack_configure(xs, ser);
     // Only a change is news: a configure sent before a fullscreen request repeats the old state.
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
     s->configured = true;
     if (s->pending_w > 0 && s->pending_h > 0) {
         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
+    }
+    if (reg && s->xdg_top && !s->is_panel) {
+        bool was_active = reg->activated;
+        bool now_active = reg->pending_activated;
+        if (now_active) reg->saw_activated = true;
+        reg->activated = now_active;
+        if (reg->saw_activated && was_active && !now_active && s->gpu && ui_gpu_is_active(s->gpu)) {
+            uint8_t *px = NULL;
+            uint32_t pw = 0u, ph = 0u, stride = 0u;
+            if (ui_gpu_suspend_to_shm(s->gpu, &px, &pw, &ph, &stride) && px) {
+                (void)wayland_attach_shm_frame(s, reg, px, pw, ph, stride);
+                free(px);
+            }
+        }
     }
 }
 static const struct xdg_surface_listener surf_l = { .configure = surf_configure };
@@ -1202,6 +1284,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         uint32_t bind_ver = ver < 4u ? ver : 4u;
         s->wl_comp = wl_registry_bind(reg, name, &wl_compositor_interface, bind_ver);
         if (s->wl_comp) s->wl_comp_ver = bind_ver;
+    } else if (strcmp(iface, wl_shm_interface.name) == 0 && !state->shm) {
+        state->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1u);
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0 && !s->xdg_base) {
         s->xdg_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 2u ? ver : 2u);
         if (s->xdg_base) xdg_wm_base_add_listener(s->xdg_base, &wm_l, s);
@@ -1361,6 +1445,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     s->wl_buffer_scale = 0;
     s->wl_scale_pending = false;
     if (s->wl_reg) { wl_registry_destroy(s->wl_reg); s->wl_reg = NULL; }
+    if (reg && reg->shm) { wl_shm_destroy(reg->shm); reg->shm = NULL; }
     free(reg);
     if (s->wl_dpy) { wl_display_disconnect(s->wl_dpy); s->wl_dpy = NULL; }
     if (s->xkb_st) { xkb_state_unref(s->xkb_st); s->xkb_st = NULL; }
@@ -1432,11 +1517,22 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
         if (wl_display_roundtrip(s->wl_dpy) < 0 || reg->closed) goto fail;
     }
     if (!s->configured) goto fail;
+    // Instant CPU wl_shm first-frame map (~6 ms) before Fontconfig or EGL finish initializing.
+    if (ui_shell_core_is_visible(&s->core) && reg->shm && s->wl_buffer_scale > 0) {
+        uint32_t bs = (uint32_t)s->wl_buffer_scale;
+        uint32_t bw = s->w_pt * bs;
+        uint32_t bh = s->h_pt * bs;
+        if (bw > 0u && bh > 0u && bw <= UI_MAX_IMAGE_DIM && bh <= UI_MAX_IMAGE_DIM) {
+            reg->shm_boot_attached = wayland_attach_shm_frame(s, reg, NULL, bw, bh, 0u);
+        }
+    }
     float es = effective_scale(s);
     uint32_t gw = s->w_pt, gh = s->h_pt;
     ui_linux_wayland_gpu_dims(s, es, &gw, &gh, &es);
     UiSurface sd = { .kind = UI_SURFACE_WAYLAND, .display = s->wl_dpy, .wl_surface = s->wl_surf };
-    s->gpu = ui_gpu_create(&sd, gw, gh, es);
+    s->gpu = reg->shm_boot_attached
+        ? ui_gpu_create_lazy(&sd, gw, gh, es)
+        : ui_gpu_create(&sd, gw, gh, es);
     if (!s->gpu) goto fail;
     s->kind = UI_SURFACE_WAYLAND;
     // The size above assumed the largest limit; a smaller one can break its fit to buffer_scale.
