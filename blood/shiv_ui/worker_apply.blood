@@ -684,6 +684,32 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
                 s.browse.detail = .Some(next)
             }
         }
+        .ModDetailHydrated { mod_id, dto } => {
+            if s.browse.detail is .Some(d) && d.mod_dto.id == mod_id {
+                let next = d.clone()
+                next.mod_dto = dto.clone()
+                if next.mod_dto.remote_url.is_none() {
+                    next.mod_dto.remote_url = detail_effective_remote_url(dto)
+                }
+                let gallery: Vec<str> = []
+                for i in 0u64..next.mod_dto.images.len() {
+                    let u = next.mod_dto.images[i].trim()
+                    if !u.is_empty() && gallery.len() < 24u64 {
+                        gallery.push(u)
+                    }
+                }
+                if gallery.is_empty() {
+                    if next.mod_dto.thumbnail_url is .Some(t) && !t.trim().is_empty() {
+                        gallery.push(t.trim())
+                    }
+                }
+                next.gallery = gallery
+                if next.gallery_idx >= next.gallery.len() {
+                    next.gallery_idx = 0u64
+                }
+                s.browse.detail = .Some(next)
+            }
+        }
         .DownloadPickerReady { mod_id, mod_name, files } => {
             s.browse.download_picker = .Some(download_picker_open(
                 mod_id.clone(),
@@ -1119,10 +1145,11 @@ pub fn run_live_window(
             }
         }
 
-        // Trim RAM and off-screen GPU textures once the window has rested unfocused for 3 seconds.
+        // Trim RAM, off-screen GPU textures, and idle GPU context once rested unfocused for 3 seconds.
         if !window_focused && !rest_trimmed && now_ns >= unfocused_since_ns + 3_000_000_000u64 {
             rt.trim_idle_caches()
             trim_offscreen_thumbs(mut sh, mut app.shell, mut requested_thumbs)
+            let _ = shiv_platform.suspend_idle_gpu()
             let _ = shiv_platform.malloc_trim_zero()
             rest_trimmed = true
         }
@@ -1176,6 +1203,19 @@ pub fn run_live_window(
                     should_trim_heap = true
                     apply_worker_event(mut app.shell, .BootCompleted { game_root, catalog_count, installed_count, profile_count })
                 }
+                .ModDetailHydrated { mod_id, dto } => {
+                    let allow_clear_gallery = !dto.is_nsfw || app.shell.browse.revealed_nsfw.contains(dto.id)
+                    if allow_clear_gallery {
+                        let gallery_cap = std.num.min<u64>(dto.images.len(), 12u64)
+                        for gi in 0u64..gallery_cap {
+                            let gurl = dto.images[gi]
+                            if !gurl.is_empty() && shiv_app.is_raster_image_url(gurl) && !app.shell.browse.gallery_slots.contains_str(gurl) {
+                                let _ = rt.dispatch(.FetchPreviewImage { url: gurl.clone(), max_w: 1280u32, max_h: 720u32, fill: false })
+                            }
+                        }
+                    }
+                    apply_worker_event(mut app.shell, .ModDetailHydrated { mod_id, dto })
+                }
                 other => apply_worker_event(mut app.shell, move other)
             }
         }
@@ -1219,7 +1259,7 @@ pub fn run_live_window(
             needs_paint = true
         }
 
-        if needs_paint || scene.wants_frame_now() {
+        if (needs_paint || scene.wants_frame_now()) && (window_focused || !rest_trimmed) {
             let kind = scene.step_host_with(app, mut sh, draw_live_shell)
             let _ = sh.present(mut scene, kind, false)
         }
@@ -1270,19 +1310,22 @@ pub fn run_live_window(
                 worker_fired = true
                 continue
             }
-            had_host_event = true
             if ek == ui.engine.EV_FOCUS {
+                had_host_event = true
                 if !window_focused {
                     force_poll_game = true
                 }
                 window_focused = true
                 rest_trimmed = false
+                scene.invalidate()
             } else if ek == ui.engine.EV_BLUR {
                 if window_focused {
                     window_focused = false
                     unfocused_since_ns = poll_ns
                     rest_trimmed = false
                 }
+            } else {
+                had_host_event = true
             }
         }
         if scene.quit {

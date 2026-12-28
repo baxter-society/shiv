@@ -87,6 +87,7 @@
         buildInputs = runtimeDeps pkgs;
         nativeBuildInputs = nixpkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.pkg-config
+          pkgs.makeWrapper
         ];
         postInstall = nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
           mkdir -p "$out/share/shiv"
@@ -96,6 +97,8 @@
             install -Dm644 ${./packaging/flatpak/io.github.baxter_society.shiv.128.png} \
               "$out/share/icons/hicolor/128x128/apps/io.github.baxter_society.shiv.png"
           fi
+          wrapProgram "$out/bin/shiv" \
+            --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath [pkgs.libarchive pkgs.libglvnd pkgs.wayland]}"
         '';
         meta = with pkgs.lib; {
           description = "Native Deadlock mod manager written in Blood";

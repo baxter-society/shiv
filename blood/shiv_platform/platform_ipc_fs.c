@@ -821,6 +821,22 @@ int32_t shiv_plat_malloc_trim_zero(void) {
 }
 
 #if defined(__linux__)
+extern void blood_linux_suspend_active_gpu(void) __attribute__((weak));
+#endif
+
+int32_t shiv_plat_suspend_idle_gpu(void) {
+#if defined(__linux__)
+    if (blood_linux_suspend_active_gpu) {
+        blood_linux_suspend_active_gpu();
+        return 1;
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+#if defined(__linux__)
 static uint64_t parse_proc_kb_line(const char *buf, const char *key) {
     size_t klen = strlen(key);
     const char *p = buf;

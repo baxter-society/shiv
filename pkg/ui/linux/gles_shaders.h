@@ -926,6 +926,11 @@ typedef ptrdiff_t    GLintptr;
 #define GL_ARRAY_BUFFER                0x8892
 #define GL_STREAM_DRAW                 0x88E0
 #define GL_FRAMEBUFFER                 0x8D40
+#define GL_READ_FRAMEBUFFER            0x8CA8
+#define GL_DRAW_FRAMEBUFFER            0x8CA9
+#define GL_BACK                        0x0405
+#define GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING 0x8210
+#define GL_SRGB                        0x8C40
 #define GL_COLOR_ATTACHMENT0           0x8CE0
 #define GL_FRAMEBUFFER_COMPLETE        0x8CD5
 #define GL_VERTEX_SHADER               0x8B31
@@ -933,7 +938,12 @@ typedef ptrdiff_t    GLintptr;
 #define GL_COMPILE_STATUS              0x8B81
 #define GL_LINK_STATUS                 0x8B82
 #define GL_INFO_LOG_LENGTH             0x8B84
+#define GL_VENDOR                      0x1F00
+#define GL_RENDERER                    0x1F01
+#define GL_VERSION                     0x1F02
 #define GL_EXTENSIONS                  0x1F03
+#define GL_PROGRAM_BINARY_LENGTH       0x8741
+#define GL_PROGRAM_BINARY_RETRIEVABLE_HINT 0x8257
 
 typedef struct {
     bool        loaded;
@@ -1001,6 +1011,8 @@ typedef struct {
     void (*glDeleteFramebuffers)(GLsizei, const GLuint *);
     void (*glBindFramebuffer)(GLenum, GLuint);
     void (*glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+    void (*glGetFramebufferAttachmentParameteriv)(GLenum, GLenum, GLenum, GLint *);
+    void (*glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
     GLenum (*glCheckFramebufferStatus)(GLenum);
     GLuint (*glCreateShader)(GLenum);
     void (*glShaderSource)(GLuint, GLsizei, const GLchar *const *, const GLint *);
@@ -1015,6 +1027,10 @@ typedef struct {
     void (*glGetProgramInfoLog)(GLuint, GLsizei, GLsizei *, GLchar *);
     void (*glDeleteProgram)(GLuint);
     void (*glUseProgram)(GLuint);
+    void (*glProgramParameteri)(GLuint, GLenum, GLint);
+    void (*glGetProgramBinary)(GLuint, GLsizei, GLsizei *, GLenum *, void *);
+    void (*glProgramBinary)(GLuint, GLenum, const void *, GLsizei);
+    void (*glReleaseShaderCompiler)(void);
     GLint (*glGetUniformLocation)(GLuint, const GLchar *);
     void (*glUniform1i)(GLint, GLint);
     void (*glUniform1f)(GLint, GLfloat);

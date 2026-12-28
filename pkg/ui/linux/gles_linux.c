@@ -30,6 +30,7 @@ extern uint32_t blood_linux_shape_layer_glyphs(UiText *text, const TextRun *runs
 
 static pthread_mutex_t g_api_mu = PTHREAD_MUTEX_INITIALIZER;
 static GlesApi         g_api = { 0 };
+#include "gles_prog_cache.h"
 
 static void *gl_sym(const char *name) {
     void *p = dlsym(g_api.gl_so, name);
@@ -39,23 +40,17 @@ static void *gl_sym(const char *name) {
 
 static bool load_gles_api(void) {
     pthread_mutex_lock(&g_api_mu);
-    if (g_api.loaded) {
-        pthread_mutex_unlock(&g_api_mu);
-        return true;
-    }
+    if (g_api.loaded) { pthread_mutex_unlock(&g_api_mu); return true; }
     void *egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
     void *gl = dlopen("libGLESv2.so.2", RTLD_LAZY | RTLD_LOCAL);
     if (!egl || !gl) {
         fprintf(stderr, "ui gles: dlopen failed (%s)\n", dlerror());
         if (egl) dlclose(egl);
         if (gl) dlclose(gl);
-        pthread_mutex_unlock(&g_api_mu);
-        return false;
+        pthread_mutex_unlock(&g_api_mu); return false;
     }
-    g_api.egl_so = egl;
-    g_api.gl_so = gl;
+    g_api.egl_so = egl; g_api.gl_so = gl;
     g_api.wl_egl_so = dlopen("libwayland-egl.so.1", RTLD_LAZY | RTLD_LOCAL);
-
     #define LOAD_EGL(field, sym) g_api.field = dlsym(egl, sym)
     LOAD_EGL(getDisplay, "eglGetDisplay"); LOAD_EGL(getPlatformDisplay, "eglGetPlatformDisplay");
     LOAD_EGL(initialize, "eglInitialize"); LOAD_EGL(terminate, "eglTerminate");
@@ -83,26 +78,18 @@ static bool load_gles_api(void) {
     LG(glTexParameteri); LG(glTexImage2D); LG(glTexSubImage2D); LG(glGenBuffers); LG(glDeleteBuffers); LG(glBindBuffer); LG(glBufferData); LG(glBufferSubData);
     LG(glGenVertexArrays); LG(glDeleteVertexArrays); LG(glBindVertexArray); LG(glEnableVertexAttribArray); LG(glVertexAttribPointer);
     LG(glVertexAttribIPointer); LG(glVertexAttribDivisor); LG(glDrawArraysInstanced); LG(glDrawArrays); LG(glGenFramebuffers);
-    LG(glDeleteFramebuffers); LG(glBindFramebuffer); LG(glFramebufferTexture2D); LG(glCheckFramebufferStatus); LG(glCreateShader);
+    LG(glDeleteFramebuffers); LG(glBindFramebuffer); LG(glFramebufferTexture2D); LG(glGetFramebufferAttachmentParameteriv); LG(glBlitFramebuffer); LG(glCheckFramebufferStatus); LG(glCreateShader);
     LG(glShaderSource); LG(glCompileShader); LG(glGetShaderiv); LG(glGetShaderInfoLog); LG(glDeleteShader); LG(glCreateProgram);
     LG(glAttachShader); LG(glLinkProgram); LG(glGetProgramiv); LG(glGetProgramInfoLog); LG(glDeleteProgram); LG(glUseProgram);
+    LG(glProgramParameteri); LG(glGetProgramBinary); LG(glProgramBinary); LG(glReleaseShaderCompiler);
     LG(glGetUniformLocation); LG(glUniform1i); LG(glUniform1f); LG(glUniform1ui); LG(glUniform2f); LG(glGetString);
     #undef LG
-
-    bool ok = g_api.initialize && g_api.terminate && g_api.bindAPI && g_api.chooseConfig &&
-              g_api.createContext && g_api.destroyContext && g_api.createWindowSurface &&
-              g_api.destroySurface && g_api.makeCurrent && g_api.swapBuffers &&
-              g_api.glDrawArraysInstanced && g_api.glVertexAttribIPointer &&
-              g_api.glVertexAttribDivisor && g_api.glGenVertexArrays && g_api.glGenFramebuffers &&
+    bool ok = g_api.initialize && g_api.terminate && g_api.bindAPI && g_api.chooseConfig && g_api.createContext && g_api.destroyContext &&
+              g_api.createWindowSurface && g_api.destroySurface && g_api.makeCurrent && g_api.swapBuffers && g_api.glDrawArraysInstanced &&
+              g_api.glVertexAttribIPointer && g_api.glVertexAttribDivisor && g_api.glGenVertexArrays && g_api.glGenFramebuffers &&
               g_api.glTexSubImage2D && g_api.glCreateProgram && g_api.glGetUniformLocation;
-    if (!ok) {
-        fprintf(stderr, "ui gles: missing required EGL/GLES3 symbols\n");
-        pthread_mutex_unlock(&g_api_mu);
-        return false;
-    }
-    g_api.loaded = true;
-    pthread_mutex_unlock(&g_api_mu);
-    return true;
+    if (!ok) { fprintf(stderr, "ui gles: missing required EGL/GLES3 symbols\n"); pthread_mutex_unlock(&g_api_mu); return false; }
+    g_api.loaded = true; pthread_mutex_unlock(&g_api_mu); return true;
 }
 
 // ---- Sizing (tight initial staging buffers, growing on demand) ----
@@ -141,6 +128,7 @@ struct UiGpu {
     bool        theme_light;
     bool        active;       // EGL/GLES3 currently initialized
     bool        srgb_target;  // hardware sRGB write active on active target
+    bool        use_srgb_fbo; // draw to GL_SRGB8_ALPHA8 FBO + glBlitFramebuffer when FB0 reports GL_LINEAR
     bool        use_lin_fbo;  // fallback: draw to RGBA16F and blit with lin2srgb()
     bool        has_srgb_ctrl;
     bool        buffer_preserved;
@@ -255,7 +243,7 @@ static GLuint compile_shader(GLenum type, const char *a, const char *b) {
     return s;
 }
 
-static GLuint link_program(const char *vs_src, const char *fs_pre, const char *fs_body) {
+static GLuint link_program(const char *vs_src, const char *fs_pre, const char *fs_body, bool retrievable) {
     GLuint vs = compile_shader(GL_VERTEX_SHADER, vs_src, NULL);
     GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fs_pre, fs_body);
     if (!vs || !fs) {
@@ -264,6 +252,9 @@ static GLuint link_program(const char *vs_src, const char *fs_pre, const char *f
         return 0u;
     }
     GLuint p = g_api.glCreateProgram();
+    if (retrievable && g_api.glProgramParameteri) {
+        g_api.glProgramParameteri(p, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, 1);
+    }
     g_api.glAttachShader(p, vs);
     g_api.glAttachShader(p, fs);
     g_api.glLinkProgram(p);
@@ -282,8 +273,13 @@ static GLuint link_program(const char *vs_src, const char *fs_pre, const char *f
     return p;
 }
 
-static bool init_prog(GlesProg *out, const char *vs, const char *fs_body, const char *tex_uni) {
-    out->prog = link_program(vs, UI_GLES_COMMON_DECLS, fs_body);
+static bool init_prog(GlesProg *out, GlesProgCache *cache, const char *vs, const char *fs_body, const char *tex_uni) {
+    uint64_t sh = sgpc_src_hash(vs, UI_GLES_COMMON_DECLS, fs_body);
+    out->prog = cache ? sgpc_try_load_prog(cache, sh) : 0u;
+    if (!out->prog) {
+        out->prog = link_program(vs, UI_GLES_COMMON_DECLS, fs_body, cache != NULL);
+        if (out->prog && cache) sgpc_put(cache, sh, out->prog);
+    }
     if (!out->prog) return false;
     out->u_vp = g_api.glGetUniformLocation(out->prog, "u_viewport_pt");
     out->u_scale = g_api.glGetUniformLocation(out->prog, "u_scale");
@@ -293,6 +289,16 @@ static bool init_prog(GlesProg *out, const char *vs, const char *fs_body, const 
     g_api.glUseProgram(out->prog);
     if (out->u_clips >= 0) g_api.glUniform1i(out->u_clips, 0);
     if (out->u_tex >= 0) g_api.glUniform1i(out->u_tex, 1);
+    return true;
+}
+
+static bool ensure_blit_prog(UiGpu *g) {
+    if (g->blit_prog) return true;
+    g->blit_prog = link_program(UI_GLES_BLIT_VS, UI_GLES_BLIT_FS, NULL, false);
+    if (!g->blit_prog) return false;
+    g->blit_u_src = g_api.glGetUniformLocation(g->blit_prog, "u_src");
+    g_api.glUseProgram(g->blit_prog);
+    if (g->blit_u_src >= 0) g_api.glUniform1i(g->blit_u_src, 0);
     return true;
 }
 
@@ -312,7 +318,7 @@ static bool ensure_fbo(UiGpu *g, uint32_t w, uint32_t h) {
     g_api.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->fbo_tex, 0);
     GLenum st = g_api.glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (st != GL_FRAMEBUFFER_COMPLETE && !g->use_lin_fbo) {
-        g->use_lin_fbo = true;
+        g->use_srgb_fbo = false; g->use_lin_fbo = true;
         g_api.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_HALF_FLOAT, NULL);
         st = g_api.glCheckFramebufferStatus(GL_FRAMEBUFFER);
     }
@@ -395,9 +401,7 @@ static void teardown_egl_and_gl(UiGpu *g, bool save_images);
 static bool init_egl_and_gl(UiGpu *g) {
     if (g->active) return true;
     if (!load_gles_api()) return false;
-
-    EGLDisplay cands[12];
-    uint32_t ncands = 0u;
+    EGLDisplay cands[12]; uint32_t ncands = 0u;
     if (g->headless) {
         ncands = list_headless_displays(cands, 12u);
     } else if (g->surf_desc.kind == UI_SURFACE_WAYLAND && g->surf_desc.display && g->surf_desc.wl_surface) {
@@ -548,10 +552,17 @@ static bool init_egl_and_gl(UiGpu *g) {
     g->wl_egl_win = wl_win;
 
     const char *gl_exts = g_api.glGetString ? (const char *)g_api.glGetString(GL_EXTENSIONS) : NULL;
+    bool fb0_srgb = false;
+    if (!g->headless && srgb_granted && g_api.glGetFramebufferAttachmentParameteriv) {
+        GLint enc = 0;
+        g_api.glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK, GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING, &enc);
+        fb0_srgb = (enc == GL_SRGB);
+    }
     g->has_srgb_ctrl = has_ext(gl_exts, "GL_EXT_sRGB_write_control");
-    g->srgb_target = srgb_granted;
-    g->use_lin_fbo = (!g->headless && !srgb_granted);
-    if (g->headless) g->srgb_target = true;
+    bool need_fbo = (!g->headless && !fb0_srgb);
+    g->use_srgb_fbo = need_fbo && (g_api.glBlitFramebuffer != NULL);
+    g->use_lin_fbo = need_fbo && !g->use_srgb_fbo;
+    g->srgb_target = (g->headless || fb0_srgb || g->use_srgb_fbo);
 
     GLint mts = 0;
     g_api.glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mts);
@@ -563,19 +574,22 @@ static bool init_egl_and_gl(UiGpu *g) {
     compute_px_dims(g, &g->px_w, &g->px_h);
     if (g->wl_egl_win) g_api.wl_egl_window_resize(g->wl_egl_win, (int)g->px_w, (int)g->px_h, 0, 0);
 
-    if (!init_prog(&g->quad_p, UI_GLES_QUAD_VS, UI_GLES_QUAD_FS_BODY, NULL) ||
-        !init_prog(&g->vib_p, UI_GLES_QUAD_VS, UI_GLES_VIBRANCY_FS_BODY, NULL) ||
-        !init_prog(&g->glyph_p, UI_GLES_GLYPH_VS, UI_GLES_GLYPH_FS_BODY, "u_atlas") ||
-        !init_prog(&g->stroke_p, UI_GLES_STROKE_VS, UI_GLES_STROKE_FS_BODY, NULL) ||
-        !init_prog(&g->image_p, UI_GLES_IMAGE_VS, UI_GLES_IMAGE_FS_BODY, "u_image") ||
-        !init_prog(&g->tri_p, UI_GLES_TRI_VS, UI_GLES_TRI_FS_BODY, NULL)) {
-        goto fail;
-    }
-    g->blit_prog = link_program(UI_GLES_BLIT_VS, UI_GLES_BLIT_FS, NULL);
-    if (!g->blit_prog) goto fail;
-    g->blit_u_src = g_api.glGetUniformLocation(g->blit_prog, "u_src");
-    g_api.glUseProgram(g->blit_prog);
-    if (g->blit_u_src >= 0) g_api.glUniform1i(g->blit_u_src, 0);
+    GlesProgCache pcache;
+    uint64_t dhash = sgpc_driver_hash(
+        g_api.glGetString ? (const char *)g_api.glGetString(GL_VENDOR) : "",
+        g_api.glGetString ? (const char *)g_api.glGetString(GL_RENDERER) : "",
+        g_api.glGetString ? (const char *)g_api.glGetString(GL_VERSION) : "");
+    sgpc_load(&pcache, dhash);
+    bool progs_ok = init_prog(&g->quad_p, &pcache, UI_GLES_QUAD_VS, UI_GLES_QUAD_FS_BODY, NULL) &&
+        init_prog(&g->vib_p, &pcache, UI_GLES_QUAD_VS, UI_GLES_VIBRANCY_FS_BODY, NULL) &&
+        init_prog(&g->glyph_p, &pcache, UI_GLES_GLYPH_VS, UI_GLES_GLYPH_FS_BODY, "u_atlas") &&
+        init_prog(&g->stroke_p, &pcache, UI_GLES_STROKE_VS, UI_GLES_STROKE_FS_BODY, NULL) &&
+        init_prog(&g->image_p, &pcache, UI_GLES_IMAGE_VS, UI_GLES_IMAGE_FS_BODY, "u_image") &&
+        init_prog(&g->tri_p, &pcache, UI_GLES_TRI_VS, UI_GLES_TRI_FS_BODY, NULL);
+    if (progs_ok && pcache.dirty) sgpc_save(&pcache);
+    sgpc_free(&pcache);
+    if (g_api.glReleaseShaderCompiler) g_api.glReleaseShaderCompiler();
+    if (!progs_ok || (g->use_lin_fbo && !ensure_blit_prog(g))) goto fail;
 
     g_api.glGenVertexArrays(1, &g->vao_quad); g_api.glGenVertexArrays(1, &g->vao_glyph);
     g_api.glGenVertexArrays(1, &g->vao_stroke); g_api.glGenVertexArrays(1, &g->vao_image);
@@ -595,7 +609,7 @@ static bool init_egl_and_gl(UiGpu *g) {
 
     ensure_clip_tex(g, g->clip_cap);
 
-    if ((g->headless || g->use_lin_fbo) && !ensure_fbo(g, g->px_w, g->px_h)) goto fail;
+    if ((g->headless || g->use_srgb_fbo || g->use_lin_fbo) && !ensure_fbo(g, g->px_w, g->px_h)) goto fail;
 
     // Restore any images saved across blur eglTerminate suspend.
     for (uint32_t i = 0u; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) {
@@ -657,18 +671,15 @@ static void teardown_egl_and_gl(UiGpu *g, bool save_images) {
     if (g->clip_tex) { g_api.glDeleteTextures(1, &g->clip_tex); g->clip_tex = 0u; g->clip_tex_rows = 0u; }
     if (g->atlas_tex) { g_api.glDeleteTextures(1, &g->atlas_tex); g->atlas_tex = 0u; }
     GLuint bufs[5] = { g->vbo_quad, g->vbo_glyph, g->vbo_stroke, g->vbo_image, g->vbo_tri };
-    g_api.glDeleteBuffers(5, bufs);
-    g->vbo_quad = g->vbo_glyph = g->vbo_stroke = g->vbo_image = g->vbo_tri = 0u;
+    g_api.glDeleteBuffers(5, bufs); g->vbo_quad = g->vbo_glyph = g->vbo_stroke = g->vbo_image = g->vbo_tri = 0u;
     GLuint vaos[6] = { g->vao_quad, g->vao_glyph, g->vao_stroke, g->vao_image, g->vao_tri, g->vao_blit };
-    g_api.glDeleteVertexArrays(6, vaos);
-    g->vao_quad = g->vao_glyph = g->vao_stroke = g->vao_image = g->vao_tri = g->vao_blit = 0u;
+    g_api.glDeleteVertexArrays(6, vaos); g->vao_quad = g->vao_glyph = g->vao_stroke = g->vao_image = g->vao_tri = g->vao_blit = 0u;
     if (g->quad_p.prog) g_api.glDeleteProgram(g->quad_p.prog); if (g->vib_p.prog) g_api.glDeleteProgram(g->vib_p.prog);
     if (g->glyph_p.prog) g_api.glDeleteProgram(g->glyph_p.prog); if (g->stroke_p.prog) g_api.glDeleteProgram(g->stroke_p.prog);
     if (g->image_p.prog) g_api.glDeleteProgram(g->image_p.prog); if (g->tri_p.prog) g_api.glDeleteProgram(g->tri_p.prog);
     if (g->blit_prog) g_api.glDeleteProgram(g->blit_prog);
-    memset(&g->quad_p, 0, sizeof(GlesProg)); memset(&g->vib_p, 0, sizeof(GlesProg));
-    memset(&g->glyph_p, 0, sizeof(GlesProg)); memset(&g->stroke_p, 0, sizeof(GlesProg));
-    memset(&g->image_p, 0, sizeof(GlesProg)); memset(&g->tri_p, 0, sizeof(GlesProg));
+    memset(&g->quad_p, 0, sizeof(GlesProg)); memset(&g->vib_p, 0, sizeof(GlesProg)); memset(&g->glyph_p, 0, sizeof(GlesProg));
+    memset(&g->stroke_p, 0, sizeof(GlesProg)); memset(&g->image_p, 0, sizeof(GlesProg)); memset(&g->tri_p, 0, sizeof(GlesProg));
     g->blit_prog = 0u;
     if (g->dpy != EGL_NO_DISPLAY) {
         g_api.makeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -678,8 +689,7 @@ static void teardown_egl_and_gl(UiGpu *g, bool save_images) {
         g_api.terminate(g->dpy);
     }
     g->dpy = EGL_NO_DISPLAY; g->ctx = EGL_NO_CONTEXT; g->egl_surf = EGL_NO_SURFACE; g->wl_egl_win = NULL;
-    g->prev_clip_count = 0u;
-    g->active = false;
+    g->prev_clip_count = 0u; g->active = false;
 }
 
 static UiGpu *alloc_gpu(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -811,14 +821,11 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
     compute_px_dims(g, &g->px_w, &g->px_h);
     if (g->active) {
         if (g->wl_egl_win) g_api.wl_egl_window_resize(g->wl_egl_win, (int)g->px_w, (int)g->px_h, 0, 0);
-        if (g->headless || g->use_lin_fbo) ensure_fbo(g, g->px_w, g->px_h);
+        if (g->headless || g->use_srgb_fbo || g->use_lin_fbo) ensure_fbo(g, g->px_w, g->px_h);
     }
 }
 
-void ui_gpu_retire_swapchain(UiGpu *g) {
-    if (!g || g->headless || !g->active) return;
-    teardown_egl_and_gl(g, true);
-}
+void ui_gpu_retire_swapchain(UiGpu *g) { (void)g; }
 
 bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
     if (!g || !g->text) return false;
@@ -1319,7 +1326,7 @@ uint64_t ui_gpu_render_scene(
     if (gn) upload_vbo(g->vbo_glyph, g->glyphs, (size_t)gn * sizeof(GlyphInst));
 
     compute_px_dims(g, &g->px_w, &g->px_h);
-    bool use_fbo = g->headless || g->use_lin_fbo;
+    bool use_fbo = g->headless || g->use_srgb_fbo || g->use_lin_fbo;
     if (use_fbo) {
         if (!ensure_fbo(g, g->px_w, g->px_h)) return 0uLL;
         g_api.glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
@@ -1366,6 +1373,7 @@ uint64_t ui_gpu_render_scene(
     bool presented = true;
     if (!g->headless) {
         if (g->use_lin_fbo) {
+            if (!ensure_blit_prog(g)) return 0uLL;
             g_api.glBindFramebuffer(GL_FRAMEBUFFER, 0u);
             if (g->has_srgb_ctrl) g_api.glDisable(GL_FRAMEBUFFER_SRGB_EXT);
             g_api.glDisable(GL_BLEND);
@@ -1375,6 +1383,11 @@ uint64_t ui_gpu_render_scene(
             g_api.glBindTexture(GL_TEXTURE_2D, g->fbo_tex);
             g_api.glBindVertexArray(g->vao_blit);
             g_api.glDrawArrays(GL_TRIANGLES, 0, 3);
+        } else if (g->use_srgb_fbo) {
+            g_api.glBindFramebuffer(GL_READ_FRAMEBUFFER, g->fbo); g_api.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0u);
+            if (g->has_srgb_ctrl) g_api.glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+            g_api.glBlitFramebuffer(0, 0, (GLint)g->px_w, (GLint)g->px_h, 0, 0, (GLint)g->px_w, (GLint)g->px_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            g_api.glBindFramebuffer(GL_FRAMEBUFFER, 0u);
         }
         presented = g_api.swapBuffers(g->dpy, g->egl_surf) == EGL_TRUE;
         if (presented) g->frames_presented++;

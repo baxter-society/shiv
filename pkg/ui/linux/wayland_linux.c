@@ -1119,18 +1119,9 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
     }
     if (reg && s->xdg_top && !s->is_panel) {
-        bool was_active = reg->activated;
         bool now_active = reg->pending_activated;
         if (now_active) reg->saw_activated = true;
         reg->activated = now_active;
-        if (reg->saw_activated && was_active && !now_active && s->gpu && ui_gpu_is_active(s->gpu)) {
-            uint8_t *px = NULL;
-            uint32_t pw = 0u, ph = 0u, stride = 0u;
-            if (ui_gpu_suspend_to_shm(s->gpu, &px, &pw, &ph, &stride) && px) {
-                (void)wayland_attach_shm_frame(s, reg, px, pw, ph, stride);
-                free(px);
-            }
-        }
     }
 }
 static const struct xdg_surface_listener surf_l = { .configure = surf_configure };
