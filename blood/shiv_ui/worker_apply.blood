@@ -310,9 +310,14 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
                 items
             })
         }
-        .ThumbDecoded { url, rgba, w, h } => {
-            let img = shiv_app.RgbaImage { width: w, height: h, rgba }
-            s.browse.thumb_cache.insert(url, img)
+        .ThumbDecoded { url, rgba, w, h, obscured } => {
+            if !obscured {
+                let img = shiv_app.RgbaImage { width: w, height: h, rgba }
+                s.browse.thumb_cache.insert(url, img)
+            }
+            s.browse.row_rev += 1u64
+        }
+        .PreviewImageDecoded { .. } | .HeroIconDecoded { .. } => {
             s.browse.row_rev += 1u64
         }
         .QueueProgress { id, title, subtitle, progress, status, error_detail } => {
@@ -677,18 +682,16 @@ priv fn queue_visible_browse_thumbs(
     }
 }
 
-/// Run the live desktop GPU window with bounded per-frame worker execution and non-blocking
-/// IPC / BuilderBridge / Discord RPC polling.
-/// Note: Blood v0.0.24 rejects `scope { fork { run_worker_loop(...) } }` with `worker_violation`
-/// because `std.sys.Host` wraps non-`shareable` stdlib `extern service`s; `run_worker_loop` and
-/// `make_worker_channels` remain ready for dedicated-thread adoption once `std.sys.Host` is `shareable`.
+/// Run the live desktop GPU window with dedicated background OS worker threads
+/// (`core_worker` + `media_worker`), non-blocking event draining, lazy animated WebP
+/// CompLock playback, and GPU texture trimming on screen/modal transitions.
 pub fn run_live_window(
     move initial: ShellState,
     vw: f32,
     vh: f32,
     ctx: WorkerContext = WorkerContext.default_live(),
     initial_uri: Option<str> = .None,
-) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, ui.WindowHost, shiv_platform.PlatformSys } {
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Threads, ui.WindowHost, shiv_platform.PlatformSys } {
     let p = initial.palette()
     let sh = ui.Window.open(vw, vh, "Shiv", tokens_theme_for(p), .Standard)
     if !sh.is_open() { return 2u8 }
@@ -704,6 +707,8 @@ pub fn run_live_window(
     let last_theme = app.shell.prefs.theme
     let last_mode = app.shell.prefs.mode
     let last_pinned = app.shell.crosshair.pinned
+    let last_screen = app.shell.screen
+    let last_detail_open = app.shell.browse.detail.is_some()
 
     let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
@@ -711,14 +716,31 @@ pub fn run_live_window(
     let ipc_sock = shiv_platform.single_instance_socket_path()
     let ipc_listener: Option<shiv_platform.UnixListener> = (try shiv_platform.UnixListener.bind(ipc_sock)).ok()
     let requested_thumbs: Set<str> = Set.new()
+    let requested_heroes: Set<str> = Set.new()
     let last_poll_ns: u64 = std.sys.Clock.now()
+    let damage_anim = DamageAnimPlayer.new()
 
-    let w_state = WorkerState.new()
-    let w_ctx = ctx.clone()
-    let cmd_queue: Vec<WorkerCmd> = []
-    cmd_queue.push(.BootLoad { api_url: w_ctx.api_url.clone() })
+    let core_env = snapshot_worker_env()
+    let media_env = snapshot_worker_env()
+    let rt = match spawn_worker_runtime(ctx, move core_env, move media_env) {
+        .Ok(r) => move r
+        .Err(err) => {
+            app.shell.toast.show(err, .Danger)
+            match move ipc_listener {
+                .Some(l) => l.close()
+                .None => {}
+            }
+            return 3u8
+        }
+    }
+
+    let _ = rt.dispatch(.BootLoad { api_url: ctx.api_url.clone() })
     if initial_uri is .Some(init_link) {
-        dispatch_deep_link_uri(init_link, mut cmd_queue, mut app.shell)
+        let init_cmds: Vec<WorkerCmd> = []
+        dispatch_deep_link_uri(init_link, mut init_cmds, mut app.shell)
+        for cmd in move init_cmds {
+            let _ = rt.dispatch(move cmd)
+        }
     }
 
     let running = true
@@ -755,7 +777,11 @@ pub fn run_live_window(
                     let raw = (try stream.recv(4096u64, 50u32)).ok() ?? []
                     stream.close()
                     if (try std.text.from_utf8(raw)) is .Ok(uri) {
-                        dispatch_deep_link_uri(uri, mut cmd_queue, mut app.shell)
+                        let ipc_cmds: Vec<WorkerCmd> = []
+                        dispatch_deep_link_uri(uri, mut ipc_cmds, mut app.shell)
+                        for cmd in move ipc_cmds {
+                            let _ = rt.dispatch(move cmd)
+                        }
                         scene.invalidate()
                     }
                 }
@@ -770,7 +796,20 @@ pub fn run_live_window(
             scene.invalidate()
         }
 
-        // Enqueue visible Browse thumbnails (from scroll window) and periodic game-running poll (every 2s).
+        // Release inactive GPU textures on screen/modal exit.
+        let detail_open = app.shell.browse.detail.is_some()
+        if last_detail_open && !detail_open {
+            release_image_map(mut sh, mut app.shell.browse.gallery_slots)
+        }
+        last_detail_open = detail_open
+        if last_screen != app.shell.screen {
+            if last_screen is .CompLock && !(app.shell.screen is .CompLock) {
+                release_image_map(mut sh, mut app.shell.complock.preview_slots)
+            }
+            last_screen = app.shell.screen
+        }
+
+        // Enqueue visible Browse thumbnails (row-adjusted in Grid mode) and periodic game-running poll (every 2s).
         queue_visible_browse_thumbs_window(app.shell, mut requested_thumbs, mut app.pending.items)
         let now_ns = std.sys.Clock.now()
         if now_ns >= last_poll_ns && (now_ns - last_poll_ns) >= 2_000_000_000u64 {
@@ -781,55 +820,65 @@ pub fn run_live_window(
         let staged = app.pending.take_all()
         for cmd in move staged {
             if is_shutdown_cmd(cmd) { running = false }
-            cmd_queue.push(move cmd)
+            let _ = rt.dispatch(move cmd)
         }
 
-        // Execute up to 2 queued worker commands per pump tick + poll background bridges.
-        let pending_thumbs: Vec<(str, shiv_app.RgbaImage)> = []
+        // Drain completed worker events non-blockingly and upload decoded textures on the UI thread.
+        let pending_thumbs: Vec<(str, shiv_app.RgbaImage, bool)> = []
         let got_any_ev = false
-        let executed: u64 = 0u64
-        let remaining: Vec<WorkerCmd> = []
-        let batch = std.mem.replace(mut cmd_queue, [])
-        for cmd in move batch {
-            if executed < 2u64 && running {
-                executed += 1u64
-                let keep_going = execute_worker_cmd(move cmd, mut w_ctx, mut w_state) { move ev =>
-                    got_any_ev = true
-                    if ev is .ThumbDecoded { url, rgba, w, h } {
-                        pending_thumbs.push((url.clone(), shiv_app.RgbaImage { width: w, height: h, rgba: rgba.clone() }))
-                    }
-                    apply_worker_event(mut app.shell, move ev)
+        let heroes_loaded = false
+        let drained: u64 = 0u64
+        while drained < 64u64 {
+            let .Some(ev) = rt.try_recv_event() else { break }
+            drained += 1u64
+            got_any_ev = true
+            match move ev {
+                .ThumbDecoded { url, rgba, w, h, obscured } => {
+                    pending_thumbs.push((url.clone(), shiv_app.RgbaImage { width: w, height: h, rgba: rgba.clone() }, obscured))
+                    apply_worker_event(mut app.shell, .ThumbDecoded { url, rgba, w, h, obscured })
                 }
-                if !keep_going { running = false }
-            } else {
-                remaining.push(move cmd)
+                .PreviewImageDecoded { url, rgba, w, h } => {
+                    let img = shiv_app.RgbaImage { width: w, height: h, rgba }
+                    let _ = upload_preview_image(mut sh, mut app.shell, url, img)
+                    app.shell.browse.row_rev += 1u64
+                }
+                .HeroIconDecoded { hero, rgba, w, h } => {
+                    let img = shiv_app.RgbaImage { width: w, height: h, rgba }
+                    let _ = upload_hero_icon(mut sh, mut app.shell, hero, img)
+                    app.shell.browse.row_rev += 1u64
+                }
+                .HeroIconsLoaded { urls } => {
+                    heroes_loaded = true
+                    apply_worker_event(mut app.shell, .HeroIconsLoaded { urls })
+                }
+                other => apply_worker_event(mut app.shell, move other)
             }
         }
-        let followups = std.mem.replace(mut w_state.boot_followups, [])
-        for fcmd in move followups {
-            remaining.push(move fcmd)
+        if heroes_loaded {
+            let hero_cmds: Vec<WorkerCmd> = []
+            queue_hero_icons_for_roster(app.shell, mut requested_heroes, mut hero_cmds, 45u64)
+            for cmd in move hero_cmds {
+                let _ = rt.dispatch(move cmd)
+            }
         }
-        cmd_queue = move remaining
-
-        poll_worker_background(w_ctx, mut w_state) { move ev =>
-            got_any_ev = true
-            apply_worker_event(mut app.shell, move ev)
-        }
-
         if !pending_thumbs.is_empty() {
             flush_pending_thumbs(mut sh, mut app.shell, move pending_thumbs)
         }
-        if got_any_ev {
+
+        // Only decode & animate bundled CompLock damage WebPs while visible and Deadlock is not running.
+        let want_damage_anim = (app.shell.screen is .CompLock) && app.shell.complock.section.shows_base() && !app.shell.game_running
+        damage_anim.set_active(want_damage_anim, now_ns)
+        let anim_changed = damage_anim.step_uploads(now_ns, mut sh, mut app.shell)
+        if got_any_ev || anim_changed {
             scene.invalidate()
         }
 
         let kind = scene.step_host_with(app, mut sh, draw_live_shell)
         let _ = sh.present(mut scene, kind, false)
-        let bg_active = !cmd_queue.is_empty() || w_state.builder_bridge.is_some() || w_state.rpc_runner.is_some()
-        let wait_ms: u64 = if scene.wants_frame_now() || !cmd_queue.is_empty() {
+        let wait_ms: u64 = if scene.wants_frame_now() || rt.has_inflight() {
             16u64
-        } else if bg_active {
-            100u64
+        } else if damage_anim.is_active() {
+            damage_anim.next_frame_wait_ms(now_ns)
         } else {
             250u64
         }
@@ -841,7 +890,10 @@ pub fn run_live_window(
             running = false
         }
     }
-    w_state.close()
+    damage_anim.set_active(false, 0u64)
+    release_image_map(mut sh, mut app.shell.browse.gallery_slots)
+    release_image_map(mut sh, mut app.shell.complock.preview_slots)
+    rt.close()
     match move ipc_listener {
         .Some(l) => l.close()
         .None => {}

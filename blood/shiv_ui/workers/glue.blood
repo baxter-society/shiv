@@ -50,8 +50,16 @@ pub fn emit_effects_browse(s: ShellState, bmsg: BrowseMsg, mut out: Vec<WorkerCm
             out.push(.FetchDetailChangelog { mod_id: mod_id.clone(), page: 1u32 })
             out.push(.FetchDetailComments { mod_id: mod_id.clone(), page: 1u32 })
             if browse_find_mod(s.browse, mod_id) is .Some(dto) {
-                if shiv_app.thumb_url(dto) is .Some(url) {
-                    out.push(.FetchThumbnail { url, nsfw: dto.is_nsfw })
+                let key = browse_thumb_key(dto)
+                if !key.is_empty() {
+                    out.push(.FetchThumbnail { url: key, nsfw: dto.is_nsfw })
+                }
+                let gallery_cap = std.num.min<u64>(dto.images.len(), 12u64)
+                for gi in 0u64..gallery_cap {
+                    let gurl = dto.images[gi]
+                    if !gurl.is_empty() && shiv_app.is_raster_image_url(gurl) && !s.browse.gallery_slots.contains_str(gurl) {
+                        out.push(.FetchPreviewImage { url: gurl.clone(), max_w: 1280u32, max_h: 720u32, fill: false })
+                    }
                 }
             }
         }
@@ -153,16 +161,26 @@ pub fn emit_effects_browse(s: ShellState, bmsg: BrowseMsg, mut out: Vec<WorkerCm
         }
         .ScrollWindow { first, end } => {
             if s.boot is .Sample { return }
-            let hi = std.num.min<u64>(end, s.browse.filtered.len())
+            let cols = if s.browse.view_mode is .Grid { browse_grid_columns(s.stage_w) } else { 1u64 }
+            let lo = std.num.min<u64>(first * cols, s.browse.filtered.len())
+            let hi = std.num.min<u64>(end * cols, s.browse.filtered.len())
             let queued: u64 = 0u64
-            for i in first..hi {
+            for i in lo..hi {
                 if queued >= 6u64 { break }
                 let idx = s.browse.filtered[i]
                 if idx >= s.browse.mods.len() { continue }
                 let dto = s.browse.mods[idx]
-                if shiv_app.thumb_url(dto) is .Some(url) && !s.browse.thumb_slots.contains_str(url) {
-                    out.push(.FetchThumbnail { url, nsfw: dto.is_nsfw })
-                    queued += 1u64
+                let key = browse_thumb_key(dto)
+                if !key.is_empty() {
+                    let have_slot = if dto.is_nsfw {
+                        s.browse.obscured_thumb_slots.contains_str(key)
+                    } else {
+                        s.browse.thumb_slots.contains_str(key)
+                    }
+                    if !have_slot {
+                        out.push(.FetchThumbnail { url: key, nsfw: dto.is_nsfw })
+                        queued += 1u64
+                    }
                 }
             }
         }
@@ -560,26 +578,56 @@ priv fn emit_effects_updater(u: UpdaterState, umsg: UpdaterMsg, mut out: Vec<Wor
 }
 
 /// Queue visible-window Browse thumbnails starting from `s.browse.scroll_first`.
+/// In `.Grid` mode, `s.browse.scroll_first` is a row index and is multiplied by `browse_grid_columns(s.stage_w)`.
 pub fn queue_visible_browse_thumbs_window(
     s: ShellState,
     mut requested: Set<str>,
     mut out: Vec<WorkerCmd>,
 ) {
     if !(s.screen is .Browse) || s.boot is .Sample { return }
-    let start = std.num.min<u64>(s.browse.scroll_first, s.browse.filtered.len())
-    let limit = std.num.min<u64>(start + 30u64, s.browse.filtered.len())
+    let cols = if s.browse.view_mode is .Grid { browse_grid_columns(s.stage_w) } else { 1u64 }
+    let start = std.num.min<u64>(s.browse.scroll_first * cols, s.browse.filtered.len())
+    let limit = std.num.min<u64>(start + cols * 8u64, s.browse.filtered.len())
     let queued: u64 = 0u64
     for i in start..limit {
         if queued >= 4u64 { break }
         let idx = s.browse.filtered[i]
         if idx >= s.browse.mods.len() { continue }
         let dto = s.browse.mods[idx]
-        if shiv_app.thumb_url(dto) is .Some(url) {
-            if !s.browse.thumb_slots.contains_str(url) && !requested.contains(url) {
-                let _ = requested.insert(url.clone())
-                out.push(.FetchThumbnail { url, nsfw: dto.is_nsfw })
+        let key = browse_thumb_key(dto)
+        if !key.is_empty() {
+            let have_slot = if dto.is_nsfw {
+                s.browse.obscured_thumb_slots.contains_str(key)
+            } else {
+                s.browse.thumb_slots.contains_str(key)
+            }
+            if !have_slot && !requested.contains(key) {
+                let _ = requested.insert(key.clone())
+                out.push(.FetchThumbnail { url: key, nsfw: dto.is_nsfw })
                 queued += 1u64
             }
+        }
+    }
+}
+
+/// Queue bounded, deduplicated `FetchHeroIcon` commands for canonical heroes with known URLs.
+pub fn queue_hero_icons_for_roster(
+    s: ShellState,
+    mut requested: Set<str>,
+    mut out: Vec<WorkerCmd>,
+    max_batch: u64 = 12u64,
+) {
+    if s.boot is .Sample || s.browse.hero_icon_urls.is_empty() { return }
+    let heroes = deadlock_heroes()
+    let queued: u64 = 0u64
+    for i in 0u64..heroes.len() {
+        if queued >= max_batch { break }
+        let h = heroes[i]
+        if s.browse.hero_icon_slots.contains_str(h) || requested.contains(h) { continue }
+        if s.browse.hero_icon_urls.lookup(h) is .Some(url) && !url.is_empty() {
+            let _ = requested.insert(h.clone())
+            out.push(.FetchHeroIcon { hero: h.clone(), url: url.clone() })
+            queued += 1u64
         }
     }
 }

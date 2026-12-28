@@ -12,6 +12,8 @@ pub const MAX_UI_ASSET_BYTES: u64 = 4_194_304u64
 pub struct UiTextures {
     pub crosshair_sandbox: Option<ui.ImageId> = .None,
     pub crosshair_street: Option<ui.ImageId> = .None,
+    pub crosshair_sandbox_thumb: Option<ui.ImageId> = .None,
+    pub crosshair_street_thumb: Option<ui.ImageId> = .None,
     pub complock_damage_vanilla: Option<ui.ImageId> = .None,
     pub complock_damage_cumulative: Option<ui.ImageId> = .None,
     pub complock_damage_hidden: Option<ui.ImageId> = .None,
@@ -65,7 +67,8 @@ priv fn ui_asset_candidates(rel_path: str) -> Vec<str> needs { std.sys.Env, std.
     ui_asset_candidates_with_exe(rel_path, exe_opt)
 }
 
-priv fn read_ui_asset(rel_path: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Read a bundled asset file under `blood/shiv_ui/assets/` with symlink and path-traversal guards.
+pub fn read_ui_asset(rel_path: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if rel_path.contains("..") || rel_path.starts_with("/") { return .None }
     let candidates = ui_asset_candidates(rel_path)
     for i in 0u64..candidates.len() {
@@ -97,14 +100,34 @@ priv fn upload_ui_asset(
     if id.is_none() { .None } else { .Some(id) }
 }
 
+priv fn upload_crosshair_pair(
+    mut sh: ui.Window,
+    rel_path: str,
+) -> (Option<ui.ImageId>, Option<ui.ImageId>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    let .Some(bytes) = read_ui_asset(rel_path) else { return (.None, .None) }
+    // Keep crosshair panoramas at full native resolution so zoom remains razor sharp.
+    let .Some(full) = shiv_app.decode_thumbnail(bytes.view_of(), .Fit { w: 0u32, h: 0u32 }) else { return (.None, .None) }
+    let full_id = sh.upload_image(full.rgba.view_of(), full.width.to_u64(), full.height.to_u64())
+    let full_opt: Option<ui.ImageId> = if full_id.is_none() { .None } else { .Some(full_id) }
+    let (cx, cy, cw, ch) = shiv_app.fill_crop_rect(full.width, full.height, 48u32, 32u32)
+    let thumb_rgba = shiv_app.resize_rgba_region(full.rgba.view_of(), full.width, cx, cy, cw, ch, 48u32, 32u32)
+    let thumb_id = sh.upload_image(thumb_rgba.view_of(), 48u64, 32u64)
+    let thumb_opt: Option<ui.ImageId> = if thumb_id.is_none() { .None } else { .Some(thumb_id) }
+    (full_opt, thumb_opt)
+}
+
 /// Decode and upload all bundled UI assets (and sample Browse thumbnails when in `.Sample` boot).
 pub fn upload_builtin_textures(
     mut sh: ui.Window,
     mut s: ShellState,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    let (sb_full, sb_thumb) = upload_crosshair_pair(mut sh, "crosshair/sandbox.webp")
+    let (st_full, st_thumb) = upload_crosshair_pair(mut sh, "crosshair/street.webp")
     s.textures = UiTextures {
-        crosshair_sandbox: upload_ui_asset(mut sh, "crosshair/sandbox.webp", 1040u32, 560u32, true)
-        crosshair_street: upload_ui_asset(mut sh, "crosshair/street.webp", 1040u32, 560u32, true)
+        crosshair_sandbox: sb_full
+        crosshair_street: st_full
+        crosshair_sandbox_thumb: sb_thumb
+        crosshair_street_thumb: st_thumb
         complock_damage_vanilla: upload_ui_asset(mut sh, "complock/damage-vanilla.webp", 640u32, 360u32, false)
         complock_damage_cumulative: upload_ui_asset(mut sh, "complock/damage-cumulative.webp", 640u32, 360u32, false)
         complock_damage_hidden: upload_ui_asset(mut sh, "complock/damage-hidden.webp", 640u32, 360u32, false)
@@ -131,14 +154,23 @@ pub fn upload_builtin_textures(
 }
 
 /// Upload newly decoded thumbnails (from `WorkerEvent.ThumbDecoded`) into GPU `ui.ImageId` slots.
+/// Fail-closed NSFW separation: obscured pixels go exclusively into `s.browse.obscured_thumb_slots`.
 pub fn flush_pending_thumbs(
     mut sh: ui.Window,
     mut s: ShellState,
-    move pending: Vec<(str, shiv_app.RgbaImage)>,
+    move pending: Vec<(str, shiv_app.RgbaImage, bool)>,
 ) needs { ui.WindowHost } {
     let uploaded = false
-    for (url, img) in move pending {
-        if !s.browse.thumb_slots.contains_str(url) {
+    for (url, img, obscured) in move pending {
+        if obscured {
+            if !s.browse.obscured_thumb_slots.contains_str(url) {
+                let id = sh.upload_image(img.rgba.view_of(), img.width.to_u64(), img.height.to_u64())
+                if !id.is_none() {
+                    s.browse.obscured_thumb_slots.insert(url, id)
+                    uploaded = true
+                }
+            }
+        } else if !s.browse.thumb_slots.contains_str(url) {
             let id = sh.upload_image(img.rgba.view_of(), img.width.to_u64(), img.height.to_u64())
             if !id.is_none() {
                 s.browse.thumb_slots.insert(url, id)
@@ -150,4 +182,51 @@ pub fn flush_pending_thumbs(
         s.browse.row_rev += 1u64
         s.browse.col_rev += 1u64
     }
+}
+
+/// Upload a decoded preview image into `s.complock.preview_slots` or `s.browse.gallery_slots`.
+pub fn upload_preview_image(
+    mut sh: ui.Window,
+    mut s: ShellState,
+    url: str,
+    img: shiv_app.RgbaImage,
+) -> bool needs { ui.WindowHost } {
+    if is_complock_preview_url(url) {
+        if s.complock.preview_slots.contains_str(url) { return false }
+        let id = sh.upload_image(img.rgba.view_of(), img.width.to_u64(), img.height.to_u64())
+        if id.is_none() { return false }
+        s.complock.preview_slots.insert(url.clone(), id)
+        return true
+    }
+    if s.browse.gallery_slots.contains_str(url) { return false }
+    let id = sh.upload_image(img.rgba.view_of(), img.width.to_u64(), img.height.to_u64())
+    if id.is_none() { return false }
+    s.browse.gallery_slots.insert(url.clone(), id)
+    true
+}
+
+/// Upload a decoded hero icon into `s.browse.hero_icon_slots`.
+pub fn upload_hero_icon(
+    mut sh: ui.Window,
+    mut s: ShellState,
+    hero: str,
+    img: shiv_app.RgbaImage,
+) -> bool needs { ui.WindowHost } {
+    if s.browse.hero_icon_slots.contains_str(hero) { return false }
+    let id = sh.upload_image(img.rgba.view_of(), img.width.to_u64(), img.height.to_u64())
+    if id.is_none() { return false }
+    s.browse.hero_icon_slots.insert(hero.clone(), id)
+    true
+}
+
+/// Release every GPU `ui.ImageId` held in `slots` and clear the map.
+pub fn release_image_map(mut sh: ui.Window, mut slots: Map<str, ui.ImageId>) needs { ui.WindowHost } {
+    if slots.is_empty() { return }
+    let keys: [str] = slots.keys_view()
+    for i in 0u64..keys.len() {
+        if slots.lookup(keys[i]) is .Some(id) {
+            sh.release_image(id)
+        }
+    }
+    slots = Map.new()
 }
