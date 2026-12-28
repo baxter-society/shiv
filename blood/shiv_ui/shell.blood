@@ -151,6 +151,134 @@ priv fn sync_browse_view_from_prefs(mut s: ShellState) {
     }
 }
 
+priv fn sh_handle_updater_msg(mut s: ShellState, umsg: UpdaterMsg) {
+    let open_upd = umsg is .OpenUpdatesSettings
+    update_updater(mut s.updater, umsg)
+    if open_upd {
+        s.screen = .Settings
+        s.settings.active_section = .Updates
+    }
+}
+
+priv fn sh_handle_settings_msg(mut s: ShellState, smsg: SettingsMsg) {
+    if smsg is .OpenRegistriesInBrowse {
+        s.screen = .Browse
+        s.browse.registries_open = true
+        return
+    }
+    if smsg is .Updater { msg: umsg } {
+        sh_handle_updater_msg(mut s, umsg)
+        return
+    }
+    let sync_bview = smsg is .ToggleBrowseListView
+    let want_check = update_settings(mut s.settings, mut s.prefs, smsg)
+    s.app_settings = s.settings.to_app_settings(s.app_settings)
+    if sync_bview {
+        sync_browse_view_from_prefs(mut s)
+    }
+    if want_check {
+        s.updater.phase = .Checking
+        s.updater.toast_dismissed = false
+    }
+}
+
+priv fn sh_handle_files_dropped(mut s: ShellState, paths: Vec<str>, lang: Locale) {
+    s.drag_hovering = false
+    if paths.is_empty() { return }
+    s.screen = .Installed
+    let max_id = 1_000_000_000u64
+    for qi in 0u64..s.activity.queue.len() {
+        if s.activity.queue[qi].id > max_id {
+            max_id = s.activity.queue[qi].id
+        }
+    }
+    for i in 0u64..paths.len() {
+        let p = paths[i]
+        max_id += 1u64
+        s.activity.queue.push(QueueItem {
+            id: max_id
+            title: shiv_core.path_basename(p)
+            subtitle: tr(lang, "installed.drop_hint")
+            progress: 0.0
+            status: .Queued
+        })
+        s.dropped_files.push(p.clone())
+    }
+    s.toast.show(tr_1(lang, "installed.status.installed_title", "name", shiv_core.path_basename(paths[0u64])), .Info)
+}
+
+priv fn sh_dismiss_browse_overlay(mut s: ShellState) -> bool {
+    if s.browse.download_picker is .Some(_) {
+        s.browse.download_picker = .None
+        s.browse.col_rev += 1u64
+        return true
+    }
+    if s.browse.component_picker is .Some(_) {
+        s.browse.component_picker = .None
+        s.browse.col_rev += 1u64
+        return true
+    }
+    if s.browse.registries_open {
+        s.browse.registries_open = false
+        s.browse.pending_source_review = .None
+        s.browse.col_rev += 1u64
+        return true
+    }
+    if s.browse.detail is .Some(_) {
+        s.browse.detail = .None
+        s.browse.col_rev += 1u64
+        return true
+    }
+    if !(s.browse.open_menu is .None) || s.browse.hero_popover_open {
+        s.browse.open_menu = .None
+        s.browse.hero_popover_open = false
+        s.browse.col_rev += 1u64
+        return true
+    }
+    false
+}
+
+priv fn sh_dismiss_installed_overlay(mut s: ShellState) -> bool {
+    if s.installed.conflict_modal is .Some(_) {
+        s.installed.conflict_modal = .None
+        if s.installed.modal is .Conflicts { s.installed.modal = .None }
+        return true
+    }
+    if !(s.installed.modal is .None) {
+        s.installed.modal = .None
+        return true
+    }
+    if s.installed.install_modal.open {
+        s.installed.install_modal.open = false
+        return true
+    }
+    false
+}
+
+priv fn sh_handle_escape(mut s: ShellState) {
+    // Single-layer Z-order dismissal: close strictly the topmost open overlay and return.
+    if s.drag_hovering { s.drag_hovering = false; return }
+    if s.launch.dialog_open { s.launch.dialog_open = false; return }
+    if s.launch.menu_open { s.launch.menu_open = false; return }
+    if s.profile_picker_open { s.profile_picker_open = false; return }
+    if sh_dismiss_browse_overlay(mut s) { return }
+    if sh_dismiss_installed_overlay(mut s) { return }
+    if s.complock.builder_modal_open { s.complock.builder_modal_open = false; return }
+    if s.screen is .CompLock && s.complock.detail_target.is_some() { s.complock.detail_target = .None; return }
+    if s.repair.phase is .Previewing { s.repair.phase = .Ready; return }
+    if !(s.profiles.modal is .Closed) { s.profiles.modal = .Closed; return }
+    if settings_has_open_popover(s.settings) { s.settings.close_popovers(mut s.prefs); return }
+    if s.toast.visible { s.toast.dismiss(); return }
+    if s.screen == .Browse && !s.browse.search.is_empty() {
+        s.browse.search = ""
+        browse_apply_filter(mut s.browse)
+        return
+    }
+    if s.screen == .Settings && !s.settings.search_query.is_empty() {
+        s.settings.search_query = ""
+    }
+}
+
 /// Update `ShellState` in response to `msg` (zero blocking I/O on UI thread).
 pub fn update_shell(mut s: ShellState, move msg: ShellMsg) {
     let lang = s.locale()
@@ -159,56 +287,34 @@ pub fn update_shell(mut s: ShellState, move msg: ShellMsg) {
             s.screen = screen
             s.profile_picker_open = false
             s.launch.menu_open = false
-            if screen != .Settings {
-                s.settings.close_popovers(mut s.prefs)
-            }
+            if screen != .Settings { s.settings.close_popovers(mut s.prefs) }
         }
-        .ToggleSidebar => {
-            s.prefs.sidebar_collapsed = !s.prefs.sidebar_collapsed
-        }
+        .ToggleSidebar => { s.prefs.sidebar_collapsed = !s.prefs.sidebar_collapsed }
         .ScrollActivePane { delta_px, jump_top, jump_end } => {
             s.pending_pane_scroll = .Some((delta_px, jump_top, jump_end))
         }
         .LaunchGame => {
             s.launch.menu_open = false
             s.launch.activity = .Launching
-            let next_id = s.activity.log.len() + 1u64
-            s.activity.log.push(ActivityLogEntry {
-                id: next_id
-                time_label: "now"
-                level: .Info
-                message: tr(lang, "launch.status.launching")
-            })
+            s.activity.log.push(ActivityLogEntry { id: s.activity.log.len() + 1u64, time_label: "now", level: .Info, message: tr(lang, "launch.status.launching") })
         }
         .ToggleLaunchMenu => {
             s.launch.menu_open = !s.launch.menu_open
             if s.launch.menu_open { s.profile_picker_open = false }
         }
-        .CloseLaunchMenu => {
-            s.launch.menu_open = false
-        }
+        .CloseLaunchMenu => { s.launch.menu_open = false }
         .LaunchVanilla => {
             s.launch.menu_open = false
             s.launch.dialog_open = false
             s.launch.activity = .Launching
-            let next_id = s.activity.log.len() + 1u64
-            s.activity.log.push(ActivityLogEntry {
-                id: next_id
-                time_label: "now"
-                level: .Info
-                message: tr(lang, "launch.status.preparing_vanilla")
-            })
+            s.activity.log.push(ActivityLogEntry { id: s.activity.log.len() + 1u64, time_label: "now", level: .Info, message: tr(lang, "launch.status.preparing_vanilla") })
         }
         .OpenLaunchReview => {
             s.launch.menu_open = false
             s.launch.dialog_open = true
         }
-        .CloseLaunchDialog => {
-            s.launch.dialog_open = false
-        }
-        .FixMount => {
-            s.launch.notice = .Some(tr(lang, "launch.fix_mount"))
-        }
+        .CloseLaunchDialog => { s.launch.dialog_open = false }
+        .FixMount => { s.launch.notice = .Some(tr(lang, "launch.fix_mount")) }
         .RepairAndLaunch => {
             s.launch.dialog_open = false
             s.launch.activity = .Launching
@@ -230,37 +336,22 @@ pub fn update_shell(mut s: ShellState, move msg: ShellMsg) {
                 if s.profile_picker_open { s.launch.menu_open = false }
             }
         }
-        .CloseProfilePicker => {
-            s.profile_picker_open = false
-        }
+        .CloseProfilePicker => { s.profile_picker_open = false }
         .SwitchQuickProfile { id } => {
             s.profile_picker_open = false
-            if !s.game_running {
-                update_profiles(mut s.profiles, .Switch { id })
-            }
+            if !s.game_running { update_profiles(mut s.profiles, .Switch { id }) }
         }
-        .OpenExternalUrl { url: _ } => {}
-        .PasteClipboard => {}
-        .DismissToast => {
-            s.toast.dismiss()
-        }
+        .OpenExternalUrl { url: _ } | .PasteClipboard => {}
+        .DismissToast => { s.toast.dismiss() }
         .Browse { msg: bmsg } => {
             let is_view_toggle = bmsg is .ToggleViewMode
             let empty_cmds = ui.Cmds.new<BrowseMsg>()
             update_browse(mut s.browse, move bmsg, mut empty_cmds)
-            if is_view_toggle {
-                s.prefs.browse_list_view = s.browse.view_mode is .List
-            }
+            if is_view_toggle { s.prefs.browse_list_view = s.browse.view_mode is .List }
         }
         .Installed { msg: imsg } => {
-            if imsg is .OpenRepair {
-                s.screen = .Repair
-                return
-            }
-            if imsg is .CustomizeBuilder { .. } {
-                s.screen = .CompLock
-                return
-            }
+            if imsg is .OpenRepair { s.screen = .Repair; return }
+            if imsg is .CustomizeBuilder { .. } { s.screen = .CompLock; return }
             let empty_cmds = ui.Cmds.new<InstalledMsg>()
             update_installed(mut s.installed, move imsg, mut empty_cmds)
         }
@@ -280,164 +371,16 @@ pub fn update_shell(mut s: ShellState, move msg: ShellMsg) {
             let empty_cmds = ui.Cmds.new<RepairMsg>()
             update_repair(mut s.repair, move rmsg, mut empty_cmds)
         }
-        .Settings { msg: smsg } => {
-            if smsg is .OpenRegistriesInBrowse {
-                s.screen = .Browse
-                s.browse.registries_open = true
-                return
-            }
-            if smsg is .Updater { msg: umsg } {
-                let open_upd = umsg is .OpenUpdatesSettings
-                update_updater(mut s.updater, umsg)
-                if open_upd {
-                    s.screen = .Settings
-                    s.settings.active_section = .Updates
-                }
-                return
-            }
-            let sync_bview = smsg is .ToggleBrowseListView
-            let want_check = update_settings(mut s.settings, mut s.prefs, smsg)
-            s.app_settings = s.settings.to_app_settings(s.app_settings)
-            if sync_bview {
-                sync_browse_view_from_prefs(mut s)
-            }
-            if want_check {
-                s.updater.phase = .Checking
-                s.updater.toast_dismissed = false
-            }
-        }
+        .Settings { msg: smsg } => { sh_handle_settings_msg(mut s, smsg) }
         .Profiles { msg: pmsg } => {
-            if pmsg is .ManageMods {
-                s.screen = .Installed
-                return
-            }
+            if pmsg is .ManageMods { s.screen = .Installed; return }
             update_profiles(mut s.profiles, pmsg)
         }
-        .Activity { msg: amsg } => {
-            update_activity(mut s.activity, amsg)
-        }
-        .Updater { msg: umsg } => {
-            let open_upd = umsg is .OpenUpdatesSettings
-            update_updater(mut s.updater, umsg)
-            if open_upd {
-                s.screen = .Settings
-                s.settings.active_section = .Updates
-            }
-        }
-        .FilesDropped { paths } => {
-            s.drag_hovering = false
-            if !paths.is_empty() {
-                s.screen = .Installed
-            }
-            for i in 0u64..paths.len() {
-                let p = paths[i]
-                let max_id = 1_000_000_000u64
-                for qi in 0u64..s.activity.queue.len() {
-                    if s.activity.queue[qi].id > max_id {
-                        max_id = s.activity.queue[qi].id
-                    }
-                }
-                let id = max_id + 1u64
-                s.activity.queue.push(QueueItem {
-                    id: id
-                    title: shiv_core.path_basename(p)
-                    subtitle: tr(lang, "installed.drop_hint")
-                    progress: 0.0
-                    status: .Queued
-                })
-                s.dropped_files.push(p.clone())
-            }
-            if !paths.is_empty() {
-                s.toast.show(tr_1(lang, "installed.status.installed_title", "name", shiv_core.path_basename(paths[0u64])), .Info)
-            }
-        }
-        .ClearDropOverlay => {
-            s.drag_hovering = false
-        }
-        .EscapePressed => {
-            // Single-layer Z-order dismissal: close strictly the topmost open overlay and return.
-            if s.drag_hovering { s.drag_hovering = false; return }
-            if s.launch.dialog_open { s.launch.dialog_open = false; return }
-            if s.launch.menu_open { s.launch.menu_open = false; return }
-            if s.profile_picker_open { s.profile_picker_open = false; return }
-            if s.browse.download_picker is .Some(_) {
-                s.browse.download_picker = .None
-                s.browse.col_rev += 1u64
-                return
-            }
-            if s.browse.component_picker is .Some(_) {
-                s.browse.component_picker = .None
-                s.browse.col_rev += 1u64
-                return
-            }
-            if s.browse.registries_open {
-                s.browse.registries_open = false
-                s.browse.pending_source_review = .None
-                s.browse.col_rev += 1u64
-                return
-            }
-            if s.browse.detail is .Some(_) {
-                s.browse.detail = .None
-                s.browse.col_rev += 1u64
-                return
-            }
-            if !(s.browse.open_menu is .None) || s.browse.hero_popover_open {
-                s.browse.open_menu = .None
-                s.browse.hero_popover_open = false
-                s.browse.col_rev += 1u64
-                return
-            }
-            if s.installed.conflict_modal is .Some(_) {
-                s.installed.conflict_modal = .None
-                if s.installed.modal is .Conflicts {
-                    s.installed.modal = .None
-                }
-                return
-            }
-            match s.installed.modal {
-                .None => {}
-                _ => {
-                    s.installed.modal = .None
-                    return
-                }
-            }
-            if s.installed.install_modal.open {
-                s.installed.install_modal.open = false
-                return
-            }
-            if s.complock.builder_modal_open {
-                s.complock.builder_modal_open = false
-                return
-            }
-            if s.screen is .CompLock && s.complock.detail_target.is_some() {
-                s.complock.detail_target = .None
-                return
-            }
-            if s.repair.phase is .Previewing {
-                s.repair.phase = .Ready
-                return
-            }
-            if !(s.profiles.modal is .Closed) {
-                s.profiles.modal = .Closed
-                return
-            }
-            if settings_has_open_popover(s.settings) {
-                s.settings.close_popovers(mut s.prefs)
-                return
-            }
-            if s.toast.visible {
-                s.toast.dismiss()
-                return
-            }
-            if s.screen == .Browse && !s.browse.search.is_empty() {
-                s.browse.search = ""
-                browse_apply_filter(mut s.browse)
-                return
-            }
-            if s.screen == .Settings && !s.settings.search_query.is_empty() {
-                s.settings.search_query = ""
-            }
-        }
+        .Activity { msg: amsg } => { update_activity(mut s.activity, amsg) }
+        .Updater { msg: umsg } => { sh_handle_updater_msg(mut s, umsg) }
+        .FilesDropped { paths } => { sh_handle_files_dropped(mut s, paths, lang) }
+        .ClearDropOverlay => { s.drag_hovering = false }
+        .EscapePressed => { sh_handle_escape(mut s) }
     }
 }
 
@@ -885,22 +828,80 @@ priv fn draw_launch_dialog(s: ShellState, lang: Locale, p: Palette, mut v: ui.Vi
     })
 }
 
+priv fn sh_draw_sidebar_trackers(
+    s: ShellState,
+    trackers: [shiv_core.TrackerSite],
+    collapsed: bool,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ShellMsg>,
+) {
+    if trackers.is_empty() { return }
+    if collapsed {
+        v.col("trk_c", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            let lim = std.num.min<u64>(trackers.len(), 4u64)
+            for i in 0u64..lim {
+                draw_tracker_btn(mut v, "trkc_$i", s, trackers[i], 28.0, 16.0, p)
+            }
+        }
+    } else {
+        let trk_kicker_st = text_style(mut v, p.text_subtle, 10.0, ui.FACE_SEMIBOLD)
+        v.col("trk_e", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+            v.text("trk_k", tr(lang, "sidebar.trackers"), trk_kicker_st)
+            v.row("trk_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                for i in 0u64..trackers.len() {
+                    draw_tracker_btn(mut v, "trke_$i", s, trackers[i], 32.0, 18.0, p)
+                }
+            }
+        }
+    }
+}
+
+priv fn sh_draw_sidebar_launch(
+    s: ShellState,
+    collapsed: bool,
+    is_busy: bool,
+    is_running: bool,
+    probs: u64,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ShellMsg>,
+) {
+    if collapsed {
+        let lbg = if is_running { p.ok } else { p.accent }
+        let l_st = v.style(ui.Style { bg: .Some(lbg), radius: 8.0 })
+        let v_st = v.style(ui.Style { bg: .Some(p.pill), hover_bg: .Some(p.pill_hover), border: .Some(p.border), border_w: 1.0, radius: 8.0 })
+        v.col("col_launch", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            v.row("cl_go", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: l_st }) { mut v =>
+                if !is_busy && !is_running { v.on_click(.LaunchGame) }
+                draw_icon(mut v, "ic", if is_running { .Lock } else { .Play }, 14.0, p.accent_fg)
+            }
+            v.row("cl_mn", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: v_st }) { mut v =>
+                v.on_click(.ToggleLaunchMenu)
+                draw_icon(mut v, "ic", .ChevronUpDown, 12.0, p.text_muted)
+            }
+        }
+        return
+    }
+    if probs > 0u64 {
+        v.row("probs_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            status_chip(mut v, "prb", tr_plural(lang, "launch.problems", probs), .Warn, p)
+            ghost_button(mut v, "rev", tr(lang, "launch.review"), p, .OpenLaunchReview)
+        }
+    }
+    if is_busy {
+        ghost_button(mut v, "can_l", tr(lang, "launch.cancel"), p, .CancelLaunch)
+    }
+    draw_launch_split_button(s, "sb_l", true, lang, p, mut v)
+}
+
 priv fn draw_sidebar(s: ShellState, lang: Locale, p: Palette, mut v: ui.View<ShellMsg>) {
     let collapsed = shell_effective_collapsed(s)
     let w = if collapsed { SIDEBAR_WIDTH_COLLAPSED } else { SIDEBAR_WIDTH_EXPANDED }
-    let sb_st = v.style(ui.Style {
-        bg: .Some(p.sidebar)
-        pad: ui.Insets { left: 10.0, top: 14.0, right: 10.0, bottom: 12.0 }
-    })
+    let sb_st = v.style(ui.Style { bg: .Some(p.sidebar), pad: ui.Insets { left: 10.0, top: 14.0, right: 10.0, bottom: 12.0 } })
     let div_st = v.style(ui.Style { bg: .Some(p.border) })
     let brand_st = text_style(mut v, p.text, 17.5, ui.FACE_BOLD)
-    let trk_kicker_st = text_style(mut v, p.text_subtle, 10.0, ui.FACE_SEMIBOLD)
-    let tog_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(tint(p, 0.06))
-        radius: 6.0
-        pad: ui.Insets.all(4.0)
-    })
+    let tog_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(p, 0.06)), radius: 6.0, pad: ui.Insets.all(4.0) })
     let trackers = s.app_settings.visible_trackers()
     let probs = launch_problem_count(s.launch)
     let is_busy = (s.launch.activity is .Checking) || (s.launch.activity is .Launching)
@@ -908,7 +909,6 @@ priv fn draw_sidebar(s: ShellState, lang: Locale, p: Palette, mut v: ui.View<She
 
     v.row("sb_wrap", ui.Box { w: .Fixed { pt: w + 1.0 }, h: .Fill, gap: 0.0 }) { mut v =>
         v.col("sb", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 8.0, style: sb_st }) { mut v =>
-            // Brand header (collapse toggle stays in header even when collapsed)
             if collapsed {
                 v.col("brand_c", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                     shiv_logo(mut v, "logo", 28.0, p)
@@ -929,11 +929,7 @@ priv fn draw_sidebar(s: ShellState, lang: Locale, p: Palette, mut v: ui.View<She
                     }
                 }
             }
-
-            // Profile quick-switcher pill
             draw_profile_pill_sidebar(s, collapsed, lang, p, mut v)
-
-            // Scrollable navigation rail (includes Settings)
             let screens = visible_primary_screens(s.app_settings.hidden)
             v.scroll("sb_nav_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.col("sb_nav", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
@@ -944,57 +940,10 @@ priv fn draw_sidebar(s: ShellState, lang: Locale, p: Palette, mut v: ui.View<She
                     draw_nav_item(mut v, .Settings, s.screen == .Settings, collapsed, 0u64, lang, p)
                 }
             }
-
-            // Footer: Tracker icons + Update notice pill + Launch panel
             v.col("sb_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                if !trackers.is_empty() {
-                    if collapsed {
-                        v.col("trk_c", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                            let lim = std.num.min<u64>(trackers.len(), 4u64)
-                            for i in 0u64..lim {
-                                draw_tracker_btn(mut v, "trkc_$i", s, trackers[i], 28.0, 16.0, p)
-                            }
-                        }
-                    } else {
-                        v.col("trk_e", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
-                            v.text("trk_k", tr(lang, "sidebar.trackers"), trk_kicker_st)
-                            v.row("trk_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                                for i in 0u64..trackers.len() {
-                                    draw_tracker_btn(mut v, "trke_$i", s, trackers[i], 32.0, 18.0, p)
-                                }
-                            }
-                        }
-                    }
-                }
-
+                sh_draw_sidebar_trackers(s, trackers.view_of(), collapsed, lang, p, mut v)
                 draw_sidebar_update_pill(s, collapsed, lang, p, mut v)
-
-                if collapsed {
-                    let lbg = if is_running { p.ok } else { p.accent }
-                    let l_st = v.style(ui.Style { bg: .Some(lbg), radius: 8.0 })
-                    let v_st = v.style(ui.Style { bg: .Some(p.pill), hover_bg: .Some(p.pill_hover), border: .Some(p.border), border_w: 1.0, radius: 8.0 })
-                    v.col("col_launch", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                        v.row("cl_go", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: l_st }) { mut v =>
-                            if !is_busy && !is_running { v.on_click(.LaunchGame) }
-                            draw_icon(mut v, "ic", if is_running { .Lock } else { .Play }, 14.0, p.accent_fg)
-                        }
-                        v.row("cl_mn", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: v_st }) { mut v =>
-                            v.on_click(.ToggleLaunchMenu)
-                            draw_icon(mut v, "ic", .ChevronUpDown, 12.0, p.text_muted)
-                        }
-                    }
-                } else {
-                    if probs > 0u64 {
-                        v.row("probs_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                            status_chip(mut v, "prb", tr_plural(lang, "launch.problems", probs), .Warn, p)
-                            ghost_button(mut v, "rev", tr(lang, "launch.review"), p, .OpenLaunchReview)
-                        }
-                    }
-                    if is_busy {
-                        ghost_button(mut v, "can_l", tr(lang, "launch.cancel"), p, .CancelLaunch)
-                    }
-                    draw_launch_split_button(s, "sb_l", true, lang, p, mut v)
-                }
+                sh_draw_sidebar_launch(s, collapsed, is_busy, is_running, probs, lang, p, mut v)
             }
         }
         v.rect("sb_div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })

@@ -238,6 +238,82 @@ pub fn seed_repair_sample(mut s: RepairState) {
     s.notice = .None
 }
 
+priv fn rs_toggle_id(mut set: Set<str>, mod_id: str) {
+    if set.contains(mod_id) {
+        let _ = set.remove(mod_id)
+    } else {
+        let _ = set.insert(mod_id.clone())
+    }
+}
+
+priv fn rs_select_all_visible(mut s: RepairState) {
+    for m in s.mods {
+        if repair_mod_matches(m, s.filter, s.search) {
+            let _ = s.checked_mods.insert(m.mod_id.clone())
+        }
+    }
+}
+
+priv fn rs_apply_fixes(mut s: RepairState) {
+    s.confirm = .None
+    if s.game_running { return }
+    if !s.is_sample {
+        s.phase = .Applying
+        return
+    }
+    for i in 0u64..s.mods.len() {
+        if s.mods[i].is_repairable() && !s.opted_out.contains(s.mods[i].mod_id) {
+            s.mods[i].status = "fixed"
+            s.mods[i].summary = "${count_noun(s.mods[i].changes.len(), "repair", "repairs")} applied"
+        }
+    }
+    s.overlay_state = .Current
+    s.can_undo = true
+    s.backup_count += 1u64
+    s.phase = .Ready
+    s.preview_diff = []
+}
+
+priv fn rs_restore_last_backup(mut s: RepairState) {
+    s.confirm = .None
+    if s.game_running || !s.can_undo { return }
+    if !s.is_sample {
+        s.phase = .Restoring
+        return
+    }
+    for i in 0u64..s.mods.len() {
+        if s.mods[i].status == "fixed" {
+            s.mods[i].status = if s.mods[i].remaining.is_empty() { "fixable" } else { "partlyFixable" }
+            s.mods[i].summary = "${count_noun(s.mods[i].changes.len(), "repair", "repairs")} available"
+        }
+    }
+    s.overlay_state = .Stale
+    if s.backup_count > 0u64 { s.backup_count -= 1u64 }
+    s.can_undo = s.backup_count > 0u64
+    s.preview_diff = repair_build_diff(s)
+}
+
+priv fn rs_request_confirm(mut s: RepairState, kind: RepairConfirmModal) {
+    if !s.game_running {
+        s.confirm = .Some(kind.clone())
+    }
+}
+
+priv fn rs_set_phase_if_live(mut s: RepairState, phase: RepairPhase) {
+    s.confirm = .None
+    if !s.game_running && !s.is_sample {
+        s.phase = phase.clone()
+    }
+}
+
+priv fn rs_opt_out_selected(mut s: RepairState) {
+    for id in s.checked_mods.items_view() {
+        s.opted_out.insert(id.clone())
+    }
+    s.checked_mods.clear()
+    s.preview_diff = repair_build_diff(s)
+}
+
 /// Handle a `RepairMsg`. In live mode (`!s.is_sample`), never fabricates sample mods
 /// or applies fake local status mutations — all disk/repair effects run in the worker.
 pub fn update_repair(
@@ -256,171 +332,49 @@ pub fn update_repair(
                 s.phase = .Scanning
             }
         }
-        .SelectMod { mod_id } => {
-            s.selected_mod_id = .Some(mod_id)
-        }
-        .ToggleExpandMod { mod_id } => {
-            if s.expanded_mods.contains(mod_id) {
-                let _ = s.expanded_mods.remove(mod_id)
-            } else {
-                let _ = s.expanded_mods.insert(mod_id)
-            }
-        }
-        .ToggleCheckMod { mod_id } => {
-            if s.checked_mods.contains(mod_id) {
-                let _ = s.checked_mods.remove(mod_id)
-            } else {
-                let _ = s.checked_mods.insert(mod_id)
-            }
-        }
-        .SelectAllVisible => {
-            for m in s.mods {
-                if repair_mod_matches(m, s.filter, s.search) {
-                    let _ = s.checked_mods.insert(m.mod_id.clone())
-                }
-            }
-        }
-        .ClearSelection => {
-            s.checked_mods.clear()
-        }
-        .SetTab { tab } => {
-            s.tab = tab
-        }
-        .SetFilter { filter } => {
-            s.filter = filter
-        }
-        .SetSearch { query } => {
-            s.search = query
-        }
-        .SetConflictSearch { query } => {
-            s.conflict_search = query
-        }
+        .SelectMod { mod_id } => { s.selected_mod_id = .Some(mod_id) }
+        .ToggleExpandMod { mod_id } => { rs_toggle_id(mut s.expanded_mods, mod_id) }
+        .ToggleCheckMod { mod_id } => { rs_toggle_id(mut s.checked_mods, mod_id) }
+        .SelectAllVisible => { rs_select_all_visible(mut s) }
+        .ClearSelection => { s.checked_mods.clear() }
+        .SetTab { tab } => { s.tab = tab }
+        .SetFilter { filter } => { s.filter = filter }
+        .SetSearch { query } => { s.search = query }
+        .SetConflictSearch { query } => { s.conflict_search = query }
         .ToggleOptOut { mod_id } => {
-            if s.opted_out.contains(mod_id) {
-                let _ = s.opted_out.remove(mod_id)
-            } else {
-                let _ = s.opted_out.insert(mod_id)
-            }
+            rs_toggle_id(mut s.opted_out, mod_id)
             s.preview_diff = repair_build_diff(s)
         }
-        .ToggleAutoFix => {
-            s.auto_fix_before_launch = !s.auto_fix_before_launch
-        }
+        .ToggleAutoFix => { s.auto_fix_before_launch = !s.auto_fix_before_launch }
         .OpenPreviewDiff => {
             s.preview_diff = repair_build_diff(s)
             s.phase = .Previewing
         }
-        .ClosePreviewDiff => {
-            s.phase = .Ready
-        }
+        .ClosePreviewDiff => { s.phase = .Ready }
         .RequestApplyFixes => {
-            if !s.game_running {
-                s.confirm = if repair_has_crash_risk(s) {
-                    .Some(.CrashRisk)
-                } else {
-                    .Some(.BuildOverlay)
-                }
-            }
+            let kind: RepairConfirmModal = if repair_has_crash_risk(s) { .CrashRisk } else { .BuildOverlay }
+            rs_request_confirm(mut s, kind)
         }
-        .ApplyFixes => {
-            s.confirm = .None
-            if s.game_running { return }
-            if s.is_sample {
-                for i in 0u64..s.mods.len() {
-                    if s.mods[i].is_repairable() && !s.opted_out.contains(s.mods[i].mod_id) {
-                        s.mods[i].status = "fixed"
-                        s.mods[i].summary = "${count_noun(s.mods[i].changes.len(), "repair", "repairs")} applied"
-                    }
-                }
-                s.overlay_state = .Current
-                s.can_undo = true
-                s.backup_count += 1u64
-                s.phase = .Ready
-                s.preview_diff = []
-            } else {
-                s.phase = .Applying
-            }
-        }
+        .ApplyFixes => { rs_apply_fixes(mut s) }
         .RequestRestoreLast => {
-            if !s.game_running && s.can_undo {
-                s.confirm = .Some(.UndoLast)
-            }
+            if s.can_undo { rs_request_confirm(mut s, .UndoLast) }
         }
-        .RestoreLastBackup => {
-            s.confirm = .None
-            if s.game_running || !s.can_undo { return }
-            if s.is_sample {
-                for i in 0u64..s.mods.len() {
-                    if s.mods[i].status == "fixed" {
-                        s.mods[i].status = if s.mods[i].remaining.is_empty() { "fixable" } else { "partlyFixable" }
-                        s.mods[i].summary = "${count_noun(s.mods[i].changes.len(), "repair", "repairs")} available"
-                    }
-                }
-                s.overlay_state = .Stale
-                if s.backup_count > 0u64 { s.backup_count -= 1u64 }
-                s.can_undo = s.backup_count > 0u64
-                s.preview_diff = repair_build_diff(s)
-            } else {
-                s.phase = .Restoring
-            }
-        }
-        .RequestRemovePackage => {
-            if !s.game_running {
-                s.confirm = .Some(.RemovePackage)
-            }
-        }
-        .RemovePackage => {
-            s.confirm = .None
-            if !s.game_running && !s.is_sample {
-                s.phase = .Applying
-            }
-        }
-        .RequestRestoreNamedBackup { id } => {
-            if !s.game_running {
-                s.confirm = .Some(.RestoreBackup { id })
-            }
-        }
-        .ConfirmRestoreNamedBackup { .. } => {
-            s.confirm = .None
-            if !s.game_running && !s.is_sample {
-                s.phase = .Restoring
-            }
-        }
-        .RequestDeleteBackup { id } => {
-            if !s.game_running {
-                s.confirm = .Some(.DeleteBackup { id })
-            }
-        }
-        .ConfirmDeleteBackup { .. } => {
-            s.confirm = .None
-        }
-        .RequestQuarantineBroken => {
-            if !s.game_running {
-                s.confirm = .Some(.QuarantineBroken)
-            }
-        }
-        .ConfirmQuarantineBroken => {
-            s.confirm = .None
-        }
-        .CloseConfirm => {
-            s.confirm = .None
-        }
+        .RestoreLastBackup => { rs_restore_last_backup(mut s) }
+        .RequestRemovePackage => { rs_request_confirm(mut s, .RemovePackage) }
+        .RemovePackage => { rs_set_phase_if_live(mut s, .Applying) }
+        .RequestRestoreNamedBackup { id } => { rs_request_confirm(mut s, .RestoreBackup { id }) }
+        .ConfirmRestoreNamedBackup { .. } => { rs_set_phase_if_live(mut s, .Restoring) }
+        .RequestDeleteBackup { id } => { rs_request_confirm(mut s, .DeleteBackup { id }) }
+        .ConfirmDeleteBackup { .. } => { s.confirm = .None }
+        .RequestQuarantineBroken => { rs_request_confirm(mut s, .QuarantineBroken) }
+        .ConfirmQuarantineBroken => { s.confirm = .None }
+        .CloseConfirm => { s.confirm = .None }
         .AnalyzeConflicts => {
-            if !s.is_sample {
-                s.analyzing_conflicts = true
-            }
+            if !s.is_sample { s.analyzing_conflicts = true }
             s.combined_review_ran = true
         }
         .CopyDiagnostics | .CopyModDiagnostics { .. } => {}
-        .DisableSelectedMods => {
-            s.checked_mods.clear()
-        }
-        .OptOutSelectedMods => {
-            for id in s.checked_mods.items_view() {
-                s.opted_out.insert(id.clone())
-            }
-            s.checked_mods.clear()
-            s.preview_diff = repair_build_diff(s)
-        }
+        .DisableSelectedMods => { s.checked_mods.clear() }
+        .OptOutSelectedMods => { rs_opt_out_selected(mut s) }
     }
 }

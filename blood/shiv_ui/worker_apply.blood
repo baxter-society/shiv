@@ -54,15 +54,7 @@ pub fn dispatch_deep_link_uri(uri: str, mut cmds: Vec<WorkerCmd>, mut s: ShellSt
 /// Translate a user `ShellMsg` into zero or more non-blocking `WorkerCmd` effects.
 pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd>) {
     match msg {
-        .Navigate { screen } => {
-            if screen is .Profiles {
-                out.push(.LoadProfiles)
-            } else if screen is .Repair && s.repair.phase is .Idle {
-                out.push(.ScanRepair)
-            } else if screen is .CompLock && !(s.boot is .Sample) {
-                emit_complock_preview_fetches(s, mut out)
-            }
-        }
+        .Navigate { screen } => wa_emit_effects_navigate(s, screen, mut out)
         .LaunchGame => out.push(.LaunchDeadlock { vanilla: s.config.vanilla_active })
         .LaunchVanilla => out.push(.LaunchDeadlock { vanilla: true })
         .OpenLaunchReview => out.push(.CheckLaunchHealth)
@@ -73,56 +65,12 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
         .OpenExternalUrl { url } => if !url.trim().is_empty() { out.push(.OpenUrl { url: url.clone() }) }
         .PasteClipboard => out.push(.ReadClipboard)
         .FilesDropped { paths } => {
-            for i in 0u64..paths.len() {
-                out.push(.InstallLocalPath { path: paths[i].clone() })
-            }
+            for i in 0u64..paths.len() { out.push(.InstallLocalPath { path: paths[i].clone() }) }
         }
         .Browse { msg: bmsg } => emit_effects_browse(s, bmsg, mut out)
         .Installed { msg: imsg } => emit_effects_installed(s, imsg, mut out)
         .CompLock { .. } | .Config { .. } | .Crosshair { .. } => emit_effects_studios(s, msg, mut out)
-        .Repair { msg: rmsg } => {
-            match rmsg {
-                .RunScan => out.push(.ScanRepair)
-                .ApplyFixes => out.push(.ApplyRepair { opted_out: repair_opted_out_vec(s.repair) })
-                .RestoreLastBackup => out.push(.RestoreRepairBackup)
-                .RemovePackage => out.push(.RemoveRepairPackage)
-                .ConfirmRestoreNamedBackup { id } => out.push(.RestoreNamedBackup { id: id.clone() })
-                .ConfirmDeleteBackup { id } => out.push(.DeleteRepairBackup { id: id.clone() })
-                .ConfirmQuarantineBroken => out.push(.QuarantineBrokenFiles { paths: [] })
-                .AnalyzeConflicts => out.push(.AnalyzeRepairCombined)
-                .CopyDiagnostics => out.push(.WriteClipboard { text: repair_diagnostics_json(s.repair) })
-                .CopyModDiagnostics { mod_id } => out.push(.WriteClipboard { text: repair_mod_diagnostics_json(s.repair, mod_id) })
-                .DisableSelectedMods => {
-                    let ids: Vec<str> = []
-                    for id in s.repair.checked_mods.items_view() { ids.push(id.clone()) }
-                    if !ids.is_empty() {
-                        out.push(.BulkSetModEnabled { mod_ids: ids, enabled: false })
-                    }
-                }
-                .ToggleOptOut { mod_id } => {
-                    let next: Vec<str> = []
-                    let was_out = s.repair.opted_out.contains(mod_id)
-                    for id in s.repair.opted_out.items_view() {
-                        if !was_out || id != mod_id { next.push(id.clone()) }
-                    }
-                    if !was_out { next.push(mod_id.clone()) }
-                    out.push(.PersistRepairOptOut { opted_out: next })
-                }
-                .OptOutSelectedMods => {
-                    let next = repair_opted_out_vec(s.repair)
-                    for id in s.repair.checked_mods.items_view() {
-                        if !next.contains(id) { next.push(id.clone()) }
-                    }
-                    out.push(.PersistRepairOptOut { opted_out: next })
-                }
-                .ToggleAutoFix => {
-                    let next_settings = s.app_settings.clone()
-                    next_settings.auto_fix_mods = !s.repair.auto_fix_before_launch
-                    out.push(.SaveAppSettings { settings: next_settings })
-                }
-                _ => {}
-            }
-        }
+        .Repair { msg: rmsg } => wa_emit_effects_repair(s, rmsg, mut out)
         .Profiles { msg: pmsg } => emit_effects_profiles(s, pmsg, mut out)
         .Settings { .. } | .Updater { .. } | .Activity { .. } => emit_effects_settings_upd_act(s, msg, mut out)
         _ => {}
@@ -166,57 +114,21 @@ priv fn parse_vault_disk_bytes(label: str) -> u64 {
 /// Backfill missing `InstalledEntry.thumb_url`, `author`, and `hero` from the loaded Browse catalog.
 pub fn hydrate_installed_from_catalog(mut s: ShellState) {
     if s.installed.entries.is_empty() || s.browse.mods.is_empty() { return }
-    let by_id: Map<str, u64> = Map.new()
-    let by_remote: Map<str, u64> = Map.new()
-    for i in 0u64..s.browse.mods.len() {
-        let m = s.browse.mods[i]
-        by_id.insert(m.id.clone(), i)
-        if !m.remote_id.is_empty() {
-            by_remote.insert(m.remote_id.clone(), i)
-        }
-    }
+    let (by_id, by_remote) = wa_build_catalog_lookup(s.browse.mods.view_of())
     let changed = false
     for i in 0u64..s.installed.entries.len() {
         let mod_id = s.installed.entries[i].mod_id.clone()
-        let need_thumb = match s.installed.entries[i].thumb_url {
-            .Some(u) => u.trim().is_empty()
-            .None => true
-        }
-        let need_author = s.installed.entries[i].author.is_empty()
-        let need_hero = s.installed.entries[i].hero.is_empty()
-        if !need_thumb && !need_author && !need_hero { continue }
+        let (_, rid) = worker_parse_gb_id(mod_id)
         let matched: Option<u64> = match by_id.lookup(mod_id) {
             .Some(idx) => .Some(idx)
-            .None => {
-                let (_, rid) = worker_parse_gb_id(mod_id)
-                by_remote.lookup(rid)
-            }
+            .None => by_remote.lookup(rid)
         }
         let .Some(midx) = matched else { continue }
-        let thumb_opt: Option<str> = if need_thumb { shiv_app.thumb_url(s.browse.mods[midx]) } else { .None }
-        let author_opt: Option<str> = if need_author {
-            match s.browse.mods[midx].author {
-                .Some(a) if !a.trim().is_empty() => .Some(a.clone())
-                _ => .None
-            }
-        } else { .None }
-        let hero_opt: Option<str> = if need_hero { browse_effective_hero(s.browse.mods[midx]) } else { .None }
-        if thumb_opt is .Some(tu) {
-            s.installed.entries[i].thumb_url = .Some(tu)
-            changed = true
-        }
-        if author_opt is .Some(a) {
-            s.installed.entries[i].author = a
-            changed = true
-        }
-        if hero_opt is .Some(h) {
-            s.installed.entries[i].hero = h
+        if wa_hydrate_entry_from_mod(mut s.installed.entries[i], s.browse.mods[midx]) {
             changed = true
         }
     }
-    if changed {
-        s.installed.load_order_rev += 1u64
-    }
+    if changed { s.installed.load_order_rev += 1u64 }
 }
 
 /// Backfill missing `InstalledEntry` thumbnails and audio flags from the loaded CompLock pack.
@@ -266,523 +178,11 @@ pub fn apply_pending_pane_scroll(
 
 /// Apply one `WorkerEvent` to `ShellState` without blocking I/O.
 pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
-    match move ev {
-        .BootCompleted { game_root, catalog_count, installed_count, profile_count } => {
-            s.boot = .Live
-            if game_root is .Some(r) {
-                s.settings.game_path = r
-                s.settings.game_detected = true
-            }
-            push_activity(mut s, .Ok, "Booted: $catalog_count catalog, $installed_count installed, $profile_count profile(s).")
-        }
-        .CatalogLoaded { mods, etag: _, from_cache: _, notice } => {
-            s.browse.mods = mods
-            s.browse.status = .Ready
-            s.browse.notice = .None
-            if notice is .Some(n) {
-                s.toast.show(n, .Ok)
-            }
-            browse_rebuild_index(mut s.browse)
-            hydrate_installed_from_catalog(mut s)
-        }
-        .GameDetected { root, running, vanilla, uri_registered, steam_label } => {
-            s.settings.game_path = root
-            s.settings.game_detected = true
-            s.settings.steam_account_label = steam_label
-            s.settings.uri_handler_registered = uri_registered
-            s.config.vanilla_active = vanilla
-            sync_game_running_flags(mut s, running)
-        }
-        .InstalledLoaded { entries, notice } => {
-            let prev_thumbs: Map<str, str> = Map.new()
-            for i in 0u64..s.installed.entries.len() {
-                if s.installed.entries[i].thumb_url is .Some(u) && !u.trim().is_empty() {
-                    prev_thumbs.insert(s.installed.entries[i].mod_id.clone(), u.clone())
-                }
-            }
-            s.browse.installed_ids = Set.new()
-            s.browse.active_installs = Set.new()
-            for i in 0u64..entries.len() {
-                let _ = s.browse.installed_ids.insert(entries[i].mod_id.clone())
-            }
-            s.installed.entries = entries
-            s.installed.load_order_rev += 1u64
-            let cl_map: Map<str, str> = Map.new()
-            let has_custom_hp = false
-            let has_hs = false
-            for i in 0u64..s.installed.entries.len() {
-                let e = s.installed.entries[i]
-                if e.mod_id.starts_with(shiv_core.COMPLOCK_MOD_PREFIX) || shiv_core.is_legacy_complock_id(e.mod_id) {
-                    let rev = if e.version == "local" { "" } else { e.version.clone() }
-                    if rev.is_empty() {
-                        if s.complock.installed_packs.lookup(e.mod_id) is .Some(prev_r) {
-                            if !prev_r.is_empty() { rev = prev_r.clone() }
-                        }
-                    }
-                    cl_map.insert(e.mod_id.clone(), rev)
-                }
-                if e.mod_id == shiv_core.COMPLOCK_LEGACY_HPBAR_ID
-                    || (e.mod_id == "complock-hpbars" && e.version == "custom")
-                    || (e.builder_pak is .Some(.HpBars { custom: true }))
-                {
-                    has_custom_hp = true
-                }
-                if e.mod_id == shiv_core.COMPLOCK_LEGACY_HITSOUND_ID || (e.builder_pak is .Some(.Hitsound)) {
-                    has_hs = true
-                }
-            }
-            s.complock.installed_packs = cl_map
-            s.complock.builder_hpbars_installed = if has_custom_hp { .Some("installed") } else { .None }
-            s.complock.builder_hitsound_installed = if has_hs { .Some("installed") } else { .None }
-            hydrate_installed_from_catalog(mut s)
-            hydrate_installed_from_complock(mut s)
-            for i in 0u64..s.installed.entries.len() {
-                if s.installed.entries[i].thumb_url.is_none() {
-                    if prev_thumbs.lookup(s.installed.entries[i].mod_id) is .Some(prev_u) {
-                        s.installed.entries[i].thumb_url = .Some(prev_u.clone())
-                    }
-                }
-            }
-            if notice is .Some(n) {
-                s.toast.show(n, .Info)
-            }
-        }
-        .ProfilesLoaded { profiles, active_id, notice, available } => {
-            s.profiles.availability = if available { .Ready } else { .NotSetUp }
-            s.profiles.profiles = profiles
-            let vault_bytes: u64 = 0u64
-            for i in 0u64..s.profiles.profiles.len() {
-                let is_active = s.profiles.profiles[i].id == active_id
-                s.profiles.profiles[i].active = is_active
-                if is_active {
-                    vault_bytes = parse_vault_disk_bytes(s.profiles.profiles[i].vault_disk_label)
-                }
-            }
-            s.profiles.vault_bytes = vault_bytes
-            if notice is .Some(n) {
-                s.profiles.status_banner = n
-            }
-        }
-        .ProfileExported { id, code, path, notice } => {
-            s.profiles.status_banner = notice
-            if code is .Some(c) {
-                let inc_gi = true
-                let inc_xh = false
-                let name = id.clone()
-                if s.profiles.modal is .ExportCode { name: mn, include_gameinfo, include_crosshair, .. } {
-                    name = mn.clone()
-                    inc_gi = include_gameinfo
-                    inc_xh = include_crosshair
-                }
-                s.profiles.modal = .ExportCode {
-                    id
-                    name
-                    include_gameinfo: inc_gi
-                    include_crosshair: inc_xh
-                    code: c
-                }
-            } else if path is .Some(p) {
-                s.profiles.modal = .ExportFile {
-                    id: id.clone()
-                    name: id
-                    path: p
-                    include_gameinfo: true
-                    include_crosshair: false
-                }
-            }
-        }
-        .CompLockLoaded { version, latest, can_restore, diff, notice } => {
-            s.complock.installed_version = .Some(version)
-            s.complock.latest_version = latest
-            s.complock.can_restore = can_restore
-            if !s.complock.disk_loaded {
-                s.complock.staged_diff = diff
-                s.complock.stage_status = if s.complock.staged_diff.is_empty() { .Clean } else { .Staged }
-            } else {
-                complock_rebuild_diff(mut s.complock)
-            }
-            if notice is .Some(n) {
-                s.toast.show(n, .Info)
-            }
-        }
-        .ConfigLoaded { gameinfo_path, autoexec, launch_options, vanilla, convars, disk_entries } => {
-            s.config.gameinfo_path = gameinfo_path
-            s.config.autoexec_text = autoexec
-            s.config.autoexec_dirty = false
-            s.config.launch_options = launch_options.clone()
-            s.config.launch_saved = launch_options.clone()
-            s.config.vanilla_active = vanilla
-            s.settings.launch_options = launch_options
-            if !disk_entries.is_empty() {
-                complock_set_disk_convars(mut s.complock, disk_entries)
-            }
-            for i in 0u64..convars.len() {
-                let (k, val) = convars[i]
-                for j in 0u64..s.config.convars.len() {
-                    if s.config.convars[j].key == k {
-                        s.config.convars[j].value = val.clone()
-                        s.config.convars[j].pending_value = val.clone()
-                    }
-                }
-            }
-        }
-        .CrosshairLoaded { cfg, presets, origin } => {
-            s.crosshair.config = cfg
-            s.crosshair.presets = presets
-            s.crosshair.origin = origin
-            s.crosshair.dirty = false
-            crosshair_refresh_code(mut s.crosshair)
-        }
-        .RepairScanned { game_build, overlay_state, mods, overlaps, can_undo, backup_count } => {
-            s.repair.game_build = game_build
-            s.repair.overlay_state = overlay_state
-            s.repair.mods = mods
-            s.repair.overlaps = overlaps
-            s.repair.can_undo = can_undo
-            s.repair.backup_count = backup_count
-            s.repair.analyzing_conflicts = false
-            s.repair.phase = .Ready
-            s.repair.preview_diff = repair_build_diff(s.repair)
-        }
-        .RepairDone { fixed_count: _, restored, notice, can_undo } => {
-            s.repair.phase = .Ready
-            s.repair.can_undo = can_undo
-            s.repair.notice = .Some(notice)
-            if restored {
-                s.repair.overlay_state = .Stale
-            } else {
-                s.repair.overlay_state = .Current
-            }
-        }
-        .RepairBackupsLoaded { backups, health_issues } => {
-            s.repair.backup_count = backups.len()
-            s.repair.backups = backups
-            s.repair.health_issues = health_issues
-        }
-        .ConflictsFound { mod_id, target_name, items } => {
-            s.installed.conflict_modal = .Some(ConflictInspectorState {
-                target_mod_id: mod_id
-                target_name
-                items
-            })
-        }
-        .ThumbDecoded { .. } | .PreviewImageDecoded { .. } | .HeroIconDecoded { .. } => {
-            s.browse.row_rev += 1u64
-        }
-        .QueueProgress { id, title, subtitle, progress, status, error_detail } => {
-            let found = for i in 0u64..s.activity.queue.len() {
-                if s.activity.queue[i].id == id {
-                    s.activity.queue[i].title = title.clone()
-                    s.activity.queue[i].subtitle = subtitle.clone()
-                    s.activity.queue[i].progress = progress
-                    s.activity.queue[i].status = status
-                    s.activity.queue[i].error_detail = error_detail.clone()
-                    break true
-                }
-            } else {
-                false
-            }
-            if !found {
-                s.activity.queue.push(QueueItem { id, title, subtitle, progress, status, error_detail })
-            }
-        }
-        .ActivityAdded { level, message } => {
-            push_activity(mut s, level, message)
-        }
-        .UpdateCheckResult { updates, notice } => {
-            s.installed.checking_updates = false
-            s.installed.notice = .Some(notice)
-            s.browse.update_ids = Set.new()
-            for i in 0u64..updates.len() {
-                let (mid, latest) = updates[i]
-                let _ = s.browse.update_ids.insert(mid.clone())
-                for j in 0u64..s.installed.entries.len() {
-                    if s.installed.entries[j].mod_id == mid {
-                        s.installed.entries[j].has_update = true
-                        s.installed.entries[j].latest_version = .Some(latest.clone())
-                    }
-                }
-            }
-            s.installed.load_order_rev += 1u64
-        }
-        .SelfUpdateVerifying { version } => {
-            s.updater.phase = .Verifying { version }
-            s.updater.toast_dismissed = false
-        }
-        .SelfUpdateReady { version, notes, ready_to_restart, up_to_date, error } => {
-            if error is .Some(msg) {
-                s.updater.phase = .Failed { message: msg }
-                s.updater.toast_dismissed = false
-            } else if ready_to_restart {
-                s.updater.phase = .ReadyToRestart { version: version ?? s.updater.current_version.clone() }
-                s.updater.toast_dismissed = false
-            } else if up_to_date {
-                s.updater.phase = .UpToDate
-            } else if version is .Some(ver) {
-                if shiv_app.parse_release_notes(ver, notes) is .Some(rel) {
-                    let exists = for i in 0u64..s.settings.changelog_releases.len() {
-                        if s.settings.changelog_releases[i].version == rel.version {
-                            s.settings.changelog_releases[i] = rel.clone()
-                            break true
-                        }
-                    } else { false }
-                    if !exists {
-                        s.settings.changelog_releases.push(rel)
-                    }
-                }
-                s.updater.phase = .Available { version: ver, notes }
-                s.updater.toast_dismissed = false
-            }
-        }
-        .OmarchyUpdated { system_dark, theme_name: _ } => {
-            s.system_dark = system_dark
-        }
-        .OmarchyThemeLoaded { system_dark, theme } => {
-            s.system_dark = system_dark
-            s.omarchy = theme
-        }
-        .CatalogError { detail } => {
-            s.browse.status = .Error { detail: detail.clone() }
-            s.toast.show(detail, .Danger)
-        }
-        .GameRunningChanged { running, vanilla } => {
-            sync_game_running_flags(mut s, running)
-            if running {
-                s.launch.activity = if vanilla { .VanillaRunning } else { .Running }
-            } else if s.launch.activity is .Running || s.launch.activity is .VanillaRunning {
-                s.launch.activity = .Idle
-            }
-        }
-        .LaunchHealthChecked { findings, repair_stale, fixable_mods } => {
-            s.launch.findings = findings
-            s.launch.repair_stale = repair_stale
-            s.launch.fixable_mods = fixable_mods
-            if !s.launch.findings.is_empty() || repair_stale {
-                s.launch.dialog_open = true
-            }
-        }
-        .ClipboardResolved { raw: _, summary } => {
-            s.toast.show(summary, .Info)
-        }
-        .LocalFilePicked { path } => {
-            s.installed.install_modal.input = path
-            s.installed.install_modal.mode_url = false
-        }
-        .AppSettingsLoaded { settings } => {
-            apply_app_settings_hydrated(mut s, settings)
-        }
-        .SteamAccountsLoaded { accounts, resolved_id: _, label } => {
-            s.settings.steam_accounts = accounts
-            s.settings.steam_account_label = label
-        }
-        .UriHandlerChanged { registered } => {
-            s.settings.uri_handler_registered = registered
-            let msg = if registered { "Registered deadlock:// URI handler." } else { "Unregistered deadlock:// URI handler." }
-            s.toast.show(msg, .Ok)
-        }
-        .DangerPeeked { for_configs, mod_count, has_gameinfo_backup, has_autoexec } => {
-            if for_configs {
-                s.settings.danger_has_gameinfo_backup = has_gameinfo_backup
-                s.settings.danger_has_autoexec = has_autoexec
-            } else {
-                s.settings.danger_mod_count = mod_count
-            }
-        }
-        .CompLockPackLoaded { pack, installed_packs, builder_hpbars, builder_hitsound, can_restore, outdated, notice } => {
-            let pack_map: Map<str, str> = Map.new()
-            for i in 0u64..installed_packs.len() {
-                let (mid, rev) = installed_packs[i]
-                pack_map.insert(mid.clone(), rev.clone())
-            }
-            let hp_opt: Option<str> = if builder_hpbars { .Some("installed") } else { .None }
-            let hs_opt: Option<str> = if builder_hitsound { .Some("installed") } else { .None }
-            complock_apply_pack_load(
-                mut s.complock,
-                pack,
-                pack_map,
-                hp_opt,
-                hs_opt,
-                CompLockPackFlags { can_restore, outdated },
-            )
-            hydrate_installed_from_complock(mut s)
-            if notice is .Some(n) {
-                s.toast.show(n, .Info)
-            }
-        }
-        .BuilderBridgeReady { kind: _, port, url } => {
-            s.complock.bridge_port = .Some(port)
-            s.complock.bridge_url = .Some(url)
-        }
-        .BuilderUploadPending { kind, staged_path, byte_len, existing_mod } => {
-            s.complock.pending_upload = .Some(shiv_app.PendingBuilderUpload {
-                kind
-                staged_path
-                byte_len
-                existing_mod_id: existing_mod
-            })
-        }
-        .PerfCatalogLoaded { catalog, current } => {
-            let entries: Vec<shiv_core.ConfigEntry> = []
-            for i in 0u64..current.len() {
-                let (k, val) = current[i]
-                entries.push(shiv_core.ConfigEntry {
-                    path: ["ConVars", k.clone()]
-                    value: .Some(val.clone())
-                })
-            }
-            config_apply_perf_catalog(mut s.config, catalog, entries.view_of())
-        }
-        .LaunchOptionsStatusLoaded { in_steam, in_sync, steam_running, steam_found, account_label } => {
-            s.config.launch_in_steam = if in_steam.is_empty() { .None } else { .Some(in_steam) }
-            s.config.launch_in_sync = in_sync
-            s.config.launch_steam_running = steam_running
-            s.config.launch_steam_found = steam_found
-            s.settings.steam_account_label = account_label
-        }
-        .ConflictsReportScanned { report } => {
-            s.installed.conflict_report = .Some(report)
-        }
-        .ProfileSharePreview { name, total_mods, resolved_mods, in_vault, unresolvable, has_gameinfo, has_crosshair, raw_input: _, is_file: _, error } => {
-            if error is .Some(e) {
-                s.toast.show(e, .Danger)
-            } else {
-                let rows: Vec<ImportPreviewRow> = []
-                let dl_count = if resolved_mods >= in_vault { resolved_mods - in_vault } else { 0u64 }
-                for i in 0u64..in_vault {
-                    rows.push(ImportPreviewRow { name: "Vault mod ${i + 1u64}", status: .InVault })
-                }
-                for i in 0u64..dl_count {
-                    rows.push(ImportPreviewRow { name: "Download mod ${i + 1u64}", status: .Exact })
-                }
-                for i in 0u64..unresolvable {
-                    rows.push(ImportPreviewRow { name: "Missing mod ${i + 1u64}", status: .Unresolvable })
-                }
-                s.profiles.import_preview = .Some(ImportPreviewState {
-                    schema: "mp1"
-                    target_name: if name.is_empty() { "$total_mods mods" } else { name }
-                    rows
-                    download_count: dl_count
-                    vault_count: in_vault
-                    unresolvable_count: unresolvable
-                    gameinfo_preset: if has_gameinfo { .Some("CompLock") } else { .None }
-                    has_crosshair
-                })
-                s.toast.show("Preview ready: $resolved_mods resolved ($in_vault in Vault, $unresolvable missing).", .Info)
-            }
-        }
-        .DetailFilesLoaded { mod_id, files } => {
-            if s.browse.detail is .Some(d) && d.mod_dto.id == mod_id {
-                let next = d.clone()
-                let rows: Vec<DetailFileRow> = []
-                for i in 0u64..files.len() {
-                    let f = files[i]
-                    rows.push(DetailFileRow { name: f.name.clone(), url: f.url.clone(), size_bytes: f.size, checksum: f.md5_checksum.clone(), downloads: .None })
-                }
-                next.files = rows
-                next.files_status = .Ready
-                s.browse.detail = .Some(next)
-            }
-        }
-        .ModDetailHydrated { mod_id, dto } => {
-            if s.browse.detail is .Some(d) && d.mod_dto.id == mod_id {
-                let next = d.clone()
-                next.mod_dto = dto.clone()
-                if next.mod_dto.remote_url.is_none() {
-                    next.mod_dto.remote_url = detail_effective_remote_url(dto)
-                }
-                let gallery: Vec<str> = []
-                for i in 0u64..next.mod_dto.images.len() {
-                    let u = next.mod_dto.images[i].trim()
-                    if !u.is_empty() && gallery.len() < 24u64 {
-                        gallery.push(u)
-                    }
-                }
-                if gallery.is_empty() {
-                    if next.mod_dto.thumbnail_url is .Some(t) && !t.trim().is_empty() {
-                        gallery.push(t.trim())
-                    }
-                }
-                next.gallery = gallery
-                if next.gallery_idx >= next.gallery.len() {
-                    next.gallery_idx = 0u64
-                }
-                s.browse.detail = .Some(next)
-            }
-        }
-        .DownloadPickerReady { mod_id, mod_name, files } => {
-            s.browse.download_picker = .Some(download_picker_open(
-                mod_id.clone(),
-                mod_name,
-                files,
-                Set.new(),
-                s.browse.installed_ids.contains(mod_id),
-            ))
-        }
-        .DetailChangelogLoaded { mod_id, entries } => {
-            if s.browse.detail is .Some(d) && d.mod_dto.id == mod_id {
-                let next = d.clone()
-                for i in 0u64..entries.len() {
-                    let (ver, date, body) = entries[i]
-                    next.changes.push(DetailChangeEntry { version: ver.clone(), date: date.clone(), body: body.clone() })
-                }
-                next.changes_status = .Ready
-                s.browse.detail = .Some(next)
-            }
-        }
-        .DetailCommentsLoaded { mod_id, comments } => {
-            if s.browse.detail is .Some(d) && d.mod_dto.id == mod_id {
-                let next = d.clone()
-                for i in 0u64..comments.len() {
-                    let (author, date, body) = comments[i]
-                    next.comments.push(DetailCommentEntry { author: author.clone(), date: date.clone(), body: body.clone() })
-                }
-                next.comments_status = .Ready
-                s.browse.detail = .Some(next)
-            }
-        }
-        .ModPaksInspected { mod_id, files } => {
-            if s.browse.detail is .Some(d) && d.mod_dto.id == mod_id {
-                let next = d.clone()
-                next.paks = files
-                next.pak_status = .Ready
-                s.browse.detail = .Some(next)
-            }
-        }
-        .HeroIconsLoaded { urls } => {
-            s.browse.hero_icon_urls = urls
-        }
-        .RegistriesLoaded { registries, gamebanana_enabled, source_filter } => {
-            s.settings.registries_count = registries.len()
-            s.browse.registries = registries
-            s.browse.gamebanana_enabled = gamebanana_enabled
-            s.browse.active_source = source_filter
-        }
-        .RegistryReviewed { url, name, origins, error } => {
-            if error is .Some(e) {
-                s.browse.registry_error = .Some(e)
-                s.browse.pending_source_review = .None
-            } else {
-                s.browse.pending_source_review = .Ready { url, name, origins }
-            }
-        }
-        .PrefsSaved { ok: _, path: _, notice } => {
-            s.settings.status_note = notice
-        }
-        .Notice { message } => {
-            s.settings.status_note = message.clone()
-            s.toast.show(message.clone(), .Info)
-            push_activity(mut s, .Info, message)
-        }
-        .ErrorToast { context, detail } => {
-            let line = "$context: $detail"
-            s.settings.status_note = line.clone()
-            s.toast.show(line.clone(), .Danger)
-            push_activity(mut s, .Error, line)
-        }
-        .RpcStatusChanged { status: _, detail } => {
-            s.settings.status_note = detail
-        }
-    }
+    let rem1 = wa_apply_core_event(mut s, move ev)
+    let .Some(ev1) = move rem1 else { return }
+    let rem2 = wa_apply_repair_activity_event(mut s, move ev1)
+    let .Some(ev2) = move rem2 else { return }
+    wa_apply_studio_detail_event(mut s, move ev2)
 }
 
 priv fn is_prefs_saving_msg(msg: ShellMsg) -> bool {
@@ -888,469 +288,69 @@ pub fn run_live_window(
     ctx: WorkerContext = WorkerContext.default_live(),
     initial_uri: Option<str> = .None,
 ) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Threads, ui.WindowHost, shiv_platform.PlatformSys } {
-    let p = initial.palette()
-    let sh = ui.Window.open(vw, vh, "Shiv", tokens_theme_for(p), .Standard)
+    let sh = ui.Window.open(vw, vh, "Shiv", tokens_theme_for(initial.palette()), .Standard)
     if !sh.is_open() { return 2u8 }
     let sh_closed = false
     defer { if !sh_closed { sh.close() } }
     let scene = ui.Scene.open<ShellMsg>(512, vw, vh)
     let text_sys = ui.OutlineText {}
     let app = LiveApp { shell: initial, pending: EffectQueue.new() }
-    let _ = sh.set_min_size(920.0, 620.0)
-    let omarchy_font: Option<str> = match app.shell.omarchy { .Some(o) => o.font.clone(), .None => .None }
-    apply_font_to_window(mut sh, app.shell.prefs.font, omarchy_font)
-    if app.shell.screen is .CompLock {
-        ensure_complock_textures(mut sh, mut app.shell)
-    } else if app.shell.screen is .Crosshair {
-        ensure_crosshair_textures(mut sh, mut app.shell)
-    }
-    // Map and paint the initial frame immediately before binding IPC, spawning workers, or loading icons.
-    let first_kind = scene.step_host_with(app, mut sh, draw_live_shell)
-    let _ = sh.present(mut scene, first_kind, false)
-
-    upload_tracker_textures(mut sh, mut app.shell)
-    let last_font = app.shell.prefs.font
-    let last_theme = app.shell.prefs.theme
-    let last_mode = app.shell.prefs.mode
-    let last_pinned = app.shell.crosshair.pinned
-    let last_screen = app.shell.screen
-    let last_detail_open = app.shell.browse.detail.is_some()
-    let perf_catalog_requested = app.shell.screen is .Performance
-
+    wa_prepare_live_host(mut sh, mut scene, mut app)
     let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
-
-    let ipc_sock = shiv_platform.single_instance_socket_path()
-    let ipc_listener: Option<shiv_platform.UnixListener> = (try shiv_platform.UnixListener.bind(ipc_sock)).ok()
-    let requested_thumbs: Set<str> = Set.new()
-    let requested_heroes: Set<str> = Set.new()
-    let requested_complock_previews: Set<str> = Set.new()
-    let last_desired_thumbs: Vec<(str, bool)> = []
-    let last_thumb_sync_ns: u64 = 0u64
-    let last_thumb_row_rev: u64 = 0u64
-    let last_thumb_col_rev: u64 = 0u64
-    let last_thumb_scroll: u64 = std.u64.MAX
-    let last_thumb_screen = app.shell.screen
-    let last_thumb_inst_rev: u64 = 0u64
-    let last_poll_ns: u64 = std.sys.Clock.now()
-    let last_paint_ns: u64 = last_poll_ns
-    let fg_scratch_trimmed = false
-    let damage_anim = DamageAnimPlayer.new()
-    let last_xh_hash: u64 = 0u64
-    let window_focused = true
-    let unfocused_since_ns: u64 = 0u64
-    let rest_trimmed = false
-    let had_host_event = true
-    let force_poll_game = false
-    let ipc_fired = true
-    let worker_fired = true
-
-    let core_env = snapshot_worker_env()
-    let media_env = snapshot_worker_env()
-    let rt = match spawn_worker_runtime(ctx, move core_env, move media_env) {
+    let ipc_listener: Option<shiv_platform.UnixListener> = (try shiv_platform.UnixListener.bind(shiv_platform.single_instance_socket_path())).ok()
+    let ls = wa_new_loop_state(app.shell, std.sys.Clock.now())
+    let rt = match spawn_worker_runtime(ctx, snapshot_worker_env(), snapshot_worker_env()) {
         .Ok(r) => move r
         .Err(err) => {
             app.shell.toast.show(err, .Danger)
-            match move ipc_listener {
-                .Some(l) => l.close()
-                .None => {}
-            }
+            if move ipc_listener is .Some(l) { l.close() }
             return 3u8
         }
     }
     let has_ipc = ipc_listener.is_some()
-    let ipc_wake: Option<ui.FdWake> = if ipc_listener is .Some(l) {
-        sh.watch_fd(l.raw_fd(), IPC_WAKE_EV_KIND)
-    } else {
-        .None
-    }
+    let ipc_wake: Option<ui.FdWake> = if ipc_listener is .Some(l) { sh.watch_fd(l.raw_fd(), IPC_WAKE_EV_KIND) } else { .None }
     let worker_wake: Option<ui.FdWake> = sh.watch_fd(rt.wake_fd(), WORKER_WAKE_EV_KIND)
     let ipc_fd_ready = !has_ipc || ipc_wake.is_some()
-
-    let _ = rt.dispatch(.BootLoad { api_url: ctx.api_url.clone() })
-    if perf_catalog_requested {
-        let _ = rt.dispatch(.LoadPerfCatalog)
-    }
-    if initial_uri is .Some(init_link) {
-        let init_cmds: Vec<WorkerCmd> = []
-        dispatch_deep_link_uri(init_link, mut init_cmds, mut app.shell)
-        for cmd in move init_cmds {
-            let _ = rt.dispatch(move cmd)
-        }
-    }
+    wa_dispatch_initial_session(mut rt, ctx, ls.perf_catalog_requested, initial_uri, mut app)
 
     let running = true
     while running {
-        let needs_paint = had_host_event
-        had_host_event = false
-
-        // Sync live viewport resize to ShellState.
-        let vp = scene.vp()
-        if vp.w > 0.0 && vp.h > 0.0 && (vp.w != app.shell.stage_w || vp.h != app.shell.stage_h) {
-            app.shell.stage_w = vp.w
-            app.shell.stage_h = vp.h
-            scene.invalidate()
-            needs_paint = true
-        }
-        // Sync font, theme polarity, and always-on-top crosshair pin to native window host.
-        if app.shell.prefs.font != last_font {
-            last_font = app.shell.prefs.font
-            let of: Option<str> = match app.shell.omarchy { .Some(o) => o.font.clone(), .None => .None }
-            apply_font_to_window(mut sh, last_font, of)
-            scene.invalidate()
-            needs_paint = true
-        }
-        if app.shell.prefs.theme != last_theme || app.shell.prefs.mode != last_mode {
-            last_theme = app.shell.prefs.theme
-            last_mode = app.shell.prefs.mode
-            sh.set_theme(tokens_theme_for(app.shell.palette()))
-            scene.invalidate()
-            needs_paint = true
-        }
-        if app.shell.crosshair.pinned != last_pinned {
-            last_pinned = app.shell.crosshair.pinned
-            let _ = sh.set_window_level(if last_pinned { .Floating } else { .Normal })
-        }
-
-        if ipc_listener is .Some(l) && (ipc_fired || ipc_wake.is_none()) {
-            ipc_fired = false
-            let acc: Result<Option<shiv_platform.UnixStream>, shiv_platform.Error> = try l.accept(0u32)
-            match move acc {
-                .Ok(.Some(stream)) => {
-                    let raw = (try stream.recv(4096u64, 50u32)).ok() ?? []
-                    stream.close()
-                    if (try std.text.from_utf8(raw)) is .Ok(uri) {
-                        if uri.trim() == "shiv://focus" {
-                            let _ = shiv_app.try_raise_compositor_window(std.sys.Process.pid())
-                        }
-                        let ipc_cmds: Vec<WorkerCmd> = []
-                        dispatch_deep_link_uri(uri, mut ipc_cmds, mut app.shell)
-                        for cmd in move ipc_cmds {
-                            let _ = rt.dispatch(move cmd)
-                        }
-                        scene.invalidate()
-                        needs_paint = true
-                    }
-                }
-                .Ok(.None) => {}
-                .Err(_) => {}
-            }
-            if ipc_wake is .Some(iw) {
-                let _ = iw.rearm()
-            }
-        }
-        let pending_drops = shiv_platform.drain_dropped_files()
-        if !pending_drops.is_empty() {
-            emit_effects_for_msg(app.shell, .FilesDropped { paths: pending_drops.clone() }, mut app.pending.items)
-            update_shell(mut app.shell, .FilesDropped { paths: pending_drops })
-            scene.invalidate()
-            needs_paint = true
-        }
-
+        let needs_paint = ls.had_host_event
+        ls.had_host_event = false
+        needs_paint = wa_sync_window_props(mut ls, mut sh, mut scene, mut app) || needs_paint
+        needs_paint = wa_poll_ipc_and_drops(mut ls, ipc_listener, ipc_wake, mut rt, mut scene, mut app) || needs_paint
         let now_ns = std.sys.Clock.now()
-
-        // Release inactive GPU textures and lazily load screen-heavy assets on transitions.
-        let detail_open = app.shell.browse.detail.is_some()
-        if last_detail_open && !detail_open {
-            release_browse_gallery(mut sh, mut app.shell.browse)
-            needs_paint = true
-        }
-        last_detail_open = detail_open
-        if last_screen != app.shell.screen {
-            if last_screen is .CompLock && !(app.shell.screen is .CompLock) {
-                release_complock_previews(mut sh, mut app.shell.complock)
-                release_complock_textures(mut sh, mut app.shell)
-                damage_anim.set_active(false, now_ns)
-                requested_complock_previews = Set.new()
-            }
-            if last_screen is .Crosshair && !(app.shell.screen is .Crosshair) {
-                release_crosshair_textures(mut sh, mut app.shell)
-                last_xh_hash = 0u64
-            }
-            if app.shell.screen is .CompLock {
-                ensure_complock_textures(mut sh, mut app.shell)
-            } else if app.shell.screen is .Crosshair {
-                ensure_crosshair_textures(mut sh, mut app.shell)
-            } else if app.shell.screen is .Performance && !perf_catalog_requested {
-                perf_catalog_requested = true
-                app.pending.items.push(.LoadPerfCatalog)
-            }
-            last_screen = app.shell.screen
-            needs_paint = true
-        }
-
-        // Sync viewport-ordered missing thumbnails only when viewport/revisions change or retry backoff expires.
-        let retry_elapsed = window_focused
-            && !last_desired_thumbs.is_empty()
-            && now_ns >= last_thumb_sync_ns
-            && (now_ns - last_thumb_sync_ns) >= 4_500_000_000u64
-        let retry_due = retry_elapsed && !rt.all_thumbs_failed(last_desired_thumbs, now_ns)
-        let thumb_sync_dirty = app.shell.screen != last_thumb_screen
-            || app.shell.browse.row_rev != last_thumb_row_rev
-            || app.shell.browse.col_rev != last_thumb_col_rev
-            || app.shell.browse.scroll_first != last_thumb_scroll
-            || app.shell.installed.load_order_rev != last_thumb_inst_rev
-            || retry_due
-        if thumb_sync_dirty {
-            let desired_thumbs = collect_visible_thumb_requests(app.shell)
-            last_thumb_screen = app.shell.screen
-            last_thumb_row_rev = app.shell.browse.row_rev
-            last_thumb_col_rev = app.shell.browse.col_rev
-            last_thumb_scroll = app.shell.browse.scroll_first
-            last_thumb_inst_rev = app.shell.installed.load_order_rev
-            if desired_thumbs != last_desired_thumbs || retry_due {
-                last_desired_thumbs = desired_thumbs.clone()
-                last_thumb_sync_ns = now_ns
-                rt.set_visible_thumbs(desired_thumbs)
-            }
-        }
-        queue_complock_previews(app.shell, mut requested_complock_previews, mut app.pending.items)
+        needs_paint = wa_sync_screen_transition(mut ls, mut sh, mut app, now_ns) || needs_paint
+        wa_sync_thumb_window(mut ls, mut rt, app, now_ns)
+        queue_complock_previews(app.shell, mut ls.requested_complock_previews, mut app.pending.items)
         let pane_scrolled = apply_pending_pane_scroll(mut scene, mut app.shell, now_ns)
         let toast_dismissed = app.shell.toast.tick(now_ns)
-        let game_session_active = app.shell.game_running
-            || (app.shell.launch.activity is .Running)
-            || (app.shell.launch.activity is .VanillaRunning)
-        if force_poll_game {
-            force_poll_game = false
-            last_poll_ns = now_ns
-            app.pending.items.push(.PollGameRunning)
-        } else if window_focused || game_session_active {
-            let poll_interval_ns: u64 = if window_focused { 5_000_000_000u64 } else { 30_000_000_000u64 }
-            if now_ns >= last_poll_ns && (now_ns - last_poll_ns) >= poll_interval_ns {
-                last_poll_ns = now_ns
-                app.pending.items.push(.PollGameRunning)
-            }
-        }
-
-        // Trim RAM, off-screen GPU textures, and idle GPU context once rested unfocused for 3 seconds.
-        if !window_focused && !rest_trimmed && now_ns >= unfocused_since_ns + 3_000_000_000u64 {
-            rt.trim_idle_caches()
-            trim_offscreen_thumbs(mut sh, mut app.shell, mut requested_thumbs)
-            let _ = shiv_platform.suspend_idle_gpu()
-            let _ = shiv_app.release_freed_memory()
-            rest_trimmed = true
-        }
-        if window_focused && !fg_scratch_trimmed && !damage_anim.is_active() && !scene.wants_frame_now()
-            && now_ns >= last_paint_ns + 2_000_000_000u64
-        {
-            let _ = shiv_platform.trim_idle_gpu()
-            fg_scratch_trimmed = true
-        }
-
-        let staged = app.pending.take_all()
-        for cmd in move staged {
-            if is_shutdown_cmd(cmd) { running = false }
-            let _ = rt.dispatch(move cmd)
-        }
-
-        // Drain wake fd BEFORE draining worker events, then rearm to prevent lost wakes.
-        let do_drain_worker = worker_fired || worker_wake.is_none()
-        worker_fired = false
-        if do_drain_worker {
-            rt.drain_wake()
-        }
-        // Drain completed worker events non-blockingly and upload decoded textures on the UI thread.
-        let pending_thumbs: Vec<(str, shiv_app.RgbaImage, bool)> = []
-        let got_any_ev = false
-        let heroes_loaded = false
-        let should_trim_heap = false
-        let drained: u64 = 0u64
-        while drained < 64u64 {
-            let .Some(ev) = rt.try_recv_event() else { break }
-            drained += 1u64
-            got_any_ev = true
-            match move ev {
-                .ThumbDecoded { url, rgba, w, h, obscured } => {
-                    pending_thumbs.push((url, shiv_app.RgbaImage { width: w, height: h, rgba }, obscured))
-                    app.shell.browse.row_rev += 1u64
-                }
-                .PreviewImageDecoded { url, rgba, w, h } => {
-                    let img = shiv_app.RgbaImage { width: w, height: h, rgba }
-                    let _ = upload_preview_image(mut sh, mut app.shell, url, img)
-                    app.shell.browse.row_rev += 1u64
-                }
-                .HeroIconDecoded { hero, rgba, w, h } => {
-                    let img = shiv_app.RgbaImage { width: w, height: h, rgba }
-                    let _ = upload_hero_icon(mut sh, mut app.shell, hero, img)
-                    app.shell.browse.row_rev += 1u64
-                }
-                .HeroIconsLoaded { urls } => {
-                    heroes_loaded = true
-                    apply_worker_event(mut app.shell, .HeroIconsLoaded { urls })
-                }
-                .CatalogLoaded { mods, etag, from_cache, notice } => {
-                    should_trim_heap = true
-                    apply_worker_event(mut app.shell, .CatalogLoaded { mods, etag, from_cache, notice })
-                }
-                .BootCompleted { game_root, catalog_count, installed_count, profile_count } => {
-                    should_trim_heap = true
-                    apply_worker_event(mut app.shell, .BootCompleted { game_root, catalog_count, installed_count, profile_count })
-                }
-                .ModDetailHydrated { mod_id, dto } => {
-                    let allow_clear_gallery = !dto.is_nsfw || app.shell.browse.revealed_nsfw.contains(dto.id)
-                    if allow_clear_gallery {
-                        let gallery_cap = std.num.min<u64>(dto.images.len(), 12u64)
-                        for gi in 0u64..gallery_cap {
-                            let gurl = dto.images[gi]
-                            if !gurl.is_empty() && shiv_app.is_raster_image_url(gurl) && !app.shell.browse.gallery_slots.contains_str(gurl) {
-                                let _ = rt.dispatch(.FetchPreviewImage { url: gurl.clone(), max_w: 1280u32, max_h: 720u32, fill: false })
-                            }
-                        }
-                    }
-                    apply_worker_event(mut app.shell, .ModDetailHydrated { mod_id, dto })
-                }
-                other => apply_worker_event(mut app.shell, move other)
-            }
-        }
-        if drained == 64u64 {
-            worker_fired = true
-        } else if do_drain_worker {
-            if worker_wake is .Some(ww) {
-                let _ = ww.rearm()
-            }
-        }
-        if should_trim_heap {
-            let _ = shiv_app.release_freed_memory()
-        }
-        if heroes_loaded {
-            let hero_cmds: Vec<WorkerCmd> = []
-            queue_hero_icons_for_roster(app.shell, mut requested_heroes, mut hero_cmds, 45u64)
-            for cmd in move hero_cmds {
-                let _ = rt.dispatch(move cmd)
-            }
-        }
-        if !pending_thumbs.is_empty() {
-            flush_pending_thumbs(mut sh, mut app.shell, move pending_thumbs, mut requested_thumbs)
-        }
-
-        // Keep live Panorama-exact crosshair reticle texture synced when on Crosshair screen.
-        let xh_changed = false
-        if app.shell.screen is .Crosshair {
-            let xh_h = crosshair_render_key(app.shell.crosshair.config, app.shell.crosshair.resolution, app.shell.crosshair.zoom)
-            if xh_h != last_xh_hash {
-                last_xh_hash = xh_h
-                xh_changed = sync_crosshair_reticle_texture(mut sh, mut app.shell)
-            }
-        }
-
-        // Only decode & animate bundled CompLock damage WebPs while focused, visible, and Deadlock is not running.
-        let want_damage_anim = window_focused && (app.shell.screen is .CompLock) && app.shell.complock.section.shows_base() && !app.shell.game_running
-        damage_anim.set_active(want_damage_anim, now_ns)
-        let anim_changed = damage_anim.step_uploads(now_ns, mut sh, mut app.shell)
-        let theme_tick_pending = app.shell.settings.theme_picker is .Open { hover_timer_ms, .. } && hover_timer_ms > 0u32
-        if theme_tick_pending {
-            update_shell(mut app.shell, .Settings { msg: .ThemePickerTick { dt_ms: 16u32 } })
-        }
-        if got_any_ev || anim_changed || toast_dismissed || xh_changed || pane_scrolled || theme_tick_pending {
+        wa_maybe_poll_and_trim(mut ls, mut rt, mut sh, mut scene, mut app, now_ns)
+        if !wa_flush_staged_cmds(mut app, mut rt) { running = false }
+        let (got_any_ev, drained) = wa_drain_worker_events(mut ls, mut rt, worker_wake, mut sh, mut app)
+        let (overlay_dirty, theme_tick_pending) = wa_sync_live_overlays_and_anim(mut ls, mut sh, mut app, now_ns)
+        if got_any_ev || overlay_dirty || toast_dismissed || pane_scrolled {
             scene.invalidate()
             needs_paint = true
         }
-
-        if (needs_paint || scene.wants_frame_now()) && (window_focused || !rest_trimmed) {
-            let kind = scene.step_host_with(app, mut sh, draw_live_shell)
-            let _ = sh.present(mut scene, kind, false)
-            last_paint_ns = now_ns
-            fg_scratch_trimmed = false
-        }
-        let wait_ms: u64 = if scene.wants_frame_now() || theme_tick_pending || (rt.has_inflight() && worker_wake.is_none()) || drained == 64u64 {
-            16u64
-        } else if damage_anim.is_active() {
-            damage_anim.next_frame_wait_ms(now_ns)
-        } else if !window_focused && !rest_trimmed {
-            let elapsed = if now_ns >= unfocused_since_ns { now_ns - unfocused_since_ns } else { 0u64 }
-            if elapsed >= 3_000_000_000u64 {
-                0u64
-            } else {
-                std.num.max<u64>(50u64, (3_000_000_000u64 - elapsed + 999_999u64) / 1_000_000u64)
-            }
-        } else if window_focused && !fg_scratch_trimmed {
-            let elapsed = if now_ns >= last_paint_ns { now_ns - last_paint_ns } else { 0u64 }
-            if elapsed >= 2_000_000_000u64 {
-                0u64
-            } else {
-                std.num.max<u64>(50u64, (2_000_000_000u64 - elapsed + 999_999u64) / 1_000_000u64)
-            }
-        } else if worker_wake.is_some() && ipc_fd_ready {
-            if window_focused {
-                5_000u64
-            } else if game_session_active {
-                30_000u64
-            } else {
-                std.u64.MAX
-            }
-        } else if window_focused {
-            2_000u64
-        } else {
-            5_000u64
-        }
-        if app.shell.toast.visible {
-            let rem = std.num.max<u64>(50u64, app.shell.toast.remaining_ms(now_ns))
-            wait_ms = std.num.min<u64>(wait_ms, rem)
-        }
-        for ei in 0u64..32u64 {
-            ev_buf[ei].kind = 0u32
-        }
+        wa_present_if_dirty(needs_paint, mut ls, mut sh, mut scene, app, now_ns)
+        let wait_ms = wa_compute_wait_ms(ls, rt, app, scene, ipc_fd_ready, worker_wake.is_some(), theme_tick_pending, drained, now_ns)
+        for ei in 0u64..32u64 { ev_buf[ei].kind = 0u32 }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
-        if !sh.poll_inputs_with(wait_ms, mut into, mut scene, mut app, text_sys, draw_live_shell, on_live_shell) {
-            running = false
-        }
-        let poll_ns = std.sys.Clock.now()
-        for ei in 0u64..32u64 {
-            let ek = ev_buf[ei].kind
-            if ek == 0u32 { break }
-            if ek == IPC_WAKE_EV_KIND {
-                ipc_fired = true
-                continue
-            }
-            if ek == WORKER_WAKE_EV_KIND {
-                worker_fired = true
-                continue
-            }
-            if ek == ui.engine.EV_FOCUS {
-                had_host_event = true
-                if !window_focused {
-                    force_poll_game = true
-                }
-                window_focused = true
-                rest_trimmed = false
-                scene.invalidate()
-            } else if ek == ui.engine.EV_BLUR {
-                if app.shell.drag_hovering {
-                    update_shell(mut app.shell, .ClearDropOverlay)
-                    scene.invalidate()
-                }
-                if window_focused {
-                    window_focused = false
-                    unfocused_since_ns = poll_ns
-                    rest_trimmed = false
-                }
-            } else {
-                had_host_event = true
-            }
-        }
-        if scene.quit {
-            running = false
-        }
+        if !sh.poll_inputs_with(wait_ms, mut into, mut scene, mut app, text_sys, draw_live_shell, on_live_shell) { running = false }
+        wa_process_host_events(ev_buf.view_of(), mut ls, mut app, mut scene, std.sys.Clock.now())
+        if scene.quit { running = false }
     }
-    // Stop workers immediately and close the OS window BEFORE joining background threads so closing feels instant.
     rt.request_stop()
-    damage_anim.set_active(false, 0u64)
+    ls.damage_anim.set_active(false, 0u64)
     release_browse_gallery(mut sh, mut app.shell.browse)
     release_complock_previews(mut sh, mut app.shell.complock)
     release_complock_textures(mut sh, mut app.shell)
     release_crosshair_textures(mut sh, mut app.shell)
-    match move ipc_wake {
-        .Some(iw) => iw.close()
-        .None => {}
-    }
-    match move worker_wake {
-        .Some(ww) => ww.close()
-        .None => {}
-    }
-    match move ipc_listener {
-        .Some(l) => l.close()
-        .None => {}
-    }
+    if move ipc_wake is .Some(iw) { iw.close() }
+    if move worker_wake is .Some(ww) { ww.close() }
+    if move ipc_listener is .Some(l) { l.close() }
     sh.close()
     sh_closed = true
     rt.close()

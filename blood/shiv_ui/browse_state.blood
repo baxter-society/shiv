@@ -515,6 +515,61 @@ pub fn browse_rebuild_index(mut s: BrowseState) {
     browse_apply_filter(mut s)
 }
 
+priv fn br_matches_source(s: BrowseState, m: shiv_api.ModDto) -> bool {
+    let is_community = m.id.starts_with(shiv_core.REGISTRY_ID_PREFIX)
+    if !is_community && !s.gamebanana_enabled { return false }
+    match s.active_source {
+        .All => true
+        .Catalog => !is_community
+        .Added { origin: _, source_id } => is_community && (mod_matches_registry_source(m.id, source_id) || mod_registry_source_id(m.id) is .Some(_))
+    }
+}
+
+priv fn br_matches_tab(tab: BrowseContentTab, m: shiv_api.ModDto, cat: CanonicalCategory) -> bool {
+    let is_wip = m.is_wip_submission()
+    let is_audio = browse_is_audio_mod(m)
+    let is_map = cat is .Maps
+    match tab {
+        .All => true
+        .Mods => !is_wip && !is_audio && !is_map
+        .Sounds => is_audio
+        .Maps => is_map
+        .Wips => is_wip
+    }
+}
+
+priv fn br_matches_flags(s: BrowseState, m: shiv_api.ModDto) -> bool {
+    if s.nsfw_only {
+        if !m.is_nsfw { return false }
+    } else if s.hide_nsfw && m.is_nsfw {
+        return false
+    }
+    if s.hide_outdated && browse_is_outdated_mod(m) { return false }
+    if s.favorites_only && !s.favorites.contains(m.id) { return false }
+    if s.author_filter is .Some(af) {
+        let ma = m.author ?? ""
+        if shiv_core.ascii_lower(ma) != shiv_core.ascii_lower(af) { return false }
+    }
+    true
+}
+
+priv fn br_matches_set(selected: Set<str>, key: str, exclude: bool) -> bool {
+    if selected.is_empty() { return true }
+    let hit = selected.contains(key)
+    if exclude { !hit } else { hit }
+}
+
+priv fn br_mod_matches_filters(s: BrowseState, m: shiv_api.ModDto) -> bool {
+    if !br_matches_source(s, m) { return false }
+    let cat = browse_mod_canonical_category(m)
+    if !br_matches_tab(s.content_tab, m, cat) { return false }
+    if !br_matches_flags(s, m) { return false }
+    let exclude = s.filter_mode is .Exclude
+    let hero_key = browse_effective_hero(m) ?? HERO_NONE
+    if !br_matches_set(s.selected_heroes, hero_key, exclude) { return false }
+    br_matches_set(s.selected_categories, cat.key(), exclude)
+}
+
 /// Query `s.index` into `s.filtered` (reusing allocation) and apply all active filters in-place.
 pub fn browse_apply_filter(mut s: BrowseState) {
     let search_opt: Option<str> = if s.search.trim().is_empty() {
@@ -533,74 +588,12 @@ pub fn browse_apply_filter(mut s: BrowseState) {
     }
     s.index.query_into(q, mut s.filtered)
 
-    let has_heroes = !s.selected_heroes.is_empty()
-    let has_cats = !s.selected_categories.is_empty()
-    let exclude = s.filter_mode is .Exclude
-
     let write_ix = 0u64
     let n = s.filtered.len()
     for read_ix in 0u64..n {
         let raw_idx = s.filtered[read_ix]
         let i = raw_idx.to_u64()
-        if i >= s.mods.len() { continue }
-        let m = s.mods[i]
-
-        // Source filter + enabled-source enforcement
-        let is_community = m.id.starts_with(shiv_core.REGISTRY_ID_PREFIX)
-        if !is_community && !s.gamebanana_enabled { continue }
-        let keep_src = match s.active_source {
-            .All => true
-            .Catalog => !is_community
-            .Added { origin: _, source_id } => is_community && (mod_matches_registry_source(m.id, source_id) || mod_registry_source_id(m.id) is .Some(_))
-        }
-        if !keep_src { continue }
-
-        // Content tab filter
-        let is_wip = m.is_wip_submission()
-        let is_audio = browse_is_audio_mod(m)
-        let cat = browse_mod_canonical_category(m)
-        let is_map = cat is .Maps
-        let keep_tab = match s.content_tab {
-            .All => true
-            .Mods => !is_wip && !is_audio && !is_map
-            .Sounds => is_audio
-            .Maps => is_map
-            .Wips => is_wip
-        }
-        if !keep_tab { continue }
-
-        // NSFW / Outdated / Favorites / Author filters
-        if s.nsfw_only {
-            if !m.is_nsfw { continue }
-        } else if s.hide_nsfw && m.is_nsfw {
-            continue
-        }
-        if s.hide_outdated && browse_is_outdated_mod(m) { continue }
-        if s.favorites_only && !s.favorites.contains(m.id) { continue }
-        if s.author_filter is .Some(af) {
-            let ma = m.author ?? ""
-            if shiv_core.ascii_lower(ma) != shiv_core.ascii_lower(af) { continue }
-        }
-
-        // Hero & Category multi-select (Include vs Exclude)
-        if has_heroes {
-            let hero_key = browse_effective_hero(m) ?? HERO_NONE
-            let hero_hit = s.selected_heroes.contains(hero_key)
-            if exclude {
-                if hero_hit { continue }
-            } else {
-                if !hero_hit { continue }
-            }
-        }
-        if has_cats {
-            let cat_hit = s.selected_categories.contains(cat.key())
-            if exclude {
-                if cat_hit { continue }
-            } else {
-                if !cat_hit { continue }
-            }
-        }
-
+        if i >= s.mods.len() || !br_mod_matches_filters(s, s.mods[i]) { continue }
         s.filtered[write_ix] = raw_idx
         write_ix += 1u64
     }
@@ -718,125 +711,172 @@ pub fn seed_browse_sample(mut s: BrowseState) {
     browse_rebuild_index(mut s)
 }
 
-/// Handle a `BrowseMsg` and update `s`.
-pub fn update_browse(
-    mut s: BrowseState,
-    move msg: BrowseMsg,
-    mut cmds: ui.Cmds<BrowseMsg>,
-) {
-    let _ = cmds.len()
-    match msg {
-        .SetSearch { text } => {
-            s.search = text
-            browse_apply_filter(mut s)
+priv fn br_set_detail_tab(mut s: BrowseState, tab: DetailTab) {
+    let .Some(d) = s.detail else { return }
+    let updated = d.clone()
+    updated.active_tab = tab
+    if !s.is_sample {
+        match tab {
+            .Files => if updated.files_status is .Idle { updated.files_status = .Loading }
+            .Changelog => if updated.changes_status is .Idle { updated.changes_status = .Loading }
+            .Comments => if updated.comments_status is .Idle { updated.comments_status = .Loading }
+            .PakContents => if updated.installed && updated.pak_status is .Idle { updated.pak_status = .Loading }
+            .Description => {}
         }
-        .ClearSearch => {
-            s.search = ""
-            browse_apply_filter(mut s)
-        }
-        .SetCategory { category } => {
-            s.active_category = category.clone()
-            s.selected_categories = Set.new()
-            if category is .Some(c) {
-                s.selected_categories.insert(browse_canonical_category(c).key())
-            }
-            browse_apply_filter(mut s)
-        }
-        .SetSort { sort } => {
-            s.sort = sort
-            s.open_menu = .None
-            s.hero_popover_open = false
-            browse_apply_filter(mut s)
-        }
-        .ToggleHideNsfw => {
-            s.hide_nsfw = !s.hide_nsfw
-            if s.hide_nsfw { s.nsfw_only = false }
-            browse_apply_filter(mut s)
-        }
-        .ToggleViewMode => {
-            s.view_mode = match s.view_mode {
-                .Grid => .List
-                .List => .Grid
-            }
-            s.scroll_first = 0u64
-            s.scroll_anchor = 0u64
-            s.col_rev += 1u64
-            s.row_rev += 1u64
-        }
-        .OpenDetail { mod_id } => {
+    }
+    s.detail = .Some(updated)
+    s.col_rev += 1u64
+}
+
+priv fn br_toggle_detail_nsfw(mut s: BrowseState) {
+    let .Some(d) = s.detail else { return }
+    let updated = d.clone()
+    let id = updated.mod_dto.id.clone()
+    if s.revealed_nsfw.contains(id) {
+        s.revealed_nsfw.remove(id)
+        updated.nsfw_revealed = false
+    } else {
+        s.revealed_nsfw.insert(id)
+        updated.nsfw_revealed = true
+    }
+    s.detail = .Some(updated)
+    s.row_rev += 1u64
+}
+
+priv fn br_install_or_update_mod(mut s: BrowseState, mod_id: str) {
+    let .Some(dto) = browse_find_mod(s, mod_id) else { return }
+    if !dto.downloadable && !s.installed_ids.contains(mod_id) { return }
+    if s.is_sample {
+        if s.update_ids.contains(mod_id) {
+            s.update_ids.remove(mod_id)
+        } else if !s.installed_ids.contains(mod_id) {
+            s.installed_ids.insert(mod_id.clone())
+        } else {
             browse_open_detail(mut s, mod_id)
+            return
         }
-        .CloseDetail => {
-            s.detail = .None
-            s.col_rev += 1u64
+        if s.detail is .Some(d) && d.mod_dto.id == mod_id {
+            let updated = d.clone()
+            updated.installed = true
+            updated.has_update = false
+            s.detail = .Some(updated)
         }
-        .SetDetailTab { tab } => {
-            if s.detail is .Some(d) {
-                let updated = d.clone()
-                updated.active_tab = tab
-                if !s.is_sample {
-                    match tab {
-                        .Files => if updated.files_status is .Idle { updated.files_status = .Loading }
-                        .Changelog => if updated.changes_status is .Idle { updated.changes_status = .Loading }
-                        .Comments => if updated.comments_status is .Idle { updated.comments_status = .Loading }
-                        .PakContents => if updated.installed && updated.pak_status is .Idle { updated.pak_status = .Loading }
-                        .Description => {}
-                    }
-                }
-                s.detail = .Some(updated)
-                s.col_rev += 1u64
-            }
+    } else {
+        // Live mode: never optimistically mark installed; mark busy until worker confirms.
+        s.active_installs.insert(mod_id.clone())
+        if s.detail is .Some(d) && d.mod_dto.id == mod_id {
+            let updated = d.clone()
+            updated.busy = true
+            s.detail = .Some(updated)
         }
-        .ToggleDetailNsfw => {
-            if s.detail is .Some(d) {
-                let updated = d.clone()
-                let id = updated.mod_dto.id.clone()
-                if s.revealed_nsfw.contains(id) {
-                    s.revealed_nsfw.remove(id)
-                    updated.nsfw_revealed = false
-                } else {
-                    s.revealed_nsfw.insert(id)
-                    updated.nsfw_revealed = true
-                }
-                s.detail = .Some(updated)
-                s.row_rev += 1u64
-            }
+    }
+    s.row_rev += 1u64
+    s.col_rev += 1u64
+}
+
+priv fn br_toggle_in_set(mut set: Set<str>, item: str) -> Option<str> {
+    if set.contains(item) {
+        set.remove(item)
+    } else {
+        set.insert(item.clone())
+    }
+    if set.len() == 1u64 { .Some(set.items_view()[0u64].clone()) } else { .None }
+}
+
+priv fn br_add_registry(mut s: BrowseState) {
+    let url = s.registry_url_input.trim()
+    if !is_valid_registry_url(url) {
+        s.registry_error = .Some("settings.sources.err_https")
+        s.col_rev += 1u64
+        return
+    }
+    // Two-step origin trust review (never inserts fake "Custom Source N" stub!).
+    s.registry_error = .None
+    s.pending_source_review = .Loading { url: url.clone() }
+    s.col_rev += 1u64
+}
+
+priv fn br_remove_registry(mut s: BrowseState, idx: u64) {
+    if idx >= s.registries.len() { return }
+    let next: Vec<shiv_core.AddedSource> = []
+    for i in 0u64..s.registries.len() {
+        if i != idx { next.push(s.registries[i].clone()) }
+    }
+    s.registries = next
+    browse_apply_filter(mut s)
+}
+
+priv fn br_reset_filters(mut s: BrowseState) {
+    s.search = ""
+    s.content_tab = .All
+    s.filter_mode = .Include
+    s.selected_heroes = Set.new()
+    s.selected_categories = Set.new()
+    s.active_hero = .None
+    s.active_category = .None
+    s.hero_search = ""
+    s.category_search = ""
+    s.active_source = .All
+    s.author_filter = .None
+    s.favorites_only = false
+    s.nsfw_only = false
+    s.hide_outdated = false
+    s.open_menu = .None
+    s.hero_popover_open = false
+    browse_apply_filter(mut s)
+}
+
+priv fn br_toggle_favorite(mut s: BrowseState, mod_id: str) {
+    if s.favorites.contains(mod_id) {
+        s.favorites.remove(mod_id)
+    } else {
+        s.favorites.insert(mod_id.clone())
+    }
+    if s.detail is .Some(d) && d.mod_dto.id == mod_id {
+        let updated = d.clone()
+        updated.is_fav = s.favorites.contains(mod_id)
+        s.detail = .Some(updated)
+    }
+    if s.favorites_only {
+        browse_apply_filter(mut s)
+    } else {
+        s.row_rev += 1u64
+        s.col_rev += 1u64
+    }
+}
+
+priv fn br_handle_detail_msg(mut s: BrowseState, msg: BrowseMsg) -> bool {
+    let .Some(d) = s.detail else { return false }
+    let updated = d.clone()
+    match msg {
+        .DetailCopyLink { url: _ } => { updated.copied_link = true }
+        .DetailGalleryPrev => {
+            if updated.gallery.len() <= 1u64 { return true }
+            updated.gallery_idx = if updated.gallery_idx == 0u64 { updated.gallery.len() - 1u64 } else { updated.gallery_idx - 1u64 }
         }
-        .InstallOrUpdateMod { mod_id } => {
-            let .Some(dto) = browse_find_mod(s, mod_id) else { return }
-            if !dto.downloadable && !s.installed_ids.contains(mod_id) {
-                return
-            }
-            if s.is_sample {
-                if s.update_ids.contains(mod_id) {
-                    s.update_ids.remove(mod_id)
-                } else if !s.installed_ids.contains(mod_id) {
-                    s.installed_ids.insert(mod_id.clone())
-                } else {
-                    browse_open_detail(mut s, mod_id)
-                    return
-                }
-                if s.detail is .Some(d) && d.mod_dto.id == mod_id {
-                    let updated = d.clone()
-                    updated.installed = true
-                    updated.has_update = false
-                    s.detail = .Some(updated)
-                }
-            } else {
-                // Live mode: never optimistically mark installed; mark busy until worker confirms.
-                s.active_installs.insert(mod_id.clone())
-                if s.detail is .Some(d) && d.mod_dto.id == mod_id {
-                    let updated = d.clone()
-                    updated.busy = true
-                    s.detail = .Some(updated)
-                }
-            }
-            s.row_rev += 1u64
-            s.col_rev += 1u64
+        .DetailGalleryNext => {
+            if updated.gallery.len() <= 1u64 { return true }
+            updated.gallery_idx = (updated.gallery_idx + 1u64) % updated.gallery.len()
         }
+        .DetailGallerySelect { idx } => {
+            if idx >= updated.gallery.len() { return true }
+            updated.gallery_idx = idx
+        }
+        .DetailSetPakFilter { text } => { updated.pak_filter = text.clone() }
+        .DetailLoadMoreChanges => { updated.changes_page += 1u32 }
+        .DetailLoadMoreComments => { updated.comments_page += 1u32 }
+        _ => return false
+    }
+    s.detail = .Some(updated)
+    s.col_rev += 1u64
+    true
+}
+
+priv fn br_handle_picker_msg(mut s: BrowseState, msg: BrowseMsg) -> bool {
+    match msg {
         .OpenComponentPicker { mod_id } => {
-            let .Some(dto) = browse_find_mod(s, mod_id) else { return }
-            let .Some(plan) = s.component_plans.lookup(dto.id) else { return }
+            let .Some(dto) = browse_find_mod(s, mod_id) else { return true }
+            let .Some(plan) = s.component_plans.lookup(dto.id) else { return true }
             s.component_picker = .Some(component_picker_open(dto.id, dto.name, plan))
             s.col_rev += 1u64
         }
@@ -854,268 +894,9 @@ pub fn update_browse(
         }
         .ConfirmComponents => {
             if s.component_picker is .Some(pk) {
-                if s.is_sample {
-                    s.installed_ids.insert(pk.mod_id.clone())
-                } else {
-                    s.active_installs.insert(pk.mod_id.clone())
-                }
+                if s.is_sample { s.installed_ids.insert(pk.mod_id.clone()) } else { s.active_installs.insert(pk.mod_id.clone()) }
                 s.component_picker = .None
                 s.row_rev += 1u64
-                s.col_rev += 1u64
-            }
-        }
-        .OpenRegistries => {
-            browse_open_registries(mut s)
-        }
-        .CloseRegistries => {
-            s.registries_open = false
-            s.pending_source_review = .None
-            s.col_rev += 1u64
-        }
-        .SetRegistryUrl { url } => {
-            s.registry_url_input = url
-            s.registry_error = .None
-        }
-        .AddRegistry => {
-            let url = s.registry_url_input.trim()
-            if !is_valid_registry_url(url) {
-                s.registry_error = .Some("settings.sources.err_https")
-                s.col_rev += 1u64
-                return
-            }
-            // Two-step origin trust review (never inserts fake "Custom Source N" stub!).
-            s.registry_error = .None
-            s.pending_source_review = .Loading { url: url.clone() }
-            s.col_rev += 1u64
-        }
-        .ToggleRegistry { idx } => {
-            if idx < s.registries.len() {
-                s.registries[idx].enabled = !s.registries[idx].enabled
-                browse_apply_filter(mut s)
-            }
-        }
-        .RemoveRegistry { idx } => {
-            if idx < s.registries.len() {
-                let next: Vec<shiv_core.AddedSource> = []
-                for i in 0u64..s.registries.len() {
-                    if i != idx { next.push(s.registries[i].clone()) }
-                }
-                s.registries = next
-                browse_apply_filter(mut s)
-            }
-        }
-        .ScrollWindow { first, end } => {
-            let _ = end
-            s.scroll_first = first
-            s.scroll_anchor = first
-            s.row_rev += 1u64
-            s.col_rev += 1u64
-        }
-        .RetryLoad | .RefreshCatalog => {
-            s.status = .Loading
-            s.col_rev += 1u64
-        }
-        .SetContentTab { tab } => {
-            s.content_tab = tab
-            browse_apply_filter(mut s)
-        }
-        .ToggleMenu { menu } => {
-            if s.open_menu == menu {
-                s.open_menu = .None
-                s.hero_popover_open = false
-            } else {
-                s.open_menu = menu
-                s.hero_popover_open = menu is .Hero
-            }
-            s.col_rev += 1u64
-        }
-        .CloseMenus => {
-            s.open_menu = .None
-            s.hero_popover_open = false
-            s.col_rev += 1u64
-        }
-        .ToggleHero { hero } => {
-            if s.selected_heroes.contains(hero) {
-                s.selected_heroes.remove(hero)
-            } else {
-                s.selected_heroes.insert(hero)
-            }
-            s.active_hero = if s.selected_heroes.len() == 1u64 {
-                .Some(s.selected_heroes.items_view()[0u64].clone())
-            } else { .None }
-            browse_apply_filter(mut s)
-        }
-        .ClearHeroes => {
-            s.selected_heroes = Set.new()
-            s.active_hero = .None
-            s.hero_search = ""
-            browse_apply_filter(mut s)
-        }
-        .SetHeroSearch { text } => {
-            s.hero_search = text
-            s.col_rev += 1u64
-        }
-        .ToggleCategory { key } => {
-            if s.selected_categories.contains(key) {
-                s.selected_categories.remove(key)
-            } else {
-                s.selected_categories.insert(key)
-            }
-            s.active_category = if s.selected_categories.len() == 1u64 {
-                .Some(s.selected_categories.items_view()[0u64].clone())
-            } else { .None }
-            browse_apply_filter(mut s)
-        }
-        .ClearCategories => {
-            s.selected_categories = Set.new()
-            s.active_category = .None
-            s.category_search = ""
-            browse_apply_filter(mut s)
-        }
-        .SetCategorySearch { text } => {
-            s.category_search = text
-            s.col_rev += 1u64
-        }
-        .SetFilterMode { mode } => {
-            s.filter_mode = mode
-            browse_apply_filter(mut s)
-        }
-        .ToggleNsfwOnly => {
-            s.nsfw_only = !s.nsfw_only
-            if s.nsfw_only { s.hide_nsfw = false }
-            browse_apply_filter(mut s)
-        }
-        .ToggleHideOutdated => {
-            s.hide_outdated = !s.hide_outdated
-            browse_apply_filter(mut s)
-        }
-        .ResetFilters => {
-            s.search = ""
-            s.content_tab = .All
-            s.filter_mode = .Include
-            s.selected_heroes = Set.new()
-            s.selected_categories = Set.new()
-            s.active_hero = .None
-            s.active_category = .None
-            s.hero_search = ""
-            s.category_search = ""
-            s.active_source = .All
-            s.author_filter = .None
-            s.favorites_only = false
-            s.nsfw_only = false
-            s.hide_outdated = false
-            s.open_menu = .None
-            s.hero_popover_open = false
-            browse_apply_filter(mut s)
-        }
-        .SetSource { source } => {
-            s.active_source = source
-            s.open_menu = .None
-            s.hero_popover_open = false
-            browse_apply_filter(mut s)
-        }
-        .SetAuthorFilter { author } => {
-            s.author_filter = author
-            s.detail = .None
-            browse_apply_filter(mut s)
-        }
-        .ToggleFavorite { mod_id } => {
-            if s.favorites.contains(mod_id) {
-                s.favorites.remove(mod_id)
-            } else {
-                s.favorites.insert(mod_id.clone())
-            }
-            if s.detail is .Some(d) && d.mod_dto.id == mod_id {
-                let updated = d.clone()
-                updated.is_fav = s.favorites.contains(mod_id)
-                s.detail = .Some(updated)
-            }
-            if s.favorites_only {
-                browse_apply_filter(mut s)
-            } else {
-                s.row_rev += 1u64
-                s.col_rev += 1u64
-            }
-        }
-        .ToggleFavoritesOnly => {
-            s.favorites_only = !s.favorites_only
-            browse_apply_filter(mut s)
-        }
-        .SearchGameBananaFallback => {
-            s.status = .Loading
-            s.col_rev += 1u64
-        }
-        .ToggleGameBananaSource => {
-            s.gamebanana_enabled = !s.gamebanana_enabled
-            browse_apply_filter(mut s)
-        }
-        .ConfirmPendingSource => {
-            s.registry_url_input = ""
-            s.pending_source_review = .None
-            s.col_rev += 1u64
-        }
-        .CancelPendingSource => {
-            s.pending_source_review = .None
-            s.col_rev += 1u64
-        }
-        .ApproveSourceUpdate | .DismissSourceUpdate => {
-            s.pending_source_update = .None
-            s.col_rev += 1u64
-        }
-        .DetailOpenOnline { url: _ } => {}
-        .DetailCopyLink { url: _ } => {
-            if s.detail is .Some(d) {
-                let updated = d.clone()
-                updated.copied_link = true
-                s.detail = .Some(updated)
-                s.col_rev += 1u64
-            }
-        }
-        .DetailGalleryPrev => {
-            if s.detail is .Some(d) && d.gallery.len() > 1u64 {
-                let updated = d.clone()
-                updated.gallery_idx = if updated.gallery_idx == 0u64 { updated.gallery.len() - 1u64 } else { updated.gallery_idx - 1u64 }
-                s.detail = .Some(updated)
-                s.col_rev += 1u64
-            }
-        }
-        .DetailGalleryNext => {
-            if s.detail is .Some(d) && d.gallery.len() > 1u64 {
-                let updated = d.clone()
-                updated.gallery_idx = (updated.gallery_idx + 1u64) % updated.gallery.len()
-                s.detail = .Some(updated)
-                s.col_rev += 1u64
-            }
-        }
-        .DetailGallerySelect { idx } => {
-            if s.detail is .Some(d) && idx < d.gallery.len() {
-                let updated = d.clone()
-                updated.gallery_idx = idx
-                s.detail = .Some(updated)
-                s.col_rev += 1u64
-            }
-        }
-        .DetailSetPakFilter { text } => {
-            if s.detail is .Some(d) {
-                let updated = d.clone()
-                updated.pak_filter = text
-                s.detail = .Some(updated)
-                s.col_rev += 1u64
-            }
-        }
-        .DetailLoadMoreChanges => {
-            if s.detail is .Some(d) {
-                let updated = d.clone()
-                updated.changes_page += 1u32
-                s.detail = .Some(updated)
-                s.col_rev += 1u64
-            }
-        }
-        .DetailLoadMoreComments => {
-            if s.detail is .Some(d) {
-                let updated = d.clone()
-                updated.comments_page += 1u32
-                s.detail = .Some(updated)
                 s.col_rev += 1u64
             }
         }
@@ -1145,11 +926,7 @@ pub fn update_browse(
         }
         .ConfirmDownloadPicker => {
             if s.download_picker is .Some(dp) {
-                if !s.is_sample {
-                    s.active_installs.insert(dp.mod_id.clone())
-                } else {
-                    s.installed_ids.insert(dp.mod_id.clone())
-                }
+                if s.is_sample { s.installed_ids.insert(dp.mod_id.clone()) } else { s.active_installs.insert(dp.mod_id.clone()) }
                 s.download_picker = .None
                 s.row_rev += 1u64
                 s.col_rev += 1u64
@@ -1159,5 +936,104 @@ pub fn update_browse(
             s.download_picker = .None
             s.col_rev += 1u64
         }
+        _ => return false
+    }
+    true
+}
+
+priv fn br_toggle_menu(mut s: BrowseState, menu: BrowsePopover) {
+    if s.open_menu == menu {
+        s.open_menu = .None
+        s.hero_popover_open = false
+    } else {
+        s.open_menu = menu
+        s.hero_popover_open = menu is .Hero
+    }
+    s.col_rev += 1u64
+}
+
+/// Handle a `BrowseMsg` and update `s`.
+pub fn update_browse(
+    mut s: BrowseState,
+    move msg: BrowseMsg,
+    mut cmds: ui.Cmds<BrowseMsg>,
+) {
+    let _ = cmds.len()
+    if br_handle_detail_msg(mut s, msg) { return }
+    if br_handle_picker_msg(mut s, msg) { return }
+    match msg {
+        .SetSearch { text } => { s.search = text; browse_apply_filter(mut s) }
+        .ClearSearch => { s.search = ""; browse_apply_filter(mut s) }
+        .SetCategory { category } => {
+            s.active_category = category.clone()
+            s.selected_categories = Set.new()
+            if category is .Some(c) { s.selected_categories.insert(browse_canonical_category(c).key()) }
+            browse_apply_filter(mut s)
+        }
+        .SetSort { sort } => {
+            s.sort = sort
+            s.open_menu = .None
+            s.hero_popover_open = false
+            browse_apply_filter(mut s)
+        }
+        .ToggleHideNsfw => {
+            s.hide_nsfw = !s.hide_nsfw
+            if s.hide_nsfw { s.nsfw_only = false }
+            browse_apply_filter(mut s)
+        }
+        .ToggleViewMode => {
+            s.view_mode = match s.view_mode { .Grid => .List, .List => .Grid }
+            s.scroll_first = 0u64
+            s.scroll_anchor = 0u64
+            s.col_rev += 1u64
+            s.row_rev += 1u64
+        }
+        .OpenDetail { mod_id } => { browse_open_detail(mut s, mod_id) }
+        .CloseDetail => { s.detail = .None; s.col_rev += 1u64 }
+        .SetDetailTab { tab } => { br_set_detail_tab(mut s, tab) }
+        .ToggleDetailNsfw => { br_toggle_detail_nsfw(mut s) }
+        .InstallOrUpdateMod { mod_id } => { br_install_or_update_mod(mut s, mod_id) }
+        .OpenRegistries => { browse_open_registries(mut s) }
+        .CloseRegistries => { s.registries_open = false; s.pending_source_review = .None; s.col_rev += 1u64 }
+        .SetRegistryUrl { url } => { s.registry_url_input = url; s.registry_error = .None }
+        .AddRegistry => { br_add_registry(mut s) }
+        .ToggleRegistry { idx } => {
+            if idx < s.registries.len() { s.registries[idx].enabled = !s.registries[idx].enabled; browse_apply_filter(mut s) }
+        }
+        .RemoveRegistry { idx } => { br_remove_registry(mut s, idx) }
+        .ScrollWindow { first, end } => {
+            let _ = end
+            s.scroll_first = first
+            s.scroll_anchor = first
+            s.row_rev += 1u64
+            s.col_rev += 1u64
+        }
+        .RetryLoad | .RefreshCatalog | .SearchGameBananaFallback => { s.status = .Loading; s.col_rev += 1u64 }
+        .SetContentTab { tab } => { s.content_tab = tab; browse_apply_filter(mut s) }
+        .ToggleMenu { menu } => { br_toggle_menu(mut s, menu) }
+        .CloseMenus => { s.open_menu = .None; s.hero_popover_open = false; s.col_rev += 1u64 }
+        .ToggleHero { hero } => { s.active_hero = br_toggle_in_set(mut s.selected_heroes, hero); browse_apply_filter(mut s) }
+        .ClearHeroes => { s.selected_heroes = Set.new(); s.active_hero = .None; s.hero_search = ""; browse_apply_filter(mut s) }
+        .SetHeroSearch { text } => { s.hero_search = text; s.col_rev += 1u64 }
+        .ToggleCategory { key } => { s.active_category = br_toggle_in_set(mut s.selected_categories, key); browse_apply_filter(mut s) }
+        .ClearCategories => { s.selected_categories = Set.new(); s.active_category = .None; s.category_search = ""; browse_apply_filter(mut s) }
+        .SetCategorySearch { text } => { s.category_search = text; s.col_rev += 1u64 }
+        .SetFilterMode { mode } => { s.filter_mode = mode; browse_apply_filter(mut s) }
+        .ToggleNsfwOnly => {
+            s.nsfw_only = !s.nsfw_only
+            if s.nsfw_only { s.hide_nsfw = false }
+            browse_apply_filter(mut s)
+        }
+        .ToggleHideOutdated => { s.hide_outdated = !s.hide_outdated; browse_apply_filter(mut s) }
+        .ResetFilters => { br_reset_filters(mut s) }
+        .SetSource { source } => { s.active_source = source; s.open_menu = .None; s.hero_popover_open = false; browse_apply_filter(mut s) }
+        .SetAuthorFilter { author } => { s.author_filter = author; s.detail = .None; browse_apply_filter(mut s) }
+        .ToggleFavorite { mod_id } => { br_toggle_favorite(mut s, mod_id) }
+        .ToggleFavoritesOnly => { s.favorites_only = !s.favorites_only; browse_apply_filter(mut s) }
+        .ToggleGameBananaSource => { s.gamebanana_enabled = !s.gamebanana_enabled; browse_apply_filter(mut s) }
+        .ConfirmPendingSource => { s.registry_url_input = ""; s.pending_source_review = .None; s.col_rev += 1u64 }
+        .CancelPendingSource => { s.pending_source_review = .None; s.col_rev += 1u64 }
+        .ApproveSourceUpdate | .DismissSourceUpdate => { s.pending_source_update = .None; s.col_rev += 1u64 }
+        _ => {}
     }
 }

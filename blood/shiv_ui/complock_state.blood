@@ -445,6 +445,68 @@ pub fn CompLockState.apply_prefs(mut s: CompLockState, prefs: shiv_core.CompLock
     }
 }
 
+priv fn cl_build_option_row(
+    o: shiv_core.PackOption,
+    mut s: CompLockState,
+) -> CompLockOptionRow {
+    let grp = o.group ?? "engine"
+    let choice_titles: Vec<str> = []
+    let choice_ids: Vec<str> = []
+    let def_idx: u64 = 0u64
+    for j in 0u64..o.choices.len() {
+        choice_titles.push(o.choices[j].title.clone())
+        choice_ids.push(o.choices[j].id.clone())
+        if o.choices[j].is_default { def_idx = j }
+    }
+    let picked_idx = if s.option_choices.lookup(o.id) is .Some(cid) {
+        for j in 0u64..choice_ids.len() {
+            if choice_ids[j] == cid { break j }
+        } else { def_idx }
+    } else {
+        let matched_idx = complock_match_installed_choice(o, s.installed_packs, def_idx)
+        if !choice_ids.is_empty() {
+            s.option_choices.insert(o.id.clone(), choice_ids[matched_idx].clone())
+        }
+        matched_idx
+    }
+    let active_pak: Option<shiv_core.Pak> = match o.pak {
+        .Some(pk) => .Some(pk.clone())
+        .None => if picked_idx < o.choices.len() { o.choices[picked_idx].pak.clone() } else { .None }
+    }
+    let pak_bytes: u64 = match active_pak { .Some(pk) => pk.download_size(), .None => 0u64 }
+    let pak_rev: str = match active_pak { .Some(pk) => shiv_core.complock_revision(pk), .None => "" }
+    let choice_refs: Vec<shiv_app.ChoiceRef> = []
+    for cj in 0u64..o.choices.len() {
+        choice_refs.push(shiv_app.ChoiceRef {
+            id: o.choices[cj].id.clone()
+            title: o.choices[cj].title.clone()
+            stats: shiv_app.OptionStats { pak: core_pak_to_ref(o.choices[cj].pak) }
+        })
+    }
+    let has_pak = shiv_app.option_has_pak(shiv_app.PackOptionRef {
+        id: o.id.clone()
+        stats: shiv_app.OptionStats { pak: core_pak_to_ref(o.pak) }
+        choices: choice_refs
+    })
+    let prev_en: Option<bool> = for j in 0u64..s.options.len() {
+        if s.options[j].id == o.id { break .Some(s.options[j].enabled) }
+    } else { .None }
+    let mod_id = "${shiv_core.COMPLOCK_MOD_PREFIX}${o.id}"
+    let enabled = prev_en ?? (o.default_on || s.installed_packs.contains(mod_id))
+    CompLockOptionRow {
+        id: o.id.clone(), group: grp.clone(), section: section_for_group(grp),
+        title: o.title.clone(), author: (o.by ?? "deadlockconfig").clone(),
+        detail: (o.text ?? "").clone(), enabled,
+        avg_gain: (o.avg ?? "+0%").clone(), low_gain: (o.low ?? "+0%").clone(),
+        has_pak, choices: choice_titles, selected_choice: picked_idx,
+        how: o.how.clone(), warn: o.warn.clone(),
+        before_label: o.before_label.clone(), after_label: o.after_label.clone(),
+        before: o.before.clone(), after: o.after.clone(),
+        pics: o.pics.clone(), updated: o.updated.clone(),
+        pak_bytes, pak_revision: pak_rev, choice_ids,
+    }
+}
+
 /// Populate `CompLockState` from a resolved `shiv_core.PackLoad` snapshot.
 pub fn complock_apply_pack_load(
     mut s: CompLockState,
@@ -464,17 +526,9 @@ pub fn complock_apply_pack_load(
     if !s.installed_packs.is_empty() && s.installed_version is .None {
         s.installed_version = .Some(pack.game.clone())
     }
-
-    // Derive FOV stops & default from PackLoad.
     if pack.data.gameinfo is .Some(gi) {
         if gi.fov is .Some(f) {
-            let fref = shiv_app.FovRef {
-                cvar: f.cvar.clone()
-                default_value: f.default_val.clone()
-                from: f.from
-                to: f.to
-                by: f.by
-            }
+            let fref = shiv_app.FovRef { cvar: f.cvar.clone(), default_value: f.default_val.clone(), from: f.from, to: f.to, by: f.by }
             s.fov_stops = shiv_app.fov_stops(fref)
             s.fov_default = f.default_val.clone()
             if s.fov_value.is_empty() || !s.fov_stops.contains(s.fov_value) {
@@ -482,93 +536,9 @@ pub fn complock_apply_pack_load(
             }
         }
     }
-
-    // Build option rows from pack.data.options.
     let rows: Vec<CompLockOptionRow> = []
     for i in 0u64..pack.data.options.len() {
-        let o = pack.data.options[i]
-        let grp = o.group ?? "engine"
-        let choice_titles: Vec<str> = []
-        let choice_ids: Vec<str> = []
-        let def_idx: u64 = 0u64
-        for j in 0u64..o.choices.len() {
-            choice_titles.push(o.choices[j].title.clone())
-            choice_ids.push(o.choices[j].id.clone())
-            if o.choices[j].is_default { def_idx = j }
-        }
-        let picked_idx = if s.option_choices.lookup(o.id) is .Some(cid) {
-            let found = for j in 0u64..choice_ids.len() {
-                if choice_ids[j] == cid { break j }
-            } else { def_idx }
-            found
-        } else {
-            let matched_idx = complock_match_installed_choice(o, s.installed_packs, def_idx)
-            if !choice_ids.is_empty() {
-                s.option_choices.insert(o.id.clone(), choice_ids[matched_idx].clone())
-            }
-            matched_idx
-        }
-        let pak_bytes: u64 = match o.pak {
-            .Some(pk) => pk.download_size()
-            .None => if picked_idx < o.choices.len() {
-                match o.choices[picked_idx].pak {
-                    .Some(pk) => pk.download_size()
-                    .None => 0u64
-                }
-            } else { 0u64 }
-        }
-        let pak_rev: str = match o.pak {
-            .Some(pk) => shiv_core.complock_revision(pk)
-            .None => if picked_idx < o.choices.len() {
-                match o.choices[picked_idx].pak {
-                    .Some(pk) => shiv_core.complock_revision(pk)
-                    .None => ""
-                }
-            } else { "" }
-        }
-        let choice_refs: Vec<shiv_app.ChoiceRef> = []
-        for cj in 0u64..o.choices.len() {
-            choice_refs.push(shiv_app.ChoiceRef {
-                id: o.choices[cj].id.clone()
-                title: o.choices[cj].title.clone()
-                stats: shiv_app.OptionStats { pak: core_pak_to_ref(o.choices[cj].pak) }
-            })
-        }
-        let has_pak = shiv_app.option_has_pak(shiv_app.PackOptionRef {
-            id: o.id.clone()
-            stats: shiv_app.OptionStats { pak: core_pak_to_ref(o.pak) }
-            choices: choice_refs
-        })
-        let prev_en: Option<bool> = for j in 0u64..s.options.len() {
-            if s.options[j].id == o.id { break .Some(s.options[j].enabled) }
-        } else { .None }
-        let mod_id = "${shiv_core.COMPLOCK_MOD_PREFIX}${o.id}"
-        let enabled = prev_en ?? (o.default_on || s.installed_packs.contains(mod_id))
-        rows.push(CompLockOptionRow {
-            id: o.id.clone()
-            group: grp.clone()
-            section: section_for_group(grp)
-            title: o.title.clone()
-            author: (o.by ?? "deadlockconfig").clone()
-            detail: (o.text ?? "").clone()
-            enabled
-            avg_gain: (o.avg ?? "+0%").clone()
-            low_gain: (o.low ?? "+0%").clone()
-            has_pak
-            choices: choice_titles
-            selected_choice: picked_idx
-            how: o.how.clone()
-            warn: o.warn.clone()
-            before_label: o.before_label.clone()
-            after_label: o.after_label.clone()
-            before: o.before.clone()
-            after: o.after.clone()
-            pics: o.pics.clone()
-            updated: o.updated.clone()
-            pak_bytes
-            pak_revision: pak_rev
-            choice_ids
-        })
+        rows.push(cl_build_option_row(pack.data.options[i], mut s))
     }
     s.options = rows
     s.pack = .Some(pack.clone())
@@ -692,6 +662,20 @@ priv fn first_resolved_pak_url(pak: shiv_core.Pak, release_tag: Option<str>) -> 
     .None
 }
 
+priv fn cl_resolve_choice_pak_url(o: shiv_core.PackOption, cid: Option<str>, release_tag: Option<str>) -> Option<(str, str)> {
+    if cid is .Some(picked_id) {
+        for j in 0u64..o.choices.len() {
+            if o.choices[j].id != picked_id { continue }
+            if o.choices[j].pak is .Some(cp) { return first_resolved_pak_url(cp, release_tag) }
+        }
+    }
+    for j in 0u64..o.choices.len() {
+        if !o.choices[j].is_default { continue }
+        if o.choices[j].pak is .Some(cp) { return first_resolved_pak_url(cp, release_tag) }
+    }
+    .None
+}
+
 /// Resolve `(title, url)` for the active downloadable pak of `opt_id`.
 pub fn complock_option_pak_url(s: CompLockState, opt_id: str) -> Option<(str, str)> {
     let .Some(pk) = s.pack else { return .None }
@@ -699,25 +683,20 @@ pub fn complock_option_pak_url(s: CompLockState, opt_id: str) -> Option<(str, st
     for i in 0u64..pk.data.options.len() {
         let o = pk.data.options[i]
         if o.id != opt_id { continue }
-        if o.pak is .Some(opt_pak) {
-            return first_resolved_pak_url(opt_pak, pk.release_tag)
+        if o.pak is .Some(opt_pak) { return first_resolved_pak_url(opt_pak, pk.release_tag) }
+        return cl_resolve_choice_pak_url(o, cid, pk.release_tag)
+    }
+    .None
+}
+
+priv fn cl_resolve_variant_pak_url(variants: std.OrderedMap<str, shiv_core.Pak>, default_pak: Option<shiv_core.Pak>, flag: Option<str>, tag: Option<str>) -> Option<(str, str)> {
+    if flag is .Some(fl) {
+        if variants.get_cloned(fl) is .Some(vp) {
+            if first_resolved_pak_url(vp, tag) is .Some(res) { return .Some(res) }
         }
-        if cid is .Some(picked_id) {
-            for j in 0u64..o.choices.len() {
-                if o.choices[j].id == picked_id {
-                    if o.choices[j].pak is .Some(cp) {
-                        return first_resolved_pak_url(cp, pk.release_tag)
-                    }
-                }
-            }
-        }
-        for j in 0u64..o.choices.len() {
-            if o.choices[j].is_default {
-                if o.choices[j].pak is .Some(cp) {
-                    return first_resolved_pak_url(cp, pk.release_tag)
-                }
-            }
-        }
+    }
+    if default_pak is .Some(dp) {
+        return first_resolved_pak_url(dp, tag)
     }
     .None
 }
@@ -730,14 +709,7 @@ pub fn complock_hud_pak_url(s: CompLockState) -> Option<(str, str)> {
     let flag: Option<str> = if idx < h.choices.len() { h.choices[idx].flag.clone() } else { .None }
     if s.hud_enhanced {
         if pk.enhanced_hud is .Some(eh) {
-            if flag is .Some(fl) {
-                if eh.variants.get_cloned(fl) is .Some(vp) {
-                    if first_resolved_pak_url(vp, eh.release_tag) is .Some(res) { return .Some(res) }
-                }
-            }
-            if eh.default_pak is .Some(dp) {
-                if first_resolved_pak_url(dp, eh.release_tag) is .Some(res) { return .Some(res) }
-            }
+            if cl_resolve_variant_pak_url(eh.variants, eh.default_pak, flag, eh.release_tag) is .Some(res) { return .Some(res) }
         }
     }
     if idx < h.choices.len() {
@@ -745,62 +717,32 @@ pub fn complock_hud_pak_url(s: CompLockState) -> Option<(str, str)> {
             if first_resolved_pak_url(cp, pk.release_tag) is .Some(res) { return .Some(res) }
         }
     }
-    if flag is .Some(fl) {
-        if h.variants.get_cloned(fl) is .Some(vp) {
-            if first_resolved_pak_url(vp, pk.release_tag) is .Some(res) { return .Some(res) }
-        }
-    }
-    if h.default_pak is .Some(dp) {
-        return first_resolved_pak_url(dp, pk.release_tag)
-    }
-    .None
+    cl_resolve_variant_pak_url(h.variants, h.default_pak, flag, pk.release_tag)
+}
+
+priv fn cl_push_site_url(raw_opt: Option<str>, mut seen: Set<str>, mut out: Vec<str>) {
+    let .Some(raw) = raw_opt else { return }
+    let .Some(u) = shiv_core.complock_site_url(raw) else { return }
+    if seen.insert(u.clone()) { out.push(u) }
 }
 
 /// Collect unique validated CompLock preview URLs (`fov.src`, `hud.shots`, `opt.before`/`after`/`pics`).
 pub fn complock_collect_preview_urls(s: CompLockState) -> Vec<str> {
+    let .Some(pk) = s.pack else { return [] }
     let seen: Set<str> = Set.new()
     let out: Vec<str> = []
-    let .Some(pk) = s.pack else { return out }
     if pk.data.gameinfo is .Some(gi) {
-        if gi.fov is .Some(f) {
-            if f.src is .Some(raw) {
-                if shiv_core.complock_site_url(raw) is .Some(u) {
-                    if seen.insert(u.clone()) { out.push(u) }
-                }
-            }
-        }
+        if gi.fov is .Some(f) { cl_push_site_url(f.src, mut seen, mut out) }
     }
     if pk.data.hud is .Some(h) {
-        for i in 0u64..h.choices.len() {
-            if h.choices[i].poster is .Some(raw) {
-                if shiv_core.complock_site_url(raw) is .Some(u) {
-                    if seen.insert(u.clone()) { out.push(u) }
-                }
-            }
-        }
-        for i in 0u64..h.shots.len() {
-            if shiv_core.complock_site_url(h.shots[i].src) is .Some(u) {
-                if seen.insert(u.clone()) { out.push(u) }
-            }
-        }
+        for i in 0u64..h.choices.len() { cl_push_site_url(h.choices[i].poster, mut seen, mut out) }
+        for i in 0u64..h.shots.len() { cl_push_site_url(.Some(h.shots[i].src.clone()), mut seen, mut out) }
     }
     for i in 0u64..pk.data.options.len() {
         let o = pk.data.options[i]
-        if o.before is .Some(raw) {
-            if shiv_core.complock_site_url(raw) is .Some(u) {
-                if seen.insert(u.clone()) { out.push(u) }
-            }
-        }
-        if o.after is .Some(raw) {
-            if shiv_core.complock_site_url(raw) is .Some(u) {
-                if seen.insert(u.clone()) { out.push(u) }
-            }
-        }
-        for j in 0u64..o.pics.len() {
-            if shiv_core.complock_site_url(o.pics[j].src) is .Some(u) {
-                if seen.insert(u.clone()) { out.push(u) }
-            }
-        }
+        cl_push_site_url(o.before, mut seen, mut out)
+        cl_push_site_url(o.after, mut seen, mut out)
+        for j in 0u64..o.pics.len() { cl_push_site_url(.Some(o.pics[j].src.clone()), mut seen, mut out) }
     }
     out
 }
@@ -1235,6 +1177,19 @@ pub fn seed_complock_sample(mut s: CompLockState) {
     s.prefs = s.to_prefs()
 }
 
+priv fn cl_select_option_choice(mut s: CompLockState, opt_id: str, choice_id: str) {
+    s.option_choices.insert(opt_id.clone(), choice_id.clone())
+    for i in 0u64..s.options.len() {
+        if s.options[i].id != opt_id { continue }
+        for j in 0u64..s.options[i].choice_ids.len() {
+            if s.options[i].choice_ids[j] == choice_id {
+                s.options[i].selected_choice = j
+            }
+        }
+    }
+    complock_rebuild_diff(mut s)
+}
+
 /// Handle a `CompLockMsg`.
 pub fn update_complock(
     mut s: CompLockState,
@@ -1245,76 +1200,31 @@ pub fn update_complock(
     match msg {
         .SetSection { section } => {
             s.section = section
-            if !(section is .Effects) {
-                s.compare_mode = false
-            }
+            if !(section is .Effects) { s.compare_mode = false }
         }
         .ToggleOption { id } => {
             for i in 0u64..s.options.len() {
-                if s.options[i].id == id {
-                    s.options[i].enabled = !s.options[i].enabled
-                }
+                if s.options[i].id == id { s.options[i].enabled = !s.options[i].enabled }
             }
             complock_rebuild_diff(mut s)
         }
-        .SelectOptionChoice { opt_id, choice_id } => {
-            s.option_choices.insert(opt_id.clone(), choice_id.clone())
-            for i in 0u64..s.options.len() {
-                if s.options[i].id == opt_id {
-                    for j in 0u64..s.options[i].choice_ids.len() {
-                        if s.options[i].choice_ids[j] == choice_id {
-                            s.options[i].selected_choice = j
-                        }
-                    }
-                }
-            }
-            complock_rebuild_diff(mut s)
-        }
-        .SelectHudChoice { idx } => {
-            s.hud_choice = idx
-            s.prefs = s.to_prefs()
-            complock_rebuild_diff(mut s)
-        }
-        .SetFov { value } => {
-            s.fov_value = value
-            complock_rebuild_diff(mut s)
-        }
-        .ToggleHudEnhanced => {
-            s.hud_enhanced = !s.hud_enhanced
-            s.prefs = s.to_prefs()
-            complock_rebuild_diff(mut s)
-        }
-        .SetOptionCompareSplit { opt_id, split } => {
-            let clamped = std.num.clamp(split, 0.05, 0.95)
-            s.compare_splits.insert(opt_id, clamped)
-        }
-        .ToggleManifest => {
-            s.manifest_open = !s.manifest_open
-        }
+        .SelectOptionChoice { opt_id, choice_id } => cl_select_option_choice(mut s, opt_id, choice_id)
+        .SelectHudChoice { idx } => { s.hud_choice = idx; s.prefs = s.to_prefs(); complock_rebuild_diff(mut s) }
+        .SetFov { value } => { s.fov_value = value; complock_rebuild_diff(mut s) }
+        .ToggleHudEnhanced => { s.hud_enhanced = !s.hud_enhanced; s.prefs = s.to_prefs(); complock_rebuild_diff(mut s) }
+        .SetOptionCompareSplit { opt_id, split } => { s.compare_splits.insert(opt_id, std.num.clamp(split, 0.05, 0.95)) }
+        .ToggleManifest => { s.manifest_open = !s.manifest_open }
         .ResetDefaults => {
             s.fov_value = s.fov_default.clone()
             s.hud_choice = 0u64
             s.hud_enhanced = false
-            for i in 0u64..s.options.len() {
-                s.options[i].enabled = i < 3u64
-            }
+            for i in 0u64..s.options.len() { s.options[i].enabled = i < 3u64 }
             complock_rebuild_diff(mut s)
         }
-        .StageChanges => {
-            complock_rebuild_diff(mut s)
-        }
-        .ApplyStaged => {
-            s.stage_status = .Applied
-            s.installed_version = .Some(s.latest_version.clone())
-            s.can_restore = true
-        }
-        .UpdatePack => {
-            s.installed_version = .Some(s.latest_version.clone())
-            s.stage_status = .Applied
-        }
-        .RestoreBackup => {
-            s.stage_status = .Clean
-        }
+        .StageChanges => complock_rebuild_diff(mut s)
+        .ApplyStaged => { s.stage_status = .Applied; s.installed_version = .Some(s.latest_version.clone()); s.can_restore = true }
+        .UpdatePack => { s.installed_version = .Some(s.latest_version.clone()); s.stage_status = .Applied }
+        .RestoreBackup => { s.stage_status = .Clean }
         .InstallOptionPak { opt_id } => {
             let mod_id = "${shiv_core.COMPLOCK_MOD_PREFIX}$opt_id"
             for i in 0u64..s.options.len() {
@@ -1329,38 +1239,19 @@ pub fn update_complock(
             let hrev = complock_hud_wanted_rev(s)
             s.installed_packs.insert("complock-hud", if hrev.is_empty() { "installed" } else { hrev })
         }
-        .RequestRemoveAll => {
-            s.remove_all_confirm = true
-        }
-        .CancelRemoveAll => {
-            s.remove_all_confirm = false
-        }
-        .ConfirmRemoveAll => {
-            s.remove_all_confirm = false
-            s.installed_packs = Map.new()
-            s.installed_version = .None
-            s.stage_status = .Clean
-        }
+        .RequestRemoveAll => { s.remove_all_confirm = true }
+        .CancelRemoveAll => { s.remove_all_confirm = false }
+        .ConfirmRemoveAll => { s.remove_all_confirm = false; s.installed_packs = Map.new(); s.installed_version = .None; s.stage_status = .Clean }
         .OpenBuilderModal { kind } => {
             s.builder_kind = kind
             s.builder_modal_open = true
             s.builder_error = .None
             s.builder_url_copied = false
-            // Never fabricate a fake pending upload; real POSTed uploads arrive via BuilderUploadPending.
             s.pending_upload = .None
         }
-        .CloseBuilderModal => {
-            s.builder_modal_open = false
-            s.bridge_port = .None
-            s.bridge_url = .None
-            s.builder_url_copied = false
-        }
-        .CopyBuilderUrl => {
-            s.builder_url_copied = true
-        }
-        .RestoreBuilderPak { kind: _ } => {
-            s.builder_busy = false
-        }
+        .CloseBuilderModal => { s.builder_modal_open = false; s.bridge_port = .None; s.bridge_url = .None; s.builder_url_copied = false }
+        .CopyBuilderUrl => { s.builder_url_copied = true }
+        .RestoreBuilderPak { kind: _ } => { s.builder_busy = false }
         .AcceptBuilderUpload => {
             let taken = std.mem.replace(mut s.pending_upload, .None)
             if taken is .Some(u) {
@@ -1371,16 +1262,9 @@ pub fn update_complock(
             }
             s.builder_modal_open = false
         }
-        .DiscardBuilderUpload => {
-            s.pending_upload = .None
-            s.builder_modal_open = false
-        }
-        .OpenDetail { target } => {
-            s.detail_target = .Some(target)
-        }
-        .CloseDetail => {
-            s.detail_target = .None
-        }
+        .DiscardBuilderUpload => { s.pending_upload = .None; s.builder_modal_open = false }
+        .OpenDetail { target } => { s.detail_target = .Some(target) }
+        .CloseDetail => { s.detail_target = .None }
         .OpenExternalUrl { url: _ } => {}
     }
 }

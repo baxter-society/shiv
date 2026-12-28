@@ -173,6 +173,47 @@ priv fn run_prepare_scene_cache(out_dir: str) -> u8 needs { std.sys.Clock, std.s
     }
 }
 
+priv fn st_load_initial_state(scene: Option<str>, vw: f32, vh: f32) -> ShellState needs { std.sys.Env, std.sys.Fs } {
+    let env_theme = std.sys.Env.var("SHIV_SCENE_THEME")
+    let env_mode = std.sys.Env.var("SHIV_SCENE_MODE")
+    let s = if env_theme is .None && env_mode is .None {
+        state_for_scene(scene, vw, vh)
+    } else {
+        state_for_scene_with_env(scene, vw, vh, env_theme, env_mode)
+    }
+    if scene is .None {
+        if shiv_core.settings_default_path() is .Some(sp) {
+            if load_ui_prefs_from(sp) is .Some(loaded_prefs) {
+                s.prefs = loaded_prefs
+            }
+        }
+    }
+    s
+}
+
+priv fn st_run_gui(uri: Option<str>, opts: shiv_app.UiOptions) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, shiv_platform.PlatformSys } {
+    if opts.prepare_scene_cache is .Some(cache_dir) {
+        return run_prepare_scene_cache(cache_dir)
+    }
+    if opts.bench {
+        std.sys.Stdio.write_out(std.bytes.of_str("shiv bench: use Wave 4 perf-bench harness.\n")) catch { std.sys.IoError => return 1u8 }
+        return 0u8
+    }
+    // Always probe single-instance on GUI boot (prevents duplicate windows & forwards URIs).
+    if !opts.is_headless_or_scene() && try_forward_single_instance(uri) {
+        return 0u8
+    }
+    let (w_u32, h_u32) = opts.size ?? (1280u32, 800u32)
+    let vw = w_u32.to_f32()
+    let vh = h_u32.to_f32()
+    let scale = opts.scale ?? 1.0
+    let s = st_load_initial_state(opts.scene, vw, vh)
+    if opts.headless_render is .Some(png_path) {
+        return run_headless_render(mut s, png_path, vw, vh, scale, opts.frames)
+    }
+    run_live_window(move s, vw, vh, WorkerContext.default_live(), uri)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.WindowHost, shiv_platform.PlatformSys } {
         let _ = shiv_platform.tune_allocator()
@@ -197,41 +238,7 @@ pub fn main() -> u8 {
                 }
                 out.exit_code
             }
-            .Run { uri, ui: opts } => {
-                if opts.prepare_scene_cache is .Some(cache_dir) {
-                    return run_prepare_scene_cache(cache_dir)
-                }
-                if opts.bench {
-                    std.sys.Stdio.write_out(std.bytes.of_str("shiv bench: use Wave 4 perf-bench harness.\n")) catch { std.sys.IoError => return 1u8 }
-                    return 0u8
-                }
-                // Always probe single-instance on GUI boot (prevents duplicate windows & forwards URIs).
-                if !opts.is_headless_or_scene() && try_forward_single_instance(uri) {
-                    return 0u8
-                }
-                let (w_u32, h_u32) = opts.size ?? (1280u32, 800u32)
-                let vw = w_u32.to_f32()
-                let vh = h_u32.to_f32()
-                let scale = opts.scale ?? 1.0
-                let env_theme = std.sys.Env.var("SHIV_SCENE_THEME")
-                let env_mode = std.sys.Env.var("SHIV_SCENE_MODE")
-                let s = if env_theme is .None && env_mode is .None {
-                    state_for_scene(opts.scene, vw, vh)
-                } else {
-                    state_for_scene_with_env(opts.scene, vw, vh, env_theme, env_mode)
-                }
-                if opts.scene is .None {
-                    if shiv_core.settings_default_path() is .Some(sp) {
-                        if load_ui_prefs_from(sp) is .Some(loaded_prefs) {
-                            s.prefs = loaded_prefs
-                        }
-                    }
-                }
-                if opts.headless_render is .Some(png_path) {
-                    return run_headless_render(mut s, png_path, vw, vh, scale, opts.frames)
-                }
-                run_live_window(move s, vw, vh, WorkerContext.default_live(), uri)
-            }
+            .Run { uri, ui: opts } => st_run_gui(uri, opts)
         }
     }
 }

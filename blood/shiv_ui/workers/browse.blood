@@ -198,6 +198,76 @@ pub fn worker_exec_resolve_mod_downloads(
     emit(.DownloadPickerReady { mod_id, mod_name, files })
 }
 
+priv fn wk_boot_load_cached_catalog(
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) -> u64 needs { shiv_platform.PlatformSys, std.sys.Env, std.sys.Fs } {
+    let .Some(cdir) = worker_effective_cache_dir(ctx) else { return 0u64 }
+    let .Some(cached) = shiv_app.catalog_cache_load_slim_from(cdir) else { return 0u64 }
+    let cat_count = cached.mods.len()
+    state.catalog_etag = cached.etag.clone()
+    if cached.from_binary {
+        worker_index_catalog_shvc(mut state, cdir, cached.mods.view_of(), cat_count)
+    } else {
+        worker_index_catalog(mut state, cached.mods.view_of())
+    }
+    emit(.CatalogLoaded { mods: cached.mods, etag: cached.etag, from_cache: true, notice: .Some("Loaded $cat_count cached mod(s).") })
+    cat_count
+}
+
+priv fn wk_boot_hydrate_complock_thumbs(mut entries: Vec<InstalledEntry>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(pk) = load_complock_pack_for_installed() else { return }
+    for i in 0u64..entries.len() {
+        if !entries[i].is_complock || entries[i].thumb_url.is_some() { continue }
+        let (topt, _) = complock_installed_meta_for(pk, entries[i].mod_id, entries[i].name)
+        if topt is .Some(tu) { entries[i].thumb_url = .Some(tu) }
+    }
+}
+
+priv fn wk_boot_load_crosshair(
+    paths: shiv_core.GamePaths,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Env, std.sys.Fs } {
+    let xh_dir_opt = worker_steam_deadlock_user_dir(ctx, .None)
+    let .Ok(udir) = worker_effective_user_dir(ctx) else { return }
+    let presets = shiv_core.crosshair_load_presets_from(std.path.join(udir, "crosshair-presets.json"))
+    let xh_dir = xh_dir_opt ?? udir
+    let (cfg, origin): (shiv_core.CrosshairConfig, CrosshairOrigin) = match (try shiv_core.crosshair_load_state(paths, xh_dir)) {
+        .Ok(loaded) => match loaded.config {
+            .Some(c) => (c, .LoadedGame)
+            .None => (shiv_core.crosshair_default_config(), .NotLoaded)
+        }
+        .Err(_) => (shiv_core.crosshair_default_config(), .LoadFailed)
+    }
+    emit(.CrosshairLoaded { cfg, presets, origin })
+}
+
+priv fn wk_boot_load_game_state(
+    paths: shiv_core.GamePaths,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) -> (u64, u64) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    worker_emit_game_detected(paths, ctx, emit)
+    let inst_count = 0u64
+    if worker_collect_installed_entries(paths.addons) is .Ok(entries) {
+        wk_boot_hydrate_complock_thumbs(mut entries)
+        inst_count = entries.len()
+        emit(.InstalledLoaded { entries, notice: .None })
+    }
+    let prof_count = 0u64
+    if worker_collect_profile_cards(paths) is .Ok((cards, active_id)) {
+        prof_count = cards.len()
+        emit(.ProfilesLoaded { profiles: cards, active_id, notice: .None })
+    }
+    worker_emit_config_loaded(paths, ctx, emit)
+    worker_exec_load_registries(ctx, emit)
+    worker_exec_reload_launch_options(ctx, emit)
+    wk_boot_load_crosshair(paths, ctx, emit)
+    (inst_count, prof_count)
+}
+
 /// Boot handler: loads `settings.json`, Omarchy theme, cached catalog, game/installed/profiles/config/crosshair,
 /// sweeps stale update artifacts, and kicks off initial network/catalog/CompLock/registry/perf/update tasks.
 pub fn worker_exec_boot_load(
@@ -207,15 +277,11 @@ pub fn worker_exec_boot_load(
     emit: |move WorkerEvent| -> (),
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, shiv_platform.PlatformSys } {
     if !api_url.trim().is_empty() { ctx.api_url = api_url.trim().clone() }
-
-    // Sweep stale .old/.new self-update artifacts on boot.
     if !ctx.isolated {
         if (try std.sys.Process.self_path()) is .Ok(self_exe) {
             shiv_app.sweep_stale_artifacts(self_exe)
         }
     }
-
-    // Load settings.json and emit AppSettingsLoaded before game discovery so game_path_override applies.
     let settings = shiv_core.AppSettings.default()
     if worker_effective_settings_path(ctx) is .Ok(sp) {
         settings = shiv_core.settings_load_from(sp)
@@ -224,82 +290,133 @@ pub fn worker_exec_boot_load(
         }
         emit(.AppSettingsLoaded { settings: settings.clone() })
     }
-
     emit_omarchy_theme_state(emit)
-
-    let cat_count = 0u64
-    if worker_effective_cache_dir(ctx) is .Some(cdir) {
-        if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
-            cat_count = cached.mods.len()
-            state.catalog_etag = cached.etag.clone()
-            if cached.from_binary {
-                worker_index_catalog_shvc(mut state, cdir, cached.mods.view_of(), cat_count)
-            } else {
-                worker_index_catalog(mut state, cached.mods.view_of())
-            }
-            emit(.CatalogLoaded { mods: cached.mods, etag: cached.etag, from_cache: true, notice: .Some("Loaded $cat_count cached mod(s).") })
-        }
-    }
-
+    let cat_count = wk_boot_load_cached_catalog(ctx, mut state, emit)
     let inst_count = 0u64
     let prof_count = 0u64
     let found_root: Option<str> = .None
-    if worker_resolve_paths(ctx) is .Ok(paths) {
-        found_root = .Some(paths.root.clone())
-        worker_emit_game_detected(paths, ctx, emit)
-        if worker_collect_installed_entries(paths.addons) is .Ok(entries) {
-            let cl_pack = load_complock_pack_for_installed()
-            if cl_pack is .Some(pk) {
-                for i in 0u64..entries.len() {
-                    if entries[i].is_complock && entries[i].thumb_url.is_none() {
-                        let (topt, _) = complock_installed_meta_for(pk, entries[i].mod_id, entries[i].name)
-                        if topt is .Some(tu) {
-                            entries[i].thumb_url = .Some(tu)
-                        }
-                    }
-                }
-            }
-            inst_count = entries.len()
-            emit(.InstalledLoaded { entries, notice: .None })
+    match worker_resolve_paths(ctx) {
+        .Ok(paths) => {
+            found_root = .Some(paths.root.clone())
+            let (ic, pc) = wk_boot_load_game_state(paths, ctx, emit)
+            inst_count = ic
+            prof_count = pc
         }
-        if worker_collect_profile_cards(paths) is .Ok((cards, active_id)) {
-            prof_count = cards.len()
-            emit(.ProfilesLoaded { profiles: cards, active_id, notice: .None })
-        }
-        worker_emit_config_loaded(paths, ctx, emit)
-        worker_exec_load_registries(ctx, emit)
-        worker_exec_reload_launch_options(ctx, emit)
-        let xh_dir_opt = worker_steam_deadlock_user_dir(ctx, .None)
-        let udir_res = worker_effective_user_dir(ctx)
-        if udir_res is .Ok(udir) {
-            let presets = shiv_core.crosshair_load_presets_from(std.path.join(udir, "crosshair-presets.json"))
-            let xh_dir = xh_dir_opt ?? udir
-            let (cfg, origin): (shiv_core.CrosshairConfig, CrosshairOrigin) = match (try shiv_core.crosshair_load_state(paths, xh_dir)) {
-                .Ok(loaded) => match loaded.config {
-                    .Some(c) => (c, .LoadedGame)
-                    .None => (shiv_core.crosshair_default_config(), .NotLoaded)
-                }
-                .Err(_) => (shiv_core.crosshair_default_config(), .LoadFailed)
-            }
-            emit(.CrosshairLoaded { cfg, presets, origin })
-        }
-    } else {
-        worker_exec_reload_launch_options(ctx, emit)
+        .Err(_) => worker_exec_reload_launch_options(ctx, emit)
     }
-
-    // Queue follow-up network tasks (live catalog refresh, CompLock pack, hero icons, optional update check)
-    // unless running in a hermetic test context with no live network endpoint.
     if !ctx.allow_http {
         state.boot_followups.push(.RefreshCatalog { force: false })
         state.boot_followups.push(.FetchCompLockFeed)
         state.boot_followups.push(.FetchHeroIcons)
-        if settings.auto_check_updates {
-            state.boot_followups.push(.CheckSelfUpdate)
-        }
+        if settings.auto_check_updates { state.boot_followups.push(.CheckSelfUpdate) }
     }
-
     let _ = shiv_app.release_freed_memory()
     emit(.BootCompleted { game_root: found_root, catalog_count: cat_count, installed_count: inst_count, profile_count: prof_count })
+}
+
+priv fn wk_save_catalog_cache(
+    cache_dir_opt: Option<str>,
+    resp: shiv_api.CatalogResponse,
+    emit: |move WorkerEvent| -> (),
+) -> bool needs { std.sys.Fs, shiv_platform.PlatformSys } {
+    let .Some(cdir) = cache_dir_opt else { return false }
+    let ok = true
+    shiv_app.catalog_cache_save_to(cdir, resp.etag, resp.mods.view_of()) catch {
+        std.sys.IoError { kind, .. } => {
+            ok = false
+            emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: ${kind.message()}" })
+        }
+        shiv_app.CacheError.TooShort | shiv_app.CacheError.BadMagic | shiv_app.CacheError.BadVersion
+        | shiv_app.CacheError.BadHeaderChecksum | shiv_app.CacheError.BadPayloadChecksum | shiv_app.CacheError.Truncated
+        | shiv_app.CacheError.InvalidUtf8 | shiv_app.CacheError.OutOfBounds | shiv_app.CacheError.TooLarge => {
+            ok = false
+            emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: invalid cache format" })
+        }
+        shiv_platform.Error.InvalidArg | shiv_platform.Error.Io | shiv_platform.Error.Archive
+        | shiv_platform.Error.PathTraversal | shiv_platform.Error.ForbiddenType | shiv_platform.Error.TooManyEntries
+        | shiv_platform.Error.TooLarge | shiv_platform.Error.NotFound | shiv_platform.Error.Unsupported
+        | shiv_platform.Error.InvalidUrl | shiv_platform.Error.Failed | shiv_platform.Error.Timeout
+        | shiv_platform.Error.MalformedUtf8 => {
+            ok = false
+            emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: platform I/O error" })
+        }
+    }
+    ok
+}
+
+priv fn wk_has_enabled_registry(ctx: WorkerContext) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(paths) = worker_resolve_paths(ctx) else { return false }
+    let .Ok(reg) = (try shiv_core.Registry.load(paths)) else { return false }
+    for i in 0u64..reg.sources.len() {
+        if reg.sources[i].enabled { return true }
+    }
+    false
+}
+
+priv fn wk_handle_catalog_modified(
+    resp: shiv_api.CatalogResponse,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+    state.catalog_etag = resp.etag.clone()
+    let cache_dir_opt = worker_effective_cache_dir(ctx)
+    let saved_shvc = wk_save_catalog_cache(cache_dir_opt, resp, emit)
+    let base_count = resp.mods.len()
+    let all_mods: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(base_count)
+    for i in 0u64..base_count { all_mods.push(shiv_app.slim_mod_dto(resp.mods[i])) }
+    let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
+    if saved_shvc && cache_dir_opt is .Some(cdir) {
+        worker_index_catalog_shvc(mut state, cdir, all_mods.view_of(), base_count)
+    } else {
+        worker_index_catalog(mut state, all_mods.view_of())
+    }
+    let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
+    emit(.CatalogLoaded { mods: all_mods, etag: resp.etag.clone(), from_cache: false, notice: .Some("Synced ${count_noun(all_mods.len(), "catalog mod", "catalog mods")}$suffix.") })
+    let _ = shiv_app.release_freed_memory()
+}
+
+priv fn wk_handle_catalog_not_modified(
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+    let merged_any = false
+    if wk_has_enabled_registry(ctx) {
+        if reload_cached_catalog_with_registries(ctx, mut state, emit) is .Some((all_mods, etag, extra)) && extra > 0u64 {
+            merged_any = true
+            let count = all_mods.len()
+            emit(.CatalogLoaded { mods: all_mods, etag, from_cache: true, notice: .Some("Catalog up to date (${count_noun(count, "mod", "mods")}, incl. $extra from custom registries).") })
+        }
+    }
+    if !merged_any { emit(.Notice { message: "Catalog is already up to date." }) }
+    let _ = shiv_app.release_freed_memory()
+}
+
+priv fn wk_handle_catalog_error(
+    err: shiv_api.ApiError,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+    if reload_cached_catalog_with_registries(ctx, mut state, emit) is .Some((all_mods, etag, extra)) {
+        let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
+        emit(.CatalogLoaded { mods: all_mods, etag, from_cache: true, notice: .Some("Offline: showing cached catalog$suffix.") })
+        let _ = shiv_app.release_freed_memory()
+        return
+    }
+    if !ctx.allow_http {
+        if (try shiv_api.GameBananaClient.default().list_deadlock_mods(2u32)) is .Ok(gb_mods) && !gb_mods.is_empty() {
+            let slim_gb: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(gb_mods.len())
+            for i in 0u64..gb_mods.len() { slim_gb.push(shiv_app.slim_mod_dto(gb_mods[i])) }
+            worker_index_catalog(mut state, slim_gb.view_of())
+            emit(.CatalogLoaded { mods: slim_gb, etag: .None, from_cache: false, notice: .Some("Primary API unreachable; showing GameBanana feed.") })
+            return
+        }
+    }
+    let detail = worker_format_api_error(err)
+    emit(.CatalogError { detail: detail.clone() })
+    emit(.ErrorToast { context: "Catalog refresh", detail })
 }
 
 pub fn worker_exec_refresh_catalog(
@@ -311,99 +428,9 @@ pub fn worker_exec_refresh_catalog(
     let etag: Option<str> = if force { .None } else { state.catalog_etag.clone() }
     let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
     match (try client.list_mods_conditional(etag)) {
-        .Ok(.Some(resp)) => {
-            state.catalog_etag = resp.etag.clone()
-            let saved_shvc = false
-            let cache_dir_opt = worker_effective_cache_dir(ctx)
-            if cache_dir_opt is .Some(cdir) {
-                saved_shvc = true
-                shiv_app.catalog_cache_save_to(cdir, resp.etag, resp.mods.view_of()) catch {
-                    std.sys.IoError { kind, .. } => {
-                        saved_shvc = false
-                        emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: ${kind.message()}" })
-                    }
-                    shiv_app.CacheError.TooShort | shiv_app.CacheError.BadMagic | shiv_app.CacheError.BadVersion
-                    | shiv_app.CacheError.BadHeaderChecksum | shiv_app.CacheError.BadPayloadChecksum | shiv_app.CacheError.Truncated
-                    | shiv_app.CacheError.InvalidUtf8 | shiv_app.CacheError.OutOfBounds | shiv_app.CacheError.TooLarge => {
-                        saved_shvc = false
-                        emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: invalid cache format" })
-                    }
-                    shiv_platform.Error.InvalidArg | shiv_platform.Error.Io | shiv_platform.Error.Archive
-                    | shiv_platform.Error.PathTraversal | shiv_platform.Error.ForbiddenType | shiv_platform.Error.TooManyEntries
-                    | shiv_platform.Error.TooLarge | shiv_platform.Error.NotFound | shiv_platform.Error.Unsupported
-                    | shiv_platform.Error.InvalidUrl | shiv_platform.Error.Failed | shiv_platform.Error.Timeout
-                    | shiv_platform.Error.MalformedUtf8 => {
-                        saved_shvc = false
-                        emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: platform I/O error" })
-                    }
-                }
-            }
-            let base_count = resp.mods.len()
-            let all_mods: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(base_count)
-            for i in 0u64..base_count {
-                all_mods.push(shiv_app.slim_mod_dto(resp.mods[i]))
-            }
-            let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
-            if saved_shvc {
-                if cache_dir_opt is .Some(cdir) {
-                    worker_index_catalog_shvc(mut state, cdir, all_mods.view_of(), base_count)
-                }
-            } else {
-                worker_index_catalog(mut state, all_mods.view_of())
-            }
-            let count = all_mods.len()
-            let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
-            emit(.CatalogLoaded { mods: all_mods, etag: resp.etag, from_cache: false, notice: .Some("Synced ${count_noun(count, "catalog mod", "catalog mods")}$suffix.") })
-            let _ = shiv_app.release_freed_memory()
-        }
-        .Ok(.None) => {
-            let has_enabled_reg = false
-            if worker_resolve_paths(ctx) is .Ok(paths) {
-                if (try shiv_core.Registry.load(paths)) is .Ok(reg) {
-                    for i in 0u64..reg.sources.len() {
-                        if reg.sources[i].enabled {
-                            has_enabled_reg = true
-                            break
-                        }
-                    }
-                }
-            }
-            let merged_any = false
-            if has_enabled_reg {
-                if reload_cached_catalog_with_registries(ctx, mut state, emit) is .Some((all_mods, etag, extra)) && extra > 0u64 {
-                    merged_any = true
-                    let count = all_mods.len()
-                    emit(.CatalogLoaded { mods: all_mods, etag, from_cache: true, notice: .Some("Catalog up to date (${count_noun(count, "mod", "mods")}, incl. $extra from custom registries).") })
-                }
-            }
-            if !merged_any {
-                emit(.Notice { message: "Catalog is already up to date." })
-            }
-            let _ = shiv_app.release_freed_memory()
-        }
-        .Err(err) => {
-            if reload_cached_catalog_with_registries(ctx, mut state, emit) is .Some((all_mods, etag, extra)) {
-                let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
-                emit(.CatalogLoaded { mods: all_mods, etag, from_cache: true, notice: .Some("Offline: showing cached catalog$suffix.") })
-                let _ = shiv_app.release_freed_memory()
-                return
-            }
-            // Fallback to GameBanana direct feed if primary API fails and no cache exists.
-            if !ctx.allow_http {
-                if (try shiv_api.GameBananaClient.default().list_deadlock_mods(2u32)) is .Ok(gb_mods) && !gb_mods.is_empty() {
-                    let slim_gb: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(gb_mods.len())
-                    for i in 0u64..gb_mods.len() {
-                        slim_gb.push(shiv_app.slim_mod_dto(gb_mods[i]))
-                    }
-                    worker_index_catalog(mut state, slim_gb.view_of())
-                    emit(.CatalogLoaded { mods: slim_gb, etag: .None, from_cache: false, notice: .Some("Primary API unreachable; showing GameBanana feed.") })
-                    return
-                }
-            }
-            let detail = worker_format_api_error(err)
-            emit(.CatalogError { detail: detail.clone() })
-            emit(.ErrorToast { context: "Catalog refresh", detail })
-        }
+        .Ok(.Some(resp)) => wk_handle_catalog_modified(resp, ctx, mut state, emit)
+        .Ok(.None) => wk_handle_catalog_not_modified(ctx, mut state, emit)
+        .Err(err) => wk_handle_catalog_error(err, ctx, mut state, emit)
     }
 }
 

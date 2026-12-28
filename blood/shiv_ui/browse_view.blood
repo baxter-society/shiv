@@ -182,6 +182,36 @@ priv fn category_mod_counts(s: BrowseState) -> Map<str, u64> {
     counts
 }
 
+priv fn bv_draw_popover_grid(
+    matches: [(str, str)],
+    counts: Map<str, u64>,
+    selected: Set<str>,
+    per_row: u64,
+    is_hero: bool,
+    row_prefix: str,
+    btn_prefix: str,
+    p: Palette,
+    mut v: ui.View<BrowseMsg>,
+) {
+    let row_n = (matches.len() + per_row - 1u64) / per_row
+    v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+        for r in 0u64..row_n {
+            v.row("${row_prefix}-$r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                for c in 0u64..per_row {
+                    let idx = r * per_row + c
+                    if idx >= matches.len() { continue }
+                    let (key, lbl) = matches[idx]
+                    let sel = selected.contains(key)
+                    let cnt = counts.lookup(key) ?? 0u64
+                    let btn_lbl = if cnt > 0u64 { "$lbl ($cnt)" } else { lbl }
+                    let msg: BrowseMsg = if is_hero { .ToggleHero { hero: key.clone() } } else { .ToggleCategory { key: key.clone() } }
+                    scr_btn(mut v, "${btn_prefix}-$idx", btn_lbl, p, if sel { .Selected } else { .Neutral }, false, move msg)
+                }
+            })
+        }
+    })
+}
+
 /// Draw the searchable 45-hero + General/Other multi-select popover.
 priv fn draw_hero_popover(s: BrowseState, lang: Locale, p: Palette, mut v: ui.View<BrowseMsg>) {
     let pop_st = scr_raised_style(mut v, p, 12.0, 10.0)
@@ -214,24 +244,7 @@ priv fn draw_hero_popover(s: BrowseState, lang: Locale, p: Palette, mut v: ui.Vi
             v.text("none", tr(lang, "browse.no_heroes_found"), muted_st)
         } else {
             v.scroll("h-grid", ui.Box { w: .Fill, h: .Fixed { pt: 184.0 } }, |mut v| {
-                let per_row: u64 = 5u64
-                let row_n = (matches.len() + per_row - 1u64) / per_row
-                v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                    for r in 0u64..row_n {
-                        v.row("hr-$r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                            for c in 0u64..per_row {
-                                let idx = r * per_row + c
-                                if idx < matches.len() {
-                                    let (hkey, hlbl) = matches[idx]
-                                    let sel = s.selected_heroes.contains(hkey)
-                                    let cnt = counts.lookup(hkey) ?? 0u64
-                                    let btn_lbl = if cnt > 0u64 { "$hlbl ($cnt)" } else { hlbl }
-                                    scr_btn(mut v, "hb-$idx", btn_lbl, p, if sel { .Selected } else { .Neutral }, false, .ToggleHero { hero: hkey.clone() })
-                                }
-                            }
-                        })
-                    }
-                })
+                bv_draw_popover_grid(matches.view_of(), counts, s.selected_heroes, 5u64, true, "hr", "hb", p, mut v)
             })
         }
     })
@@ -265,24 +278,7 @@ priv fn draw_category_popover(s: BrowseState, lang: Locale, p: Palette, mut v: u
         if matches.is_empty() {
             v.text("none", tr(lang, "browse.no_categories_found"), muted_st)
         } else {
-            let per_row: u64 = 4u64
-            let row_n = (matches.len() + per_row - 1u64) / per_row
-            v.col("crows", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                for r in 0u64..row_n {
-                    v.row("cr-$r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                        for c in 0u64..per_row {
-                            let idx = r * per_row + c
-                            if idx < matches.len() {
-                                let (ckey, clbl) = matches[idx]
-                                let sel = s.selected_categories.contains(ckey)
-                                let cnt = counts.lookup(ckey) ?? 0u64
-                                let btn_lbl = if cnt > 0u64 { "$clbl ($cnt)" } else { clbl }
-                                scr_btn(mut v, "cb-$idx", btn_lbl, p, if sel { .Selected } else { .Neutral }, false, .ToggleCategory { key: ckey.clone() })
-                            }
-                        }
-                    })
-                }
-            })
+            bv_draw_popover_grid(matches.view_of(), counts, s.selected_categories, 4u64, false, "cr", "cb", p, mut v)
         }
     })
 }
@@ -403,6 +399,298 @@ priv fn wheel_scroll_step(first: u64, total_rows: u64, window_rows: u64, dy: f32
     (clamped, end)
 }
 
+priv fn bv_can_key_scroll(s: BrowseState) -> bool {
+    s.detail is .None
+        && s.download_picker is .None
+        && s.component_picker is .None
+        && !s.registries_open
+        && !s.hero_popover_open
+        && s.open_menu is .None
+}
+
+priv fn bv_draw_detail_page(
+    s: BrowseState,
+    d: ModDetailState,
+    game_running: bool,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<BrowseMsg>,
+) {
+    let hero_key = browse_effective_hero(d.mod_dto) ?? ""
+    let hero_ic = s.hero_icon_slots.lookup(hero_key)
+    let remote_u = d.mod_dto.remote_url ?? ""
+    let donate_u = match d.mod_dto.donation_link() {
+        .Some((_, u)) => u
+        .None => ""
+    }
+    let author_opt = d.mod_dto.author.clone()
+    let acts = DetailModalActions<BrowseMsg> {
+        on_close: .CloseDetail
+        on_install: .InstallOrUpdateMod { mod_id: d.mod_dto.id.clone() }
+        on_toggle_nsfw: .ToggleDetailNsfw
+        on_open_components: .OpenComponentPicker { mod_id: d.mod_dto.id.clone() }
+        on_toggle_fav: .ToggleFavorite { mod_id: d.mod_dto.id.clone() }
+        on_filter_author: .SetAuthorFilter { author: author_opt }
+        on_open_online: .DetailOpenOnline { url: remote_u.clone() }
+        on_copy_link: .DetailCopyLink { url: remote_u.clone() }
+        on_open_donate: .DetailOpenOnline { url: donate_u }
+        on_gallery_prev: .DetailGalleryPrev
+        on_gallery_next: .DetailGalleryNext
+        on_load_more_changes: .DetailLoadMoreChanges
+        on_load_more_comments: .DetailLoadMoreComments
+    }
+    draw_detail_page(
+        mut v,
+        d,
+        s.thumb_slots,
+        s.obscured_thumb_slots,
+        s.gallery_slots,
+        hero_ic,
+        game_running,
+        lang,
+        p,
+        acts,
+        |tab| .SetDetailTab { tab },
+        |idx| .DetailGallerySelect { idx },
+        { move text => .DetailSetPakFilter { text } },
+    )
+}
+
+priv fn bv_draw_header(s: BrowseState, lang: Locale, p: Palette, mut v: ui.View<BrowseMsg>) {
+    let title_st = scr_text_style(mut v, 19.0, ui.FACE_SEMIBOLD, p.text)
+    let sub_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+    v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.row("trow", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.text("title", tr(lang, "browse.title"), title_st)
+                if !s.mods.is_empty() {
+                    let pill_lbl = if s.filtered.len() == s.mods.len() {
+                        tr_plural(lang, "browse.mods_count", s.mods.len())
+                    } else {
+                        "${s.filtered.len()} / ${tr_plural(lang, "browse.mods_count", s.mods.len())}"
+                    }
+                    scr_pill_neutral(mut v, "cnt", pill_lbl, p)
+                }
+            })
+            v.text("sub", tr(lang, "browse.subtitle"), sub_st)
+        })
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let src_lbl = if s.active_source is .All {
+                "${tr(lang, "browse.source.all")} (${s.mods.len()})"
+            } else {
+                browse_source_label(s.active_source, lang)
+            }
+            scr_btn(mut v, "src-btn", src_lbl, p, if !(s.active_source is .All) || s.open_menu is .Source { .Selected } else { .Neutral }, false, .ToggleMenu { menu: .Source })
+            scr_icon_btn(mut v, "registries", .Settings, p.text_muted, s.registries_open, p, .OpenRegistries)
+        })
+    })
+}
+
+priv fn bv_draw_content_tabs(s: BrowseState, lang: Locale, p: Palette, mut v: ui.View<BrowseMsg>) {
+    v.row("content-tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        let tab_lbls: [str; 5] = [
+            BrowseContentTab.All.label(lang),
+            BrowseContentTab.Mods.label(lang),
+            BrowseContentTab.Sounds.label(lang),
+            BrowseContentTab.Maps.label(lang),
+            BrowseContentTab.Wips.label(lang),
+        ]
+        let tab_idx: u64 = match s.content_tab {
+            .All => 0u64
+            .Mods => 1u64
+            .Sounds => 2u64
+            .Maps => 3u64
+            .Wips => 4u64
+        }
+        scr_tabs(mut v, "ctabs", tab_lbls, tab_idx, p, |idx| {
+            let t: BrowseContentTab = match idx {
+                1u64 => .Mods
+                2u64 => .Sounds
+                3u64 => .Maps
+                4u64 => .Wips
+                _ => .All
+            }
+            .SetContentTab { tab: t }
+        })
+    })
+}
+
+priv fn bv_draw_toolbar(s: BrowseState, lang: Locale, p: Palette, mut v: ui.View<BrowseMsg>) {
+    v.row("toolbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        scr_field(mut v, "search", tr(lang, "browse.search_placeholder"), s.search, p, .Fill, { move text => .SetSearch { text } })
+        if !s.search.is_empty() {
+            scr_btn(mut v, "clr", tr(lang, "browse.clear"), p, .Ghost, false, .ClearSearch)
+        }
+        let hero_lbl = if s.selected_heroes.is_empty() {
+            tr(lang, "browse.all_heroes")
+        } else {
+            tr_plural(lang, "browse.hero_count", s.selected_heroes.len())
+        }
+        scr_btn(mut v, "hero-btn", hero_lbl, p, if !s.selected_heroes.is_empty() || s.open_menu is .Hero { .Selected } else { .Neutral }, false, .ToggleMenu { menu: .Hero })
+
+        let cat_lbl = if s.selected_categories.is_empty() {
+            tr(lang, "browse.all_categories")
+        } else {
+            tr_plural(lang, "browse.cat_count", s.selected_categories.len())
+        }
+        scr_btn(mut v, "cat-btn", cat_lbl, p, if !s.selected_categories.is_empty() || s.open_menu is .Category { .Selected } else { .Neutral }, false, .ToggleMenu { menu: .Category })
+
+        let flt_n = browse_active_filter_count(s)
+        let flt_lbl = if flt_n > 0u64 {
+            tr_1(lang, "browse.filters_count", "count", "$flt_n")
+        } else {
+            tr(lang, "browse.filters_btn")
+        }
+        scr_btn(mut v, "flt-btn", flt_lbl, p, if flt_n > 0u64 || s.open_menu is .Filters { .Selected } else { .Neutral }, false, .ToggleMenu { menu: .Filters })
+        scr_btn(mut v, "fav-only", tr(lang, "browse.favorites"), p, if s.favorites_only { .Selected } else { .Neutral }, false, .ToggleFavoritesOnly)
+        scr_btn(mut v, "sort-btn", browse_sort_label(s.sort, lang), p, if s.open_menu is .Sort { .Selected } else { .Neutral }, false, .ToggleMenu { menu: .Sort })
+        v.row("vm-grp", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }, |mut v| {
+            scr_icon_btn(mut v, "vm-grid", .Grid, if s.view_mode is .Grid { p.accent } else { p.text_muted }, s.view_mode is .Grid, p, if s.view_mode is .Grid { .CloseMenus } else { .ToggleViewMode })
+            scr_icon_btn(mut v, "vm-list", .List, if s.view_mode is .List { p.accent } else { p.text_muted }, s.view_mode is .List, p, if s.view_mode is .List { .CloseMenus } else { .ToggleViewMode })
+        })
+        scr_icon_btn(mut v, "refresh", .Refresh, p.text_muted, false, p, .RefreshCatalog)
+    })
+}
+
+priv fn bv_draw_wheel_handler(first: u64, total_rows: u64, window_rows: u64, mut v: ui.View<BrowseMsg>) {
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<BrowseMsg> {
+        match ev.kind {
+            .Wheel { dy, .. } => {
+                let (nf, ne) = wheel_scroll_step(first, total_rows, window_rows, dy)
+                if nf != first {
+                    .Send(.ScrollWindow { first: nf, end: ne })
+                } else {
+                    .Pass
+                }
+            }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn bv_draw_list_view(s: BrowseState, game_running: bool, lang: Locale, p: Palette, mut v: ui.View<BrowseMsg>) {
+    let total = s.filtered.len()
+    let first = if s.scroll_first >= total { 0u64 } else { s.scroll_first }
+    let end = std.num.min<u64>(total, first + BROWSE_LIST_WINDOW)
+    let max_first = if total > BROWSE_LIST_WINDOW { total - BROWSE_LIST_WINDOW } else { 0u64 }
+    let page_step = std.num.max<u64>(1u64, BROWSE_LIST_WINDOW - 1u64)
+    let clip_st = v.style(ui.Style { clip_children: true })
+    v.col("list-wrap", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: clip_st }, |mut v| {
+        if bv_can_key_scroll(s) {
+            browse_bind_scroll_keys(mut v, first, total, BROWSE_LIST_WINDOW, max_first, page_step)
+        }
+        for pos in first..end {
+            let ctx = browse_card_ctx(s, pos, game_running, lang, p)
+            v.row_rev("lrow-$pos", s.row_rev, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                draw_mod_list_row(mut v, "card", move ctx)
+            })
+        }
+    })
+    bv_draw_wheel_handler(first, total, BROWSE_LIST_WINDOW, mut v)
+}
+
+priv fn bv_draw_grid_view(s: BrowseState, grid_cols: u64, stage_w: f32, game_running: bool, lang: Locale, p: Palette, mut v: ui.View<BrowseMsg>) {
+    let total = s.filtered.len()
+    let row_count = (total + grid_cols - 1u64) / grid_cols
+    let first = if s.scroll_first >= row_count { 0u64 } else { s.scroll_first }
+    let end = std.num.min<u64>(row_count, first + BROWSE_GRID_WINDOW_ROWS)
+    let max_first = if row_count > BROWSE_GRID_WINDOW_ROWS { row_count - BROWSE_GRID_WINDOW_ROWS } else { 0u64 }
+    let page_step = std.num.max<u64>(1u64, BROWSE_GRID_WINDOW_ROWS - 1u64)
+    let card_w = ((stage_w - 40.0 - (grid_cols - 1u64).to_f32() * 12.0) / grid_cols.to_f32()).max(160.0)
+    let clip_st = v.style(ui.Style { clip_children: true })
+    v.col("grid-wrap", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: clip_st }, |mut v| {
+        if bv_can_key_scroll(s) {
+            browse_bind_scroll_keys(mut v, first, row_count, BROWSE_GRID_WINDOW_ROWS, max_first, page_step)
+        }
+        for r in first..end {
+            v.row_rev("grow-$r", s.row_rev, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
+                for c in 0u64..grid_cols {
+                    let pos = r * grid_cols + c
+                    if pos < total {
+                        let ctx = browse_card_ctx(s, pos, game_running, lang, p)
+                        draw_mod_grid_card(mut v, "card-$c", move ctx, card_w)
+                    } else {
+                        v.spacer("pad-$c", .Fill, .Fixed { pt: 1.0 })
+                    }
+                }
+            })
+        }
+    })
+    bv_draw_wheel_handler(first, row_count, BROWSE_GRID_WINDOW_ROWS, mut v)
+}
+
+priv fn bv_draw_catalog_body(s: BrowseState, grid_cols: u64, stage_w: f32, game_running: bool, lang: Locale, p: Palette, mut v: ui.View<BrowseMsg>) {
+    if browse_no_sources_enabled(s) {
+        v.col("no-src", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+            scr_empty_state(mut v, "no-src-e", tr(lang, "browse.unavailable"), tr(lang, "browse.no_sources_enabled"), p)
+            scr_btn(mut v, "open-reg", tr(lang, "browse.manage_registries"), p, .Primary, false, .OpenRegistries)
+        })
+        return
+    }
+    match s.status {
+        .Idle => {
+            v.col("idle-box", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                scr_empty_state(mut v, "idle", tr(lang, "browse.title"), tr(lang, "browse.subtitle"), p)
+                scr_btn(mut v, "load-cat", tr(lang, "browse.refresh"), p, .Primary, false, .RefreshCatalog)
+            })
+        }
+        .Loading => scr_empty_state(mut v, "loading", tr(lang, "browse.loading"), "", p)
+        .Error { detail } => {
+            v.col("err-box", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                scr_notice(mut v, "err", tr_1(lang, "browse.catalog_error", "err", detail), p, 3u8)
+                scr_btn(mut v, "retry", tr(lang, "browse.retry"), p, .Primary, false, .RetryLoad)
+            })
+        }
+        .Ready => {
+            if s.filtered.is_empty() {
+                v.col("empty-box", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                    scr_empty_state(mut v, "empty", tr(lang, "browse.empty_search"), "", p)
+                    v.row("empty-acts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        scr_btn(mut v, "clr-flt", tr(lang, "browse.clear_all"), p, .Neutral, false, .ResetFilters)
+                        if !s.search.trim().is_empty() {
+                            scr_btn(mut v, "gb-fb", tr(lang, "browse.source.gamebanana"), p, .Primary, false, .SearchGameBananaFallback)
+                        }
+                    })
+                })
+            } else if s.view_mode is .List {
+                bv_draw_list_view(s, game_running, lang, p, mut v)
+            } else {
+                bv_draw_grid_view(s, grid_cols, stage_w, game_running, lang, p, mut v)
+            }
+        }
+    }
+}
+
+priv fn bv_draw_modals(s: BrowseState, lang: Locale, p: Palette, mut v: ui.View<BrowseMsg>) {
+    if s.download_picker is .Some(dp) {
+        draw_download_picker_modal(
+            mut v,
+            dp,
+            lang,
+            p,
+            .CloseDownloadPicker,
+            |idx| .ToggleDownloadFile { idx },
+            .SelectAllDownloadFiles,
+            |replace| .SetDownloadReplaceMode { replace },
+            .ConfirmDownloadPicker,
+        )
+    }
+    if s.component_picker is .Some(pk) {
+        draw_component_picker_modal(
+            mut v,
+            pk,
+            p,
+            .CloseComponentPicker,
+            |cid| .ToggleComponent { component_id: cid.clone() },
+            .ConfirmComponents,
+            lang,
+        )
+    }
+    if s.registries_open {
+        draw_registries_modal(s, lang, p, mut v)
+    }
+}
+
 /// Draw the full Browse screen (`v.list` wheel-virtualized, responsive 1–5 cols, 100% localized).
 pub fn draw_browse(
     s: BrowseState,
@@ -417,306 +705,27 @@ pub fn draw_browse(
 
     v.stack("browse-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         if s.detail is .Some(d) {
-            let hero_key = browse_effective_hero(d.mod_dto) ?? ""
-            let hero_ic = s.hero_icon_slots.lookup(hero_key)
-            let remote_u = d.mod_dto.remote_url ?? ""
-            let donate_u = match d.mod_dto.donation_link() {
-                .Some((_, u)) => u
-                .None => ""
-            }
-            let author_opt = d.mod_dto.author.clone()
-            let acts = DetailModalActions<BrowseMsg> {
-                on_close: .CloseDetail
-                on_install: .InstallOrUpdateMod { mod_id: d.mod_dto.id.clone() }
-                on_toggle_nsfw: .ToggleDetailNsfw
-                on_open_components: .OpenComponentPicker { mod_id: d.mod_dto.id.clone() }
-                on_toggle_fav: .ToggleFavorite { mod_id: d.mod_dto.id.clone() }
-                on_filter_author: .SetAuthorFilter { author: author_opt }
-                on_open_online: .DetailOpenOnline { url: remote_u.clone() }
-                on_copy_link: .DetailCopyLink { url: remote_u.clone() }
-                on_open_donate: .DetailOpenOnline { url: donate_u }
-                on_gallery_prev: .DetailGalleryPrev
-                on_gallery_next: .DetailGalleryNext
-                on_load_more_changes: .DetailLoadMoreChanges
-                on_load_more_comments: .DetailLoadMoreComments
-            }
-            draw_detail_page(
-                mut v,
-                d,
-                s.thumb_slots,
-                s.obscured_thumb_slots,
-                s.gallery_slots,
-                hero_ic,
-                game_running,
-                lang,
-                p,
-                acts,
-                |tab| .SetDetailTab { tab },
-                |idx| .DetailGallerySelect { idx },
-                { move text => .DetailSetPakFilter { text } },
-            )
+            bv_draw_detail_page(s, d, game_running, lang, p, mut v)
         } else {
-        v.col_rev("browse-main", s.col_rev, ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: bg_st }, |mut v| {
-            // v0.34.0 hierarchy: Title + count pill on left; Source selector + Settings gear on right.
-            let title_st = scr_text_style(mut v, 19.0, ui.FACE_SEMIBOLD, p.text)
-            let sub_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
-            v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                    v.row("trow", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                        v.text("title", tr(lang, "browse.title"), title_st)
-                        if !s.mods.is_empty() {
-                            let pill_lbl = if s.filtered.len() == s.mods.len() {
-                                tr_plural(lang, "browse.mods_count", s.mods.len())
-                            } else {
-                                "${s.filtered.len()} / ${tr_plural(lang, "browse.mods_count", s.mods.len())}"
-                            }
-                            scr_pill_neutral(mut v, "cnt", pill_lbl, p)
-                        }
-                    })
-                    v.text("sub", tr(lang, "browse.subtitle"), sub_st)
-                })
-                v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    let src_lbl = if s.active_source is .All {
-                        "${tr(lang, "browse.source.all")} (${s.mods.len()})"
-                    } else {
-                        browse_source_label(s.active_source, lang)
-                    }
-                    scr_btn(mut v, "src-btn", src_lbl, p, if !(s.active_source is .All) || s.open_menu is .Source { .Selected } else { .Neutral }, false, .ToggleMenu { menu: .Source })
-                    scr_icon_btn(mut v, "registries", .Settings, p.text_muted, s.registries_open, p, .OpenRegistries)
-                })
+            v.col_rev("browse-main", s.col_rev, ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: bg_st }, |mut v| {
+                bv_draw_header(s, lang, p, mut v)
+                if s.notice is .Some(msg) {
+                    scr_notice(mut v, "notice", msg, p, 1u8)
+                }
+                bv_draw_content_tabs(s, lang, p, mut v)
+                bv_draw_toolbar(s, lang, p, mut v)
+                match s.open_menu {
+                    .Hero => draw_hero_popover(s, lang, p, mut v)
+                    .Category => draw_category_popover(s, lang, p, mut v)
+                    .Filters => draw_filters_popover(s, lang, p, mut v)
+                    .Source => draw_source_popover(s, lang, p, mut v)
+                    .Sort => draw_sort_popover(s, lang, p, mut v)
+                    .None => {}
+                }
+                draw_active_filter_chips(s, lang, p, mut v)
+                bv_draw_catalog_body(s, grid_cols, stage_w, game_running, lang, p, mut v)
             })
-            if s.notice is .Some(msg) {
-                scr_notice(mut v, "notice", msg, p, 1u8)
-            }
-
-            // Content tabs row
-            v.row("content-tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                let tab_lbls: [str; 5] = [
-                    BrowseContentTab.All.label(lang),
-                    BrowseContentTab.Mods.label(lang),
-                    BrowseContentTab.Sounds.label(lang),
-                    BrowseContentTab.Maps.label(lang),
-                    BrowseContentTab.Wips.label(lang),
-                ]
-                let tab_idx: u64 = match s.content_tab {
-                    .All => 0u64
-                    .Mods => 1u64
-                    .Sounds => 2u64
-                    .Maps => 3u64
-                    .Wips => 4u64
-                }
-                scr_tabs(mut v, "ctabs", tab_lbls, tab_idx, p, |idx| {
-                    let t: BrowseContentTab = match idx {
-                        1u64 => .Mods
-                        2u64 => .Sounds
-                        3u64 => .Maps
-                        4u64 => .Wips
-                        _ => .All
-                    }
-                    .SetContentTab { tab: t }
-                })
-            })
-
-            // Filter toolbar: Search | Heroes | Categories | Filters | Favorites ... Sort | Grid/List | Refresh
-            v.row("toolbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                scr_field(mut v, "search", tr(lang, "browse.search_placeholder"), s.search, p, .Fill, { move text => .SetSearch { text } })
-                if !s.search.is_empty() {
-                    scr_btn(mut v, "clr", tr(lang, "browse.clear"), p, .Ghost, false, .ClearSearch)
-                }
-                let hero_lbl = if s.selected_heroes.is_empty() {
-                    tr(lang, "browse.all_heroes")
-                } else {
-                    tr_plural(lang, "browse.hero_count", s.selected_heroes.len())
-                }
-                scr_btn(mut v, "hero-btn", hero_lbl, p, if !s.selected_heroes.is_empty() || s.open_menu is .Hero { .Selected } else { .Neutral }, false, .ToggleMenu { menu: .Hero })
-
-                let cat_lbl = if s.selected_categories.is_empty() {
-                    tr(lang, "browse.all_categories")
-                } else {
-                    tr_plural(lang, "browse.cat_count", s.selected_categories.len())
-                }
-                scr_btn(mut v, "cat-btn", cat_lbl, p, if !s.selected_categories.is_empty() || s.open_menu is .Category { .Selected } else { .Neutral }, false, .ToggleMenu { menu: .Category })
-
-                let flt_n = browse_active_filter_count(s)
-                let flt_lbl = if flt_n > 0u64 {
-                    tr_1(lang, "browse.filters_count", "count", "$flt_n")
-                } else {
-                    tr(lang, "browse.filters_btn")
-                }
-                scr_btn(mut v, "flt-btn", flt_lbl, p, if flt_n > 0u64 || s.open_menu is .Filters { .Selected } else { .Neutral }, false, .ToggleMenu { menu: .Filters })
-                let fav_lbl = tr(lang, "browse.favorites")
-                scr_btn(mut v, "fav-only", fav_lbl, p, if s.favorites_only { .Selected } else { .Neutral }, false, .ToggleFavoritesOnly)
-                scr_btn(mut v, "sort-btn", browse_sort_label(s.sort, lang), p, if s.open_menu is .Sort { .Selected } else { .Neutral }, false, .ToggleMenu { menu: .Sort })
-                v.row("vm-grp", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }, |mut v| {
-                    scr_icon_btn(mut v, "vm-grid", .Grid, if s.view_mode is .Grid { p.accent } else { p.text_muted }, s.view_mode is .Grid, p, if s.view_mode is .Grid { .CloseMenus } else { .ToggleViewMode })
-                    scr_icon_btn(mut v, "vm-list", .List, if s.view_mode is .List { p.accent } else { p.text_muted }, s.view_mode is .List, p, if s.view_mode is .List { .CloseMenus } else { .ToggleViewMode })
-                })
-                scr_icon_btn(mut v, "refresh", .Refresh, p.text_muted, false, p, .RefreshCatalog)
-            })
-
-            // Anchored filter popovers
-            match s.open_menu {
-                .Hero => draw_hero_popover(s, lang, p, mut v)
-                .Category => draw_category_popover(s, lang, p, mut v)
-                .Filters => draw_filters_popover(s, lang, p, mut v)
-                .Source => draw_source_popover(s, lang, p, mut v)
-                .Sort => draw_sort_popover(s, lang, p, mut v)
-                .None => {}
-            }
-
-            draw_active_filter_chips(s, lang, p, mut v)
-
-            // Catalog body
-            if browse_no_sources_enabled(s) {
-                v.col("no-src", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-                    scr_empty_state(mut v, "no-src-e", tr(lang, "browse.unavailable"), tr(lang, "browse.no_sources_enabled"), p)
-                    scr_btn(mut v, "open-reg", tr(lang, "browse.manage_registries"), p, .Primary, false, .OpenRegistries)
-                })
-            } else {
-                match s.status {
-                    .Idle => {
-                        v.col("idle-box", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-                            scr_empty_state(mut v, "idle", tr(lang, "browse.title"), tr(lang, "browse.subtitle"), p)
-                            scr_btn(mut v, "load-cat", tr(lang, "browse.refresh"), p, .Primary, false, .RefreshCatalog)
-                        })
-                    }
-                    .Loading => {
-                        scr_empty_state(mut v, "loading", tr(lang, "browse.loading"), "", p)
-                    }
-                    .Error { detail } => {
-                        v.col("err-box", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-                            scr_notice(mut v, "err", tr_1(lang, "browse.catalog_error", "err", detail), p, 3u8)
-                            scr_btn(mut v, "retry", tr(lang, "browse.retry"), p, .Primary, false, .RetryLoad)
-                        })
-                    }
-                    .Ready => {
-                        if s.filtered.is_empty() {
-                            v.col("empty-box", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-                                scr_empty_state(mut v, "empty", tr(lang, "browse.empty_search"), "", p)
-                                v.row("empty-acts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                                    scr_btn(mut v, "clr-flt", tr(lang, "browse.clear_all"), p, .Neutral, false, .ResetFilters)
-                                    if !s.search.trim().is_empty() {
-                                        scr_btn(mut v, "gb-fb", tr(lang, "browse.source.gamebanana"), p, .Primary, false, .SearchGameBananaFallback)
-                                    }
-                                })
-                            })
-                        } else if s.view_mode is .List {
-                            let total = s.filtered.len()
-                            let first = if s.scroll_first >= total { 0u64 } else { s.scroll_first }
-                            let end = std.num.min<u64>(total, first + BROWSE_LIST_WINDOW)
-                            let max_first = if total > BROWSE_LIST_WINDOW { total - BROWSE_LIST_WINDOW } else { 0u64 }
-                            let page_step = std.num.max<u64>(1u64, BROWSE_LIST_WINDOW - 1u64)
-                            let can_key_scroll = s.detail is .None
-                                && s.download_picker is .None
-                                && s.component_picker is .None
-                                && !s.registries_open
-                                && !s.hero_popover_open
-                                && s.open_menu is .None
-                            let clip_st = v.style(ui.Style { clip_children: true })
-                            v.col("list-wrap", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: clip_st }, |mut v| {
-                                if can_key_scroll {
-                                    browse_bind_scroll_keys(mut v, first, total, BROWSE_LIST_WINDOW, max_first, page_step)
-                                }
-                                for pos in first..end {
-                                    let ctx = browse_card_ctx(s, pos, game_running, lang, p)
-                                    v.row_rev("lrow-$pos", s.row_rev, ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                                        draw_mod_list_row(mut v, "card", move ctx)
-                                    })
-                                }
-                            })
-                            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<BrowseMsg> {
-                                match ev.kind {
-                                    .Wheel { dy, .. } => {
-                                        let (nf, ne) = wheel_scroll_step(first, total, BROWSE_LIST_WINDOW, dy)
-                                        if nf != first {
-                                            .Send(.ScrollWindow { first: nf, end: ne })
-                                        } else {
-                                            .Pass
-                                        }
-                                    }
-                                    _ => .Pass
-                                }
-                            })
-                        } else {
-                            let total = s.filtered.len()
-                            let row_count = (total + grid_cols - 1u64) / grid_cols
-                            let first = if s.scroll_first >= row_count { 0u64 } else { s.scroll_first }
-                            let end = std.num.min<u64>(row_count, first + BROWSE_GRID_WINDOW_ROWS)
-                            let max_first = if row_count > BROWSE_GRID_WINDOW_ROWS { row_count - BROWSE_GRID_WINDOW_ROWS } else { 0u64 }
-                            let page_step = std.num.max<u64>(1u64, BROWSE_GRID_WINDOW_ROWS - 1u64)
-                            let can_key_scroll = s.detail is .None
-                                && s.download_picker is .None
-                                && s.component_picker is .None
-                                && !s.registries_open
-                                && !s.hero_popover_open
-                                && s.open_menu is .None
-                            let card_w = ((stage_w - 40.0 - (grid_cols - 1u64).to_f32() * 12.0) / grid_cols.to_f32()).max(160.0)
-                            let clip_st = v.style(ui.Style { clip_children: true })
-                            v.col("grid-wrap", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: clip_st }, |mut v| {
-                                if can_key_scroll {
-                                    browse_bind_scroll_keys(mut v, first, row_count, BROWSE_GRID_WINDOW_ROWS, max_first, page_step)
-                                }
-                                for r in first..end {
-                                    v.row_rev("grow-$r", s.row_rev, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
-                                        for c in 0u64..grid_cols {
-                                            let pos = r * grid_cols + c
-                                            if pos < total {
-                                                let ctx = browse_card_ctx(s, pos, game_running, lang, p)
-                                                draw_mod_grid_card(mut v, "card-$c", move ctx, card_w)
-                                            } else {
-                                                v.spacer("pad-$c", .Fill, .Fixed { pt: 1.0 })
-                                            }
-                                        }
-                                    })
-                                }
-                            })
-                            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<BrowseMsg> {
-                                match ev.kind {
-                                    .Wheel { dy, .. } => {
-                                        let (nf, ne) = wheel_scroll_step(first, row_count, BROWSE_GRID_WINDOW_ROWS, dy)
-                                        if nf != first {
-                                            .Send(.ScrollWindow { first: nf, end: ne })
-                                        } else {
-                                            .Pass
-                                        }
-                                    }
-                                    _ => .Pass
-                                }
-                            })
-                        }
-                    }
-                }
-            }
-        })
         }
-
-        // Transient modals on overlay layer
-        if s.download_picker is .Some(dp) {
-            draw_download_picker_modal(
-                mut v,
-                dp,
-                lang,
-                p,
-                .CloseDownloadPicker,
-                |idx| .ToggleDownloadFile { idx },
-                .SelectAllDownloadFiles,
-                |replace| .SetDownloadReplaceMode { replace },
-                .ConfirmDownloadPicker,
-            )
-        }
-        if s.component_picker is .Some(pk) {
-            draw_component_picker_modal(
-                mut v,
-                pk,
-                p,
-                .CloseComponentPicker,
-                |cid| .ToggleComponent { component_id: cid.clone() },
-                .ConfirmComponents,
-                lang,
-            )
-        }
-        if s.registries_open {
-            draw_registries_modal(s, lang, p, mut v)
-        }
+        bv_draw_modals(s, lang, p, mut v)
     })
 }

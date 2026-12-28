@@ -24,26 +24,35 @@ pub fn complock_match_installed_choice(
     def_idx
 }
 
+priv fn cl_option_choice_rev(o: shiv_core.PackOption, selected_choice: u64) -> Option<str> {
+    if o.pak is .Some(p) {
+        return .Some(shiv_core.complock_revision(p))
+    }
+    if selected_choice < o.choices.len() {
+        if o.choices[selected_choice].pak is .Some(cp) {
+            return .Some(shiv_core.complock_revision(cp))
+        }
+    }
+    for j in 0u64..o.choices.len() {
+        if o.choices[j].is_default {
+            if o.choices[j].pak is .Some(cp) {
+                return .Some(shiv_core.complock_revision(cp))
+            }
+        }
+    }
+    .None
+}
+
 /// Resolve the published revision string expected for `opt`'s currently selected choice.
 pub fn complock_option_wanted_rev(s: CompLockState, opt: CompLockOptionRow) -> str {
     if s.pack is .Some(pk) {
         for i in 0u64..pk.data.options.len() {
             let o = pk.data.options[i]
-            if o.id != opt.id { continue }
-            if o.pak is .Some(p) {
-                return shiv_core.complock_revision(p)
-            }
-            if opt.selected_choice < o.choices.len() {
-                if o.choices[opt.selected_choice].pak is .Some(cp) {
-                    return shiv_core.complock_revision(cp)
+            if o.id == opt.id {
+                if cl_option_choice_rev(o, opt.selected_choice) is .Some(rev) {
+                    return rev
                 }
-            }
-            for j in 0u64..o.choices.len() {
-                if o.choices[j].is_default {
-                    if o.choices[j].pak is .Some(cp) {
-                        return shiv_core.complock_revision(cp)
-                    }
-                }
+                break
             }
         }
     }
@@ -225,6 +234,43 @@ priv fn draw_section_band(
     })
 }
 
+priv fn cl_draw_builder_pending_upload(
+    s: CompLockState,
+    u: shiv_app.PendingBuilderUpload,
+    kind_lbl: str,
+    title_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<CompLockMsg>,
+) {
+    let size_str = shiv_app.fmt_bytes(u.byte_len)
+    let pak_str = (u.existing_pak ?? "").clone()
+    let body = if u.existing_name is .Some(en) {
+        tr_fmt(lang, "complock.builder_confirm_replace_body", [
+            ("size", size_str.clone()),
+            ("name", en.clone()),
+            ("pak", pak_str),
+        ])
+    } else {
+        tr_2(lang, "complock.builder_confirm_install_body", "kind", kind_lbl, "size", size_str)
+    }
+    let box_st = v.style(ui.Style { bg: .Some(p.sunken), radius: 10.0, pad: ui.Insets.all(12.0) })
+    v.col("pending", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: box_st }, |mut v| {
+        v.text("uname", u.existing_name ?? kind_lbl, title_st)
+        v.text("body", body, muted_st)
+    })
+    let accept_lbl = if u.existing_name.is_some() {
+        tr(lang, "complock.builder_confirm_replace_btn")
+    } else {
+        tr(lang, "complock.builder_confirm_install_btn")
+    }
+    v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+        scr_btn(mut v, "discard", tr(lang, "common.cancel"), p, .Ghost, false, .DiscardBuilderUpload)
+        scr_btn(mut v, "accept", accept_lbl, p, .Primary, s.game_running || s.builder_busy, .AcceptBuilderUpload)
+    })
+}
+
 priv fn draw_builder_modal(
     s: CompLockState,
     lang: Locale,
@@ -269,31 +315,7 @@ priv fn draw_builder_modal(
             })
         }
         if s.pending_upload is .Some(u) {
-            let size_str = shiv_app.fmt_bytes(u.byte_len)
-            let pak_str = (u.existing_pak ?? "").clone()
-            let body = if u.existing_name is .Some(en) {
-                tr_fmt(lang, "complock.builder_confirm_replace_body", [
-                    ("size", size_str.clone()),
-                    ("name", en.clone()),
-                    ("pak", pak_str),
-                ])
-            } else {
-                tr_2(lang, "complock.builder_confirm_install_body", "kind", kind_lbl, "size", size_str)
-            }
-            let box_st = v.style(ui.Style { bg: .Some(p.sunken), radius: 10.0, pad: ui.Insets.all(12.0) })
-            v.col("pending", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: box_st }, |mut v| {
-                v.text("uname", u.existing_name ?? kind_lbl, title_st)
-                v.text("body", body, muted_st)
-            })
-            let accept_lbl = if u.existing_name.is_some() {
-                tr(lang, "complock.builder_confirm_replace_btn")
-            } else {
-                tr(lang, "complock.builder_confirm_install_btn")
-            }
-            v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
-                scr_btn(mut v, "discard", tr(lang, "common.cancel"), p, .Ghost, false, .DiscardBuilderUpload)
-                scr_btn(mut v, "accept", accept_lbl, p, .Primary, s.game_running || s.builder_busy, .AcceptBuilderUpload)
-            })
+            cl_draw_builder_pending_upload(s, u, kind_lbl, title_st, muted_st, lang, p, mut v)
         } else {
             let hint_txt = match s.builder_kind {
                 .HpBars => tr_1(lang, "complock.builder_confirm_install_title", "kind", kind_lbl)
@@ -314,6 +336,59 @@ priv fn draw_builder_modal(
     })
 }
 
+priv fn cl_hud_cta_label(hud_needs_update: bool, hud_installed: bool, hud_pak_bytes: u64, lang: Locale) -> str {
+    if hud_needs_update {
+        tr(lang, "common.update")
+    } else if hud_installed {
+        tr(lang, "performance.reinstall")
+    } else if hud_pak_bytes > 0u64 {
+        "${tr(lang, "common.install")} \u{00b7} ${shiv_app.fmt_bytes(hud_pak_bytes)}"
+    } else {
+        tr(lang, "common.install")
+    }
+}
+
+priv fn cl_draw_hud_damage_card(
+    ci: u64,
+    c_title: str,
+    selected: bool,
+    img_opt: Option<ui.ImageId>,
+    p: Palette,
+    mut v: ui.View<CompLockMsg>,
+) {
+    let tile_bg = if selected { ui.Color.over_srgb(p.surface, p.accent, 0.14) } else { p.sunken }
+    let tile_hover = if selected { tile_bg } else { ui.Color.over_srgb(p.sunken, p.text, 0.04) }
+    let tile_st = v.style(ui.Style {
+        bg: .Some(tile_bg)
+        hover_bg: .Some(tile_hover)
+        border: .Some(if selected { p.accent } else { p.border })
+        border_w: 1.0
+        radius: 8.0
+        squircle: true
+        pad: ui.Insets.all(8.0)
+    })
+    let lbl_st = scr_text_style(mut v, 12.0, ui.FACE_SEMIBOLD, if selected { p.accent } else { p.text })
+    let check_st = v.style(ui.Style {
+        bg: .Some(if selected { p.accent } else { ui.Color.clear() })
+        border: .Some(if selected { p.accent } else { p.border_strong })
+        border_w: 1.0
+        radius: 4.0
+    })
+    v.col("dmg-$ci", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: tile_st }, |mut v| {
+        v.on_click(.SelectHudChoice { idx: ci })
+        let img_wrap = v.style(ui.Style { bg: .Some(p.bg), radius: 5.0, clip_children: true })
+        v.row("frame", ui.Box { w: .Fill, h: .Fixed { pt: 136.0 }, align: .Center, justify: .Center, style: img_wrap }, |mut v| {
+            if img_opt is .Some(img_id) {
+                v.image("img", ui.Size { w: 242.0, h: 136.0 }, img_id)
+            }
+        })
+        v.row("cap", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }, |mut v| {
+            v.rect("chk", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: check_st })
+            v.text("t", c_title, lbl_st)
+        })
+    })
+}
+
 priv fn draw_core_hud_row(
     s: CompLockState,
     lang: Locale,
@@ -324,8 +399,7 @@ priv fn draw_core_hud_row(
     let hdr_st = scr_text_style(mut v, 13.5, ui.FACE_SEMIBOLD, p.text)
     let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
     let hud_installed = s.installed_packs.contains("complock-hud")
-    let hud_wanted_rev = complock_hud_wanted_rev(s)
-    let hud_needs_update = complock_pak_needs_update(s, "hud", hud_wanted_rev)
+    let hud_needs_update = complock_pak_needs_update(s, "hud", complock_hud_wanted_rev(s))
     let hud_text: str = match s.pack {
         .Some(pk) => match pk.data.hud { .Some(h) => (h.meta.text ?? "").clone(), .None => "" }
         .None => ""
@@ -337,84 +411,40 @@ priv fn draw_core_hud_row(
         }
         .None => 0u64
     }
-    let hud_cta_lbl = if hud_needs_update {
-        tr(lang, "common.update")
-    } else if hud_installed {
-        tr(lang, "performance.reinstall")
-    } else if hud_pak_bytes > 0u64 {
-        "${tr(lang, "common.install")} \u{00b7} ${shiv_app.fmt_bytes(hud_pak_bytes)}"
-    } else {
-        tr(lang, "common.install")
-    }
+    let hud_cta_lbl = cl_hud_cta_label(hud_needs_update, hud_installed, hud_pak_bytes, lang)
     let hud_cta_tone: ScrBtnTone = if hud_needs_update { .Primary } else if hud_installed { .Neutral } else { .Selected }
+    let choices: Vec<shiv_core.Choice> = match s.pack {
+        .Some(pk) => match pk.data.hud { .Some(h) => h.choices.clone(), .None => [] }
+        .None => []
+    }
+    let imgs: [Option<ui.ImageId>; 3] = [
+        textures.complock_damage_vanilla,
+        textures.complock_damage_cumulative,
+        textures.complock_damage_hidden,
+    ]
+    let fallback_titles: [str; 3] = ["Vanilla damage", "Cumulative damage", "Hidden damage"]
 
     v.col("hud-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(16.0) }, |mut v| {
         v.row("hhdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
             v.col("htitle", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
                 v.row("ht-row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                     v.text("ht", "HUD++", hdr_st)
-                    if hud_installed {
-                        scr_pill_ok(mut v, "hinst", tr(lang, "common.installed"), p)
-                    }
+                    if hud_installed { scr_pill_ok(mut v, "hinst", tr(lang, "common.installed"), p) }
                 })
-                if !hud_text.is_empty() {
-                    v.text("hd", hud_text, muted_st)
-                }
+                if !hud_text.is_empty() { v.text("hd", hud_text, muted_st) }
             })
             v.row("hr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
                 scr_btn(mut v, "hud-det", tr(lang, "repair.row.expand_details"), p, .Ghost, false, .OpenDetail { target: "hud" })
                 scr_btn(mut v, "inst-hud", hud_cta_lbl, p, hud_cta_tone, s.game_running, .InstallHudPak)
             })
         })
-
-        let choices: Vec<shiv_core.Choice> = match s.pack {
-            .Some(pk) => match pk.data.hud { .Some(h) => h.choices.clone(), .None => [] }
-            .None => []
-        }
         v.row("dmg-cards", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
-            let count = std.num.max<u64>(choices.len(), 3u64)
-            let imgs: [Option<ui.ImageId>; 3] = [
-                textures.complock_damage_vanilla,
-                textures.complock_damage_cumulative,
-                textures.complock_damage_hidden,
-            ]
-            for ci in 0u64..std.num.min<u64>(count, 3u64) {
-                let selected = s.hud_choice == ci
-                let c_title = if ci < choices.len() { choices[ci].title.clone() } else if ci == 0u64 { "Vanilla damage" } else if ci == 1u64 { "Cumulative damage" } else { "Hidden damage" }
-                let tile_bg = if selected { ui.Color.over_srgb(p.surface, p.accent, 0.14) } else { p.sunken }
-                let tile_hover = if selected { tile_bg } else { ui.Color.over_srgb(p.sunken, p.text, 0.04) }
-                let tile_st = v.style(ui.Style {
-                    bg: .Some(tile_bg)
-                    hover_bg: .Some(tile_hover)
-                    border: .Some(if selected { p.accent } else { p.border })
-                    border_w: 1.0
-                    radius: 8.0
-                    squircle: true
-                    pad: ui.Insets.all(8.0)
-                })
-                let lbl_st = scr_text_style(mut v, 12.0, ui.FACE_SEMIBOLD, if selected { p.accent } else { p.text })
-                let check_st = v.style(ui.Style {
-                    bg: .Some(if selected { p.accent } else { ui.Color.clear() })
-                    border: .Some(if selected { p.accent } else { p.border_strong })
-                    border_w: 1.0
-                    radius: 4.0
-                })
-                v.col("dmg-$ci", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: tile_st }, |mut v| {
-                    v.on_click(.SelectHudChoice { idx: ci })
-                    let img_wrap = v.style(ui.Style { bg: .Some(p.bg), radius: 5.0, clip_children: true })
-                    v.row("frame", ui.Box { w: .Fill, h: .Fixed { pt: 136.0 }, align: .Center, justify: .Center, style: img_wrap }, |mut v| {
-                        if imgs[ci] is .Some(img_id) {
-                            v.image("img", ui.Size { w: 242.0, h: 136.0 }, img_id)
-                        }
-                    })
-                    v.row("cap", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }, |mut v| {
-                        v.rect("chk", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: check_st })
-                        v.text("t", c_title, lbl_st)
-                    })
-                })
+            let count = std.num.min<u64>(std.num.max<u64>(choices.len(), 3u64), 3u64)
+            for ci in 0u64..count {
+                let c_title = if ci < choices.len() { choices[ci].title.clone() } else { fallback_titles[ci] }
+                cl_draw_hud_damage_card(ci, c_title, s.hud_choice == ci, imgs[ci], p, mut v)
             }
         })
-
         scr_divider_h(mut v, "hdiv", p)
         v.row("enh-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
             v.col("ecopy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
@@ -424,6 +454,14 @@ priv fn draw_core_hud_row(
             scr_switch(mut v, "enh-sw", "", s.hud_enhanced, p, .ToggleHudEnhanced)
         })
     })
+}
+
+priv fn cl_fov_meta(s: CompLockState) -> (str, Option<str>, f64) {
+    let .Some(pk) = s.pack else { return ("CompLock's engine settings.", .None, 2.60) }
+    let .Some(gi) = pk.data.gameinfo else { return ("CompLock's engine settings.", .None, 2.60) }
+    let text = (gi.meta.text ?? "CompLock's engine settings.").clone()
+    let .Some(f) = gi.fov else { return (text, .None, 2.60) }
+    (text, f.src.clone(), f.src_at ?? 2.60)
 }
 
 priv fn draw_core_fov_row(
@@ -438,24 +476,7 @@ priv fn draw_core_fov_row(
     let deg = shiv_app.fov_degrees(s.fov_value)
     let stock_deg = shiv_app.fov_degrees("0")
     let delta_deg = if deg > stock_deg { deg - stock_deg } else { 0u32 }
-    let gi_text: str = match s.pack {
-        .Some(pk) => match pk.data.gameinfo { .Some(g) => (g.meta.text ?? "CompLock's engine settings.").clone(), .None => "CompLock's engine settings." }
-        .None => "CompLock's engine settings."
-    }
-    let fov_src: Option<str> = match s.pack {
-        .Some(pk) => match pk.data.gameinfo {
-            .Some(gi) => match gi.fov { .Some(f) => f.src.clone(), .None => .None }
-            .None => .None
-        }
-        .None => .None
-    }
-    let src_at: f64 = match s.pack {
-        .Some(pk) => match pk.data.gameinfo {
-            .Some(gi) => match gi.fov { .Some(f) => f.src_at ?? 2.60, .None => 2.60 }
-            .None => 2.60
-        }
-        .None => 2.60
-    }
+    let (gi_text, fov_src, src_at) = cl_fov_meta(s)
     let cur_idx: u64 = for i in 0u64..s.fov_stops.len() {
         if s.fov_stops[i] == s.fov_value { break i }
     } else { 0u64 }
@@ -532,6 +553,37 @@ priv fn draw_core_fov_row(
     })
 }
 
+priv fn cl_draw_option_choices_row(opt: CompLockOptionRow, p: Palette, mut v: ui.View<CompLockMsg>) {
+    if opt.choices.is_empty() { return }
+    v.row("choices", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 52.0 } }, |mut v| {
+        for ci in 0u64..opt.choices.len() {
+            let cid = if ci < opt.choice_ids.len() { opt.choice_ids[ci].clone() } else { "$ci" }
+            let on = ci == opt.selected_choice
+            let ch_bg = if on { ui.Color.over_srgb(p.surface, p.accent, 0.14) } else { p.sunken }
+            let ch_st = v.style(ui.Style {
+                bg: .Some(ch_bg)
+                hover_bg: .Some(if on { ch_bg } else { ui.Color.over_srgb(p.sunken, p.text, 0.04) })
+                border: .Some(if on { p.accent } else { p.border })
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets.xy(12.0, 8.0)
+            })
+            let ch_lbl = scr_text_style(mut v, 12.0, ui.FACE_SEMIBOLD, if on { p.accent } else { p.text })
+            let check_st = v.style(ui.Style {
+                bg: .Some(if on { p.accent } else { ui.Color.clear() })
+                border: .Some(if on { p.accent } else { p.border_strong })
+                border_w: 1.0
+                radius: 4.0
+            })
+            v.row("ch-$ci", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: ch_st }, |mut v| {
+                v.on_click(.SelectOptionChoice { opt_id: opt.id.clone(), choice_id: cid })
+                v.rect("chk", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: check_st })
+                v.text("ct", opt.choices[ci], ch_lbl)
+            })
+        }
+    })
+}
+
 priv fn draw_option_row(
     s: CompLockState,
     opt: CompLockOptionRow,
@@ -545,8 +597,7 @@ priv fn draw_option_row(
     let warn_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.warn)
     let mod_id = "${shiv_core.COMPLOCK_MOD_PREFIX}${opt.id}"
     let is_installed = s.installed_packs.contains(mod_id)
-    let wanted_rev = complock_option_wanted_rev(s, opt)
-    let needs_update = complock_pak_needs_update(s, opt.id, wanted_rev)
+    let needs_update = complock_pak_needs_update(s, opt.id, complock_option_wanted_rev(s, opt))
 
     v.col("opt-$oi", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: 16.0, top: 13.0, right: 16.0, bottom: 13.0 } }, |mut v| {
         v.row("main", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
@@ -560,61 +611,23 @@ priv fn draw_option_row(
                         scr_pill_ok(mut v, "inst", tr(lang, "common.installed"), p)
                     }
                 })
-                if !opt.detail.is_empty() {
-                    v.text("desc", opt.detail, meta_st)
-                }
-                if opt.warn is .Some(warn_txt) && !warn_txt.is_empty() {
-                    v.text("warn", warn_txt, warn_st)
-                }
+                if !opt.detail.is_empty() { v.text("desc", opt.detail, meta_st) }
+                if opt.warn is .Some(warn_txt) && !warn_txt.is_empty() { v.text("warn", warn_txt, warn_st) }
             })
             v.row("right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
                 scr_btn(mut v, "det", tr(lang, "repair.row.expand_details"), p, .Ghost, false, .OpenDetail { target: opt.id.clone() })
                 if opt.has_pak {
-                    let cta_lbl = if needs_update {
-                        tr(lang, "common.update")
-                    } else if is_installed {
-                        tr(lang, "performance.reinstall")
-                    } else {
-                        tr(lang, "common.install")
-                    }
+                    let cta_lbl = cl_hud_cta_label(needs_update, is_installed, 0u64, lang)
                     let cta_tone: ScrBtnTone = if needs_update { .Primary } else if is_installed { .Neutral } else { .Selected }
                     scr_btn(mut v, "pak-cta", cta_lbl, p, cta_tone, s.game_running, .InstallOptionPak { opt_id: opt.id.clone() })
                 }
             })
         })
-        if !opt.choices.is_empty() {
-            v.row("choices", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 52.0 } }, |mut v| {
-                for ci in 0u64..opt.choices.len() {
-                    let cid = if ci < opt.choice_ids.len() { opt.choice_ids[ci].clone() } else { "$ci" }
-                    let on = ci == opt.selected_choice
-                    let ch_bg = if on { ui.Color.over_srgb(p.surface, p.accent, 0.14) } else { p.sunken }
-                    let ch_st = v.style(ui.Style {
-                        bg: .Some(ch_bg)
-                        hover_bg: .Some(if on { ch_bg } else { ui.Color.over_srgb(p.sunken, p.text, 0.04) })
-                        border: .Some(if on { p.accent } else { p.border })
-                        border_w: 1.0
-                        radius: 8.0
-                        pad: ui.Insets.xy(12.0, 8.0)
-                    })
-                    let ch_lbl = scr_text_style(mut v, 12.0, ui.FACE_SEMIBOLD, if on { p.accent } else { p.text })
-                    let check_st = v.style(ui.Style {
-                        bg: .Some(if on { p.accent } else { ui.Color.clear() })
-                        border: .Some(if on { p.accent } else { p.border_strong })
-                        border_w: 1.0
-                        radius: 4.0
-                    })
-                    v.row("ch-$ci", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: ch_st }, |mut v| {
-                        v.on_click(.SelectOptionChoice { opt_id: opt.id.clone(), choice_id: cid })
-                        v.rect("chk", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: check_st })
-                        v.text("ct", opt.choices[ci], ch_lbl)
-                    })
-                }
-            })
-        }
+        cl_draw_option_choices_row(opt, p, mut v)
         if opt.id == "hpbars" {
             v.row("hpbar-cfg", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 52.0 } }, |mut v| {
                 scr_btn(mut v, "hp-cfg-btn", tr(lang, "complock.open_hpbars_builder"), p, .Neutral, s.game_running, .OpenBuilderModal { kind: .HpBars })
-                if s.builder_hpbars_installed is .Some(_) {
+                if s.builder_hpbars_installed.is_some() {
                     scr_btn(mut v, "hp-rst", tr(lang, "installed.restore_previous"), p, .Ghost, s.game_running, .RestoreBuilderPak { kind: .HpBars })
                 }
             })
@@ -722,6 +735,36 @@ priv fn draw_receipt_footer(
     })
 }
 
+priv fn cl_draw_group_band(
+    s: CompLockState,
+    grp: shiv_core.ComplockGroup,
+    gi: u64,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<CompLockMsg>,
+) {
+    let group_visible = if s.compare_mode && s.section is .All {
+        grp.id == "effects"
+    } else {
+        s.section.shows_group(grp.id)
+    }
+    if !group_visible { return }
+    let gcard = scr_card_style(mut v, p, 0.0, 0.0)
+    let grp_id = grp.id.clone()
+    draw_section_band(mut v, "grp-$gi", complock_group_title(grp, lang), complock_group_desc(grp, lang), p, |mut v| {
+        v.col("gcard", ui.Box { w: .Fill, h: .Hug, style: gcard }, |mut v| {
+            let first_row = true
+            for oi in 0u64..s.options.len() {
+                let opt = s.options[oi]
+                if opt.group != grp_id { continue }
+                if !first_row { scr_divider_h(mut v, "odiv-$oi", p) }
+                first_row = false
+                draw_option_row(s, opt, oi, lang, p, mut v)
+            }
+        })
+    })
+}
+
 /// Draw the rebuilt, calm two-column CompLock Pack Studio screen.
 pub fn draw_complock(
     s: CompLockState,
@@ -738,17 +781,12 @@ pub fn draw_complock(
     } else {
         "HoppCX & jcStani"
     }
-    let active_tab_idx = if s.compare_mode && s.section is .All {
-        CompLockSection.Effects.index()
-    } else {
-        s.section.index()
-    }
+    let active_tab_idx = if s.compare_mode && s.section is .All { CompLockSection.Effects.index() } else { s.section.index() }
     let show_base = s.section.shows_base() && !s.compare_mode
     let manifest_n = complock_resolved_manifest(s).paks.len()
 
     v.stack("complock-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         v.col("complock-main", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: bg_st }, |mut v| {
-            // Compact single-line header: title + quiet build meta on left, subtle utilities on right.
             let title_st = scr_text_style(mut v, 18.0, ui.FACE_BOLD, p.text)
             let meta_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
             v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
@@ -757,25 +795,19 @@ pub fn draw_complock(
                     v.text("hm", build_meta, meta_st)
                 })
                 v.row("hacts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                    let sum_lbl = tr_1(lang, "complock.pack_contents_count", "count", "$manifest_n")
-                    scr_btn(mut v, "sum-tog", sum_lbl, p, if s.manifest_open { .Selected } else { .Ghost }, false, .ToggleManifest)
+                    scr_btn(mut v, "sum-tog", tr_1(lang, "complock.pack_contents_count", "count", "$manifest_n"), p, if s.manifest_open { .Selected } else { .Ghost }, false, .ToggleManifest)
                     scr_btn(mut v, "reset", tr(lang, "complock.reset"), p, .Ghost, false, .ResetDefaults)
                     scr_btn(mut v, "upd", tr(lang, "installed.check_updates"), p, .Neutral, s.game_running, .UpdatePack)
                 })
             })
-
             if s.outdated {
                 callout_banner(mut v, "too-old", tr(lang, "complock.update_shiv_title"), tr(lang, "complock.update_shiv_body"), .Warn, p)
             }
             if s.offline {
                 callout_banner(mut v, "offline", tr(lang, "complock.offline_notice"), "", .Neutral, p)
             }
-            if s.notice is .Some(msg) {
-                scr_notice(mut v, "notice", msg, p, 1u8)
-            }
-            if s.manifest_open {
-                draw_manifest_drawer(s, lang, p, mut v)
-            }
+            if s.notice is .Some(msg) { scr_notice(mut v, "notice", msg, p, 1u8) }
+            if s.manifest_open { draw_manifest_drawer(s, lang, p, mut v) }
 
             let tabs: [str; 4] = [
                 CompLockSection.All.label(lang),
@@ -786,7 +818,6 @@ pub fn draw_complock(
             v.row("top-bar", ui.Box { w: .Fill, h: .Hug }, |mut v| {
                 scr_tabs(mut v, "sec-tabs", tabs, active_tab_idx, p, |idx| .SetSection { section: CompLockSection.from_index(idx) })
             })
-
             v.scroll("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
                 v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 22.0, pad: ui.Insets { bottom: 16.0 } }, |mut v| {
                     if show_base {
@@ -799,39 +830,13 @@ pub fn draw_complock(
                             })
                         })
                     }
-
                     let groups: Vec<shiv_core.ComplockGroup> = match s.pack {
                         .Some(pk) => pk.data.groups.clone()
                         .None => []
                     }
                     for gi in 0u64..groups.len() {
-                        let grp = groups[gi]
-                        let group_visible = if s.compare_mode && s.section is .All {
-                            grp.id == "effects"
-                        } else {
-                            s.section.shows_group(grp.id)
-                        }
-                        if !group_visible { continue }
-                        let gcard = scr_card_style(mut v, p, 0.0, 0.0)
-                        let gtitle = complock_group_title(grp, lang)
-                        let gdesc = complock_group_desc(grp, lang)
-                        let grp_id = grp.id.clone()
-                        draw_section_band(mut v, "grp-$gi", gtitle, gdesc, p, |mut v| {
-                            v.col("gcard", ui.Box { w: .Fill, h: .Hug, style: gcard }, |mut v| {
-                                let first_row = true
-                                for oi in 0u64..s.options.len() {
-                                    let opt = s.options[oi]
-                                    if opt.group != grp_id { continue }
-                                    if !first_row {
-                                        scr_divider_h(mut v, "odiv-$oi", p)
-                                    }
-                                    first_row = false
-                                    draw_option_row(s, opt, oi, lang, p, mut v)
-                                }
-                            })
-                        })
+                        cl_draw_group_band(s, groups[gi], gi, lang, p, mut v)
                     }
-
                     if show_base {
                         draw_section_band(mut v, "sec-sound", tr(lang, "complock.hitsound_title"), tr(lang, "complock.web_configurators"), p, |mut v| {
                             draw_hitsound_configurator_card(s, lang, p, mut v)
@@ -841,11 +846,7 @@ pub fn draw_complock(
             })
             draw_receipt_footer(s, lang, p, mut v)
         })
-        if s.detail_target.is_some() {
-            draw_complock_detail_modal(s, lang, p, mut v)
-        }
-        if s.builder_modal_open {
-            draw_builder_modal(s, lang, p, mut v)
-        }
+        if s.detail_target.is_some() { draw_complock_detail_modal(s, lang, p, mut v) }
+        if s.builder_modal_open { draw_builder_modal(s, lang, p, mut v) }
     })
 }

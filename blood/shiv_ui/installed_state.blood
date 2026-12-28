@@ -340,70 +340,72 @@ pub fn installed_renumber_slots(mut s: InstalledState) {
     s.load_order_rev += 1u64
 }
 
+priv fn inst_shard_unlocked_pool(rows: [ReorderRow], sh: u32) -> Vec<u32> {
+    let pool: Vec<u32> = []
+    let locked_paks: Set<u32> = Set.new()
+    for i in 0u64..rows.len() {
+        if rows[i].shard != sh { continue }
+        for j in 0u64..rows[i].pak_numbers.len() {
+            let pnum = rows[i].pak_numbers[j]
+            pool.push(pnum)
+            if rows[i].locked { let _ = locked_paks.insert(pnum) }
+        }
+    }
+    pool.sort()
+    let unlocked: Vec<u32> = []
+    for i in 0u64..pool.len() {
+        if !locked_paks.contains(pool[i]) { unlocked.push(pool[i]) }
+    }
+    unlocked
+}
+
+priv fn inst_pak_file_name(pak: u32, enabled: bool) -> str {
+    let pad = if pak < 10u32 { "0$pak" } else { "$pak" }
+    let dis_suf = if enabled { "" } else { ".disabled" }
+    "pak${pad}_dir.vpk$dis_suf"
+}
+
+priv fn inst_append_shard_previews(rows: [ReorderRow], sh: u32, mut previews: Vec<shiv_core.PakRenamePreview>) {
+    let unlocked = inst_shard_unlocked_pool(rows, sh)
+    let cursor: u64 = 0u64
+    for i in 0u64..rows.len() {
+        if rows[i].shard != sh { continue }
+        let r = rows[i]
+        for j in 0u64..r.pak_numbers.len() {
+            let from_pak = r.pak_numbers[j]
+            let to_pak = if r.locked || cursor >= unlocked.len() {
+                from_pak
+            } else {
+                let v = unlocked[cursor]
+                cursor += 1u64
+                v
+            }
+            if from_pak == to_pak { continue }
+            previews.push(shiv_core.PakRenamePreview {
+                mod_index: i
+                mod_id: r.mod_id.clone()
+                mod_name: r.name.clone()
+                from_name: inst_pak_file_name(from_pak, r.enabled)
+                to_name: inst_pak_file_name(to_pak, r.enabled)
+                from_pak
+                to_pak
+                disabled: !r.enabled
+                chunk_count: r.chunk_count
+            })
+        }
+    }
+}
+
 /// Compute live `PakRenamePreview`s for the current `ReorderModalState` (pure, zero disk I/O).
 pub fn reorder_compute_previews(rows: [ReorderRow]) -> Vec<shiv_core.PakRenamePreview> {
     let previews: Vec<shiv_core.PakRenamePreview> = []
     let shard_seen: Set<u32> = Set.new()
     let shards: Vec<u32> = []
     for i in 0u64..rows.len() {
-        if shard_seen.insert(rows[i].shard) {
-            shards.push(rows[i].shard)
-        }
+        if shard_seen.insert(rows[i].shard) { shards.push(rows[i].shard) }
     }
     for s_idx in 0u64..shards.len() {
-        let sh = shards[s_idx]
-        let pool: Vec<u32> = []
-        let locked_paks: Set<u32> = Set.new()
-        for i in 0u64..rows.len() {
-            if rows[i].shard != sh { continue }
-            for j in 0u64..rows[i].pak_numbers.len() {
-                let pnum = rows[i].pak_numbers[j]
-                pool.push(pnum)
-                if rows[i].locked {
-                    let _ = locked_paks.insert(pnum)
-                }
-            }
-        }
-        pool.sort()
-        let unlocked: Vec<u32> = []
-        for i in 0u64..pool.len() {
-            if !locked_paks.contains(pool[i]) {
-                unlocked.push(pool[i])
-            }
-        }
-        let cursor: u64 = 0u64
-        for i in 0u64..rows.len() {
-            if rows[i].shard != sh { continue }
-            let r = rows[i]
-            for j in 0u64..r.pak_numbers.len() {
-                let from_pak = r.pak_numbers[j]
-                let to_pak = if r.locked {
-                    from_pak
-                } else if cursor < unlocked.len() {
-                    let v = unlocked[cursor]
-                    cursor += 1u64
-                    v
-                } else {
-                    from_pak
-                }
-                if from_pak != to_pak {
-                    let fpad = if from_pak < 10u32 { "0$from_pak" } else { "$from_pak" }
-                    let tpad = if to_pak < 10u32 { "0$to_pak" } else { "$to_pak" }
-                    let dis_suf = if r.enabled { "" } else { ".disabled" }
-                    previews.push(shiv_core.PakRenamePreview {
-                        mod_index: i
-                        mod_id: r.mod_id.clone()
-                        mod_name: r.name.clone()
-                        from_name: "pak${fpad}_dir.vpk$dis_suf"
-                        to_name: "pak${tpad}_dir.vpk$dis_suf"
-                        from_pak
-                        to_pak
-                        disabled: !r.enabled
-                        chunk_count: r.chunk_count
-                    })
-                }
-            }
-        }
+        inst_append_shard_previews(rows, shards[s_idx], mut previews)
     }
     previews
 }
@@ -486,41 +488,13 @@ priv fn find_entry_by_id(entries: [InstalledEntry], mod_id: str) -> Option<Insta
     .None
 }
 
-/// Reorder `from_idx` to `to_idx` while keeping every locked row pinned at its original index.
-pub fn move_reorder_row_preserving_locked(
-    rows: [ReorderRow],
-    from_idx: u64,
-    to_idx: u64,
-) -> Vec<ReorderRow> {
-    let n = rows.len()
-    if from_idx >= n || to_idx >= n || from_idx == to_idx || rows[from_idx].locked {
-        let copy: Vec<ReorderRow> = []
-        for i in 0u64..n { copy.push(rows[i].clone()) }
-        return copy
-    }
-    let unlocked: Vec<ReorderRow> = []
-    let u_from: u64 = 0u64
-    let before_to: u64 = 0u64
-    let thru_to: u64 = 0u64
-    for i in 0u64..n {
-        if !rows[i].locked {
-            if i == from_idx { u_from = unlocked.len() }
-            if i < to_idx { before_to += 1u64 }
-            if i <= to_idx { thru_to += 1u64 }
-            unlocked.push(rows[i].clone())
-        }
-    }
-    if unlocked.len() <= 1u64 {
-        let copy: Vec<ReorderRow> = []
-        for i in 0u64..n { copy.push(rows[i].clone()) }
-        return copy
-    }
-    let max_u = unlocked.len() - 1u64
-    let u_to = if to_idx < from_idx {
-        std.num.min<u64>(before_to, max_u)
-    } else {
-        if thru_to == 0u64 { 0u64 } else { std.num.min<u64>(thru_to - 1u64, max_u) }
-    }
+priv fn inst_clone_rows(rows: [ReorderRow]) -> Vec<ReorderRow> {
+    let copy: Vec<ReorderRow> = []
+    for i in 0u64..rows.len() { copy.push(rows[i].clone()) }
+    copy
+}
+
+priv fn inst_move_unlocked(unlocked: [ReorderRow], u_from: u64, u_to: u64) -> Vec<ReorderRow> {
     let moved = unlocked[u_from].clone()
     let without: Vec<ReorderRow> = []
     for i in 0u64..unlocked.len() {
@@ -531,9 +505,41 @@ pub fn move_reorder_row_preserving_locked(
         if i == u_to { reordered.push(moved.clone()) }
         reordered.push(without[i].clone())
     }
-    if u_to >= without.len() {
-        reordered.push(moved)
+    if u_to >= without.len() { reordered.push(moved) }
+    reordered
+}
+
+/// Reorder `from_idx` to `to_idx` while keeping every locked row pinned at its original index.
+pub fn move_reorder_row_preserving_locked(
+    rows: [ReorderRow],
+    from_idx: u64,
+    to_idx: u64,
+) -> Vec<ReorderRow> {
+    let n = rows.len()
+    if from_idx >= n || to_idx >= n || from_idx == to_idx || rows[from_idx].locked {
+        return inst_clone_rows(rows)
     }
+    let unlocked: Vec<ReorderRow> = []
+    let u_from: u64 = 0u64
+    let before_to: u64 = 0u64
+    let thru_to: u64 = 0u64
+    for i in 0u64..n {
+        if rows[i].locked { continue }
+        if i == from_idx { u_from = unlocked.len() }
+        if i < to_idx { before_to += 1u64 }
+        if i <= to_idx { thru_to += 1u64 }
+        unlocked.push(rows[i].clone())
+    }
+    if unlocked.len() <= 1u64 { return inst_clone_rows(rows) }
+    let max_u = unlocked.len() - 1u64
+    let u_to = if to_idx < from_idx {
+        std.num.min<u64>(before_to, max_u)
+    } else if thru_to == 0u64 {
+        0u64
+    } else {
+        std.num.min<u64>(thru_to - 1u64, max_u)
+    }
+    let reordered = inst_move_unlocked(unlocked.view_of(), u_from, u_to)
     let out: Vec<ReorderRow> = []
     let ui: u64 = 0u64
     for i in 0u64..n {
@@ -553,64 +559,254 @@ priv fn clear_reorder_drag(mut rm: ReorderModalState) {
     rm.pre_drag_rows = []
 }
 
-/// Handle an `InstalledMsg` (pure state transitions; all I/O is dispatched via workers).
-pub fn update_installed(
-    mut s: InstalledState,
-    move msg: InstalledMsg,
-    mut cmds: ui.Cmds<InstalledMsg>,
-) {
-    let _ = cmds.len()
+priv fn inst_update_all(mut s: InstalledState) {
+    if s.game_running { return }
+    if !s.is_sample {
+        for i in 0u64..s.entries.len() {
+            if s.entries[i].has_update { let _ = s.updating_ids.insert(s.entries[i].mod_id.clone()) }
+        }
+        return
+    }
+    for i in 0u64..s.entries.len() {
+        if !s.entries[i].has_update { continue }
+        if s.entries[i].latest_version is .Some(lv) { s.entries[i].version = lv.clone() }
+        s.entries[i].has_update = false
+    }
+    s.load_order_rev += 1u64
+}
+
+priv fn inst_open_conflicts(mut s: InstalledState, mod_id: str, tname: str) {
+    s.conflict_modal = .Some(ConflictInspectorState {
+        target_mod_id: mod_id.clone()
+        target_name: tname.clone()
+        items: []
+        report: s.conflict_report.clone()
+        scanning: s.conflict_report.is_none()
+        game_running: s.game_running
+    })
+    s.modal = .Conflicts
+}
+
+priv fn inst_request_bulk_delete(mut s: InstalledState) {
+    if s.game_running || s.selected_ids.is_empty() { return }
+    let targets: Vec<(str, str)> = []
+    for i in 0u64..s.entries.len() {
+        let e = s.entries[i]
+        if s.selected_ids.contains(e.mod_id) { targets.push((e.mod_id.clone(), e.name.clone())) }
+    }
+    if !targets.is_empty() { s.modal = .DeleteConfirm { targets, busy: false } }
+}
+
+priv fn inst_reorder_move(mut s: InstalledState, idx: u64, down: bool) {
+    let .Reorder { state: rm } = s.modal else { return }
+    let next_rm = rm.clone()
+    clear_reorder_drag(mut next_rm)
+    if idx < next_rm.rows.len() && !next_rm.rows[idx].locked {
+        let target: Option<u64> = .None
+        if down {
+            for k in (idx + 1u64)..next_rm.rows.len() {
+                if !next_rm.rows[k].locked { target = .Some(k); break }
+            }
+        } else {
+            let k = idx
+            while k > 0u64 {
+                k -= 1u64
+                if !next_rm.rows[k].locked { target = .Some(k); break }
+            }
+        }
+        if target is .Some(to_idx) {
+            next_rm.rows = move_reorder_row_preserving_locked(next_rm.rows.view_of(), idx, to_idx)
+            next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
+        }
+    }
+    s.modal = .Reorder { state: next_rm }
+}
+
+priv fn inst_reorder_drag_start(mut s: InstalledState, idx: u64) {
+    let .Reorder { state: rm } = s.modal else { return }
+    let next_rm = rm.clone()
+    if idx < next_rm.rows.len() && !next_rm.rows[idx].locked && !next_rm.busy {
+        next_rm.dragging_mod_id = .Some(next_rm.rows[idx].mod_id.clone())
+        next_rm.drag_origin_idx = .Some(idx)
+        next_rm.pre_drag_rows = next_rm.rows.clone()
+    }
+    s.modal = .Reorder { state: next_rm }
+}
+
+priv fn inst_reorder_drag_move(mut s: InstalledState, dy: f32, row_h: f32) {
+    let .Reorder { state: rm } = s.modal else { return }
+    let next_rm = rm.clone()
+    if next_rm.drag_origin_idx is .Some(origin) && !next_rm.pre_drag_rows.is_empty() {
+        let step = std.num.max(24.0, row_h + 6.0)
+        let raw_f = dy / step
+        let delta_i = if raw_f >= 0.0 { (raw_f + 0.5).to_i64() } else { (raw_f - 0.5).to_i64() }
+        let max_i = (next_rm.pre_drag_rows.len() - 1u64).to_i64()
+        let target_i = std.num.clamp<i64>(origin.to_i64() + delta_i, 0i64, max_i)
+        next_rm.rows = move_reorder_row_preserving_locked(next_rm.pre_drag_rows.view_of(), origin, target_i.to_u64())
+        next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
+    }
+    s.modal = .Reorder { state: next_rm }
+}
+
+priv fn inst_reorder_drag_finish(mut s: InstalledState, restore: bool) {
+    let .Reorder { state: rm } = s.modal else { return }
+    let next_rm = rm.clone()
+    if restore && !next_rm.pre_drag_rows.is_empty() {
+        next_rm.rows = next_rm.pre_drag_rows.clone()
+        next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
+    }
+    clear_reorder_drag(mut next_rm)
+    s.modal = .Reorder { state: next_rm }
+}
+
+priv fn inst_reorder_toggle_lock(mut s: InstalledState, idx: u64) {
+    let .Reorder { state: rm } = s.modal else { return }
+    let next_rm = rm.clone()
+    clear_reorder_drag(mut next_rm)
+    if idx < next_rm.rows.len() {
+        next_rm.rows[idx].locked = !next_rm.rows[idx].locked
+        next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
+    }
+    s.modal = .Reorder { state: next_rm }
+}
+
+priv fn inst_reorder_reset(mut s: InstalledState) {
+    let .Reorder { state: rm } = s.modal else { return }
+    let next_rm = rm.clone()
+    clear_reorder_drag(mut next_rm)
+    next_rm.rows = next_rm.initial_rows.clone()
+    next_rm.previews = []
+    next_rm.error = .None
+    s.modal = .Reorder { state: next_rm }
+}
+
+priv fn inst_reorder_apply(mut s: InstalledState) {
+    let .Reorder { state: rm } = s.modal else { return }
+    let next_rm = rm.clone()
+    next_rm.busy = true
+    next_rm.error = .None
+    s.modal = .Reorder { state: next_rm }
+}
+
+priv fn inst_update_edit_modal(mut s: InstalledState, msg: InstalledMsg) {
+    let .Edit { mod_id, unmanaged, name, pak_input, notes, position_locked, busy, error } = s.modal else { return }
+    let m: InstalledModal = match msg {
+        .SetEditName { text } => .Edit { mod_id: mod_id.clone(), unmanaged, name: text.clone(), pak_input: pak_input.clone(), notes: notes.clone(), position_locked, busy, error: .None }
+        .SetEditPak { text } => .Edit { mod_id: mod_id.clone(), unmanaged, name: name.clone(), pak_input: text.clone(), notes: notes.clone(), position_locked, busy, error: .None }
+        .SetEditNotes { text } => .Edit { mod_id: mod_id.clone(), unmanaged, name: name.clone(), pak_input: pak_input.clone(), notes: text.clone(), position_locked, busy, error: .None }
+        .ToggleEditLock => .Edit { mod_id: mod_id.clone(), unmanaged, name: name.clone(), pak_input: pak_input.clone(), notes: notes.clone(), position_locked: !position_locked, busy, error: error.clone() }
+        .SaveEdit => .Edit { mod_id: mod_id.clone(), unmanaged, name: name.clone(), pak_input: pak_input.clone(), notes: notes.clone(), position_locked, busy: true, error: .None }
+        _ => return
+    }
+    s.modal = m
+}
+
+priv fn inst_submit_link_gb(mut s: InstalledState) {
+    let .LinkGb { mod_id, mod_name, url_input, .. } = s.modal else { return }
+    let trimmed = url_input.trim()
+    if trimmed.is_empty() {
+        s.modal = .LinkGb { mod_id: mod_id.clone(), mod_name: mod_name.clone(), url_input: url_input.clone(), busy: false, error: .Some("installed.link_gb.err_empty") }
+        return
+    }
+    let low = shiv_core.ascii_lower(trimmed)
+    let is_gb = low.contains("gamebanana.com/mods/") || low.contains("gamebanana.com/sounds/") || low.contains("gamebanana.com/wips/")
+    if !is_gb {
+        s.modal = .LinkGb { mod_id: mod_id.clone(), mod_name: mod_name.clone(), url_input: url_input.clone(), busy: false, error: .Some("installed.link_gb.err_not_gb") }
+        return
+    }
+    s.modal = .LinkGb { mod_id: mod_id.clone(), mod_name: mod_name.clone(), url_input: trimmed, busy: true, error: .None }
+}
+
+priv fn inst_mark_modal_busy(mut s: InstalledState, msg: InstalledMsg) {
     match msg {
-        .SetSearch { text } => {
-            s.search = text
+        .ConfirmDelete => {
+            let .DeleteConfirm { targets, .. } = s.modal else { return }
+            s.modal = .DeleteConfirm { targets: targets.clone(), busy: true }
+            s.bulk_busy = true
         }
-        .SetStatusFilter { filter } => {
-            s.status_filter = filter
+        .ConfirmRestore => {
+            let .Restore { mod_id, mod_name, current_ver, backup_ver, .. } = s.modal else { return }
+            s.modal = .Restore { mod_id: mod_id.clone(), mod_name: mod_name.clone(), current_ver: current_ver.clone(), backup_ver: backup_ver.clone(), busy: true }
         }
-        .SetViewMode { mode } => {
-            s.view_mode = mode
+        .ConfirmReplaceExisting | .ConfirmInstallAsNew => {
+            let .UpdateFile { path, target_mod_id, target_name, reason, .. } = s.modal else { return }
+            s.modal = .UpdateFile { path: path.clone(), target_mod_id: target_mod_id.clone(), target_name: target_name.clone(), reason: reason.clone(), busy: true }
         }
-        .ToggleViewMode => {
-            s.view_mode = if s.view_mode is .Grid { .List } else { .Grid }
+        _ => {}
+    }
+}
+
+priv fn inst_toggle_enabled(mut s: InstalledState, mod_id: str) {
+    if s.game_running || !s.is_sample { return }
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].mod_id == mod_id { s.entries[i].enabled = !s.entries[i].enabled }
+    }
+    installed_renumber_slots(mut s)
+}
+
+priv fn inst_toggle_select(mut s: InstalledState, mod_id: str) {
+    if s.selected_ids.contains(mod_id) {
+        let _ = s.selected_ids.remove(mod_id)
+    } else {
+        let _ = s.selected_ids.insert(mod_id.clone())
+    }
+}
+
+priv fn inst_select_all_visible(mut s: InstalledState) {
+    let low_q = shiv_core.ascii_lower(s.search.trim())
+    for i in 0u64..s.entries.len() {
+        if installed_entry_matches(s.entries[i], s.status_filter, low_q) {
+            let _ = s.selected_ids.insert(s.entries[i].mod_id.clone())
         }
-        .ToggleEnabled { mod_id } => {
-            if s.game_running { return }
-            if s.is_sample {
-                for i in 0u64..s.entries.len() {
-                    if s.entries[i].mod_id == mod_id {
-                        s.entries[i].enabled = !s.entries[i].enabled
-                    }
-                }
-                installed_renumber_slots(mut s)
+    }
+}
+
+priv fn inst_handle_modal_open(mut s: InstalledState, msg: InstalledMsg) -> bool {
+    match msg {
+        .OpenEditModal { mod_id } => {
+            if find_entry_by_id(s.entries.view_of(), mod_id) is .Some(e) {
+                let pak_in = if e.pak_slot > 0u32 { "${e.pak_slot}" } else { "" }
+                s.modal = .Edit { mod_id: e.mod_id, unmanaged: !e.managed, name: e.name, pak_input: pak_in, notes: e.notes, position_locked: e.position_locked, busy: false, error: .None }
             }
         }
-        .CheckUpdates => {
-            s.checking_updates = !s.is_sample
+        .OpenLinkGbModal { mod_id } => {
+            if find_entry_by_id(s.entries.view_of(), mod_id) is .Some(e) {
+                s.modal = .LinkGb { mod_id: e.mod_id, mod_name: e.name, url_input: "", busy: false, error: .None }
+            }
         }
-        .UpdateAll => {
-            if s.game_running { return }
-            if s.is_sample {
-                for i in 0u64..s.entries.len() {
-                    if s.entries[i].has_update {
-                        if s.entries[i].latest_version is .Some(lv) {
-                            s.entries[i].version = lv.clone()
-                        }
-                        s.entries[i].has_update = false
-                    }
-                }
-                s.load_order_rev += 1u64
-            } else {
-                for i in 0u64..s.entries.len() {
-                    if s.entries[i].has_update {
-                        let _ = s.updating_ids.insert(s.entries[i].mod_id.clone())
-                    }
+        .OpenRestoreModal { mod_id } => {
+            if find_entry_by_id(s.entries.view_of(), mod_id) is .Some(e) {
+                s.modal = .Restore { mod_id: e.mod_id, mod_name: e.name, current_ver: e.version, backup_ver: e.backup_version ?? "", busy: false }
+            }
+        }
+        .RequestDeleteOne { mod_id } => {
+            if !s.game_running {
+                if find_entry_by_id(s.entries.view_of(), mod_id) is .Some(e) {
+                    s.modal = .DeleteConfirm { targets: [(e.mod_id, e.name)], busy: false }
                 }
             }
         }
-        .UpdateOne { mod_id } => {
-            if s.game_running { return }
-            let _ = s.updating_ids.insert(mod_id)
+        .OpenConflicts { mod_id } => {
+            let tname = match find_entry_by_id(s.entries.view_of(), mod_id) { .Some(e) => e.name, .None => "" }
+            inst_open_conflicts(mut s, mod_id, tname)
         }
+        .OpenConflictReport => { inst_open_conflicts(mut s, "", "") }
+        .CloseConflicts => {
+            s.conflict_modal = .None
+            if s.modal is .Conflicts { s.modal = .None }
+        }
+        .RevealMod { mod_id } => {
+            s.conflict_modal = .None
+            if s.modal is .Conflicts { s.modal = .None }
+            s.focused_mod_id = .Some(mod_id.clone())
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn inst_handle_install_modal(mut s: InstalledState, msg: InstalledMsg) -> bool {
+    match msg {
         .OpenInstallModal { mode_url } => {
             s.install_modal = InstallModalState { open: true, input: "", display_name: "", mode_url, busy: false, error: .None }
             s.modal = .LocalInstall
@@ -619,392 +815,84 @@ pub fn update_installed(
             s.install_modal.open = false
             s.install_modal.busy = false
             s.install_modal.error = .None
-            if s.modal is .LocalInstall {
-                s.modal = .None
-            }
+            if s.modal is .LocalInstall { s.modal = .None }
         }
-        .SetInstallInput { text } => {
-            s.install_modal.input = text
-            s.install_modal.error = .None
-        }
-        .SetInstallDisplayName { text } => {
-            s.install_modal.display_name = text
-        }
-        .BrowseLocalFile => {
-            // Dispatched to native file picker via worker.
-            s.install_modal.error = .None
-        }
-        .ToggleInstallMode => {
-            s.install_modal.mode_url = !s.install_modal.mode_url
-            s.install_modal.error = .None
-        }
+        .SetInstallInput { text } => { s.install_modal.input = text.clone(); s.install_modal.error = .None }
+        .SetInstallDisplayName { text } => { s.install_modal.display_name = text.clone() }
+        .BrowseLocalFile => { s.install_modal.error = .None }
+        .ToggleInstallMode => { s.install_modal.mode_url = !s.install_modal.mode_url; s.install_modal.error = .None }
         .SubmitInstall => {
-            let trimmed = s.install_modal.input.trim()
-            if trimmed.is_empty() {
+            if s.install_modal.input.trim().is_empty() {
                 s.install_modal.error = .Some("installed.err.choose_path_or_link")
-                return
+                return true
             }
-            // Close modal and let worker execute real install/download (zero fake local rows).
             s.install_modal.open = false
             s.install_modal.busy = false
             s.install_modal.error = .None
-            if s.modal is .LocalInstall {
-                s.modal = .None
-            }
+            if s.modal is .LocalInstall { s.modal = .None }
         }
-        .OpenConflicts { mod_id } => {
-            let tname = match find_entry_by_id(s.entries.view_of(), mod_id) {
-                .Some(e) => e.name
-                .None => ""
-            }
-            s.conflict_modal = .Some(ConflictInspectorState {
-                target_mod_id: mod_id
-                target_name: tname
-                items: []
-                report: s.conflict_report.clone()
-                scanning: s.conflict_report.is_none()
-                game_running: s.game_running
-            })
-            s.modal = .Conflicts
+        _ => return false
+    }
+    true
+}
+
+/// Handle an `InstalledMsg` (pure state transitions; all I/O is dispatched via workers).
+pub fn update_installed(
+    mut s: InstalledState,
+    move msg: InstalledMsg,
+    mut cmds: ui.Cmds<InstalledMsg>,
+) {
+    let _ = cmds.len()
+    if inst_handle_install_modal(mut s, msg) { return }
+    if inst_handle_modal_open(mut s, msg) { return }
+    match msg {
+        .SetSearch { text } => { s.search = text.clone() }
+        .SetStatusFilter { filter } => { s.status_filter = filter }
+        .SetViewMode { mode } => { s.view_mode = mode }
+        .ToggleViewMode => { s.view_mode = if s.view_mode is .Grid { .List } else { .Grid } }
+        .ToggleEnabled { mod_id } => { inst_toggle_enabled(mut s, mod_id) }
+        .CheckUpdates => { s.checking_updates = !s.is_sample }
+        .UpdateAll => { inst_update_all(mut s) }
+        .UpdateOne { mod_id } => {
+            if !s.game_running { let _ = s.updating_ids.insert(mod_id.clone()) }
         }
-        .OpenConflictReport => {
-            s.conflict_modal = .Some(ConflictInspectorState {
-                target_mod_id: ""
-                target_name: ""
-                items: []
-                report: s.conflict_report.clone()
-                scanning: s.conflict_report.is_none()
-                game_running: s.game_running
-            })
-            s.modal = .Conflicts
-        }
-        .CloseConflicts => {
-            s.conflict_modal = .None
-            if s.modal is .Conflicts {
-                s.modal = .None
-            }
-        }
-        .PrioritizeConflict { .. } | .DisableConflictLoser { .. } => {
-            // Handled by worker; keep modal open until worker refreshes ConflictsReportScanned.
-        }
-        .RevealMod { mod_id } => {
-            s.conflict_modal = .None
-            if s.modal is .Conflicts {
-                s.modal = .None
-            }
-            s.focused_mod_id = .Some(mod_id)
-        }
-        .ToggleSelectMod { mod_id } => {
-            if s.selected_ids.contains(mod_id) {
-                let _ = s.selected_ids.remove(mod_id)
-            } else {
-                let _ = s.selected_ids.insert(mod_id)
-            }
-        }
-        .SelectAllVisible => {
-            let low_q = shiv_core.ascii_lower(s.search.trim())
-            for i in 0u64..s.entries.len() {
-                if installed_entry_matches(s.entries[i], s.status_filter, low_q) {
-                    let _ = s.selected_ids.insert(s.entries[i].mod_id.clone())
-                }
-            }
-        }
-        .ClearSelection => {
-            s.selected_ids = Set.new()
-        }
+        .ToggleSelectMod { mod_id } => { inst_toggle_select(mut s, mod_id) }
+        .SelectAllVisible => { inst_select_all_visible(mut s) }
+        .ClearSelection => { s.selected_ids = Set.new() }
         .BulkEnable | .BulkDisable => {
-            if !s.game_running && !s.selected_ids.is_empty() {
-                s.bulk_busy = true
-            }
+            if !s.game_running && !s.selected_ids.is_empty() { s.bulk_busy = true }
         }
-        .RequestBulkDelete => {
-            if s.game_running || s.selected_ids.is_empty() { return }
-            let targets: Vec<(str, str)> = []
-            for i in 0u64..s.entries.len() {
-                let e = s.entries[i]
-                if s.selected_ids.contains(e.mod_id) {
-                    targets.push((e.mod_id.clone(), e.name.clone()))
-                }
-            }
-            if !targets.is_empty() {
-                s.modal = .DeleteConfirm { targets, busy: false }
-            }
-        }
-        .RequestDeleteOne { mod_id } => {
-            if s.game_running { return }
-            if find_entry_by_id(s.entries.view_of(), mod_id) is .Some(e) {
-                s.modal = .DeleteConfirm { targets: [(e.mod_id, e.name)], busy: false }
-            }
-        }
-        .ConfirmDelete => {
-            let next_m: Option<InstalledModal> = match s.modal {
-                .DeleteConfirm { targets, .. } => .Some(.DeleteConfirm { targets: targets.clone(), busy: true })
-                _ => .None
-            }
-            if next_m is .Some(m) {
-                s.modal = m
-                s.bulk_busy = true
-            }
+        .RequestBulkDelete => { inst_request_bulk_delete(mut s) }
+        .ConfirmDelete | .ConfirmRestore | .ConfirmReplaceExisting | .ConfirmInstallAsNew => {
+            inst_mark_modal_busy(mut s, msg)
         }
         .CancelModal => {
             s.modal = .None
             s.install_modal.open = false
             s.conflict_modal = .None
         }
-        .DismissNotice => {
-            s.notice = .None
-        }
-        .OpenRepair | .OpenAddonsFolder | .CustomizeBuilder { .. } => {}
+        .DismissNotice => { s.notice = .None }
         .OpenReorderModal => {
-            if s.game_running { return }
-            s.modal = .Reorder { state: build_reorder_modal_state(s.entries.view_of()) }
+            if !s.game_running { s.modal = .Reorder { state: build_reorder_modal_state(s.entries.view_of()) } }
         }
-        .ReorderMoveUp { idx } => {
-            if s.modal is .Reorder { state: rm } {
-                let next_rm = rm.clone()
-                clear_reorder_drag(mut next_rm)
-                if idx < next_rm.rows.len() && !next_rm.rows[idx].locked {
-                    let target: Option<u64> = .None
-                    let k = idx
-                    while k > 0u64 {
-                        k -= 1u64
-                        if !next_rm.rows[k].locked {
-                            target = .Some(k)
-                            break
-                        }
-                    }
-                    if target is .Some(to_idx) {
-                        next_rm.rows = move_reorder_row_preserving_locked(next_rm.rows.view_of(), idx, to_idx)
-                        next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
-                    }
-                }
-                s.modal = .Reorder { state: next_rm }
-            }
-        }
-        .ReorderMoveDown { idx } => {
-            if s.modal is .Reorder { state: rm } {
-                let next_rm = rm.clone()
-                clear_reorder_drag(mut next_rm)
-                if idx < next_rm.rows.len() && !next_rm.rows[idx].locked {
-                    let target: Option<u64> = .None
-                    for k in (idx + 1u64)..next_rm.rows.len() {
-                        if !next_rm.rows[k].locked {
-                            target = .Some(k)
-                            break
-                        }
-                    }
-                    if target is .Some(to_idx) {
-                        next_rm.rows = move_reorder_row_preserving_locked(next_rm.rows.view_of(), idx, to_idx)
-                        next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
-                    }
-                }
-                s.modal = .Reorder { state: next_rm }
-            }
-        }
-        .ReorderDragStart { idx } => {
-            if s.modal is .Reorder { state: rm } {
-                let next_rm = rm.clone()
-                if idx < next_rm.rows.len() && !next_rm.rows[idx].locked && !next_rm.busy {
-                    next_rm.dragging_mod_id = .Some(next_rm.rows[idx].mod_id.clone())
-                    next_rm.drag_origin_idx = .Some(idx)
-                    next_rm.pre_drag_rows = next_rm.rows.clone()
-                }
-                s.modal = .Reorder { state: next_rm }
-            }
-        }
-        .ReorderDragMove { dy, row_h } => {
-            if s.modal is .Reorder { state: rm } {
-                let next_rm = rm.clone()
-                if next_rm.drag_origin_idx is .Some(origin) && !next_rm.pre_drag_rows.is_empty() {
-                    let step = std.num.max(24.0, row_h + 6.0)
-                    let raw_f = dy / step
-                    let delta_i = if raw_f >= 0.0 {
-                        (raw_f + 0.5).to_i64()
-                    } else {
-                        (raw_f - 0.5).to_i64()
-                    }
-                    let max_i = (next_rm.pre_drag_rows.len() - 1u64).to_i64()
-                    let target_i = std.num.clamp<i64>(origin.to_i64() + delta_i, 0i64, max_i)
-                    next_rm.rows = move_reorder_row_preserving_locked(next_rm.pre_drag_rows.view_of(), origin, target_i.to_u64())
-                    next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
-                }
-                s.modal = .Reorder { state: next_rm }
-            }
-        }
-        .ReorderDragEnd => {
-            if s.modal is .Reorder { state: rm } {
-                let next_rm = rm.clone()
-                clear_reorder_drag(mut next_rm)
-                s.modal = .Reorder { state: next_rm }
-            }
-        }
-        .ReorderDragCancel => {
-            if s.modal is .Reorder { state: rm } {
-                let next_rm = rm.clone()
-                if !next_rm.pre_drag_rows.is_empty() {
-                    next_rm.rows = next_rm.pre_drag_rows.clone()
-                    next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
-                }
-                clear_reorder_drag(mut next_rm)
-                s.modal = .Reorder { state: next_rm }
-            }
-        }
-        .ReorderToggleLock { idx } => {
-            if s.modal is .Reorder { state: rm } {
-                let next_rm = rm.clone()
-                clear_reorder_drag(mut next_rm)
-                if idx < next_rm.rows.len() {
-                    next_rm.rows[idx].locked = !next_rm.rows[idx].locked
-                    next_rm.previews = reorder_compute_previews(next_rm.rows.view_of())
-                }
-                s.modal = .Reorder { state: next_rm }
-            }
-        }
-        .ReorderReset => {
-            if s.modal is .Reorder { state: rm } {
-                let next_rm = rm.clone()
-                clear_reorder_drag(mut next_rm)
-                next_rm.rows = next_rm.initial_rows.clone()
-                next_rm.previews = []
-                next_rm.error = .None
-                s.modal = .Reorder { state: next_rm }
-            }
-        }
-        .ReorderApply => {
-            if s.modal is .Reorder { state: rm } {
-                let next_rm = rm.clone()
-                next_rm.busy = true
-                next_rm.error = .None
-                s.modal = .Reorder { state: next_rm }
-            }
-        }
-        .OpenEditModal { mod_id } => {
-            if find_entry_by_id(s.entries.view_of(), mod_id) is .Some(e) {
-                let pak_in = if e.pak_slot > 0u32 { "${e.pak_slot}" } else { "" }
-                s.modal = .Edit {
-                    mod_id: e.mod_id
-                    unmanaged: !e.managed
-                    name: e.name
-                    pak_input: pak_in
-                    notes: e.notes
-                    position_locked: e.position_locked
-                    busy: false
-                    error: .None
-                }
-            }
-        }
-        .SetEditName { text } => {
-            let next_m: Option<InstalledModal> = match s.modal {
-                .Edit { mod_id, unmanaged, pak_input, notes, position_locked, busy, .. } => {
-                    .Some(.Edit { mod_id: mod_id.clone(), unmanaged, name: text.clone(), pak_input: pak_input.clone(), notes: notes.clone(), position_locked, busy, error: .None })
-                }
-                _ => .None
-            }
-            if next_m is .Some(m) { s.modal = m }
-        }
-        .SetEditPak { text } => {
-            let next_m: Option<InstalledModal> = match s.modal {
-                .Edit { mod_id, unmanaged, name, notes, position_locked, busy, .. } => {
-                    .Some(.Edit { mod_id: mod_id.clone(), unmanaged, name: name.clone(), pak_input: text.clone(), notes: notes.clone(), position_locked, busy, error: .None })
-                }
-                _ => .None
-            }
-            if next_m is .Some(m) { s.modal = m }
-        }
-        .SetEditNotes { text } => {
-            let next_m: Option<InstalledModal> = match s.modal {
-                .Edit { mod_id, unmanaged, name, pak_input, position_locked, busy, .. } => {
-                    .Some(.Edit { mod_id: mod_id.clone(), unmanaged, name: name.clone(), pak_input: pak_input.clone(), notes: text.clone(), position_locked, busy, error: .None })
-                }
-                _ => .None
-            }
-            if next_m is .Some(m) { s.modal = m }
-        }
-        .ToggleEditLock => {
-            let next_m: Option<InstalledModal> = match s.modal {
-                .Edit { mod_id, unmanaged, name, pak_input, notes, position_locked, busy, error } => {
-                    .Some(.Edit { mod_id: mod_id.clone(), unmanaged, name: name.clone(), pak_input: pak_input.clone(), notes: notes.clone(), position_locked: !position_locked, busy, error: error.clone() })
-                }
-                _ => .None
-            }
-            if next_m is .Some(m) { s.modal = m }
-        }
-        .SaveEdit => {
-            let next_m: Option<InstalledModal> = match s.modal {
-                .Edit { mod_id, unmanaged, name, pak_input, notes, position_locked, .. } => {
-                    .Some(.Edit { mod_id: mod_id.clone(), unmanaged, name: name.clone(), pak_input: pak_input.clone(), notes: notes.clone(), position_locked, busy: true, error: .None })
-                }
-                _ => .None
-            }
-            if next_m is .Some(m) { s.modal = m }
-        }
-        .OpenLinkGbModal { mod_id } => {
-            if find_entry_by_id(s.entries.view_of(), mod_id) is .Some(e) {
-                s.modal = .LinkGb {
-                    mod_id: e.mod_id
-                    mod_name: e.name
-                    url_input: ""
-                    busy: false
-                    error: .None
-                }
-            }
+        .ReorderMoveUp { idx } => { inst_reorder_move(mut s, idx, false) }
+        .ReorderMoveDown { idx } => { inst_reorder_move(mut s, idx, true) }
+        .ReorderDragStart { idx } => { inst_reorder_drag_start(mut s, idx) }
+        .ReorderDragMove { dy, row_h } => { inst_reorder_drag_move(mut s, dy, row_h) }
+        .ReorderDragEnd => { inst_reorder_drag_finish(mut s, false) }
+        .ReorderDragCancel => { inst_reorder_drag_finish(mut s, true) }
+        .ReorderToggleLock { idx } => { inst_reorder_toggle_lock(mut s, idx) }
+        .ReorderReset => { inst_reorder_reset(mut s) }
+        .ReorderApply => { inst_reorder_apply(mut s) }
+        .SetEditName { .. } | .SetEditPak { .. } | .SetEditNotes { .. } | .ToggleEditLock | .SaveEdit => {
+            inst_update_edit_modal(mut s, msg)
         }
         .SetLinkGbUrl { text } => {
-            let next_m: Option<InstalledModal> = match s.modal {
-                .LinkGb { mod_id, mod_name, busy, .. } => {
-                    .Some(.LinkGb { mod_id: mod_id.clone(), mod_name: mod_name.clone(), url_input: text.clone(), busy, error: .None })
-                }
-                _ => .None
-            }
-            if next_m is .Some(m) { s.modal = m }
-        }
-        .SubmitLinkGb => {
-            let next_m: Option<InstalledModal> = match s.modal {
-                .LinkGb { mod_id, mod_name, url_input, .. } => {
-                    let trimmed = url_input.trim()
-                    if trimmed.is_empty() {
-                        .Some(.LinkGb { mod_id: mod_id.clone(), mod_name: mod_name.clone(), url_input: url_input.clone(), busy: false, error: .Some("installed.link_gb.err_empty") })
-                    } else {
-                        let low = shiv_core.ascii_lower(trimmed)
-                        if !low.contains("gamebanana.com/mods/") && !low.contains("gamebanana.com/sounds/") && !low.contains("gamebanana.com/wips/") {
-                            .Some(.LinkGb { mod_id: mod_id.clone(), mod_name: mod_name.clone(), url_input: url_input.clone(), busy: false, error: .Some("installed.link_gb.err_not_gb") })
-                        } else {
-                            .Some(.LinkGb { mod_id: mod_id.clone(), mod_name: mod_name.clone(), url_input: trimmed, busy: true, error: .None })
-                        }
-                    }
-                }
-                _ => .None
-            }
-            if next_m is .Some(m) { s.modal = m }
-        }
-        .OpenRestoreModal { mod_id } => {
-            if find_entry_by_id(s.entries.view_of(), mod_id) is .Some(e) {
-                s.modal = .Restore {
-                    mod_id: e.mod_id
-                    mod_name: e.name
-                    current_ver: e.version
-                    backup_ver: e.backup_version ?? ""
-                    busy: false
-                }
+            if s.modal is .LinkGb { mod_id, mod_name, busy, .. } {
+                s.modal = .LinkGb { mod_id: mod_id.clone(), mod_name: mod_name.clone(), url_input: text.clone(), busy, error: .None }
             }
         }
-        .ConfirmRestore => {
-            let next_m: Option<InstalledModal> = match s.modal {
-                .Restore { mod_id, mod_name, current_ver, backup_ver, .. } => {
-                    .Some(.Restore { mod_id: mod_id.clone(), mod_name: mod_name.clone(), current_ver: current_ver.clone(), backup_ver: backup_ver.clone(), busy: true })
-                }
-                _ => .None
-            }
-            if next_m is .Some(m) { s.modal = m }
-        }
-        .ConfirmReplaceExisting | .ConfirmInstallAsNew => {
-            let next_m: Option<InstalledModal> = match s.modal {
-                .UpdateFile { path, target_mod_id, target_name, reason, .. } => {
-                    .Some(.UpdateFile { path: path.clone(), target_mod_id: target_mod_id.clone(), target_name: target_name.clone(), reason: reason.clone(), busy: true })
-                }
-                _ => .None
-            }
-            if next_m is .Some(m) { s.modal = m }
-        }
+        .SubmitLinkGb => { inst_submit_link_gb(mut s) }
+        _ => {}
     }
 }

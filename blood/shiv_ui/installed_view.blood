@@ -182,6 +182,108 @@ priv fn draw_update_file_modal(
     })
 }
 
+priv fn iv_draw_reorder_row(
+    rm: ReorderModalState,
+    idx: u64,
+    title_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    sub_mono: ui.StyleId,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<InstalledMsg>,
+) {
+    let r = rm.rows[idx]
+    let orig_pak = if !r.pak_numbers.is_empty() { r.pak_numbers[0u64] } else { 0u32 }
+    let next_pak = reorder_target_pak(rm, r.mod_id, orig_pak)
+    let op = if orig_pak < 10u32 { "0$orig_pak" } else { "$orig_pak" }
+    let np = if next_pak < 10u32 { "0$next_pak" } else { "$next_pak" }
+    let delta_lbl = if orig_pak == next_pak {
+        tr_1(lang, "profiles.mod_pak", "pak", op)
+    } else {
+        "${tr_1(lang, "profiles.mod_pak", "pak", op)} → ${tr_1(lang, "profiles.mod_pak", "pak", np)}"
+    }
+    let is_dragging = rm.dragging_mod_id is .Some(dm) && dm == r.mod_id
+    let row_st = v.style(ui.Style {
+        bg: .Some(if is_dragging || orig_pak != next_pak { p.accent_soft } else { p.surface })
+        border: .Some(if is_dragging { p.accent } else if r.locked { p.border_strong } else { p.border })
+        border_w: if is_dragging { 1.5 } else { 1.0 }
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let drag_idx = idx
+    v.row("rr-${r.mod_id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: row_st }, |mut v| {
+        v.row("lhs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            if !r.locked && !rm.busy {
+                v.on_drag(|ev: ui.DragEvent| -> Option<InstalledMsg> {
+                    match ev.kind {
+                        .Start => .Some(.ReorderDragStart { idx: drag_idx })
+                        .Move => .Some(.ReorderDragMove { dy: ev.dy, row_h: ev.rect.h })
+                        .End => .Some(.ReorderDragEnd)
+                        .Cancel => .Some(.ReorderDragCancel)
+                    }
+                })
+                v.text("grip", "⋮⋮", sub_mono)
+            } else {
+                v.text("grip", "  ", sub_mono)
+            }
+            v.text("dp", delta_lbl, mono_st)
+            v.text("nm", scr_utf8_truncate(r.name, 34u64), title_st)
+            if r.locked {
+                scr_pill_neutral(mut v, "lk-pill", tr(lang, "installed.badge.locked"), p)
+            }
+        })
+        v.row("rhs", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            scr_btn(mut v, "up", "↑", p, .Ghost, r.locked || idx == 0u64 || rm.busy, .ReorderMoveUp { idx })
+            scr_btn(mut v, "dn", "↓", p, .Ghost, r.locked || idx + 1u64 >= rm.rows.len() || rm.busy, .ReorderMoveDown { idx })
+            let lk_lbl = if r.locked { tr(lang, "installed.reorder.unlock_position") } else { tr(lang, "installed.reorder.lock_position") }
+            scr_btn(mut v, "lk", lk_lbl, p, .Ghost, rm.busy, .ReorderToggleLock { idx })
+        })
+    })
+}
+
+priv fn iv_draw_reorder_preview_pane(
+    rm: ReorderModalState,
+    lock_changes: u64,
+    pane_st: ui.StyleId,
+    title_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    sub_mono: ui.StyleId,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<InstalledMsg>,
+) {
+    v.col("right-pane", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fixed { pt: 420.0 }, gap: 8.0, style: pane_st }, |mut v| {
+        v.text("pt", tr(lang, "installed.reorder.preview_title"), title_st)
+        if !rm.previews.is_empty() {
+            scr_pill_accent(mut v, "pcnt", tr_plural(lang, "installed.reorder.preview_count", rm.previews.len()), p)
+        }
+        if lock_changes > 0u64 {
+            scr_pill_neutral(mut v, "lcnt", tr_plural(lang, "installed.reorder.lock_changes", lock_changes), p)
+        }
+        v.scroll("prev-scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            if rm.previews.is_empty() {
+                v.text("pempty", tr(lang, "installed.reorder.preview_empty"), muted_st)
+                return
+            }
+            v.col("plist", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                for i in 0u64..rm.previews.len() {
+                    let pv = rm.previews[i]
+                    v.col("pv-$i", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        v.text("mn", pv.mod_name, title_st)
+                        v.text("rn", "${pv.from_name} → ${pv.to_name}", sub_mono)
+                        if pv.chunk_count > 0u64 {
+                            v.text("ch", tr_plural(lang, "installed.reorder.chunks", pv.chunk_count), muted_st)
+                        }
+                    })
+                    if i + 1u64 < rm.previews.len() {
+                        scr_divider_h(mut v, "pvd-$i", p)
+                    }
+                }
+            })
+        })
+    })
+}
+
 priv fn draw_reorder_modal(
     rm: ReorderModalState,
     p: Palette,
@@ -201,100 +303,18 @@ priv fn draw_reorder_modal(
         }
         let pane_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(10.0) })
         v.row("panes", ui.Box { w: .Fill, h: .Hug, max_h: 460.0, gap: 14.0 }, |mut v| {
-            // Left pane: movable mod list with pak delta + Up/Down + Lock/Unlock
             v.scroll("left-scroll", ui.Box { w: .Fill, h: .Fixed { pt: 420.0 }, style: pane_st }, |mut v| {
                 if rm.rows.is_empty() {
                     v.text("none", tr(lang, "installed.reorder.no_movable"), muted_st)
-                } else {
-                    v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                        for i in 0u64..rm.rows.len() {
-                            let r = rm.rows[i]
-                            let orig_pak = if !r.pak_numbers.is_empty() { r.pak_numbers[0u64] } else { 0u32 }
-                            let next_pak = reorder_target_pak(rm, r.mod_id, orig_pak)
-                            let op = if orig_pak < 10u32 { "0$orig_pak" } else { "$orig_pak" }
-                            let np = if next_pak < 10u32 { "0$next_pak" } else { "$next_pak" }
-                            let delta_lbl = if orig_pak == next_pak {
-                                tr_1(lang, "profiles.mod_pak", "pak", op)
-                            } else {
-                                "${tr_1(lang, "profiles.mod_pak", "pak", op)} → ${tr_1(lang, "profiles.mod_pak", "pak", np)}"
-                            }
-                            let is_dragging = match rm.dragging_mod_id {
-                                .Some(dm) => dm == r.mod_id
-                                .None => false
-                            }
-                            let row_st = v.style(ui.Style {
-                                bg: .Some(if is_dragging || orig_pak != next_pak { p.accent_soft } else { p.surface })
-                                border: .Some(if is_dragging { p.accent } else if r.locked { p.border_strong } else { p.border })
-                                border_w: if is_dragging { 1.5 } else { 1.0 }
-                                radius: 8.0
-                                pad: ui.Insets.xy(10.0, 6.0)
-                            })
-                            let drag_idx = i
-                            let row_key = "rr-${r.mod_id}"
-                            v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: row_st }, |mut v| {
-                                v.row("lhs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                                    if !r.locked && !rm.busy {
-                                        v.on_drag(|ev: ui.DragEvent| -> Option<InstalledMsg> {
-                                            match ev.kind {
-                                                .Start => .Some(.ReorderDragStart { idx: drag_idx })
-                                                .Move => .Some(.ReorderDragMove { dy: ev.dy, row_h: ev.rect.h })
-                                                .End => .Some(.ReorderDragEnd)
-                                                .Cancel => .Some(.ReorderDragCancel)
-                                            }
-                                        })
-                                        v.text("grip", "⋮⋮", sub_mono)
-                                    } else {
-                                        v.text("grip", "  ", sub_mono)
-                                    }
-                                    v.text("dp", delta_lbl, mono_st)
-                                    v.text("nm", scr_utf8_truncate(r.name, 34u64), title_st)
-                                    if r.locked {
-                                        scr_pill_neutral(mut v, "lk-pill", tr(lang, "installed.badge.locked"), p)
-                                    }
-                                })
-                                v.row("rhs", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-                                    scr_btn(mut v, "up", "↑", p, .Ghost, r.locked || i == 0u64 || rm.busy, .ReorderMoveUp { idx: i })
-                                    scr_btn(mut v, "dn", "↓", p, .Ghost, r.locked || i + 1u64 >= rm.rows.len() || rm.busy, .ReorderMoveDown { idx: i })
-                                    let lk_lbl = if r.locked { tr(lang, "installed.reorder.unlock_position") } else { tr(lang, "installed.reorder.lock_position") }
-                                    scr_btn(mut v, "lk", lk_lbl, p, .Ghost, rm.busy, .ReorderToggleLock { idx: i })
-                                })
-                            })
-                        }
-                    })
+                    return
                 }
-            })
-            // Right pane: live PAK FILE RENAME PREVIEW
-            v.col("right-pane", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fixed { pt: 420.0 }, gap: 8.0, style: pane_st }, |mut v| {
-                v.text("pt", tr(lang, "installed.reorder.preview_title"), title_st)
-                if !rm.previews.is_empty() {
-                    scr_pill_accent(mut v, "pcnt", tr_plural(lang, "installed.reorder.preview_count", rm.previews.len()), p)
-                }
-                if lock_changes > 0u64 {
-                    scr_pill_neutral(mut v, "lcnt", tr_plural(lang, "installed.reorder.lock_changes", lock_changes), p)
-                }
-                v.scroll("prev-scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-                    if rm.previews.is_empty() {
-                        v.text("pempty", tr(lang, "installed.reorder.preview_empty"), muted_st)
-                    } else {
-                        v.col("plist", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                            for i in 0u64..rm.previews.len() {
-                                let pv = rm.previews[i]
-                                v.col("pv-$i", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                                    v.text("mn", pv.mod_name, title_st)
-                                    let rename_line = "${pv.from_name} → ${pv.to_name}"
-                                    v.text("rn", rename_line, sub_mono)
-                                    if pv.chunk_count > 0u64 {
-                                        v.text("ch", tr_plural(lang, "installed.reorder.chunks", pv.chunk_count), muted_st)
-                                    }
-                                })
-                                if i + 1u64 < rm.previews.len() {
-                                    scr_divider_h(mut v, "pvd-$i", p)
-                                }
-                            }
-                        })
+                v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    for i in 0u64..rm.rows.len() {
+                        iv_draw_reorder_row(rm, i, title_st, mono_st, sub_mono, p, lang, mut v)
                     }
                 })
             })
+            iv_draw_reorder_preview_pane(rm, lock_changes, pane_st, title_st, muted_st, sub_mono, p, lang, mut v)
         })
         v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .SpaceBetween }, |mut v| {
             scr_btn(mut v, "reset", tr(lang, "installed.reorder.reset"), p, .Ghost, !has_changes || rm.busy, .ReorderReset)
@@ -458,6 +478,109 @@ priv fn draw_installed_pak_overlay(
     })
 }
 
+priv fn iv_draw_grid_cover_badges(e: InstalledEntry, lang: Locale, mut v: ui.View<InstalledMsg>) {
+    let any = !e.enabled || !e.managed || e.has_update || e.nsfw || e.conflict_count > 0u64 || e.repair_status.is_some()
+    if !any { return }
+    v.row("bot", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .End }, |mut v| {
+        if !e.enabled { scr_overlay_pill(mut v, "ov_dis", tr(lang, "common.disabled"), 4u8) }
+        if !e.managed { scr_overlay_pill(mut v, "ov_unm", tr(lang, "installed.unmanaged_vpk"), 2u8) }
+        if e.has_update { scr_overlay_pill(mut v, "ov_upd", tr(lang, "installed.badge.update_available"), 1u8) }
+        if e.repair_status is .Some(rs) && !rs.is_empty() {
+            scr_overlay_pill(mut v, "ov_rep", rs, if e.crash_risk { 3u8 } else { 0u8 })
+        }
+        if e.conflict_count > 0u64 {
+            scr_overlay_pill(mut v, "ov_cnf", tr_plural(lang, "installed.conflicts.row_badge", e.conflict_count), 3u8)
+        }
+        if e.nsfw { scr_overlay_pill(mut v, "ov_nsfw", tr(lang, "common.nsfw"), 3u8) }
+    })
+}
+
+priv fn iv_draw_grid_card(
+    s: InstalledState,
+    idx: u64,
+    thumb_slots: Map<str, ui.ImageId>,
+    obscured_thumb_slots: Map<str, ui.ImageId>,
+    hero_icon_slots: Map<str, ui.ImageId>,
+    show_nsfw: bool,
+    card_w: f32,
+    cover_h: f32,
+    title_st: ui.StyleId,
+    muted_title_st: ui.StyleId,
+    meta_st: ui.StyleId,
+    body_st: ui.StyleId,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<InstalledMsg>,
+) {
+    let e = s.entries[idx]
+    let selected = s.selected_ids.contains(e.mod_id)
+    let card_st = v.style(ui.Style {
+        bg: .Some(if selected { ui.Color.over_srgb(p.surface, p.accent, 0.14) } else { p.surface })
+        hover_bg: .Some(p.surface_raised)
+        border: .Some(if selected { p.accent } else { p.border })
+        border_w: 1.0
+        radius: 12.0
+        squircle: true
+        clip_children: true
+        pad: ui.Insets.zero()
+    })
+    let updating = s.updating_ids.contains(e.mod_id)
+    let tkey = installed_thumb_key(e, s.is_sample)
+    let obscured = e.nsfw && !show_nsfw
+    let thumb_id = resolve_thumb_slot(tkey, obscured, thumb_slots, obscured_thumb_slots)
+    let cdata = installed_entry_card_data(e, show_nsfw)
+    let hero_ic: Option<ui.ImageId> = if !e.hero.is_empty() { hero_icon_slots.lookup(e.hero) } else { .None }
+
+    v.col("gc-$idx", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+        v.stack("cover", ui.Box { w: .Fill, h: .Fixed { pt: cover_h } }, |mut v| {
+            card_draw_thumb(mut v, "thumb", cdata, thumb_id, .Fill, cover_h, p, lang, true, card_w)
+            v.col("ov", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets.all(8.0) }), justify: .SpaceBetween }, |mut v| {
+                v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    draw_select_box(mut v, "sel", selected, p, .ToggleSelectMod { mod_id: e.mod_id.clone() }, true)
+                    draw_installed_pak_overlay(e, p, mut v)
+                })
+                iv_draw_grid_cover_badges(e, lang, mut v)
+            })
+        })
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: body_st }, |mut v| {
+            v.text("nm", scr_utf8_truncate(e.name, 34u64), if e.enabled { title_st } else { muted_title_st })
+            v.row("sub", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                let sub_txt = if !e.author.is_empty() {
+                    tr_1(lang, "browse.by_author", "author", e.author)
+                } else if !e.source_label.is_empty() {
+                    e.source_label.clone()
+                } else {
+                    "v${e.version} · ${shiv_app.fmt_bytes(e.size_bytes)}"
+                }
+                v.text("meta", scr_utf8_truncate(sub_txt, 24u64), meta_st)
+                if hero_ic is .Some(hid) {
+                    v.image("hic", ui.Size { w: 18.0, h: 18.0 }, hid)
+                } else if !e.hero.is_empty() {
+                    scr_pill_neutral(mut v, "hero", e.hero, p)
+                }
+            })
+            v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                scr_switch(mut v, "sw", "", e.enabled, p, .ToggleEnabled { mod_id: e.mod_id.clone() })
+                v.row("rhs", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                    if e.builder_pak.is_some() {
+                        scr_icon_btn(mut v, "cust", .CompLock, p.accent, false, p, .CustomizeBuilder { mod_id: e.mod_id.clone() })
+                    }
+                    if e.has_update {
+                        let u_lbl = if updating { tr(lang, "common.updating_ellipsis") } else { tr(lang, "common.update") }
+                        scr_btn(mut v, "upd", u_lbl, p, .Selected, s.game_running || updating, .UpdateOne { mod_id: e.mod_id.clone() })
+                    }
+                    if e.can_restore {
+                        scr_icon_btn(mut v, "rest", .Refresh, p.text_muted, false, p, .OpenRestoreModal { mod_id: e.mod_id.clone() })
+                    }
+                    let ed_lbl = if e.managed { tr(lang, "installed.edit") } else { tr(lang, "installed.adopt") }
+                    scr_btn(mut v, "ed", ed_lbl, p, .Ghost, s.game_running, .OpenEditModal { mod_id: e.mod_id.clone() })
+                    scr_icon_btn(mut v, "rm", .Trash, p.text_muted, false, p, .RequestDeleteOne { mod_id: e.mod_id.clone() })
+                })
+            })
+        })
+    })
+}
+
 priv fn draw_installed_grid(
     s: InstalledState,
     indices: [u64],
@@ -488,100 +611,185 @@ priv fn draw_installed_grid(
                         v.spacer("gsp-$c", .Fill, .Fixed { pt: 1.0 })
                         continue
                     }
-                    let idx = indices[pos]
-                    let e = s.entries[idx]
-                    let selected = s.selected_ids.contains(e.mod_id)
-                    let card_st = v.style(ui.Style {
-                        bg: .Some(if selected { ui.Color.over_srgb(p.surface, p.accent, 0.14) } else { p.surface })
-                        hover_bg: .Some(p.surface_raised)
-                        border: .Some(if selected { p.accent } else { p.border })
-                        border_w: 1.0
-                        radius: 12.0
-                        squircle: true
-                        clip_children: true
-                        pad: ui.Insets.zero()
-                    })
-                    let updating = s.updating_ids.contains(e.mod_id)
-                    let tkey = installed_thumb_key(e, s.is_sample)
-                    let obscured = e.nsfw && !show_nsfw
-                    let thumb_id = resolve_thumb_slot(tkey, obscured, thumb_slots, obscured_thumb_slots)
-                    let cdata = installed_entry_card_data(e, show_nsfw)
-                    let hero_ic: Option<ui.ImageId> = if !e.hero.is_empty() { hero_icon_slots.lookup(e.hero) } else { .None }
-
-                    v.col("gc-$idx", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
-                        v.stack("cover", ui.Box { w: .Fill, h: .Fixed { pt: cover_h } }, |mut v| {
-                            card_draw_thumb(mut v, "thumb", cdata, thumb_id, .Fill, cover_h, p, lang, true, card_w)
-                            v.col("ov", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets.all(8.0) }), justify: .SpaceBetween }, |mut v| {
-                                v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-                                    draw_select_box(mut v, "sel", selected, p, .ToggleSelectMod { mod_id: e.mod_id.clone() }, true)
-                                    draw_installed_pak_overlay(e, p, mut v)
-                                })
-                                if !e.enabled || !e.managed || e.has_update || e.nsfw || e.conflict_count > 0u64 || e.repair_status.is_some() {
-                                    v.row("bot", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .End }, |mut v| {
-                                        if !e.enabled {
-                                            scr_overlay_pill(mut v, "ov_dis", tr(lang, "common.disabled"), 4u8)
-                                        }
-                                        if !e.managed {
-                                            scr_overlay_pill(mut v, "ov_unm", tr(lang, "installed.unmanaged_vpk"), 2u8)
-                                        }
-                                        if e.has_update {
-                                            scr_overlay_pill(mut v, "ov_upd", tr(lang, "installed.badge.update_available"), 1u8)
-                                        }
-                                        if e.repair_status is .Some(rs) && !rs.is_empty() {
-                                            scr_overlay_pill(mut v, "ov_rep", rs, if e.crash_risk { 3u8 } else { 0u8 })
-                                        }
-                                        if e.conflict_count > 0u64 {
-                                            scr_overlay_pill(mut v, "ov_cnf", tr_plural(lang, "installed.conflicts.row_badge", e.conflict_count), 3u8)
-                                        }
-                                        if e.nsfw {
-                                            scr_overlay_pill(mut v, "ov_nsfw", tr(lang, "common.nsfw"), 3u8)
-                                        }
-                                    })
-                                }
-                            })
-                        })
-                        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: body_st }, |mut v| {
-                            v.text("nm", scr_utf8_truncate(e.name, 34u64), if e.enabled { title_st } else { muted_title_st })
-                            v.row("sub", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                                let sub_txt = if !e.author.is_empty() {
-                                    tr_1(lang, "browse.by_author", "author", e.author)
-                                } else if !e.source_label.is_empty() {
-                                    e.source_label.clone()
-                                } else {
-                                    "v${e.version} · ${shiv_app.fmt_bytes(e.size_bytes)}"
-                                }
-                                v.text("meta", scr_utf8_truncate(sub_txt, 24u64), meta_st)
-                                if hero_ic is .Some(hid) {
-                                    v.image("hic", ui.Size { w: 18.0, h: 18.0 }, hid)
-                                } else if !e.hero.is_empty() {
-                                    scr_pill_neutral(mut v, "hero", e.hero, p)
-                                }
-                            })
-                            v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                                scr_switch(mut v, "sw", "", e.enabled, p, .ToggleEnabled { mod_id: e.mod_id.clone() })
-                                v.row("rhs", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-                                    if e.builder_pak.is_some() {
-                                        scr_icon_btn(mut v, "cust", .CompLock, p.accent, false, p, .CustomizeBuilder { mod_id: e.mod_id.clone() })
-                                    }
-                                    if e.has_update {
-                                        let u_lbl = if updating { tr(lang, "common.updating_ellipsis") } else { tr(lang, "common.update") }
-                                        scr_btn(mut v, "upd", u_lbl, p, .Selected, s.game_running || updating, .UpdateOne { mod_id: e.mod_id.clone() })
-                                    }
-                                    if e.can_restore {
-                                        scr_icon_btn(mut v, "rest", .Refresh, p.text_muted, false, p, .OpenRestoreModal { mod_id: e.mod_id.clone() })
-                                    }
-                                    let ed_lbl = if e.managed { tr(lang, "installed.edit") } else { tr(lang, "installed.adopt") }
-                                    scr_btn(mut v, "ed", ed_lbl, p, .Ghost, s.game_running, .OpenEditModal { mod_id: e.mod_id.clone() })
-                                    scr_icon_btn(mut v, "rm", .Trash, p.text_muted, false, p, .RequestDeleteOne { mod_id: e.mod_id.clone() })
-                                })
-                            })
-                        })
-                    })
+                    iv_draw_grid_card(
+                        s, indices[pos], thumb_slots, obscured_thumb_slots, hero_icon_slots,
+                        show_nsfw, card_w, cover_h, title_st, muted_title_st, meta_st, body_st,
+                        p, lang, mut v,
+                    )
                 }
             })
             row_idx += cols
         }
     })
+}
+
+priv fn iv_draw_banners(s: InstalledState, p: Palette, lang: Locale, mut v: ui.View<InstalledMsg>) {
+    if s.game_running {
+        scr_notice(mut v, "game-running", tr(lang, "installed.game_running_locked"), p, 2u8)
+    }
+    if s.repair_stale {
+        let st_box = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.surface, p.warn, 0.14)), border: .Some(p.warn), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(12.0, 8.0) })
+        let t_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.warn)
+        let b_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+        v.row("rep-stale", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: st_box }, |mut v| {
+            v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.text("t", tr(lang, "installed.repair_stale_title"), t_st)
+                v.text("b", tr(lang, "installed.repair_stale_body"), b_st)
+            })
+            scr_btn(mut v, "go-rep", tr(lang, "common.open_repair"), p, .Neutral, false, .OpenRepair)
+        })
+    } else if s.fixable_count > 0u64 {
+        let st_box = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.surface, p.accent, 0.12)), border: .Some(ui.Color.over_srgb(p.surface, p.accent, 0.45)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(12.0, 8.0) })
+        let t_st = scr_text_style(mut v, 12.5, ui.FACE_MEDIUM, p.text)
+        v.row("rep-fix", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: st_box }, |mut v| {
+            v.row("l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                draw_icon(mut v, "ic", .Info, 14.0, p.accent)
+                v.text("t", tr_plural(lang, "installed.repair_available_title", s.fixable_count), t_st)
+            })
+            scr_btn(mut v, "go-rep", tr(lang, "common.open_repair"), p, .Neutral, false, .OpenRepair)
+        })
+    }
+    if s.notice is .Some(msg) {
+        let tone_u8: u8 = match s.banner_tone {
+            .Ok => 1u8
+            .Warn => 2u8
+            .Danger => 3u8
+            _ => 0u8
+        }
+        v.row("notice-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            scr_notice(mut v, "notice", msg, p, tone_u8)
+            scr_btn(mut v, "dismiss", tr(lang, "common.dismiss"), p, .Ghost, false, .DismissNotice)
+        })
+    }
+    if s.drop_banner_active {
+        scr_notice(mut v, "drop-banner", tr(lang, "installed.drop_hint"), p, 0u8)
+    }
+}
+
+priv fn iv_draw_bulk_bar(s: InstalledState, p: Palette, lang: Locale, mut v: ui.View<InstalledMsg>) {
+    if s.selected_ids.is_empty() { return }
+    let bar_st = v.style(ui.Style { bg: .Some(p.surface_raised), border: .Some(p.accent), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(12.0, 8.0) })
+    let cnt_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.text)
+    v.row("bulk-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: bar_st }, |mut v| {
+        v.row("lhs", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            v.text("cnt", tr_plural(lang, "installed.bulk.selected", s.selected_ids.len()), cnt_st)
+            scr_btn(mut v, "ba-all", tr(lang, "installed.bulk.select_all"), p, .Ghost, s.bulk_busy, .SelectAllVisible)
+            scr_btn(mut v, "ba-clr", tr(lang, "installed.bulk.clear"), p, .Ghost, s.bulk_busy, .ClearSelection)
+        })
+        v.row("rhs", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            let lock_bulk = s.game_running || s.bulk_busy
+            scr_btn(mut v, "ba-en", tr(lang, "installed.bulk.enable"), p, .Neutral, lock_bulk, .BulkEnable)
+            scr_btn(mut v, "ba-dis", tr(lang, "installed.bulk.disable"), p, .Neutral, lock_bulk, .BulkDisable)
+            scr_btn(mut v, "ba-del", tr(lang, "installed.bulk.delete"), p, .Danger, lock_bulk, .RequestBulkDelete)
+        })
+    })
+}
+
+priv fn iv_draw_list_row(
+    s: InstalledState,
+    i: u64,
+    token: motion.Token,
+    slot_st: ui.StyleId,
+    title_st: ui.StyleId,
+    meta_st: ui.StyleId,
+    thumb_slots: Map<str, ui.ImageId>,
+    obscured_thumb_slots: Map<str, ui.ImageId>,
+    show_nsfw: bool,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<InstalledMsg>,
+) {
+    let e = s.entries[i]
+    let selected = s.selected_ids.contains(e.mod_id)
+    let updating = s.updating_ids.contains(e.mod_id)
+    let is_dragged = s.drag.dragging_idx is .Some(di) && di == i
+    let is_drop_target = s.drag.hover_idx is .Some(hi) && hi == i && s.drag.dragging_idx is .Some(di) && di != i
+    let lift = v.spring("drag-lift-$i", if is_dragged { 1.0 } else { 0.0 }, token)
+    let _ = v.spring("drag-y-$i", if is_dragged { s.drag.drag_y_offset } else { 0.0 }, token)
+    let row_bg = if is_dragged || is_drop_target || selected { ui.Color.over_srgb(p.surface, p.accent, 0.14) } else { ui.Color.clear() }
+    let row_border: Option<ui.Color> = if is_drop_target { .Some(p.accent) } else { .None }
+    let row_st = v.style(ui.Style {
+        bg: .Some(row_bg)
+        hover_bg: .Some(tint(p, 0.05))
+        border: row_border
+        border_w: if is_drop_target { 1.0 } else { 0.0 }
+        scale: 1.0 + lift * 0.015
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 }
+    })
+    let tkey = installed_thumb_key(e, s.is_sample)
+    let thumb_id = resolve_thumb_slot(tkey, e.nsfw && !show_nsfw, thumb_slots, obscured_thumb_slots)
+    let cdata = installed_entry_card_data(e, show_nsfw)
+    v.row("row-$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }, |mut v| {
+        draw_select_box(mut v, "sel", selected, p, .ToggleSelectMod { mod_id: e.mod_id.clone() })
+        card_draw_thumb(mut v, "thumb", cdata, thumb_id, .Fixed { pt: 72.0 }, 40.0, p, lang)
+        v.col("slot-box", ui.Box { w: .Fixed { pt: 52.0 }, h: .Hug, gap: 2.0, align: .Center }, |mut v| {
+            v.text("pak", e.pak_label(), slot_st)
+        })
+        scr_switch(mut v, "sw", "", e.enabled, p, .ToggleEnabled { mod_id: e.mod_id.clone() })
+        v.col("mid", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                v.text("name", e.name, title_st)
+                draw_entry_badges(e, p, lang, mut v)
+            })
+            let extra = if !e.author.is_empty() {
+                " · ${e.author}"
+            } else if !e.source_label.is_empty() {
+                " · ${e.source_label}"
+            } else {
+                ""
+            }
+            v.text("meta", "v${e.version}  ·  ${e.file_name}  ·  ${shiv_app.fmt_bytes(e.size_bytes)}$extra", meta_st)
+        })
+        v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            if e.builder_pak.is_some() {
+                scr_btn(mut v, "cust", tr(lang, "installed.customize_builder"), p, .Neutral, s.game_running, .CustomizeBuilder { mod_id: e.mod_id.clone() })
+            }
+            if e.has_update {
+                let u_lbl = if updating { tr(lang, "common.updating_ellipsis") } else { tr(lang, "common.update") }
+                scr_btn(mut v, "upd", u_lbl, p, .Selected, s.game_running || updating, .UpdateOne { mod_id: e.mod_id.clone() })
+            }
+            if e.can_restore {
+                scr_btn(mut v, "rest", tr(lang, "installed.restore_previous"), p, .Ghost, s.game_running, .OpenRestoreModal { mod_id: e.mod_id.clone() })
+            }
+            let ed_lbl = if e.managed { tr(lang, "installed.edit") } else { tr(lang, "installed.adopt") }
+            scr_btn(mut v, "ed", ed_lbl, p, .Ghost, s.game_running, .OpenEditModal { mod_id: e.mod_id.clone() })
+            scr_btn(mut v, "rm", tr(lang, "common.delete"), p, .Ghost, s.game_running, .RequestDeleteOne { mod_id: e.mod_id.clone() })
+        })
+    })
+}
+
+priv fn iv_draw_modals(s: InstalledState, p: Palette, lang: Locale, mut v: ui.View<InstalledMsg>) {
+    if s.install_modal.open {
+        draw_install_modal(s.install_modal, p, lang, mut v)
+    } else {
+        match s.modal {
+            .None | .LocalInstall | .Conflicts => {}
+            .DeleteConfirm { targets, busy } => draw_delete_confirm_modal(targets.view_of(), busy, p, lang, mut v)
+            .Edit { mod_id, unmanaged, name, pak_input, notes, position_locked, busy, error } => {
+                draw_edit_modal(mod_id, unmanaged, name, pak_input, notes, position_locked, busy, error, p, lang, mut v)
+            }
+            .LinkGb { mod_name, url_input, busy, error, .. } => draw_link_gb_modal(mod_name, url_input, busy, error, p, lang, mut v)
+            .Restore { mod_name, current_ver, backup_ver, busy, .. } => draw_restore_modal(mod_name, current_ver, backup_ver, busy, p, lang, mut v)
+            .UpdateFile { target_name, reason, busy, .. } => draw_update_file_modal(target_name, reason, busy, p, lang, mut v)
+            .Reorder { state: rm } => draw_reorder_modal(rm, p, lang, mut v)
+        }
+    }
+    if s.conflict_modal is .Some(cm) {
+        draw_conflict_report_modal(
+            mut v,
+            cm,
+            p,
+            lang,
+            .CloseConflicts,
+            |act| {
+                match act {
+                    .Prioritize { loser_id, winner_id } => .PrioritizeConflict { loser_id: loser_id.clone(), winner_id: winner_id.clone() }
+                    .Disable { loser_id } => .DisableConflictLoser { mod_id: loser_id.clone() }
+                    .OpenMod { mod_id } => .RevealMod { mod_id: mod_id.clone() }
+                }
+            },
+        )
+    }
 }
 
 /// Draw the full Installed screen (`100%` localized via `tr(lang, ...)`).
@@ -606,7 +814,6 @@ pub fn draw_installed(
     let sub = tr_plural(lang, "installed.subtitle_count", s.entries.len())
     v.stack("installed-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         v.col("installed-main", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: bg_st }, |mut v| {
-            // Single Primary CTA per docs/design.md
             scr_page_header(mut v, "hdr", tr(lang, "installed.title"), sub, p, |mut v| {
                 if upd_count > 0u64 {
                     scr_btn(mut v, "upd-all", tr_plural(lang, "installed.update_all_count", upd_count), p, .Primary, s.game_running, .UpdateAll)
@@ -620,55 +827,11 @@ pub fn draw_installed(
                 scr_btn(mut v, "conflicts", conf_lbl, p, if conflict_pairs > 0u64 { .Danger } else { .Ghost }, s.scanning_conflicts, .OpenConflictReport)
                 scr_btn(mut v, "open-dir", tr(lang, "installed.open_addons_folder"), p, .Neutral, false, .OpenAddonsFolder)
                 scr_icon_btn(mut v, "check", .Refresh, p.text_muted, s.checking_updates, p, .CheckUpdates)
-                if upd_count > 0u64 {
-                    scr_btn(mut v, "install", tr(lang, "installed.install_mod"), p, .Neutral, s.game_running, .OpenInstallModal { mode_url: false })
-                } else {
-                    scr_btn(mut v, "install", tr(lang, "installed.install_mod"), p, .Primary, s.game_running, .OpenInstallModal { mode_url: false })
-                }
+                scr_btn(mut v, "install", tr(lang, "installed.install_mod"), p, if upd_count > 0u64 { .Neutral } else { .Primary }, s.game_running, .OpenInstallModal { mode_url: false })
             })
 
-            if s.game_running {
-                scr_notice(mut v, "game-running", tr(lang, "installed.game_running_locked"), p, 2u8)
-            }
-            if s.repair_stale {
-                let st_box = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.surface, p.warn, 0.14)), border: .Some(p.warn), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(12.0, 8.0) })
-                let t_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.warn)
-                let b_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
-                v.row("rep-stale", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: st_box }, |mut v| {
-                    v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                        v.text("t", tr(lang, "installed.repair_stale_title"), t_st)
-                        v.text("b", tr(lang, "installed.repair_stale_body"), b_st)
-                    })
-                    scr_btn(mut v, "go-rep", tr(lang, "common.open_repair"), p, .Neutral, false, .OpenRepair)
-                })
-            } else if s.fixable_count > 0u64 {
-                let st_box = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.surface, p.accent, 0.12)), border: .Some(ui.Color.over_srgb(p.surface, p.accent, 0.45)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(12.0, 8.0) })
-                let t_st = scr_text_style(mut v, 12.5, ui.FACE_MEDIUM, p.text)
-                v.row("rep-fix", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: st_box }, |mut v| {
-                    v.row("l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                        draw_icon(mut v, "ic", .Info, 14.0, p.accent)
-                        v.text("t", tr_plural(lang, "installed.repair_available_title", s.fixable_count), t_st)
-                    })
-                    scr_btn(mut v, "go-rep", tr(lang, "common.open_repair"), p, .Neutral, false, .OpenRepair)
-                })
-            }
-            if s.notice is .Some(msg) {
-                let tone_u8: u8 = match s.banner_tone {
-                    .Ok => 1u8
-                    .Warn => 2u8
-                    .Danger => 3u8
-                    _ => 0u8
-                }
-                v.row("notice-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    scr_notice(mut v, "notice", msg, p, tone_u8)
-                    scr_btn(mut v, "dismiss", tr(lang, "common.dismiss"), p, .Ghost, false, .DismissNotice)
-                })
-            }
-            if s.drop_banner_active {
-                scr_notice(mut v, "drop-banner", tr(lang, "installed.drop_hint"), p, 0u8)
-            }
+            iv_draw_banners(s, p, lang, mut v)
 
-            // Toolbar: search + StatusFilter pills + Select all + Grid/List icon toggle
             v.row("toolbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 scr_field(mut v, "search", tr(lang, "installed.search_placeholder"), s.search, p, .Fill, { move text => .SetSearch { text } })
                 let filter_labels: [str] = [
@@ -691,30 +854,7 @@ pub fn draw_installed(
                 })
             })
 
-            // Sticky Bulk Action Bar
-            if !s.selected_ids.is_empty() {
-                let bar_st = v.style(ui.Style {
-                    bg: .Some(p.surface_raised)
-                    border: .Some(p.accent)
-                    border_w: 1.0
-                    radius: 10.0
-                    pad: ui.Insets.xy(12.0, 8.0)
-                })
-                let cnt_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.text)
-                v.row("bulk-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: bar_st }, |mut v| {
-                    v.row("lhs", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                        v.text("cnt", tr_plural(lang, "installed.bulk.selected", s.selected_ids.len()), cnt_st)
-                        scr_btn(mut v, "ba-all", tr(lang, "installed.bulk.select_all"), p, .Ghost, s.bulk_busy, .SelectAllVisible)
-                        scr_btn(mut v, "ba-clr", tr(lang, "installed.bulk.clear"), p, .Ghost, s.bulk_busy, .ClearSelection)
-                    })
-                    v.row("rhs", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                        let lock_bulk = s.game_running || s.bulk_busy
-                        scr_btn(mut v, "ba-en", tr(lang, "installed.bulk.enable"), p, .Neutral, lock_bulk, .BulkEnable)
-                        scr_btn(mut v, "ba-dis", tr(lang, "installed.bulk.disable"), p, .Neutral, lock_bulk, .BulkDisable)
-                        scr_btn(mut v, "ba-del", tr(lang, "installed.bulk.delete"), p, .Danger, lock_bulk, .RequestBulkDelete)
-                    })
-                })
-            }
+            iv_draw_bulk_bar(s, p, lang, mut v)
 
             let low_q = shiv_core.ascii_lower(s.search.trim())
             let visible: Vec<u64> = []
@@ -739,107 +879,13 @@ pub fn draw_installed(
                 } else {
                     v.col("order-card", ui.Box { w: .Fill, h: .Hug, style: card_st }, |mut v| {
                         for vi in 0u64..visible.len() {
-                            let i = visible[vi]
-                            let e = s.entries[i]
-                            if vi > 0u64 {
-                                scr_divider_h(mut v, "rdiv-$i", p)
-                            }
-                            let selected = s.selected_ids.contains(e.mod_id)
-                            let updating = s.updating_ids.contains(e.mod_id)
-                            let is_dragged = s.drag.dragging_idx is .Some(di) && di == i
-                            let is_drop_target = s.drag.hover_idx is .Some(hi) && hi == i && s.drag.dragging_idx is .Some(di) && di != i
-                            let lift_target: f32 = if is_dragged { 1.0 } else { 0.0 }
-                            let lift = v.spring("drag-lift-$i", lift_target, token)
-                            let target_y: f32 = if is_dragged { s.drag.drag_y_offset } else { 0.0 }
-                            let _ = v.spring("drag-y-$i", target_y, token)
-                            let row_bg = if is_dragged || is_drop_target || selected { ui.Color.over_srgb(p.surface, p.accent, 0.14) } else { ui.Color.clear() }
-                            let row_border: Option<ui.Color> = if is_drop_target { .Some(p.accent) } else { .None }
-                            let row_st = v.style(ui.Style {
-                                bg: .Some(row_bg)
-                                hover_bg: .Some(tint(p, 0.05))
-                                border: row_border
-                                border_w: if is_drop_target { 1.0 } else { 0.0 }
-                                scale: 1.0 + lift * 0.015
-                                pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 }
-                            })
-                            let tkey = installed_thumb_key(e, s.is_sample)
-                            let obscured = e.nsfw && !show_nsfw
-                            let thumb_id = resolve_thumb_slot(tkey, obscured, thumb_slots, obscured_thumb_slots)
-                            let cdata = installed_entry_card_data(e, show_nsfw)
-                            v.row("row-$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }, |mut v| {
-                                draw_select_box(mut v, "sel", selected, p, .ToggleSelectMod { mod_id: e.mod_id.clone() })
-                                card_draw_thumb(mut v, "thumb", cdata, thumb_id, .Fixed { pt: 72.0 }, 40.0, p, lang)
-                                v.col("slot-box", ui.Box { w: .Fixed { pt: 52.0 }, h: .Hug, gap: 2.0, align: .Center }, |mut v| {
-                                    v.text("pak", e.pak_label(), slot_st)
-                                })
-                                scr_switch(mut v, "sw", "", e.enabled, p, .ToggleEnabled { mod_id: e.mod_id.clone() })
-                                v.col("mid", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
-                                    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                        v.text("name", e.name, title_st)
-                                        draw_entry_badges(e, p, lang, mut v)
-                                    })
-                                    let extra = if !e.author.is_empty() {
-                                        " · ${e.author}"
-                                    } else if !e.source_label.is_empty() {
-                                        " · ${e.source_label}"
-                                    } else {
-                                        ""
-                                    }
-                                    v.text("meta", "v${e.version}  ·  ${e.file_name}  ·  ${shiv_app.fmt_bytes(e.size_bytes)}$extra", meta_st)
-                                })
-                                v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                    if e.builder_pak.is_some() {
-                                        scr_btn(mut v, "cust", tr(lang, "installed.customize_builder"), p, .Neutral, s.game_running, .CustomizeBuilder { mod_id: e.mod_id.clone() })
-                                    }
-                                    if e.has_update {
-                                        let u_lbl = if updating { tr(lang, "common.updating_ellipsis") } else { tr(lang, "common.update") }
-                                        scr_btn(mut v, "upd", u_lbl, p, .Selected, s.game_running || updating, .UpdateOne { mod_id: e.mod_id.clone() })
-                                    }
-                                    if e.can_restore {
-                                        scr_btn(mut v, "rest", tr(lang, "installed.restore_previous"), p, .Ghost, s.game_running, .OpenRestoreModal { mod_id: e.mod_id.clone() })
-                                    }
-                                    let ed_lbl = if e.managed { tr(lang, "installed.edit") } else { tr(lang, "installed.adopt") }
-                                    scr_btn(mut v, "ed", ed_lbl, p, .Ghost, s.game_running, .OpenEditModal { mod_id: e.mod_id.clone() })
-                                    scr_btn(mut v, "rm", tr(lang, "common.delete"), p, .Ghost, s.game_running, .RequestDeleteOne { mod_id: e.mod_id.clone() })
-                                })
-                            })
+                            if vi > 0u64 { scr_divider_h(mut v, "rdiv-${visible[vi]}", p) }
+                            iv_draw_list_row(s, visible[vi], token, slot_st, title_st, meta_st, thumb_slots, obscured_thumb_slots, show_nsfw, p, lang, mut v)
                         }
                     })
                 }
             })
         })
-
-        // Modal overlays
-        if s.install_modal.open {
-            draw_install_modal(s.install_modal, p, lang, mut v)
-        } else {
-            match s.modal {
-                .None | .LocalInstall | .Conflicts => {}
-                .DeleteConfirm { targets, busy } => draw_delete_confirm_modal(targets.view_of(), busy, p, lang, mut v)
-                .Edit { mod_id, unmanaged, name, pak_input, notes, position_locked, busy, error } => {
-                    draw_edit_modal(mod_id, unmanaged, name, pak_input, notes, position_locked, busy, error, p, lang, mut v)
-                }
-                .LinkGb { mod_name, url_input, busy, error, .. } => draw_link_gb_modal(mod_name, url_input, busy, error, p, lang, mut v)
-                .Restore { mod_name, current_ver, backup_ver, busy, .. } => draw_restore_modal(mod_name, current_ver, backup_ver, busy, p, lang, mut v)
-                .UpdateFile { target_name, reason, busy, .. } => draw_update_file_modal(target_name, reason, busy, p, lang, mut v)
-                .Reorder { state: rm } => draw_reorder_modal(rm, p, lang, mut v)
-            }
-        }
-        if s.conflict_modal is .Some(cm) {
-            draw_conflict_report_modal(
-                mut v,
-                cm,
-                p,
-                lang,
-                .CloseConflicts,
-                |act| {
-                    match act {
-                        .Prioritize { loser_id, winner_id } => .PrioritizeConflict { loser_id: loser_id.clone(), winner_id: winner_id.clone() }
-                        .Disable { loser_id } => .DisableConflictLoser { mod_id: loser_id.clone() }
-                        .OpenMod { mod_id } => .RevealMod { mod_id: mod_id.clone() }
-                    }
-                },
-            )
-        }
+        iv_draw_modals(s, p, lang, mut v)
     })
 }

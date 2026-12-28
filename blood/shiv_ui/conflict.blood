@@ -83,6 +83,135 @@ pub enum ConflictModalAction {
     OpenMod { mod_id: str }
 }
 
+priv fn cf_format_side_label(name: str, pak: Option<u32>, lang: Locale) -> str {
+    let tag = format_pak_tag(pak, lang)
+    if tag.is_empty() { name.clone() } else { "$name ($tag)" }
+}
+
+priv fn cf_draw_pair_row(
+    mut v: ui.View<InstalledMsg>,
+    idx: u64,
+    pair: shiv_core.ConflictPairSummary,
+    game_running: bool,
+    p: Palette,
+    lang: Locale,
+    item_title_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    on_action: |ConflictModalAction| -> InstalledMsg,
+) {
+    let w_lbl = cf_format_side_label(pair.winner_name, pair.winner_pak, lang)
+    let l_lbl = cf_format_side_label(pair.loser_name, pair.loser_pak, lang)
+    let summary = tr_2(lang, "installed.conflicts.summary", "winner", w_lbl, "loser", l_lbl)
+    let files_lbl = tr_plural(lang, "installed.conflicts.files", pair.file_count)
+    v.col("cp-$idx", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.row("lhs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.text("sum", summary, item_title_st)
+                scr_pill_warn(mut v, "fc", files_lbl, p)
+            })
+            v.row("rhs", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                scr_btn(
+                    mut v,
+                    "prio",
+                    tr(lang, "installed.conflicts.move_above"),
+                    p,
+                    .Neutral,
+                    game_running,
+                    on_action(.Prioritize { loser_id: pair.loser_id.clone(), winner_id: pair.winner_id.clone() }),
+                )
+                scr_btn(
+                    mut v,
+                    "dis",
+                    tr(lang, "installed.conflicts.disable_loser"),
+                    p,
+                    .Danger,
+                    game_running,
+                    on_action(.Disable { loser_id: pair.loser_id.clone() }),
+                )
+            })
+        })
+        let max_paths = std.num.min<u64>(pair.sample_paths.len(), 5u64)
+        for j in 0u64..max_paths {
+            v.text("sp-$j", pair.sample_paths[j], mono_st)
+        }
+    })
+}
+
+priv fn cf_draw_report_pairs(
+    mut v: ui.View<InstalledMsg>,
+    rep: shiv_core.ConflictReport,
+    state: ConflictInspectorState,
+    p: Palette,
+    lang: Locale,
+    item_title_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    on_action: |ConflictModalAction| -> InstalledMsg,
+) {
+    let pairs = filter_report_pairs(rep, state.target_mod_id)
+    if pairs.is_empty() {
+        scr_pill_ok(mut v, "clean", tr_1(lang, "installed.conflicts.none", "count", "${rep.scanned_mods}"), p)
+        return
+    }
+    for i in 0u64..pairs.len() {
+        cf_draw_pair_row(mut v, i, pairs[i], state.game_running, p, lang, item_title_st, mono_st, on_action)
+        if i + 1u64 < pairs.len() {
+            scr_divider_h(mut v, "pdiv-$i", p)
+        }
+    }
+}
+
+priv fn cf_draw_sidecar_row(
+    mut v: ui.View<InstalledMsg>,
+    idx: u64,
+    it: ConflictItem,
+    p: Palette,
+    lang: Locale,
+    item_title_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    on_action: |ConflictModalAction| -> InstalledMsg,
+) {
+    v.row("ci-$idx", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                v.text("name", it.mod_name, item_title_st)
+                if !it.winner_label.is_empty() {
+                    scr_pill_warn(mut v, "win", it.winner_label, p)
+                }
+            })
+            if !it.shadowed_path.is_empty() {
+                v.text("path", it.shadowed_path, mono_st)
+            }
+        })
+        scr_btn(mut v, "inspect", tr(lang, "installed.edit"), p, .Neutral, false, on_action(.OpenMod { mod_id: it.mod_id.clone() }))
+    })
+}
+
+priv fn cf_draw_sidecar_items(
+    mut v: ui.View<InstalledMsg>,
+    state: ConflictInspectorState,
+    p: Palette,
+    lang: Locale,
+    muted_st: ui.StyleId,
+    item_title_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    on_action: |ConflictModalAction| -> InstalledMsg,
+) {
+    if state.scanning {
+        v.text("scan", tr(lang, "installed.conflicts.scan"), muted_st)
+        return
+    }
+    if state.items.is_empty() {
+        scr_pill_ok(mut v, "clean", tr_1(lang, "installed.conflicts.none", "count", "0"), p)
+        return
+    }
+    for i in 0u64..state.items.len() {
+        cf_draw_sidecar_row(mut v, i, state.items[i], p, lang, item_title_st, mono_st, on_action)
+        if i + 1u64 < state.items.len() {
+            scr_divider_h(mut v, "cdiv-$i", p)
+        }
+    }
+}
+
 priv fn draw_conflict_modal_core(
     mut v: ui.View<InstalledMsg>,
     state: ConflictInspectorState,
@@ -97,99 +226,28 @@ priv fn draw_conflict_modal_core(
         "${tr(lang, "installed.conflicts.modal_title")} — ${state.target_name}"
     }
     scr_modal_tr(mut v, "conflict-modal", .Large, header_title, tr(lang, "common.close"), p, move on_close, |mut v| {
-            if state.game_running {
-                scr_notice(mut v, "gr-warn", tr(lang, "installed.game_running_locked"), p, 2u8)
-            }
-            let muted_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
-            let item_title_st = scr_text_style(mut v, 13.0, ui.FACE_SEMIBOLD, p.text)
-            let mono_st = scr_mono_style(mut v, 11.0, p.text_subtle)
-            v.text("intro", tr(lang, "installed.reorder.hint"), muted_st)
-            let panel_st = v.style(ui.Style {
-                bg: .Some(p.sunken)
-                radius: 10.0
-                pad: ui.Insets.all(12.0)
+        if state.game_running {
+            scr_notice(mut v, "gr-warn", tr(lang, "installed.game_running_locked"), p, 2u8)
+        }
+        let muted_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+        let item_title_st = scr_text_style(mut v, 13.0, ui.FACE_SEMIBOLD, p.text)
+        let mono_st = scr_mono_style(mut v, 11.0, p.text_subtle)
+        v.text("intro", tr(lang, "installed.reorder.hint"), muted_st)
+        let panel_st = v.style(ui.Style {
+            bg: .Some(p.sunken)
+            radius: 10.0
+            pad: ui.Insets.all(12.0)
+        })
+        v.scroll("conflict-scroll", ui.Box { w: .Fill, h: .Hug, max_h: 460.0 }, |mut v| {
+            v.col("items", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: panel_st }, |mut v| {
+                if state.report is .Some(rep) {
+                    cf_draw_report_pairs(mut v, rep, state, p, lang, item_title_st, mono_st, on_action)
+                } else {
+                    cf_draw_sidecar_items(mut v, state, p, lang, muted_st, item_title_st, mono_st, on_action)
+                }
             })
-            v.scroll("conflict-scroll", ui.Box { w: .Fill, h: .Hug, max_h: 460.0 }, |mut v| {
-                v.col("items", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: panel_st }, |mut v| {
-                    if state.report is .Some(rep) {
-                        let pairs = filter_report_pairs(rep, state.target_mod_id)
-                        if pairs.is_empty() {
-                            scr_pill_ok(mut v, "clean", tr_1(lang, "installed.conflicts.none", "count", "${rep.scanned_mods}"), p)
-                        } else {
-                            for i in 0u64..pairs.len() {
-                                let pair = pairs[i]
-                                let w_pak = format_pak_tag(pair.winner_pak, lang)
-                                let l_pak = format_pak_tag(pair.loser_pak, lang)
-                                let w_lbl = if w_pak.is_empty() { pair.winner_name.clone() } else { "${pair.winner_name} ($w_pak)" }
-                                let l_lbl = if l_pak.is_empty() { pair.loser_name.clone() } else { "${pair.loser_name} ($l_pak)" }
-                                let summary = tr_2(lang, "installed.conflicts.summary", "winner", w_lbl, "loser", l_lbl)
-                                let files_lbl = tr_plural(lang, "installed.conflicts.files", pair.file_count)
-                                v.col("cp-$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                                    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                                        v.row("lhs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                                            v.text("sum", summary, item_title_st)
-                                            scr_pill_warn(mut v, "fc", files_lbl, p)
-                                        })
-                                        v.row("rhs", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                            scr_btn(
-                                                mut v,
-                                                "prio",
-                                                tr(lang, "installed.conflicts.move_above"),
-                                                p,
-                                                .Neutral,
-                                                state.game_running,
-                                                on_action(.Prioritize { loser_id: pair.loser_id.clone(), winner_id: pair.winner_id.clone() }),
-                                            )
-                                            scr_btn(
-                                                mut v,
-                                                "dis",
-                                                tr(lang, "installed.conflicts.disable_loser"),
-                                                p,
-                                                .Danger,
-                                                state.game_running,
-                                                on_action(.Disable { loser_id: pair.loser_id.clone() }),
-                                            )
-                                        })
-                                    })
-                                    let max_paths = std.num.min<u64>(pair.sample_paths.len(), 5u64)
-                                    for j in 0u64..max_paths {
-                                        v.text("sp-$j", pair.sample_paths[j], mono_st)
-                                    }
-                                })
-                                if i + 1u64 < pairs.len() {
-                                    scr_divider_h(mut v, "pdiv-$i", p)
-                                }
-                            }
-                        }
-                    } else if state.scanning {
-                        v.text("scan", tr(lang, "installed.conflicts.scan"), muted_st)
-                    } else if state.items.is_empty() {
-                        scr_pill_ok(mut v, "clean", tr_1(lang, "installed.conflicts.none", "count", "0"), p)
-                    } else {
-                        for i in 0u64..state.items.len() {
-                            let it = state.items[i]
-                            v.row("ci-$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
-                                    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                        v.text("name", it.mod_name, item_title_st)
-                                        if !it.winner_label.is_empty() {
-                                            scr_pill_warn(mut v, "win", it.winner_label, p)
-                                        }
-                                    })
-                                    if !it.shadowed_path.is_empty() {
-                                        v.text("path", it.shadowed_path, mono_st)
-                                    }
-                                })
-                                scr_btn(mut v, "inspect", tr(lang, "installed.edit"), p, .Neutral, false, on_action(.OpenMod { mod_id: it.mod_id.clone() }))
-                            })
-                            if i + 1u64 < state.items.len() {
-                                scr_divider_h(mut v, "cdiv-$i", p)
-                            }
-                        }
-                    }
-                })
-            })
-        }, 720.0)
+        })
+    }, 720.0)
 }
 
 /// Draw the full file-level `ConflictReport` inspector modal with `Prioritize` and `Disable` actions.

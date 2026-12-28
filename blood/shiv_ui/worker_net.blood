@@ -46,6 +46,116 @@ priv fn find_matching_complock_pak(
     .None
 }
 
+priv fn wn_find_complock_rev_in_vpks(
+    vpks: [shiv_core.InstalledVpk],
+    all_paks: [(str, shiv_core.Pak)],
+    mod_id: str,
+    want_enabled: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    for j in 0u64..vpks.len() {
+        if vpks[j].enabled != want_enabled { continue }
+        if find_matching_complock_pak(vpks[j].file, all_paks, .Some(mod_id.clone())) is .Some((_, pk)) {
+            return .Some(shiv_core.complock_revision(pk))
+        }
+    }
+    .None
+}
+
+priv fn wn_rev_is_missing(rev: Option<str>) -> bool {
+    match rev {
+        .Some(rv) => rv.is_empty()
+        .None => true
+    }
+}
+
+priv fn wn_resolve_sidecar_rev(
+    im: shiv_core.InstalledMod,
+    sc: shiv_core.Sidecar,
+    untouched: Option<bool>,
+    all_paks: [(str, shiv_core.Pak)],
+) -> Option<str> needs { std.sys.Fs } {
+    let rev: Option<str> = if untouched == .Some(true) { sc.version.clone() } else { .None }
+    if wn_rev_is_missing(rev) {
+        rev = wn_find_complock_rev_in_vpks(im.vpks.view_of(), all_paks, sc.mod_id, true)
+    }
+    if wn_rev_is_missing(rev) {
+        rev = wn_find_complock_rev_in_vpks(im.vpks.view_of(), all_paks, sc.mod_id, false)
+    }
+    if wn_rev_is_missing(rev) && untouched.is_none() {
+        rev = sc.version.clone()
+    }
+    rev
+}
+
+priv fn wn_record_complock_entry(
+    mut seen: Map<str, str>,
+    mut installed_packs: Vec<(str, str)>,
+    mod_id: str,
+    rev_str: str,
+) {
+    if !seen.contains(mod_id) {
+        seen.insert(mod_id.clone(), rev_str.clone())
+        installed_packs.push((mod_id.clone(), rev_str.clone()))
+    }
+}
+
+priv fn wn_scan_unmanaged_complock(
+    vpks: [shiv_core.InstalledVpk],
+    all_paks: [(str, shiv_core.Pak)],
+    mut seen: Map<str, str>,
+    mut installed_packs: Vec<(str, str)>,
+) needs { std.sys.Fs } {
+    for j in 0u64..vpks.len() {
+        let .Some((matched_id, pk)) = find_matching_complock_pak(vpks[j].file, all_paks, .None) else { continue }
+        wn_record_complock_entry(mut seen, mut installed_packs, matched_id, shiv_core.complock_revision(pk))
+    }
+}
+
+priv fn wn_inspect_mod_builder_flags(
+    im: shiv_core.InstalledMod,
+) -> (bool, bool, bool) needs { std.sys.Fs } {
+    if im.vpks.is_empty() { return (false, false, false) }
+    match shiv_core.complock_inspect_vpk(im.vpks[0].file, im.sidecar).builder_pak {
+        .Some(.HpBars { custom: true }) => (true, false, true)
+        .Some(.Hitsound) => (false, true, false)
+        _ => (false, false, false)
+    }
+}
+
+priv fn wn_is_complock_sidecar_id(mod_id: str) -> bool {
+    mod_id.starts_with(shiv_core.COMPLOCK_MOD_PREFIX) || shiv_core.is_legacy_complock_id(mod_id)
+}
+
+priv fn wn_process_installed_complock(
+    im: shiv_core.InstalledMod,
+    load: shiv_core.PackLoad,
+    all_paks: [(str, shiv_core.Pak)],
+    mut seen: Map<str, str>,
+    mut installed_packs: Vec<(str, str)>,
+) -> (bool, bool, u64) needs { std.sys.Fs } {
+    let (builder_hpbars, builder_hitsound, insp_custom_hp) = wn_inspect_mod_builder_flags(im)
+    let update_count = 0u64
+    let scan_unmanaged = match im.sidecar { .None => true, .Some(sc) => sc.mod_id.starts_with("local:") }
+    if im.sidecar is .Some(sc) {
+        if sc.mod_id == shiv_core.COMPLOCK_LEGACY_HPBAR_ID { builder_hpbars = true }
+        if sc.mod_id == shiv_core.COMPLOCK_LEGACY_HITSOUND_ID { builder_hitsound = true }
+        if wn_is_complock_sidecar_id(sc.mod_id) {
+            let untouched = shiv_core.files_untouched(im)
+            let rev = wn_resolve_sidecar_rev(im, sc, untouched, all_paks)
+            let is_custom_hp = sc.mod_id == "complock-hpbars" && (rev == .Some("custom") || insp_custom_hp)
+            if sc.mod_id == "complock-hpbars" && rev == .Some("custom") { builder_hpbars = true }
+            wn_record_complock_entry(mut seen, mut installed_packs, sc.mod_id.clone(), rev.clone() ?? "")
+            if !is_custom_hp && (shiv_core.drift_state(untouched, rev, load.published(sc.mod_id)) is .UpdateAvailable) {
+                update_count = 1u64
+            }
+        }
+    }
+    if scan_unmanaged {
+        wn_scan_unmanaged_complock(im.vpks.view_of(), all_paks, mut seen, mut installed_packs)
+    }
+    (builder_hpbars, builder_hitsound, update_count)
+}
+
 pub fn collect_complock_pack_status(
     ctx: WorkerContext,
     load: shiv_core.PackLoad,
@@ -57,80 +167,18 @@ pub fn collect_complock_pack_status(
     let builder_hitsound = false
     let can_restore = false
     let update_count = 0u64
-    if worker_resolve_paths(ctx) is .Ok(paths) {
-        can_restore = shiv_core.is_regular_file(shiv_core.perf_original_backup_path(paths))
-        if (try shiv_core.list_mods_across_shards(paths.addons)) is .Ok(installed) {
-            for i in 0u64..installed.len() {
-                let im = installed[i]
-                let insp_is_custom_hp = false
-                if !im.vpks.is_empty() {
-                    match shiv_core.complock_inspect_vpk(im.vpks[0].file, im.sidecar).builder_pak {
-                        .Some(.HpBars { custom: true }) => {
-                            builder_hpbars = true
-                            insp_is_custom_hp = true
-                        }
-                        .Some(.Hitsound) => builder_hitsound = true
-                        _ => {}
-                    }
-                }
-                let scan_unmanaged = match im.sidecar {
-                    .None => true
-                    .Some(sc) => sc.mod_id.starts_with("local:")
-                }
-                if im.sidecar is .Some(sc) {
-                    if sc.mod_id == shiv_core.COMPLOCK_LEGACY_HPBAR_ID { builder_hpbars = true }
-                    if sc.mod_id == shiv_core.COMPLOCK_LEGACY_HITSOUND_ID { builder_hitsound = true }
-                    if sc.mod_id.starts_with(shiv_core.COMPLOCK_MOD_PREFIX) || shiv_core.is_legacy_complock_id(sc.mod_id) {
-                        let untouched = shiv_core.files_untouched(im)
-                        let rev: Option<str> = if untouched == .Some(true) { sc.version.clone() } else { .None }
-                        if rev.is_none() || (rev is .Some(rv) && rv.is_empty()) {
-                            for j in 0u64..im.vpks.len() {
-                                if !im.vpks[j].enabled { continue }
-                                if find_matching_complock_pak(im.vpks[j].file, all_paks.view_of(), .Some(sc.mod_id.clone())) is .Some((_, pk)) {
-                                    rev = .Some(shiv_core.complock_revision(pk))
-                                    break
-                                }
-                            }
-                        }
-                        if rev.is_none() || (rev is .Some(rv) && rv.is_empty()) {
-                            for j in 0u64..im.vpks.len() {
-                                if im.vpks[j].enabled { continue }
-                                if find_matching_complock_pak(im.vpks[j].file, all_paks.view_of(), .Some(sc.mod_id.clone())) is .Some((_, pk)) {
-                                    rev = .Some(shiv_core.complock_revision(pk))
-                                    break
-                                }
-                            }
-                        }
-                        if (rev.is_none() || (rev is .Some(rv) && rv.is_empty())) && untouched.is_none() {
-                            rev = sc.version.clone()
-                        }
-                        if sc.mod_id == "complock-hpbars" && rev == .Some("custom") {
-                            builder_hpbars = true
-                        }
-                        let rev_str = rev.clone() ?? ""
-                        if !seen.contains(sc.mod_id) {
-                            seen.insert(sc.mod_id.clone(), rev_str.clone())
-                            installed_packs.push((sc.mod_id.clone(), rev_str))
-                        }
-                        let is_custom_hp = sc.mod_id == "complock-hpbars" && (rev == .Some("custom") || insp_is_custom_hp)
-                        if !is_custom_hp && (shiv_core.drift_state(untouched, rev, load.published(sc.mod_id)) is .UpdateAvailable) {
-                            update_count += 1u64
-                        }
-                    }
-                }
-                if scan_unmanaged {
-                    for j in 0u64..im.vpks.len() {
-                        if find_matching_complock_pak(im.vpks[j].file, all_paks.view_of(), .None) is .Some((matched_id, pk)) {
-                            if !seen.contains(matched_id) {
-                                let rev_str = shiv_core.complock_revision(pk)
-                                seen.insert(matched_id.clone(), rev_str.clone())
-                                installed_packs.push((matched_id, rev_str))
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let .Ok(paths) = worker_resolve_paths(ctx) else {
+        return (installed_packs, builder_hpbars, builder_hitsound, can_restore, update_count)
+    }
+    can_restore = shiv_core.is_regular_file(shiv_core.perf_original_backup_path(paths))
+    let .Ok(installed) = (try shiv_core.list_mods_across_shards(paths.addons)) else {
+        return (installed_packs, builder_hpbars, builder_hitsound, can_restore, update_count)
+    }
+    for i in 0u64..installed.len() {
+        let (hb, hs, upd) = wn_process_installed_complock(installed[i], load, all_paks.view_of(), mut seen, mut installed_packs)
+        builder_hpbars = builder_hpbars || hb
+        builder_hitsound = builder_hitsound || hs
+        update_count += upd
     }
     (installed_packs, builder_hpbars, builder_hitsound, can_restore, update_count)
 }
@@ -306,6 +354,101 @@ pub fn exec_fetch_complock(ctx: WorkerContext, state: WorkerState, emit: |move W
     emit(.CompLockLoaded { version: ver.clone(), latest: ver, can_restore, diff: state.staged_complock_diff.clone(), notice: .Some(note) })
 }
 
+priv fn wn_remove_staged_warn(staged: str, emit: |move WorkerEvent| -> ()) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(staged)) is .Err(re) {
+        emit(.ActivityAdded { level: .Warn, message: "Cleanup failed for $staged: ${re.kind.message()}" })
+    }
+}
+
+priv fn wn_verify_sha256_sums(
+    release: shiv_api.Release,
+    asset_name: str,
+    ua: str,
+    bytes: [u8],
+    staged: str,
+    emit: |move WorkerEvent| -> (),
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(sums_asset) = release.asset("SHA256SUMS.txt") else { return true }
+    let .Ok(sums_txt) = (try shiv_api.release_asset_text(sums_asset.url, ua, 65_536u64)) else { return true }
+    let lines = sums_txt.lines()
+    for i in 0u64..lines.len() {
+        if !lines[i].contains(asset_name) { continue }
+        if (try shiv_api.verify_sha256(lines[i], bytes)) is .Err(e) {
+            wn_remove_staged_warn(staged, emit)
+            emit(.ErrorToast { context: "Self-update", detail: "SHA-256 verification failed: ${e.describe()}" })
+            return false
+        }
+        break
+    }
+    true
+}
+
+priv fn wn_download_and_swap_release(
+    release: shiv_api.Release,
+    latest_ver: str,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+    let target = shiv_app.detect_update_target()
+    if shiv_app.managed_channel_message(target) is .Some(guidance) {
+        emit(.ErrorToast { context: "Self-update", detail: guidance })
+        return
+    }
+    let .Swap(target_path) = target else {
+        emit(.ErrorToast { context: "Self-update", detail: "automatic swap is not supported for this install channel" })
+        return
+    }
+    let .Some(asset_kind) = shiv_app.asset_for_target(target) else {
+        emit(.ErrorToast { context: "Self-update", detail: "automatic swap is not supported for this install channel" })
+        return
+    }
+    let ua = "shiv/${ctx.app_version}"
+    let asset_name = asset_kind.file_name(latest_ver)
+    let sig_name = "$asset_name.minisig"
+    let .Some(bin_asset) = release.asset(asset_name) else {
+        emit(.ErrorToast { context: "Self-update", detail: "release ${release.tag} is missing asset $asset_name" })
+        return
+    }
+    let .Some(sig_asset) = release.asset(sig_name) else {
+        emit(.ErrorToast { context: "Self-update", detail: "release ${release.tag} is missing signature $sig_name" })
+        return
+    }
+    let signature = match (try shiv_api.asset_signature(sig_asset.url)) {
+        .Ok(s) => s
+        .Err(e) => {
+            emit(.ErrorToast { context: "Self-update", detail: "failed to fetch signature: ${worker_format_api_error(e)}" })
+            return
+        }
+    }
+    let (staged, _) = shiv_app.update_swap_siblings(target_path)
+    if worker_download_stream_to_file(bin_asset.url, staged, ua, 512u64 * 1024u64 * 1024u64, ctx.allow_http) is .Err(msg) {
+        emit(.ErrorToast { context: "Self-update", detail: "download failed: $msg" })
+        return
+    }
+    let bytes = match (try shiv_core.read_regular_bytes_limited(staged, 512u64 * 1024u64 * 1024u64)) {
+        .Ok(b) => b
+        .Err(e) => {
+            wn_remove_staged_warn(staged, emit)
+            emit(.ErrorToast { context: "Self-update", detail: "could not read staged binary: ${e.message()}" })
+            return
+        }
+    }
+    emit(.SelfUpdateVerifying { version: release.tag.clone() })
+    if (try shiv_api.verify_release_signature_bytes(shiv_api.UPDATE_PUBLIC_KEY, signature, bytes.view_of())) is .Err(e) {
+        wn_remove_staged_warn(staged, emit)
+        emit(.ErrorToast { context: "Self-update", detail: "Minisign verification failed: ${e.describe()}" })
+        return
+    }
+    if !wn_verify_sha256_sums(release, asset_name, ua, bytes.view_of(), staged, emit) { return }
+    match (try shiv_app.swap_binary(staged, target_path)) {
+        .Ok(()) => {
+            emit(.SelfUpdateReady { version: .Some(release.tag.clone()), notes: release.notes.clone(), ready_to_restart: true, up_to_date: false, error: .None })
+            emit(.ActivityAdded { level: .Ok, message: "Updated Shiv to ${release.tag}. Restart to finish." })
+        }
+        .Err(_) => emit(.ErrorToast { context: "Self-update", detail: "failed to swap binary at $target_path" })
+    }
+}
+
 pub fn exec_self_update(apply: bool, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
     match (try shiv_api.latest_release_cached(.None)) {
         .Ok(.Modified { release, .. }) => {
@@ -319,85 +462,7 @@ pub fn exec_self_update(apply: bool, ctx: WorkerContext, emit: |move WorkerEvent
                 emit(.SelfUpdateReady { version: .Some(release.tag), notes: release.notes, ready_to_restart: false, up_to_date: false, error: .None })
                 return
             }
-            let target = shiv_app.detect_update_target()
-            if shiv_app.managed_channel_message(target) is .Some(guidance) {
-                emit(.ErrorToast { context: "Self-update", detail: guidance })
-                return
-            }
-            let .Swap(target_path) = target else {
-                emit(.ErrorToast { context: "Self-update", detail: "automatic swap is not supported for this install channel" })
-                return
-            }
-            let .Some(asset_kind) = shiv_app.asset_for_target(target) else {
-                emit(.ErrorToast { context: "Self-update", detail: "automatic swap is not supported for this install channel" })
-                return
-            }
-            let ua = "shiv/${ctx.app_version}"
-            let asset_name = asset_kind.file_name(latest_ver)
-            let sig_name = "$asset_name.minisig"
-            let .Some(bin_asset) = release.asset(asset_name) else {
-                emit(.ErrorToast { context: "Self-update", detail: "release ${release.tag} is missing asset $asset_name" })
-                return
-            }
-            let .Some(sig_asset) = release.asset(sig_name) else {
-                emit(.ErrorToast { context: "Self-update", detail: "release ${release.tag} is missing signature $sig_name" })
-                return
-            }
-            let signature = match (try shiv_api.asset_signature(sig_asset.url)) {
-                .Ok(s) => s
-                .Err(e) => {
-                    emit(.ErrorToast { context: "Self-update", detail: "failed to fetch signature: ${worker_format_api_error(e)}" })
-                    return
-                }
-            }
-            // Stream release binary directly to staged file on disk (bounded RAM, no 60s cap).
-            let (staged, _) = shiv_app.update_swap_siblings(target_path)
-            if worker_download_stream_to_file(bin_asset.url, staged, ua, 512u64 * 1024u64 * 1024u64, ctx.allow_http) is .Err(msg) {
-                emit(.ErrorToast { context: "Self-update", detail: "download failed: $msg" })
-                return
-            }
-            let bytes = match (try shiv_core.read_regular_bytes_limited(staged, 512u64 * 1024u64 * 1024u64)) {
-                .Ok(b) => b
-                .Err(e) => {
-                    if (try std.sys.Fs.remove(staged)) is .Err(re) {
-                        emit(.ActivityAdded { level: .Warn, message: "Cleanup failed for $staged: ${re.kind.message()}" })
-                    }
-                    emit(.ErrorToast { context: "Self-update", detail: "could not read staged binary: ${e.message()}" })
-                    return
-                }
-            }
-            emit(.SelfUpdateVerifying { version: release.tag.clone() })
-            if (try shiv_api.verify_release_signature_bytes(shiv_api.UPDATE_PUBLIC_KEY, signature, bytes.view_of())) is .Err(e) {
-                if (try std.sys.Fs.remove(staged)) is .Err(re) {
-                    emit(.ActivityAdded { level: .Warn, message: "Cleanup failed for $staged: ${re.kind.message()}" })
-                }
-                emit(.ErrorToast { context: "Self-update", detail: "Minisign verification failed: ${e.describe()}" })
-                return
-            }
-            if release.asset("SHA256SUMS.txt") is .Some(sums_asset) {
-                if (try shiv_api.release_asset_text(sums_asset.url, ua, 65_536u64)) is .Ok(sums_txt) {
-                    let lines = sums_txt.lines()
-                    for i in 0u64..lines.len() {
-                        if lines[i].contains(asset_name) {
-                            if (try shiv_api.verify_sha256(lines[i], bytes.view_of())) is .Err(e) {
-                                if (try std.sys.Fs.remove(staged)) is .Err(re) {
-                                    emit(.ActivityAdded { level: .Warn, message: "Cleanup failed for $staged: ${re.kind.message()}" })
-                                }
-                                emit(.ErrorToast { context: "Self-update", detail: "SHA-256 verification failed: ${e.describe()}" })
-                                return
-                            }
-                            break
-                        }
-                    }
-                }
-            }
-            match (try shiv_app.swap_binary(staged, target_path)) {
-                .Ok(()) => {
-                    emit(.SelfUpdateReady { version: .Some(release.tag.clone()), notes: release.notes, ready_to_restart: true, up_to_date: false, error: .None })
-                    emit(.ActivityAdded { level: .Ok, message: "Updated Shiv to ${release.tag}. Restart to finish." })
-                }
-                .Err(_) => emit(.ErrorToast { context: "Self-update", detail: "failed to swap binary at $target_path" })
-            }
+            wn_download_and_swap_release(release, latest_ver, ctx, emit)
         }
         .Ok(.NotModified) => {
             if apply {
@@ -417,6 +482,81 @@ pub fn exec_self_update(apply: bool, ctx: WorkerContext, emit: |move WorkerEvent
     }
 }
 
+priv fn wn_record_native_downloads(
+    nsc: shiv_api.NativeSourceClient,
+    desc: shiv_api.SourceDescriptor,
+    l: shiv_api.NativeListing,
+    mid: str,
+    mut native_downloads: Map<str, Vec<shiv_api.DownloadFile>>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(rel) = l.release else { return }
+    let dls: Vec<shiv_api.DownloadFile> = []
+    for k in 0u64..rel.artifacts.len() {
+        let art = rel.artifacts[k]
+        if (try nsc.resolve_artifact_url(desc, art)) is .Ok(aurl) {
+            dls.push(shiv_api.DownloadFile {
+                url: aurl
+                name: art.filename.clone()
+                size: art.size
+                md5_checksum: .None
+            })
+        }
+    }
+    if !dls.is_empty() {
+        native_downloads.insert(mid.clone(), dls)
+    }
+}
+
+priv fn wn_merge_one_registry(
+    nsc: shiv_api.NativeSourceClient,
+    src: shiv_core.AddedSource,
+    mut seen: Set<str>,
+    mut mods: Vec<shiv_api.ModDto>,
+    mut native_downloads: Map<str, Vec<shiv_api.DownloadFile>>,
+    emit: |move WorkerEvent| -> (),
+) -> u64 needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let desc = match (try nsc.fetch_descriptor(src.descriptor_url)) {
+        .Ok(d) => d
+        .Err(e) => {
+            emit(.ActivityAdded { level: .Warn, message: "Registry '${src.name}' descriptor failed: ${worker_format_api_error(e)}" })
+            return 0u64
+        }
+    }
+    if (try desc.verify_origins()) is .Err(e) {
+        emit(.ActivityAdded { level: .Warn, message: "Registry '${src.name}' origin check failed: ${e.describe()}" })
+        return 0u64
+    }
+    let listings = match (try nsc.fetch_catalog(desc)) {
+        .Ok(ls) => ls
+        .Err(e) => {
+            emit(.ActivityAdded { level: .Warn, message: "Registry '${src.name}' catalog failed: ${worker_format_api_error(e)}" })
+            return 0u64
+        }
+    }
+    let added = 0u64
+    for j in 0u64..listings.len() {
+        let l = listings[j]
+        let mid = src.mod_id_of(l.id)
+        wn_record_native_downloads(nsc, desc, l, mid.clone(), mut native_downloads)
+        if !seen.insert(mid.clone()) { continue }
+        mods.push(shiv_api.ModDto {
+            remote_id: l.id.clone()
+            id: mid
+            name: l.title.clone()
+            description: l.description.clone()
+            remote_url: l.homepage_url.clone()
+            category: l.content_type.clone()
+            author: l.author.clone()
+            hero: l.hero.clone()
+            thumbnail_url: l.thumbnail_url()
+            is_nsfw: l.nsfw ?? false
+            downloadable: l.installable()
+        })
+        added += 1u64
+    }
+    added
+}
+
 /// Merge listings from enabled custom `dmm-source` registries into `mods`, recording resolved
 /// artifact downloads in `native_downloads` and deduplicating by `id`.
 pub fn merge_custom_registries(
@@ -434,68 +574,13 @@ pub fn merge_custom_registries(
         }
     }
     let seen: Set<str> = Set.new()
-    for i in 0u64..mods.len() {
-        let _ = seen.insert(mods[i].id.clone())
-    }
+    for i in 0u64..mods.len() { let _ = seen.insert(mods[i].id.clone()) }
     let added = 0u64
     let nsc = shiv_api.NativeSourceClient.new(ctx.allow_http)
     for i in 0u64..reg.sources.len() {
         let src = reg.sources[i]
         if !src.enabled { continue }
-        let desc = match (try nsc.fetch_descriptor(src.descriptor_url)) {
-            .Ok(d) => d
-            .Err(e) => {
-                emit(.ActivityAdded { level: .Warn, message: "Registry '${src.name}' descriptor failed: ${worker_format_api_error(e)}" })
-                continue
-            }
-        }
-        if (try desc.verify_origins()) is .Err(e) {
-            emit(.ActivityAdded { level: .Warn, message: "Registry '${src.name}' origin check failed: ${e.describe()}" })
-            continue
-        }
-        let listings = match (try nsc.fetch_catalog(desc)) {
-            .Ok(ls) => ls
-            .Err(e) => {
-                emit(.ActivityAdded { level: .Warn, message: "Registry '${src.name}' catalog failed: ${worker_format_api_error(e)}" })
-                continue
-            }
-        }
-        for j in 0u64..listings.len() {
-            let l = listings[j]
-            let mid = src.mod_id_of(l.id)
-            if l.release is .Some(rel) {
-                let dls: Vec<shiv_api.DownloadFile> = []
-                for k in 0u64..rel.artifacts.len() {
-                    let art = rel.artifacts[k]
-                    if (try nsc.resolve_artifact_url(desc, art)) is .Ok(aurl) {
-                        dls.push(shiv_api.DownloadFile {
-                            url: aurl
-                            name: art.filename.clone()
-                            size: art.size
-                            md5_checksum: .None
-                        })
-                    }
-                }
-                if !dls.is_empty() {
-                    native_downloads.insert(mid.clone(), dls)
-                }
-            }
-            if !seen.insert(mid.clone()) { continue }
-            mods.push(shiv_api.ModDto {
-                remote_id: l.id.clone()
-                id: mid
-                name: l.title.clone()
-                description: l.description.clone()
-                remote_url: l.homepage_url.clone()
-                category: l.content_type.clone()
-                author: l.author.clone()
-                hero: l.hero.clone()
-                thumbnail_url: l.thumbnail_url()
-                is_nsfw: l.nsfw ?? false
-                downloadable: l.installable()
-            })
-            added += 1u64
-        }
+        added += wn_merge_one_registry(nsc, src, mut seen, mut mods, mut native_downloads, emit)
     }
     added
 }
