@@ -1,6 +1,39 @@
 /// Installed mods, bulk actions, load-order reorder, conflicts, editing, linking, and reveal handlers.
 namespace shiv_ui
 
+priv fn installed_source_display(raw: Option<str>, managed: bool, is_complock: bool) -> str {
+    if is_complock { return "CompLock" }
+    match raw {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                if managed { "Local" } else { "Unmanaged" }
+            } else {
+                match shiv_core.ascii_lower(trimmed) {
+                    "gamebanana" => "GameBanana"
+                    "complock" => "CompLock"
+                    "registry" => "Registry"
+                    "local" => "Local"
+                    _ => trimmed.clone()
+                }
+            }
+        }
+        .None => if managed { "Local" } else { "Unmanaged" }
+    }
+}
+
+priv fn installed_shard_of_path(path: str) -> u32 {
+    let .Some(parent) = shiv_core.path_parent(path) else { return 1u32 }
+    let dir_name = shiv_core.path_basename(parent)
+    if !dir_name.starts_with("addons") || dir_name.len() <= 6u64 { return 1u32 }
+    let suffix = dir_name[6u64..dir_name.len()]
+    let parsed_opt: Option<u64> = try std.num.parse_u64(suffix)
+    match parsed_opt {
+        .Some(n) if n >= 2u64 && n <= 10u64 => n.to_u32()
+        _ => 1u32
+    }
+}
+
 /// Collect installed mod entries grouped by sidecar across all shards (`addons` + `addons2..=10`).
 pub fn worker_collect_installed_entries(addons: str) -> Result<Vec<InstalledEntry>, str> needs { std.sys.Fs } {
     let imods = try { shiv_core.list_mods_across_shards(addons)? } catch { e => return .Err(e.message()) }
@@ -10,56 +43,128 @@ pub fn worker_collect_installed_entries(addons: str) -> Result<Vec<InstalledEntr
         if im.vpks.is_empty() { continue }
         let first_vpk = im.vpks[0]
         let base = shiv_core.path_basename(first_vpk.file)
+        let sdir = shiv_core.shard_dir_of(addons, im)
         let total_size: u64 = 0u64
+        let pak_numbers: Vec<u32> = []
+        let vpk_names: Vec<str> = []
+        let enabled_cnt: u64 = 0u64
+        let disabled_cnt: u64 = 0u64
         for j in 0u64..im.vpks.len() {
-            if (try std.sys.Fs.stat(im.vpks[j].file)) is .Ok(st) {
+            let v = im.vpks[j]
+            if v.enabled { enabled_cnt += 1u64 } else { disabled_cnt += 1u64 }
+            if v.pak is .Some(pn) && !pak_numbers.contains(pn) {
+                pak_numbers.push(pn)
+            }
+            let en = shiv_core.vpk_enabled_basename(v.file)
+            if !vpk_names.contains(en) {
+                vpk_names.push(en)
+            }
+            if (try std.sys.Fs.stat(v.file)) is .Ok(st) {
                 total_size += st.len
             }
-            for c in im.vpks[j].chunks {
+            for c in v.chunks {
                 if (try std.sys.Fs.stat(c)) is .Ok(st) {
                     total_size += st.len
                 }
             }
         }
-        let pak_slot: u32 = match first_vpk.pak {
-            .Some(p) => p
-            .None => im.load_position()
+        pak_numbers.sort()
+        let pak_slot: u32 = if !pak_numbers.is_empty() {
+            pak_numbers[0u64]
+        } else {
+            match first_vpk.pak {
+                .Some(p) => p
+                .None => im.load_position()
+            }
         }
         let enabled = im.is_enabled()
-        let (mod_id, name, version, hero, category, locked, notes, conflict_count) = match im.sidecar {
+        let partly_enabled = enabled_cnt > 0u64 && disabled_cnt > 0u64
+        let managed = im.sidecar.is_some()
+        let insp = shiv_core.complock_inspect_vpk(first_vpk.file, im.sidecar)
+        let (mod_id, name, version, latest_version, hero, category, locked, notes, conflict_count, thumb_url, nsfw, unverified, source_raw) = match im.sidecar {
             .Some(sc) => {
                 let cc: u64 = match sc.hero {
                     .Some(h) => shiv_core.sidecar_conflicts(imods.view_of(), sc.mod_id, h, sc.category).len()
                     .None => 0u64
                 }
+                let ver = sc.version.clone() ?? "local"
+                let latest_opt: Option<str> = match sc.version_label {
+                    .Some(vl) if !vl.trim().is_empty() && vl != ver => .Some(vl.clone())
+                    _ => .None
+                }
                 (
                     sc.mod_id.clone(),
                     if sc.name.is_empty() { base.clone() } else { sc.name.clone() },
-                    sc.version.clone() ?? "local",
+                    ver,
+                    latest_opt,
                     sc.hero.clone() ?? "",
                     sc.category.clone() ?? "Mods",
                     sc.position_locked ?? false,
                     sc.notes.clone() ?? "",
                     cc,
+                    sc.thumbnail_url.clone(),
+                    sc.nsfw ?? false,
+                    sc.unverified ?? false,
+                    sc.source.clone(),
                 )
             }
-            .None => ("file:${shiv_core.vpk_enabled_basename(first_vpk.file)}", base.clone(), "local", "", "Mods", false, "", 0u64)
+            .None => (
+                "file:${shiv_core.vpk_enabled_basename(first_vpk.file)}",
+                base.clone(),
+                "local",
+                Option<str>.None,
+                "",
+                "Mods",
+                false,
+                "",
+                0u64,
+                Option<str>.None,
+                false,
+                false,
+                Option<str>.None,
+            )
+        }
+        let is_complock = shiv_core.is_legacy_complock_id(mod_id)
+            || mod_id.starts_with("complock-")
+            || insp.identity.is_some()
+        let source_label = installed_source_display(source_raw, managed, is_complock)
+        let author = if is_complock { "CompLock" } else { "" }
+        let backup_opt: Option<shiv_core.ResetBackup> = if managed { shiv_core.latest_backup(sdir, mod_id) } else { .None }
+        let (can_restore, backup_version) = match backup_opt {
+            .Some(b) => (true, b.sidecar.version.clone())
+            .None => (false, Option<str>.None)
         }
         entries.push(InstalledEntry {
             mod_id
             name
             version
+            latest_version
             pak_slot: if pak_slot == std.u32.MAX { (i + 1u64).to_u32() } else { pak_slot }
             enabled
-            is_complock: shiv_core.is_legacy_complock_id(mod_id) || mod_id.starts_with("complock-")
+            is_complock
             hero
             category
             size_bytes: total_size
             position_locked: locked
             file_name: base
+            file_path: first_vpk.file.clone()
+            thumb_url
             conflict_count
             has_update: false
-            description: notes
+            description: notes.clone()
+            pak_numbers
+            vpks: vpk_names
+            shard: installed_shard_of_path(first_vpk.file)
+            managed
+            partly_enabled
+            author
+            source_label
+            notes
+            unverified
+            can_restore
+            backup_version
+            builder_pak: insp.builder_pak
+            nsfw
         })
     }
     .Ok(entries)
