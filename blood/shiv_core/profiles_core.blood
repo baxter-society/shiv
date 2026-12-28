@@ -402,7 +402,9 @@ priv fn legacy_migrate_with_permit(
     let root = legacy_root(paths)
     let was_link = is_symlink_path(paths.addons)
     let linked_id: Option<str> = if was_link { legacy_active_id(paths) } else { .None }
-    if was_link { let _ = try std.sys.Fs.remove(paths.addons) }
+    if was_link {
+        std.sys.Fs.remove(paths.addons) catch { e => fail .Io { path: paths.addons.clone(), detail: e.kind.message() } }
+    }
     ensure_dir(paths.addons) catch { e => fail .Io { path: paths.addons.clone(), detail: e.message() } }
     let state = match permit {
         .Some(p) => legacy_migrate_locked(paths, root, was_link, linked_id, p)?
@@ -413,7 +415,9 @@ priv fn legacy_migrate_with_permit(
             r?
         }
     }
-    if path_exists(root) { let _ = try remove_dir_all_readonly(root) }
+    if path_exists(root) {
+        let _ = remove_dir_all_quiet(root)
+    }
     state
 }
 
@@ -497,22 +501,13 @@ pub fn save_active_gameinfo(
 priv fn apply_target_gameinfo(paths: GamePaths, target_id: str) -> () needs { std.sys.Fs } fails { ProfileError } {
     let orig_path = "${paths.gameinfo}.shiv-orig"
     if !is_file_path(paths.gameinfo) || !is_file_path(orig_path) { return () }
-    let orig_txt_opt: Option<str> = try std.sys.Fs.read_text(orig_path)
-    let .Some(orig_txt) = orig_txt_opt else { return () }
-    let doc = kv_parser.KvDocument.new()
-    if ((try doc.load_from_string(orig_txt))) is .Err(_) { return () }
-    if (load_profile_gameinfo(paths, target_id)) is .Some(gi) {
-        for i in 0u64..gi.entries.len() {
-            let e = gi.entries[i]
-            if e.path.len() == 2u64 && e.path[0u64] == "ConVars" {
-                match e.value {
-                    .Some(v) => { let _ = try doc.set_convar(e.path[1u64], v) }
-                    .None => { let _ = try doc.remove_convar(e.path[1u64]) }
-                }
-            }
-        }
+    let entries: Vec<ConfigEntry> = match load_profile_gameinfo(paths, target_id) {
+        .Some(gi) => gi.entries
+        .None => []
     }
-    if ((try doc.serialize())) is .Ok(out) { let _ = try write_atomic(paths.gameinfo, std.bytes.of_str(out).view_of()) }
+    perf_apply_from_original(paths, entries.view_of()) catch {
+        e => fail .Io { path: paths.gameinfo.clone(), detail: e.message() },
+    }
 }
 
 // ============================================================================
@@ -702,7 +697,7 @@ priv fn recover_interrupted_switch(
             r?
         }
     }
-    let _ = try stamp_last_used(paths, resume_id, rfc3339_utc_now())
+    stamp_last_used(paths, resume_id, rfc3339_utc_now())?
     if state.active != resume_id {
         let next_state = state.clone()
         next_state.active = resume_id
@@ -928,7 +923,12 @@ pub fn profiles_delete(
         }
         state.order = kept
         store_write_state(paths, state)?
-        if ((try store_collect_all_referenced_blobs(paths))) is .Ok(refs) { let _ = try vault_gc(paths.citadel_dir(), refs) }
+        if ((try store_collect_all_referenced_blobs(paths))) is .Ok(refs) {
+            match (try vault_gc(paths.citadel_dir(), refs)) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
     }
     g.release()
     res?
@@ -955,10 +955,15 @@ pub fn profiles_switch_with_permit(
     let _ = capture_live_into_profile(paths, profiles.active, permit)?
     let mres = try materialize_profile(paths, id, permit)
     if mres is .Err(err) {
-        if path_exists(store_switching_sentinel(paths)) { let _ = try materialize_profile(paths, profiles.active, permit) }
+        if path_exists(store_switching_sentinel(paths)) {
+            match (try materialize_profile(paths, profiles.active, permit)) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
         fail err
     }
-    let _ = try stamp_last_used(paths, id, rfc3339_utc_now())
+    stamp_last_used(paths, id, rfc3339_utc_now())?
     let .Some(state) = store_read_state(paths)? else { fail .Unknown }
     state.active = id.clone()
     store_write_state(paths, state)?
@@ -1003,7 +1008,9 @@ pub fn profiles_set_mod_enabled(
                         if loc.mods[i].mod_id == mod_id { loc.mods[i].enabled = enabled }
                     }
                     ext.local = .Some(loc)
-                    if ((try doc.set_shiv_extension(ext))) is .Ok(_) { let _ = try store_write_profile_doc(paths, profile_id, doc) }
+                    if ((try doc.set_shiv_extension(ext))) is .Ok(_) {
+                        store_write_profile_doc(paths, profile_id, doc)?
+                    }
                 }
             }
         } else {
@@ -1423,7 +1430,7 @@ pub fn export_interchange_profile(
     }
     let tmp_dir = materialize_doc_into_temp(profile_citadel_dir(paths)?, store_read_profile_doc(paths, id)?)?
     let res = try interchange_export_into_with_extras(tmp_dir, dest, profile_name, profiles, crosshairs, remote_of)
-    let _ = try remove_dir_all_readonly(tmp_dir)
+    let _ = remove_dir_all_quiet(tmp_dir)
     match res { .Ok(report) => report, .Err(e) => fail .Interchange { err: e } }
 }
 

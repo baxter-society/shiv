@@ -145,12 +145,18 @@ priv fn try_sync_shard_mounts_for_addons(addons: str) needs { std.sys.Fs } {
         gameinfo
         autoexec: std.path.join(std.path.join(citadel, "cfg"), "autoexec.cfg")
     }
-    let _ = try sync_shard_mounts(gp)
+    let _ = match (try sync_shard_mounts(gp)) {
+        .Ok(changed) => changed
+        .Err(.NotFound { .. }) => false
+        .Err(.InvalidInput { .. }) => false
+        .Err(.TooLarge { .. }) => false
+        .Err(.Io { .. }) => false
+    }
 }
 
 priv fn cleanup_placed(files: [str]) needs { std.sys.Fs } {
     for i in 0u64..files.len() {
-        let _ = try remove_file_if_exists(files[i])
+        let _ = remove_file_quiet(files[i])
     }
 }
 
@@ -171,7 +177,7 @@ pub fn install_from_path(
         e => fail .Io { path: stage.clone(), detail: e.message() },
     }
     let res = try extract_and_place(addons, source_path, stage, meta, limits, permit)
-    let _ = try remove_dir_all_readonly(stage)
+    let _ = remove_dir_all_quiet(stage)
     match res {
         .Ok(r) => r
         .Err(e) => fail e
@@ -235,20 +241,92 @@ pub fn replace_installed_mod(
     let vpk_paths = match ext_res {
         .Ok(v) => v
         .Err(e) => {
-            let _ = try remove_dir_all_readonly(stage)
+            let _ = remove_dir_all_quiet(stage)
             fail e
         }
     }
     let groups = group_extracted_vpks(vpk_paths.view_of())
 
-    // Preserve old pak slots when group count matches; otherwise remove old and place fresh.
+    // Preserve old pak slots when group count matches; otherwise preserve metadata and re-place safely.
     let res = if groups.len() == old_sc.vpks.len() {
         try replace_in_same_slots(addons, target_dir, found_shard, old_sc, groups.view_of(), meta, permit)
     } else {
-        let _ = try uninstall_mod(addons, mod_id, permit)
-        try place_vpk_groups(addons, groups.view_of(), meta, permit)
+        let prev_vpks = list_addons(target_dir) catch {
+            e => {
+                let _ = remove_dir_all_quiet(stage)
+                fail .Addons { err: e }
+            }
+        }
+        let all_disabled = !old_sc.vpks.is_empty()
+        for i in 0u64..old_sc.vpks.len() {
+            for j in 0u64..prev_vpks.len() {
+                if vpk_enabled_basename(prev_vpks[j].file) == old_sc.vpks[i] && prev_vpks[j].enabled {
+                    all_disabled = false
+                }
+            }
+        }
+        let merged_meta = InstallMeta {
+            mod_id: meta.mod_id.clone()
+            name: meta.name.clone()
+            version: meta.version.clone()
+            version_label: meta.version_label.clone()
+            thumbnail_url: meta.thumbnail_url.clone()
+            nsfw: meta.nsfw
+            hero: meta.hero.clone()
+            category: meta.category.clone()
+            notes: if meta.notes.is_some() { meta.notes.clone() } else { old_sc.notes.clone() }
+            source: if meta.source.is_some() { meta.source.clone() } else { old_sc.source.clone() }
+            unverified: meta.unverified
+            files: meta.files.clone()
+            position_locked: if meta.position_locked.is_some() { meta.position_locked } else { old_sc.position_locked }
+        }
+        let placed_res = try place_vpk_groups(addons, groups.view_of(), merged_meta, permit)
+        match placed_res {
+            .Ok(placed) => {
+                let old_owned: Vec<InstalledVpk> = []
+                for i in 0u64..old_sc.vpks.len() {
+                    for j in 0u64..prev_vpks.len() {
+                        if vpk_enabled_basename(prev_vpks[j].file) == old_sc.vpks[i] {
+                            old_owned.push(prev_vpks[j].clone())
+                        }
+                    }
+                }
+                for i in 0u64..old_owned.len() {
+                    let _ = remove_file_quiet(old_owned[i].file)
+                    for k in 0u64..old_owned[i].chunks.len() {
+                        let _ = remove_file_quiet(old_owned[i].chunks[k])
+                    }
+                }
+                if placed.placed_dir != target_dir {
+                    sidecar_remove(target_dir, mod_id) catch {
+                        e => {
+                            let _ = remove_dir_all_quiet(stage)
+                            fail .Sidecar { err: e }
+                        }
+                    }
+                }
+                if all_disabled {
+                    if (try list_addons(placed.placed_dir)) is .Ok(new_vpks) {
+                        for i in 0u64..placed.sidecar.vpks.len() {
+                            for j in 0u64..new_vpks.len() {
+                                if vpk_enabled_basename(new_vpks[j].file) == placed.sidecar.vpks[i] {
+                                    set_enabled(new_vpks[j], false) catch {
+                                        e => {
+                                            let _ = remove_dir_all_quiet(stage)
+                                            fail .Addons { err: e }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Result.Ok<InstallResult, InstallError>(placed)
+            }
+            .Err(e) => Result.Err<InstallResult, InstallError>(e)
+        }
     }
-    let _ = try remove_dir_all_readonly(stage)
+    let _ = remove_dir_all_quiet(stage)
     res?
 }
 
@@ -281,7 +359,10 @@ priv fn replace_in_same_slots(
     }
     if !old_owned.is_empty() {
         let old_mod = InstalledMod { sidecar: .Some(old_sc.clone()), vpks: old_owned }
-        let _ = try backup_mod_aside(target_dir, old_mod, permit)
+        match (try backup_mod_aside(target_dir, old_mod, permit)) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
     }
 
     let placed_files: Vec<str> = []
@@ -308,7 +389,7 @@ priv fn replace_in_same_slots(
                     if (split_vpk_name(ename)) is .Some(sp) {
                         if (parse_pak(sp.stem)) is .Some(cp) {
                             if cp.number == pp.number && (cp.kind is .Chunk { .. }) {
-                                let _ = try remove_file_if_exists(std.path.join(target_dir, ename))
+                                let _ = remove_file_quiet(std.path.join(target_dir, ename))
                             }
                         }
                     }
@@ -875,7 +956,7 @@ pub fn inspect_drop_file(
     let vpk_paths = match ext_res {
         .Ok(v) => v
         .Err(e) => {
-            let _ = try remove_dir_all_readonly(stage)
+            let _ = remove_dir_all_quiet(stage)
             fail e
         }
     }
@@ -889,7 +970,7 @@ pub fn inspect_drop_file(
             builder_pak = complock_inspect_vpk(vp, .None).builder_pak
         }
     }
-    let _ = try remove_dir_all_readonly(stage)
+    let _ = remove_dir_all_quiet(stage)
     Inspected {
         source: src_name
         name: stem

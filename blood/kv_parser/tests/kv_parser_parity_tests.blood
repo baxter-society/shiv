@@ -1,0 +1,254 @@
+namespace kv_parser
+
+// Extended behavioral parity tests covering edge cases from crates/kv-parser.
+
+priv fn parity_gameinfo() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("blood/kv_parser/tests/data/gameinfo.gi")?
+}
+
+priv fn parity_str_arr(items: [str]) -> KeyValuesValue {
+    let arr: Vec<KeyValuesValue> = []
+    for item in items {
+        arr.push(.String(item.clone()))
+    }
+    .Array(move arr)
+}
+
+test "tokenizer handles empty quoted strings, CRLF positions, and base directive" {
+    let t1 = Tokenizer.new("\"\" \"\"")
+    let tok1 = t1.tokenize()?
+    assert tok1.len() == 4
+    assert tok1[0].token_type is .String && tok1[0].value == ""
+    assert tok1[2].token_type is .String && tok1[2].value == ""
+
+    let t2 = Tokenizer.new("A\r\nB\r\nC")
+    let tok2 = t2.tokenize()?
+    assert tok2[0].line == 1 && tok2[0].column == 1
+    assert tok2[2].line == 2 && tok2[2].column == 1
+    assert tok2[4].line == 3 && tok2[4].column == 1
+
+    let t3 = Tokenizer.new("#base \"base.gi\"")
+    let tok3 = t3.tokenize()?
+    assert tok3[0].token_type is .Base && tok3[0].value == "base.gi"
+
+    let t4 = Tokenizer.new("#unknown \"x.gi\"")
+    assert (try t4.tokenize()) is .Err(.UnknownDirective { .. })
+}
+
+test "tokenizer escape mode off preserves raw backslashes" {
+    let t = Tokenizer.with_options("\"c:\\new\\test\"", false, true, true)
+    let ts = t.tokenize()?
+    assert ts[0].value == "c:\\new\\test"
+
+    let t2 = Tokenizer.new("\"line1\\nline2\\ttab\\\\end\\\"!\"")
+    let ts2 = t2.tokenize()?
+    assert ts2[0].value == "line1\nline2\ttab\\end\"!"
+}
+
+priv fn win_test_symbols(s: str) -> Option<bool> {
+    if s == "WIN32" || s == "WIN64" || s == "WINDOWS" || s == "PC" { .Some(true) }
+    else if s == "LINUX" || s == "OSX" || s == "POSIX" { .Some(false) }
+    else { .None }
+}
+
+test "conditions handle Valve platform flags and case sensitivity" {
+    assert evaluate_condition("[$$WIN32]", win_test_symbols)? == true
+    assert evaluate_condition("[!$$LINUX]", win_test_symbols)? == true
+    assert evaluate_condition("[$$LINUX]", win_test_symbols)? == false
+    assert evaluate_condition("[$$LINUX || $$OSX || $$WIN32]", win_test_symbols)? == true
+    assert evaluate_condition("[($$WIN32 || $$LINUX) && !$$OSX]", win_test_symbols)? == true
+    assert evaluate_condition("[$$WIN32 && $$LINUX]", win_test_symbols)? == false
+    assert evaluate_condition("[!!$$WIN32]", win_test_symbols)? == true
+    assert (try evaluate_condition("[$$WIN32 || $$UNKNOWN]", win_test_symbols)).is_err()
+}
+
+test "parser preserves CRLF, inline comments, and block comments verbatim" {
+    let text = "// header\r\n\"GameInfo\"\r\n{\r\n\t\"FileSystem\"\r\n\t{\r\n\t\t/* block */\r\n\t\t\"SearchPaths\"\r\n\t\t{\r\n\t\t\tGame\tcitadel/addons // mods\r\n\t\t\tGame\tcitadel\r\n\t\t}\r\n\t}\r\n}\r\n"
+    let parsed = Parser.parse_strict(text, ParseOptions.default())?
+    let out = Serializer.serialize_ast(parsed.ast)
+    assert out == text
+    let with_bom = "\u{FEFF}$text"
+    let src = SourceDocument.parse(with_bom, ParseOptions.default())?
+    assert !src.sites.is_empty()
+}
+
+test "diff generator handles nested add remove replace and stats" {
+    let a = KeyValuesObject.new()
+    let nested_a = KeyValuesObject.new()
+    nested_a.insert("keep", .String("same"))
+    nested_a.insert("mod", .String("old"))
+    nested_a.insert("gone", .String("bye"))
+    a.insert("Root", .Object(move nested_a))
+
+    let b = KeyValuesObject.new()
+    let nested_b = KeyValuesObject.new()
+    nested_b.insert("keep", .String("same"))
+    nested_b.insert("mod", .String("new"))
+    nested_b.insert("added", .Number(7.0))
+    b.insert("Root", .Object(move nested_b))
+
+    let diff = DiffGenerator.generate_diff(a, b)
+    let stats = DiffGenerator.get_stats(diff)
+    assert stats.added == 1
+    assert stats.modified == 1
+    assert stats.removed == 1
+    assert stats.total == 3
+
+    let patched = DiffApplicator.apply_to_data(a, diff)?
+    assert kv_objects_equal(patched, b)
+}
+
+test "diff is_patch_already_applied handles add replace and remove" {
+    let base_txt = "\"Root\"\n{\n\t\"A\"\t\"1\"\n\t\"B\"\t\"2\"\n}\n"
+    let add_diff = DocumentDiff {
+        changes: [DiffEntry { op: .Add, path: "Root.C", new_value: .Some(.String("3")) }],
+    }
+    assert !is_patch_already_applied(base_txt, add_diff)?
+    let p_add = Serializer.serialize_ast(DiffApplicator.apply_to_ast(Parser.parse(base_txt, ParseOptions.default())?.ast, add_diff)?)
+    assert is_patch_already_applied(p_add, add_diff)?
+
+    let rep_diff = DocumentDiff {
+        changes: [DiffEntry {
+            op: .Replace
+            path: "Root.A"
+            old_value: .Some(.String("1"))
+            new_value: .Some(.String("9"))
+        }],
+    }
+    assert !is_patch_already_applied(base_txt, rep_diff)?
+    let p_rep = Serializer.serialize_ast(DiffApplicator.apply_to_ast(Parser.parse(base_txt, ParseOptions.default())?.ast, rep_diff)?)
+    assert is_patch_already_applied(p_rep, rep_diff)?
+
+    let rem_diff = DocumentDiff {
+        changes: [DiffEntry { op: .Remove, path: "Root.B", old_value: .Some(.String("2")) }],
+    }
+    assert !is_patch_already_applied(base_txt, rem_diff)?
+    let p_rem = Serializer.serialize_ast(DiffApplicator.apply_to_ast(Parser.parse(base_txt, ParseOptions.default())?.ast, rem_diff)?)
+    assert is_patch_already_applied(p_rem, rem_diff)?
+}
+
+test "diff create_value_node handles empty and nested objects" {
+    let empty_node = DiffApplicator.create_value_node(.Object(KeyValuesObject.new()))?
+    assert empty_node is .Object(_)
+
+    let child = KeyValuesObject.new()
+    child.insert("K", .String("V"))
+    child.insert("N", .Number(42.0))
+    let obj_node = DiffApplicator.create_value_node(.Object(move child))?
+    let .Object(o_box) = obj_node else {
+        assert false
+        return
+    }
+    assert o_box.view().children.len() >= 2
+}
+
+test "diff removal leaves no orphaned blank lines and preserves comment indent" {
+    let input = "\"GameInfo\"\n{\n\t\"ConVars\"\n\t{\n\t\t\"a\"\t\"1\"\n\t\t\"b\"\t\"2\"\n\t\t\"c\"\t\"3\"\n\t}\n}\n"
+    let parsed = Parser.parse(input, ParseOptions.default())?
+    let rem = DocumentDiff {
+        changes: [DiffEntry { op: .Remove, path: "GameInfo.ConVars.b", old_value: .Some(.String("2")) }],
+    }
+    let out = Serializer.serialize_ast(DiffApplicator.apply_to_ast(parsed.ast, rem)?)
+    assert !out.contains("\"b\"")
+    assert out.contains("\"a\"")
+    assert out.contains("\"c\"")
+    assert !out.contains("\n\n\t\t\"c\"")
+
+    let add_cmt = DocumentDiff {
+        changes: [DiffEntry {
+            op: .Add
+            path: "GameInfo.ConVars.a"
+            comment: .Some("pinned")
+            comment_position: .Some(.Before)
+        }],
+    }
+    let out2 = Serializer.serialize_ast(DiffApplicator.apply_to_ast(Parser.parse(out, ParseOptions.default())?.ast, add_cmt)?)
+    assert out2.contains("// pinned")
+    assert out2.contains("\t// pinned")
+}
+
+test "diff apply_to_ast inserts object and array values" {
+    let input = "\"GameInfo\"\n{\n\t\"FileSystem\"\n\t{\n\t\t\"SearchPaths\"\n\t\t{\n\t\t\tGame\tcitadel\n\t\t\tGame\tcore\n\t\t}\n\t}\n}\n"
+    let parsed = Parser.parse(input, ParseOptions.default())?
+    let sub = KeyValuesObject.new()
+    sub.insert("fps_max", .String("240"))
+    let diff = DocumentDiff {
+        changes: [
+            DiffEntry { op: .Add, path: "GameInfo.ConVars", new_value: .Some(.Object(move sub)) },
+            DiffEntry {
+                op: .Replace
+                path: "GameInfo.FileSystem.SearchPaths.Game"
+                old_value: .Some(parity_str_arr(["citadel", "core"]))
+                new_value: .Some(parity_str_arr(["citadel/addons", "citadel/addons2", "citadel", "core"]))
+            },
+        ],
+    }
+    let out = Serializer.serialize_ast(DiffApplicator.apply_to_ast(parsed.ast, diff)?)
+    assert out.contains("ConVars")
+    assert out.contains("fps_max")
+    assert out.contains("citadel/addons2")
+}
+
+test "gameinfo document helpers manage overflow shard search paths and convars" {
+    let content = provide { std.sys.Host } { parity_gameinfo()? }
+    let doc = KvDocument.new()
+    doc.load_from_string(content)?
+
+    doc.set_search_paths_game([
+        "citadel/addons",
+        "citadel/addons2",
+        "citadel/addons3",
+        "citadel",
+        "core",
+    ])?
+    doc.set_convar("r_shadows", "0")?
+    doc.set_convar("fps_max", "0")?
+    assert doc.remove_convar("fps_max")?
+    assert doc.convar("fps_max") is .None
+    assert doc.convar("r_shadows") is .Some("0")
+
+    let ser = doc.serialize()?
+    let doc2 = KvDocument.new()
+    doc2.load_from_string(ser)?
+    let sp = doc2.search_paths_game()
+    assert sp.len() == 5
+    assert sp[0] == "citadel/addons"
+    assert sp[1] == "citadel/addons2"
+    assert sp[2] == "citadel/addons3"
+    assert doc2.convar("r_shadows") is .Some("0")
+    assert doc2.convar("fps_max") is .None
+}
+
+test "serializer minimize_quotes vs conservative quotes and numbers" {
+    let data = KeyValuesObject.new()
+    data.insert("path", .String("citadel/addons"))
+    data.insert("url", .String("https://example.com"))
+    data.insert("empty", .String(""))
+    data.insert("hash", .String("#include"))
+    data.insert("bracket", .String("[tag]"))
+    data.insert("numstr", .String("42"))
+
+    let min_ser = Serializer.new(SerializeOptions { minimize_quotes: true })
+    let min_out = min_ser.serialize_data(data)?
+    assert min_out.contains("citadel/addons")
+    assert !min_out.contains("\"citadel/addons\"")
+    assert min_out.contains("\"https://example.com\"")
+    assert min_out.contains("\"\"")
+    assert min_out.contains("\"#include\"")
+    assert min_out.contains("\"[tag]\"")
+    assert min_out.contains("\"42\"")
+
+    let cons_ser = Serializer.new(SerializeOptions { minimize_quotes: false })
+    let cons_out = cons_ser.serialize_data(data)?
+    assert cons_out.contains("\"citadel/addons\"")
+}
+
+test "token limit enforces utf8 byte length and respects custom limit" {
+    let opts_4 = ParseOptions { max_token_length: .Some(4) }
+    assert (try Parser.parse_strict("\"abcd\" \"1234\"", opts_4)).is_ok()
+    assert (try Parser.parse_strict("\"abcde\" \"1\"", opts_4)).is_err()
+    assert (try Parser.parse_strict("\"éé\" \"x\"", opts_4)).is_ok()
+    assert (try Parser.parse_strict("\"ééa\" \"x\"", opts_4)).is_err()
+    assert (try SourceDocument.parse("k \"abcde\"", opts_4)).is_err()
+    assert (try SourceDocument.parse("k \"abcd\"", opts_4)).is_ok()
+}

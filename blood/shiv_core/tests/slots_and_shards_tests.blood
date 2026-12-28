@@ -1,0 +1,267 @@
+/// Extended hermetic parity tests for `pak_slot`, `InstallGuard`/`InstallPermit`,
+/// stale sidecars, overflow shards (`>99` paks), multi-VPK install, partial enable,
+/// cross-shard reorder/uninstall, and `replace_installed_mod`.
+namespace shiv_core
+
+priv fn ss_stock_gameinfo() -> str {
+    "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame\t\t\t\tcitadel\n\t\t\tGame\t\t\t\tcore\n\t\t}\n\t}\n}\n"
+}
+
+priv fn ss_minimal_vpk(payload: str) -> Vec<u8> {
+    let data = std.bytes.of_str(payload)
+    let tree: Vec<u8> = []
+    tree.push_bytes(std.bytes.of_str("txt").view_of())
+    tree.push(0u8)
+    tree.push_bytes(std.bytes.of_str("dir").view_of())
+    tree.push(0u8)
+    tree.push_bytes(std.bytes.of_str("a").view_of())
+    tree.push(0u8)
+    let crc = std.hash.crc32(data.view_of())
+    tree.push((crc & 0xffu32).to_u8())
+    tree.push(((crc >> 8u32) & 0xffu32).to_u8())
+    tree.push(((crc >> 16u32) & 0xffu32).to_u8())
+    tree.push(((crc >> 24u32) & 0xffu32).to_u8())
+    tree.push(0u8)
+    tree.push(0u8)
+    tree.push(0xffu8)
+    tree.push(0x7fu8)
+    for _ in 0u64..4u64 { tree.push(0u8) }
+    let len_u32 = data.len().to_u32()
+    tree.push((len_u32 & 0xffu32).to_u8())
+    tree.push(((len_u32 >> 8u32) & 0xffu32).to_u8())
+    tree.push(((len_u32 >> 16u32) & 0xffu32).to_u8())
+    tree.push(((len_u32 >> 24u32) & 0xffu32).to_u8())
+    tree.push(0xffu8)
+    tree.push(0xffu8)
+    tree.push(0u8)
+    tree.push(0u8)
+    tree.push(0u8)
+
+    let out: Vec<u8> = []
+    let sig: u32 = 0x55aa_1234u32
+    out.push((sig & 0xffu32).to_u8())
+    out.push(((sig >> 8u32) & 0xffu32).to_u8())
+    out.push(((sig >> 16u32) & 0xffu32).to_u8())
+    out.push(((sig >> 24u32) & 0xffu32).to_u8())
+    out.push(2u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    let tlen = tree.len().to_u32()
+    out.push((tlen & 0xffu32).to_u8())
+    out.push(((tlen >> 8u32) & 0xffu32).to_u8())
+    out.push(((tlen >> 16u32) & 0xffu32).to_u8())
+    out.push(((tlen >> 24u32) & 0xffu32).to_u8())
+    out.push((len_u32 & 0xffu32).to_u8())
+    out.push(((len_u32 >> 8u32) & 0xffu32).to_u8())
+    out.push(((len_u32 >> 16u32) & 0xffu32).to_u8())
+    out.push(((len_u32 >> 24u32) & 0xffu32).to_u8())
+    for _ in 0u64..12u64 { out.push(0u8) }
+    out.push_bytes(tree.view_of())
+    out.push_bytes(data.view_of())
+    out
+}
+
+test "sidecar_set_pak refuses stale sidecar slot and keeps mod record intact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-stale-setpak-")?
+        defer tmp.close_quiet()
+        let addons = std.path.join(tmp.path(), "addons")
+        ensure_dir(addons)?
+
+        // Stale sidecar still claims pak01_dir.vpk even though the file was deleted.
+        sidecar_write(addons, Sidecar { mod_id: "gone", name: "Gone", vpks: ["pak01_dir.vpk"] })?
+        write_atomic(std.path.join(addons, "pak02_dir.vpk"), ss_minimal_vpk("keep").view_of())?
+        sidecar_write(addons, Sidecar { mod_id: "keep", name: "Keep", vpks: ["pak02_dir.vpk"] })?
+
+        let vpks = list_addons(addons)?
+        assert vpks.len() == 1u64
+        let guard = InstallGuard.acquire(addons)?
+        let res = try sidecar_set_pak(addons, vpks[0u64], 1u32, guard.permit())
+        guard.release()
+        assert res is .Err(.StalePak { pak: 1u32 })
+
+        let keep_sc = sidecar_read(addons, "keep")?
+        assert keep_sc is .Some(s) && s.vpks == ["pak02_dir.vpk"]
+        assert path_exists(std.path.join(addons, "pak02_dir.vpk"))
+        assert !path_exists(std.path.join(addons, "pak01_dir.vpk"))
+    }
+}
+
+test "sidecar_set_mod_pak shifts colliding mods and rejects stale or out-of-range slots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-setmodpak-")?
+        defer tmp.close_quiet()
+        let addons = std.path.join(tmp.path(), "addons")
+        ensure_dir(addons)?
+
+        write_atomic(std.path.join(addons, "pak01_dir.vpk"), ss_minimal_vpk("a").view_of())?
+        write_atomic(std.path.join(addons, "pak02_dir.vpk"), ss_minimal_vpk("b").view_of())?
+        write_atomic(std.path.join(addons, "pak03_dir.vpk"), ss_minimal_vpk("c").view_of())?
+        sidecar_write(addons, Sidecar { mod_id: "m1", name: "M1", vpks: ["pak01_dir.vpk"] })?
+        sidecar_write(addons, Sidecar { mod_id: "m2", name: "M2", vpks: ["pak02_dir.vpk"] })?
+        sidecar_write(addons, Sidecar { mod_id: "m3", name: "M3", vpks: ["pak03_dir.vpk"] })?
+
+        let mods = list_mods(addons)?
+        let guard = InstallGuard.acquire(addons)?
+        let bad0 = try sidecar_set_mod_pak(addons, mods.view_of(), 2u64, 0u32, guard.permit())
+        let bad100 = try sidecar_set_mod_pak(addons, mods.view_of(), 2u64, 100u32, guard.permit())
+        assert bad0 is .Err(.BadPak { .. })
+        assert bad100 is .Err(.BadPak { .. })
+
+        // Move m3 to slot 1 -> pushes m1,m2 forward cleanly.
+        let ok = try sidecar_set_mod_pak(addons, mods.view_of(), 2u64, 1u32, guard.permit())
+        guard.release()
+        assert ok.is_ok()
+        assert (sidecar_read(addons, "m3")?) is .Some(s3) && s3.vpks == ["pak01_dir.vpk"]
+        assert (sidecar_read(addons, "m1")?) is .Some(s1) && s1.vpks == ["pak02_dir.vpk"]
+        assert (sidecar_read(addons, "m2")?) is .Some(s2) && s2.vpks == ["pak03_dir.vpk"]
+    }
+}
+
+test "overflow shards mount gameinfo, detect missing mount, reorder inside shard2, and uninstall cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-ovf-full-")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "Deadlock")
+        let gp = GamePaths.from_root(root)
+        ensure_dir(gp.addons)?
+        write_atomic(gp.gameinfo, std.bytes.of_str(ss_stock_gameinfo()).view_of())?
+        assert fix_addons_mount(gp)?
+
+        // Fill shard 1 to 99 paks.
+        for n in 1u32..=PAK_CAPACITY {
+            let nm = "pak${pad_u64(n.to_u64(), 2u64)}_dir.vpk"
+            write_atomic(std.path.join(gp.addons, nm), ss_minimal_vpk("f").view_of())?
+        }
+
+        let src_vpk = std.path.join(tmp.path(), "ovf.vpk")
+        write_atomic(src_vpk, ss_minimal_vpk("ovf").view_of())?
+
+        let guard = InstallGuard.acquire(gp.addons)?
+        let r1 = try place_vpk_groups_copy(gp.addons, [ExtractedVpkGroup { dir_vpk: src_vpk.clone(), chunks: [] }], InstallMeta { mod_id: "m100", name: "M100" }, guard.permit())
+        let r2 = try place_vpk_groups_copy(gp.addons, [ExtractedVpkGroup { dir_vpk: src_vpk.clone(), chunks: [] }], InstallMeta { mod_id: "m101", name: "M101" }, guard.permit())
+        guard.release()
+        let res1 = r1?
+        let res2 = r2?
+        assert res1.shard == 2u32 && res1.sidecar.vpks == ["pak01_dir.vpk"]
+        assert res2.shard == 2u32 && res2.sidecar.vpks == ["pak02_dir.vpk"]
+
+        let .Some(addons2) = shard_dir(gp.addons, 2u32) else { assert false; return }
+        let gi = std.sys.Fs.read_text(gp.gameinfo)?
+        assert gi.contains("citadel/addons2")
+        assert health_check(gp).is_empty()
+
+        // Vanilla mode removes both addons and addons2, restore brings both back.
+        vanilla_enable(gp)?
+        let gi_v = std.sys.Fs.read_text(gp.gameinfo)?
+        assert !gi_v.contains("citadel/addons")
+        assert !gi_v.contains("citadel/addons2")
+        vanilla_restore(gp)?
+        let gi_r = std.sys.Fs.read_text(gp.gameinfo)?
+        assert gi_r.contains("citadel/addons2")
+
+        // Removing addons2 mount is detected by health_check.
+        let stripped = gi_r.replace("Game\t\t\t\tcitadel/addons2\n", "")
+        write_atomic(gp.gameinfo, std.bytes.of_str(stripped).view_of())?
+        let findings = health_check(gp)
+        let saw_a2 = for i in 0u64..findings.len() {
+            if findings[i].kind == .MissingSearchPath && findings[i].detail.contains("citadel/addons2") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_a2
+        assert sync_shard_mounts(gp)?
+
+        // Reordering inside shard 2 updates addons2/.shiv, never addons/.shiv.
+        let all = list_mods_across_shards(gp.addons)?
+        assert all.len() == 101u64
+        let guard2 = InstallGuard.acquire(gp.addons)?
+        let mv = try move_mod(gp.addons, all.view_of(), 100u64, .Top, guard2.permit())
+        let del = try uninstall_mod(gp.addons, "m100", guard2.permit())
+        guard2.release()
+        mv?
+        assert !path_exists(std.path.join(gp.addons, ".shiv/m101.json"))
+        assert (sidecar_read(addons2, "m101")?) is .Some(sc101) && sc101.vpks == ["pak01_dir.vpk"]
+        assert del?
+        assert (sidecar_read(addons2, "m100")?).is_none()
+        assert !path_exists(std.path.join(addons2, "pak02_dir.vpk"))
+    }
+}
+
+test "multi-vpk install, chunked disable/enable toggle, and staged overflow isolation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-multi-vpk-")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "Deadlock")
+        let gp = GamePaths.from_root(root)
+        ensure_dir(gp.addons)?
+
+        let dir_a = std.path.join(tmp.path(), "a_dir.vpk")
+        let ch_a = std.path.join(tmp.path(), "a_000.vpk")
+        let dir_b = std.path.join(tmp.path(), "b_dir.vpk")
+        write_atomic(dir_a, ss_minimal_vpk("aaa").view_of())?
+        write_atomic(ch_a, std.bytes.of_str("chunk-aaa").view_of())?
+        write_atomic(dir_b, ss_minimal_vpk("bbb").view_of())?
+
+        let guard = InstallGuard.acquire(gp.addons)?
+        let placed_res = try place_vpk_groups_copy(
+            gp.addons,
+            [
+                ExtractedVpkGroup { dir_vpk: dir_a, chunks: [ch_a] },
+                ExtractedVpkGroup { dir_vpk: dir_b.clone(), chunks: [] },
+            ],
+            InstallMeta { mod_id: "bundle", name: "Bundle" },
+            guard.permit(),
+        )
+        guard.release()
+        let placed = placed_res?
+        assert placed.sidecar.vpks == ["pak01_dir.vpk", "pak02_dir.vpk"]
+        assert path_exists(std.path.join(gp.addons, "pak01_000.vpk"))
+
+        // Partial disable toggles only pak01 (+ its chunk), leaving pak02 enabled.
+        let vpks = list_addons(gp.addons)?
+        assert vpks.len() == 2u64
+        set_enabled(vpks[0u64], false)?
+        assert path_exists(std.path.join(gp.addons, "pak01_dir.vpk.disabled"))
+        assert path_exists(std.path.join(gp.addons, "pak01_000.vpk.disabled"))
+        assert path_exists(std.path.join(gp.addons, "pak02_dir.vpk"))
+
+        // Re-enable restores both dir and chunk.
+        let vpks2 = list_addons(gp.addons)?
+        set_enabled(vpks2[0u64], true)?
+        assert path_exists(std.path.join(gp.addons, "pak01_dir.vpk"))
+        assert path_exists(std.path.join(gp.addons, "pak01_000.vpk"))
+
+        // Staged profile overflow creates .shards/addons2, never sibling addons2.
+        let staged = profiles_staging_dir(gp)?
+        for n in 1u32..=PAK_CAPACITY {
+            write_atomic(std.path.join(staged, "pak${pad_u64(n.to_u64(), 2u64)}_dir.vpk"), ss_minimal_vpk("s").view_of())?
+        }
+        let g2 = InstallGuard.acquire(staged)?
+        let sr = try place_vpk_groups_copy(staged, [ExtractedVpkGroup { dir_vpk: dir_b.clone(), chunks: [] }], InstallMeta { mod_id: "ov99", name: "Over99" }, g2.permit())
+        g2.release()
+        let _ = sr?
+        let staged_parent = path_parent(staged) ?? ""
+        assert !path_exists(std.path.join(staged_parent, "addons2"))
+        assert path_exists(std.path.join(staged, ".shards/addons2/pak01_dir.vpk"))
+    }
+}
+
+test "parse_pak and archive entry path safety reject traversal and malformed names" {
+    assert parse_pak("pak00_dir.vpk").is_none()
+    assert parse_pak("pak100_dir.vpk").is_none()
+    assert parse_pak("pak1_dir.vpk").is_none()
+    assert parse_pak("pak01_dir.vpk") is .Some(p1) && p1.number == 1u32
+    assert parse_pak("pak99_007.vpk") is .Some(p99) && p99.number == 99u32
+
+    assert is_safe_archive_entry_path("mods/pak01_dir.vpk")
+    assert !is_safe_archive_entry_path("")
+    assert !is_safe_archive_entry_path("/etc/passwd")
+    assert !is_safe_archive_entry_path("../evil.vpk")
+    assert !is_safe_archive_entry_path("a/../evil.vpk")
+    assert !is_safe_archive_entry_path("C:\\evil.vpk")
+    assert !is_safe_archive_entry_path("bad\u{0000}.vpk")
+}
