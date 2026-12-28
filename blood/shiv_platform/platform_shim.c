@@ -801,7 +801,7 @@ int32_t shiv_plat_zlib_inflate_raw(
     return shiv_plat_i_buf_store(out.data, (uint64_t)out.len, out_tok, out_len);
 }
 
-#elif !defined(_WIN32) // Non-Linux, non-Windows stubs for archive/zlib
+#else // Non-Linux stubs for archive/zlib
 
 int32_t shiv_plat_archive_list_file(const uint8_t *p, uint64_t pl, uint64_t me, uint64_t mb, uint64_t *ot, uint64_t *ol) {
     (void)p; (void)pl; (void)me; (void)mb; (void)ot; (void)ol; return SHIV_ERR_UNSUPPORTED;
