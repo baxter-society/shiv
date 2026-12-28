@@ -1,0 +1,289 @@
+/// Hermetic tests for Browse & Installed catalog UI parity, thumbnail key consistency,
+/// fail-closed NSFW separation, 4-column grid math, worker hydration, and effect wiring.
+namespace shiv_ui
+
+test "browse_thumb_key matches shiv_app.thumb_url across gallery fallback and GameBanana resize" {
+    let dto_gallery = shiv_api.ModDto {
+        id: "gal-mod"
+        remote_id: "1"
+        name: "Gallery Fallback Mod"
+        thumbnail_url: .None
+        images: ["https://images.gamebanana.com/img/ss/mods/640abc.jpg"]
+    }
+    assert browse_thumb_key(dto_gallery) == (shiv_app.thumb_url(dto_gallery) ?? "")
+    assert !browse_thumb_key(dto_gallery).is_empty()
+
+    let dto_gb = shiv_api.ModDto {
+        id: "gb-mod"
+        remote_id: "2"
+        name: "GB Resize Mod"
+        thumbnail_url: .Some("https://images.gamebanana.com/img/ss/mods/999def.jpg")
+    }
+    assert browse_thumb_key(dto_gb) == (shiv_app.thumb_url(dto_gb) ?? "")
+    assert browse_thumb_key(dto_gb) != (dto_gb.thumbnail_url ?? "")
+
+    let dto_empty = shiv_api.ModDto {
+        id: "empty-mod"
+        remote_id: "3"
+        name: "No Thumb Mod"
+    }
+    assert browse_thumb_key(dto_empty) == ""
+}
+
+priv fn test_image_id(slot_n: u32) -> ui.ImageId {
+    let .Some(slot) = ui.ExternalSlot.new(slot_n) else { return ui.ImageId.none() }
+    ui.ImageId.external(slot)
+}
+
+test "resolve_thumb_slot is fail-closed for obscured NSFW cards" {
+    let clear: Map<str, ui.ImageId> = Map.new()
+    let obscured: Map<str, ui.ImageId> = Map.new()
+    let clear_id = test_image_id(1u32)
+    let blur_id = test_image_id(2u32)
+    clear.insert("https://cdn.example.com/a.webp", clear_id)
+
+    // Obscured lookup must NEVER leak clear pixels when obscured slot is missing.
+    assert resolve_thumb_slot("https://cdn.example.com/a.webp", true, clear, obscured) is .None
+    assert resolve_thumb_slot("https://cdn.example.com/a.webp", false, clear, obscured) == .Some(clear_id)
+
+    // Once blurred pixels exist, obscured lookup returns ONLY the blurred handle.
+    obscured.insert("https://cdn.example.com/a.webp", blur_id)
+    assert resolve_thumb_slot("https://cdn.example.com/a.webp", true, clear, obscured) == .Some(blur_id)
+    assert resolve_thumb_slot("https://cdn.example.com/a.webp", false, clear, obscured) == .Some(clear_id)
+}
+
+test "browse_grid_columns renders 4 columns at 1440x810 with sidebar or topbar" {
+    assert browse_grid_columns(500.0) == 1u64
+    assert browse_grid_columns(720.0) == 2u64
+    assert browse_grid_columns(1000.0) == 3u64
+    assert browse_grid_columns(1220.0) == 4u64
+    assert browse_grid_columns(1440.0) == 4u64
+    assert browse_grid_columns(1700.0) == 5u64
+}
+
+test "InstalledState defaults to Grid view mode" {
+    let s = installed_new()
+    assert s.view_mode is .Grid
+}
+
+test "format_detail_version_clean suppresses duplicate ISO timestamps" {
+    assert format_detail_version_clean(.Some("2026-12-21T09:15:00Z"), "Dec 21, 2026") == ""
+    assert format_detail_version_clean(.Some("2026-12-21T09:15:00Z"), "") == "2026-12-21"
+    assert format_detail_version_clean(.Some("v2.4.1"), "Dec 21, 2026") == "v2.4.1"
+    assert format_detail_version_clean(.None, "Dec 21, 2026") == ""
+}
+
+test "worker_collect_installed_entries hydrates managed, thumb_url, can_restore, and file_path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-catalog-ui-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let addons = std.path.join(tmp.path(), "addons")
+        shiv_core.ensure_dir(addons)?
+
+        let vpk_managed = std.path.join(addons, "pak01_dir.vpk")
+        let vpk_unmanaged = std.path.join(addons, "pak02_dir.vpk")
+        let dummy: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8]
+        shiv_core.write_atomic(vpk_managed, dummy.view_of())?
+        shiv_core.write_atomic(vpk_unmanaged, dummy.view_of())?
+
+        let sc = shiv_core.Sidecar {
+            mod_id: shiv_core.COMPLOCK_LEGACY_HPBAR_ID
+            name: "CompLock HUD++"
+            version: .Some("2.15.0")
+            version_label: .Some("2.18.0")
+            thumbnail_url: .Some("https://cdn.example.com/hud.webp")
+            vpks: ["pak01_dir.vpk"]
+            hero: .Some("Haze")
+            category: .Some("HUD")
+            source: .Some("complock")
+            position_locked: .Some(true)
+        }
+        shiv_core.sidecar_write(addons, sc)?
+
+        // Create a valid reset backup so can_restore hydrates true.
+        let bdir = std.path.join(std.path.join(std.path.join(addons, ".shiv/backup/reset"), shiv_core.COMPLOCK_LEGACY_HPBAR_ID), "0001")
+        shiv_core.ensure_dir(bdir)?
+        let old_sc = sc.clone()
+        old_sc.version = .Some("2.14.0")
+        let mf = shiv_core.ResetBackupManifest { sidecar: old_sc, files: ["pak01_dir.vpk"] }
+        let mf_buf = std.bytes.Bytes.new()
+        std.json.encode_pretty_into<shiv_core.ResetBackupManifest>(mf, std.json.PrettyOptions { indent: 2u64, max_output: 0u64 }, mut mf_buf)
+        shiv_core.write_atomic(std.path.join(bdir, "manifest.json"), mf_buf.view_of())?
+
+        let entries = match worker_collect_installed_entries(addons) {
+            .Ok(es) => es
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert entries.len() == 2u64
+
+        let e_managed = entries[0u64]
+        assert e_managed.mod_id == shiv_core.COMPLOCK_LEGACY_HPBAR_ID
+        assert e_managed.managed == true
+        assert e_managed.author == "CompLock"
+        assert e_managed.thumb_url == .Some("https://cdn.example.com/hud.webp")
+        assert e_managed.latest_version == .Some("2.18.0")
+        assert e_managed.can_restore == true
+        assert e_managed.backup_version == .Some("2.14.0")
+        assert e_managed.file_path == vpk_managed
+        assert e_managed.position_locked == true
+        assert e_managed.is_complock == true
+        assert e_managed.builder_pak is .Some(.HpBars { .. })
+
+        let e_unmanaged = entries[1u64]
+        assert e_unmanaged.managed == false
+        assert e_unmanaged.can_restore == false
+        assert e_unmanaged.thumb_url is .None
+        assert e_unmanaged.file_path == vpk_unmanaged
+        assert e_unmanaged.source_label == "Unmanaged"
+    }
+}
+
+test "ConfirmReplaceExisting and ConfirmInstallAsNew emit distinguishable replace_existing flags" {
+    let s = ShellState {}
+    s.installed.modal = .UpdateFile {
+        path: "/tmp/mods/haze_update.vpk"
+        target_mod_id: "haze-crimson-coat"
+        target_name: "Haze Crimson Coat"
+        reason: "same archive name"
+    }
+
+    let rep_out: Vec<WorkerCmd> = []
+    emit_effects_installed(s, .ConfirmReplaceExisting, mut rep_out)
+    assert rep_out.len() == 1u64
+    let rep_ok = match rep_out[0u64] {
+        .InstallSelectedFiles { mod_id, files, replace_existing } => {
+            mod_id == "haze-crimson-coat"
+                && replace_existing == true
+                && files.len() == 1u64
+                && files[0u64].0 == "/tmp/mods/haze_update.vpk"
+                && files[0u64].1 == "haze_update.vpk"
+        }
+        _ => false
+    }
+    assert rep_ok
+
+    let new_out: Vec<WorkerCmd> = []
+    emit_effects_installed(s, .ConfirmInstallAsNew, mut new_out)
+    assert new_out.len() == 1u64
+    let new_ok = match new_out[0u64] {
+        .InstallSelectedFiles { mod_id, files, replace_existing } => {
+            mod_id == "haze-crimson-coat"
+                && replace_existing == false
+                && files.len() == 1u64
+                && files[0u64].0 == "/tmp/mods/haze_update.vpk"
+        }
+        _ => false
+    }
+    assert new_ok
+}
+
+test "RevealMod emits actual filesystem path instead of mod_id" {
+    let s = ShellState {}
+    s.settings.game_path = "/games/Deadlock"
+    s.installed.entries = [
+        InstalledEntry {
+            mod_id: "haze-crimson-coat"
+            name: "Haze Crimson Coat"
+            version: "1.4.0"
+            pak_slot: 2u32
+            file_name: "pak02_dir.vpk"
+            file_path: "/games/Deadlock/game/citadel/addons2/pak02_dir.vpk"
+        },
+        InstalledEntry {
+            mod_id: "legacy-entry"
+            name: "Legacy Entry"
+            version: "1.0.0"
+            pak_slot: 3u32
+            file_name: "pak03_dir.vpk"
+            file_path: ""
+        },
+    ]
+
+    let out1: Vec<WorkerCmd> = []
+    emit_effects_installed(s, .RevealMod { mod_id: "haze-crimson-coat" }, mut out1)
+    assert out1.len() == 1u64
+    let ok1 = match out1[0u64] {
+        .RevealPath { path } => path == "/games/Deadlock/game/citadel/addons2/pak02_dir.vpk"
+        _ => false
+    }
+    assert ok1
+
+    let out2: Vec<WorkerCmd> = []
+    emit_effects_installed(s, .RevealMod { mod_id: "legacy-entry" }, mut out2)
+    assert out2.len() == 1u64
+    let ok2 = match out2[0u64] {
+        .RevealPath { path } => path == "/games/Deadlock/game/citadel/addons/pak03_dir.vpk"
+        _ => false
+    }
+    assert ok2
+}
+
+test "OpenDetail skips unrevealed NSFW gallery images and queues safe gallery images" {
+    let s = ShellState {}
+    s.browse.mods = [
+        shiv_api.ModDto {
+            id: "nsfw-mod"
+            remote_id: "10"
+            name: "NSFW Mod"
+            is_nsfw: true
+            thumbnail_url: .Some("https://images.gamebanana.com/img/ss/mods/nsfw.jpg")
+            images: ["https://images.gamebanana.com/img/ss/mods/nsfw-gal.jpg"]
+        },
+        shiv_api.ModDto {
+            id: "sfw-mod"
+            remote_id: "11"
+            name: "SFW Mod"
+            is_nsfw: false
+            thumbnail_url: .Some("https://images.gamebanana.com/img/ss/mods/sfw.jpg")
+            images: ["https://images.gamebanana.com/img/ss/mods/sfw-gal.jpg"]
+        },
+    ]
+
+    let nsfw_out: Vec<WorkerCmd> = []
+    emit_effects_browse(s, .OpenDetail { mod_id: "nsfw-mod" }, mut nsfw_out)
+    let saw_preview = false
+    for cmd in nsfw_out {
+        if cmd is .FetchPreviewImage { .. } { saw_preview = true }
+    }
+    assert !saw_preview
+
+    let sfw_out: Vec<WorkerCmd> = []
+    emit_effects_browse(s, .OpenDetail { mod_id: "sfw-mod" }, mut sfw_out)
+    let saw_sfw_preview = false
+    for cmd in sfw_out {
+        if cmd is .FetchPreviewImage { .. } { saw_sfw_preview = true }
+    }
+    assert saw_sfw_preview
+}
+
+test "browse and installed render cleanly at 1440x810 in dark and light modes with repair banner" {
+    let p_dark = palette_brass_noir_dark()
+    let p_light = palette_brass_noir_light()
+
+    let bs = browse_new()
+    seed_browse_sample(mut bs)
+    assert bs.filtered.len() >= 15u64
+    let sh1 = ui.FakeShell {}
+    let sc1 = ui.Scene.open<BrowseMsg>(256u64, 1440.0, 810.0)
+    let _ = sc1.step_with(bs, mut sh1, ui.OutlineText {}, |st, mut v| draw_browse(st, p_dark, .En, mut v, 1220.0, false))
+    let _ = sc1.step_with(bs, mut sh1, ui.OutlineText {}, |st, mut v| draw_browse(st, p_light, .En, mut v, 1220.0, false))
+    browse_open_detail(mut bs, "haze-crimson-coat")
+    assert bs.detail is .Some(_)
+    let _ = sc1.step_with(bs, mut sh1, ui.OutlineText {}, |st, mut v| draw_browse(st, p_dark, .En, mut v, 1220.0, false))
+
+    let ins = installed_new()
+    seed_installed_sample(mut ins)
+    assert ins.view_mode is .Grid
+    ins.fixable_count = 2u64
+    let thumbs: Map<str, ui.ImageId> = Map.new()
+    thumbs.insert("builtin://sample-thumb-01", test_image_id(1u32))
+    let sh2 = ui.FakeShell {}
+    let sc2 = ui.Scene.open<InstalledMsg>(256u64, 1440.0, 810.0)
+    let _ = sc2.step_with(ins, mut sh2, ui.OutlineText {}, |st, mut v| draw_installed(st, p_dark, .En, mut v, thumbs, Map.new(), Map.new(), true, 1220.0))
+    ins.view_mode = .List
+    assert ins.view_mode is .List
+    let _ = sc2.step_with(ins, mut sh2, ui.OutlineText {}, |st, mut v| draw_installed(st, p_dark, .En, mut v, thumbs, Map.new(), Map.new(), true, 1220.0))
+}
