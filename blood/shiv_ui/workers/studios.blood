@@ -8,30 +8,182 @@ pub fn worker_parse_convar_path(key: str) -> Vec<str> {
     ["ConVars", key.clone()]
 }
 
+/// Build real `gameinfo.gi` ConVar entries and diff lines from `fov` (`r_aspectratio`)
+/// and encoded entry tokens (`"Section/Key=Value"` or `"!Section/Key"` for comment-out).
+/// Never fabricates entries for bare option names or deprecated `fov_scale`.
 pub fn worker_build_complock_entries(fov: str, options: [str]) -> (Vec<shiv_core.ConfigEntry>, Vec<str>) {
     let entries: Vec<shiv_core.ConfigEntry> = []
     let diff: Vec<str> = []
     let clean_fov = fov.trim()
-    if !clean_fov.is_empty() {
-        entries.push(shiv_core.ConfigEntry { path: ["ConVars", "fov_scale"], value: .Some(clean_fov.clone()) })
-        diff.push("+ \"fov_scale\" \"$clean_fov\"")
-    }
+    let has_explicit_fov = false
     for i in 0u64..options.len() {
-        let opt = options[i].trim()
-        if opt.is_empty() { continue }
-        diff.push("+ enable $opt")
-        if opt == "particles" {
-            entries.push(shiv_core.ConfigEntry { path: ["ConVars", "r_particle_max_detail_level"], value: .Some("1") })
-        } else if opt == "lighting-flat" {
-            entries.push(shiv_core.ConfigEntry { path: ["ConVars", "r_ssao"], value: .Some("0") })
-        } else if opt == "fps-cull" {
-            entries.push(shiv_core.ConfigEntry { path: ["ConVars", "r_drawmodeldecals"], value: .Some("0") })
+        let tok = options[i].trim()
+        if tok.is_empty() { continue }
+        if tok.starts_with("!") {
+            let key_raw = tok[1u64..tok.len()].trim()
+            if key_raw.is_empty() { continue }
+            let path = worker_parse_convar_path(key_raw)
+            let leaf = (if path.len() >= 2u64 { path[1u64] } else { path[0u64] }).clone()
+            if shiv_core.eq_ascii_ci(leaf, "r_aspectratio") { has_explicit_fov = true }
+            entries.push(shiv_core.ConfigEntry { path, value: .None })
+            diff.push("- // $leaf")
+        } else if (try tok.find("=")) is .Ok(eq_idx) {
+            let key_raw = tok[0u64..eq_idx].trim()
+            let val_raw = tok[(eq_idx + 1u64)..tok.len()].trim()
+            if key_raw.is_empty() { continue }
+            let path = worker_parse_convar_path(key_raw)
+            let leaf = (if path.len() >= 2u64 { path[1u64] } else { path[0u64] }).clone()
+            if shiv_core.eq_ascii_ci(leaf, "r_aspectratio") { has_explicit_fov = true }
+            if val_raw.is_empty() {
+                entries.push(shiv_core.ConfigEntry { path, value: .None })
+                diff.push("- // $leaf")
+            } else {
+                entries.push(shiv_core.ConfigEntry { path, value: .Some(val_raw.clone()) })
+                diff.push("+ \"$leaf\" \"$val_raw\"")
+            }
         }
+    }
+    if !clean_fov.is_empty() && !has_explicit_fov {
+        entries.push(shiv_core.ConfigEntry { path: ["ConVars", "r_aspectratio"], value: .Some(clean_fov.clone()) })
+        diff.push("+ \"r_aspectratio\" \"$clean_fov\"")
     }
     (entries, diff)
 }
 
-/// Download, unpack, verify, and install a single CompLock option pak + optional ConVars.
+priv fn find_cached_complock_pak(
+    ctx: WorkerContext,
+    mod_id: str,
+    target_url: str,
+) -> Option<(shiv_core.Pak, Option<str>)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(cdir) = worker_effective_cache_dir(ctx) else { return .None }
+    let .Some((_, load)) = shiv_core.complock_load_cached_pack(cdir, shiv_core.COMPLOCK_UPSTREAM_PUBLIC_KEY_B64) else {
+        return .None
+    }
+    let all = load.all_mod_paks()
+    for i in 0u64..all.len() {
+        let (pmid, pk) = all[i]
+        if pmid != mod_id { continue }
+        for j in 0u64..pk.parts.len() {
+            let pt = pk.parts[j]
+            for u in 0u64..pt.urls.len() {
+                let raw_u = pt.urls[u]
+                let resolved_u = shiv_core.complock_part_url_for_tag(raw_u, load.release_tag)
+                let latest_u = shiv_core.complock_part_url(raw_u)
+                let match_resolved = match resolved_u { .Some(ru) => ru == target_url, .None => false }
+                let match_latest = match latest_u { .Some(lu) => lu == target_url, .None => false }
+                if raw_u == target_url || match_resolved || match_latest {
+                    return .Some((pk.clone(), load.release_tag.clone()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn install_verified_complock_pak(
+    mod_id: str,
+    pak: shiv_core.Pak,
+    release_tag: Option<str>,
+    paths: shiv_core.GamePaths,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) -> bool needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if pak.parts.is_empty() {
+        emit(.ErrorToast { context: "CompLock install", detail: "pak '${pak.title}' has no downloadable parts" })
+        return false
+    }
+    let base_dir = worker_effective_cache_dir(ctx) ?? std.path.join(paths.addons, ".shiv/tmp")
+    let work_dir = std.path.join(base_dir, "complock-dl-${std.sys.Clock.now()}")
+    if (try std.sys.Fs.make_dir_all(work_dir)) is .Err(e) {
+        emit(.ErrorToast { context: "CompLock install", detail: "could not create staging dir: ${e.kind.message()}" })
+        return false
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(work_dir) }
+
+    let ua = "shiv/${ctx.app_version}"
+    let unpacked_dir = std.path.join(work_dir, "out")
+    if (try std.sys.Fs.make_dir_all(unpacked_dir)) is .Err(e) {
+        emit(.ErrorToast { context: "CompLock install", detail: "could not create unpack dir: ${e.kind.message()}" })
+        return false
+    }
+    let primary_vpk: Option<str> = .None
+    for pi in 0u64..pak.parts.len() {
+        let part = pak.parts[pi]
+        let piece_paths: Vec<str> = []
+        let first_url = ""
+        for ui in 0u64..part.urls.len() {
+            let .Some(resolved) = shiv_core.complock_part_url_for_tag(part.urls[ui], release_tag) else {
+                emit(.ErrorToast { context: "CompLock install", detail: "invalid part URL for '${pak.title}'" })
+                return false
+            }
+            if ui == 0u64 { first_url = resolved.clone() }
+            let piece_file = std.path.join(work_dir, "part-$pi-$ui.z")
+            if worker_download_stream_to_file(resolved, piece_file, ua, shiv_core.COMPLOCK_MAX_PART_BYTES, ctx.allow_http) is .Err(msg) {
+                emit(.ErrorToast { context: "CompLock download", detail: msg })
+                return false
+            }
+            piece_paths.push(piece_file)
+        }
+        let dest_vpk = std.path.join(unpacked_dir, part.name)
+        if (try shiv_core.complock_unpack_pak(
+            piece_paths.view_of(),
+            dest_vpk,
+            part.crc,
+            part.size,
+            part.csize,
+            first_url,
+            part.sha256,
+        )) is .Err(e) {
+            emit(.ErrorToast { context: "CompLock verify", detail: e.message() })
+            return false
+        }
+        if primary_vpk.is_none() { primary_vpk = .Some(dest_vpk) }
+    }
+    let .Some(vpk_path) = primary_vpk else { return false }
+
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            emit(.ErrorToast { context: "CompLock install lock", detail: e.message() })
+            return false
+        }
+    }
+    defer { guard.release() }
+
+    let rev = shiv_core.complock_revision(pak)
+    let meta = shiv_core.InstallMeta {
+        mod_id: mod_id.clone()
+        name: pak.title.clone()
+        version: .Some(rev)
+        source: .Some(shiv_core.COMPLOCK_SITE)
+    }
+    let limits = shiv_platform.ArchiveLimits.default()
+    let has_existing = match (try shiv_core.sidecar_read(paths.addons, mod_id)) {
+        .Ok(.Some(_)) => true
+        _ => false
+    }
+    let res = if has_existing {
+        try shiv_core.replace_installed_mod(paths.addons, mod_id, vpk_path, meta, limits, guard.permit())
+    } else {
+        try shiv_core.install_from_path(paths.addons, vpk_path, meta, limits, guard.permit())
+    }
+    match res {
+        .Ok(_) => {
+            let msg = "Installed verified CompLock pak '${pak.title}'."
+            emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+            worker_record_activity(ctx, .Installed, pak.title, msg, .Some(mod_id.clone()), .Some(paths.addons.clone()))
+            worker_emit_installed_reload(paths.addons, .Some(msg), emit)
+            true
+        }
+        .Err(e) => {
+            emit(.ErrorToast { context: "CompLock install", detail: e.message() })
+            false
+        }
+    }
+}
+
+/// Download, raw-DEFLATE unpack, verify (CRC-32 / SHA-256), and install a CompLock pak
+/// under `InstallGuard`/`InstallPermit`, plus apply its real `r_aspectratio` and option ConVars.
 priv fn worker_exec_install_complock_pak(
     mod_id: str,
     title: str,
@@ -45,7 +197,7 @@ priv fn worker_exec_install_complock_pak(
     let .Some(paths) = worker_require_paths(ctx, "CompLock install", emit) else { return }
     let entries: Vec<shiv_core.ConfigEntry> = []
     if !fov.trim().is_empty() {
-        entries.push(shiv_core.ConfigEntry { path: ["ConVars", "fov_scale"], value: .Some(fov.trim()) })
+        entries.push(shiv_core.ConfigEntry { path: ["ConVars", "r_aspectratio"], value: .Some(fov.trim()) })
     }
     for i in 0u64..convars.len() {
         let (k, v) = convars[i]
@@ -57,15 +209,27 @@ priv fn worker_exec_install_complock_pak(
             return
         }
     }
-    // If a remote CompLock pak URL/name is provided, resolve via live/cached pack and download.
-    if !pak_name.trim().is_empty() {
-        if shiv_core.complock_part_url(pak_name) is .Some(part_url) {
-            worker_exec_install_catalog_mod(mod_id.clone(), part_url, "$mod_id.vpk", ctx, mut state, emit)
-            return
-        }
+    let trimmed_pak = pak_name.trim()
+    if trimmed_pak.is_empty() {
+        emit(.ErrorToast { context: "CompLock install", detail: "no downloadable pak URL found for '$title'" })
+        return
     }
-    emit(.ActivityAdded { level: .Ok, message: "Applied CompLock option '$title'." })
-    emit(.Notice { message: "Applied CompLock option '$title'." })
+    let .Some(part_url) = shiv_core.complock_part_url(trimmed_pak) else {
+        emit(.ErrorToast { context: "CompLock install", detail: "invalid CompLock pak URL '$trimmed_pak'" })
+        return
+    }
+    if find_cached_complock_pak(ctx, mod_id, part_url) is .Some((pak, rtag)) {
+        let _ = install_verified_complock_pak(mod_id, pak, rtag, paths, ctx, emit)
+        return
+    }
+    if part_url.ends_with(".vpk") {
+        worker_exec_install_catalog_mod(mod_id.clone(), part_url, "$mod_id.vpk", ctx, mut state, emit)
+        return
+    }
+    emit(.ErrorToast {
+        context: "CompLock install"
+        detail: "verified pack metadata missing for '$title' — refresh CompLock feed first"
+    })
 }
 
 priv fn worker_exec_toggle_complock_option(
@@ -82,7 +246,7 @@ priv fn worker_exec_toggle_complock_option(
             let (k, v) = convars[i]
             entries.push(shiv_core.ConfigEntry {
                 path: worker_parse_convar_path(k)
-                value: if enable && !v.is_empty() { .Some(v.clone()) } else { .None }
+                value: if v.is_empty() { .None } else { .Some(v.clone()) }
             })
         }
         if (try shiv_core.perf_apply(paths, entries.view_of())) is .Err(e) {
@@ -90,7 +254,12 @@ priv fn worker_exec_toggle_complock_option(
             return
         }
     }
-    if worker_find_vpks_for_mod(paths.addons, opt_id) is .Ok(vpks) {
+    let mod_id = if opt_id.starts_with(shiv_core.COMPLOCK_MOD_PREFIX) {
+        opt_id.clone()
+    } else {
+        "${shiv_core.COMPLOCK_MOD_PREFIX}$opt_id"
+    }
+    if worker_find_vpks_for_mod(paths.addons, mod_id) is .Ok(vpks) {
         for i in 0u64..vpks.len() {
             let _ = try shiv_core.set_enabled(vpks[i], enable)
         }
