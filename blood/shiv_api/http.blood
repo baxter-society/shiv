@@ -209,6 +209,8 @@ pub fn origin_of(url: str) -> Option<str> {
             let b: u8 = port.byte(i)
             if b < 48u8 || b > 57u8 { return .None }
         }
+        let port_num: u64 = std.num.parse_u64(port) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if port_num == 0u64 || port_num > 65_535u64 { return .None }
         let is_default: bool =
             (scheme == "https" && port == "443") || (scheme == "http" && port == "80")
         if is_default {
@@ -243,18 +245,39 @@ pub fn is_safe_basename(name: str) -> bool {
     if name.is_empty() || name.len() > 255u64 || name == "." || name == ".." {
         return false
     }
+    if name.starts_with(" ") || name.ends_with(".") || name.ends_with(" ") {
+        return false
+    }
     for i in 0u64..name.len() {
         let b: u8 = name.byte(i)
-        if b == 47u8 || b == 92u8 || b == 58u8 || b == 0u8 || is_ascii_control(b) {
+        if b == 47u8 || b == 92u8 || b == 58u8 || b == 0u8
+            || b == 60u8 || b == 62u8 || b == 34u8 || b == 124u8
+            || b == 63u8 || b == 42u8 || is_ascii_control(b)
+        {
             return false
         }
     }
     true
 }
 
-/// True when `url` is a safe HTTPS download URL (or loopback HTTP for local testing) without userinfo.
+priv fn host_matches_domain(host: str, domain: str) -> bool {
+    let low: str = lowercase_ascii(host)
+    if low == domain { return true }
+    if low.len() <= domain.len() + 1u64 { return false }
+    if low.byte(low.len() - domain.len() - 1u64) != 46u8 { return false }
+    low.ends_with(domain)
+}
+
+/// True when `url` is a clean `https://` URL without userinfo, control chars, or whitespace,
+/// hosted on `gamebanana.com` or `deadlockmods.app` (or a subdomain of either).
 pub fn is_trusted_share_download_url(url: str) -> bool {
-    is_https_or_loopback(url) && !url.contains("..")
+    if url.is_empty() || has_control_or_ws(url) { return false }
+    if !is_https(url) { return false }
+    let .Some(auth) = url_authority(url) else { return false }
+    if auth.contains("@") || auth.contains("\\") { return false }
+    let (host, _) = split_host_and_port(auth)
+    if host.is_empty() { return false }
+    host_matches_domain(host, "gamebanana.com") || host_matches_domain(host, "deadlockmods.app")
 }
 
 /// ASCII lowercase conversion allocating only via `Bytes`.
@@ -266,7 +289,33 @@ pub fn lowercase_ascii(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => s.clone() }
 }
 
-/// Resolve a relative, protocol-relative, root-relative, or absolute `location` against `base`.
+priv fn normalize_url_path(path: str) -> str {
+    let trailing: bool = path.ends_with("/")
+    let bare: str = if trailing && path.len() > 0u64 {
+        path[0u64..(path.len() - 1u64)].clone()
+    } else {
+        path.clone()
+    }
+    let parts: Vec<str> = bare.split("/")
+    let segs: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let seg: str = parts[i]
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !segs.is_empty() {
+                segs = segs.slice(0u64, segs.len() - 1u64)
+            }
+        } else {
+            segs.push(seg.clone())
+        }
+    }
+    if segs.is_empty() { return "/" }
+    let joined: str = std.text.join(segs, "/")
+    if trailing { "/$joined/" } else { "/$joined" }
+}
+
+/// Resolve a relative, protocol-relative, root-relative, or absolute `location` against `base`,
+/// normalizing `.` and `..` path segments and preserving query strings and fragments.
 pub fn resolve_url(base: str, location: str) -> str {
     let loc: str = location.trim()
     if loc.is_empty() { return base.clone() }
@@ -277,9 +326,6 @@ pub fn resolve_url(base: str, location: str) -> str {
         return loc
     }
     let .Some(orig) = origin_of(base) else { return loc }
-    if loc.starts_with("/") {
-        return "$orig$loc"
-    }
     if loc.starts_with("?") || loc.starts_with("#") {
         let cut: u64 = base.len()
         for i in 0u64..base.len() {
@@ -291,6 +337,20 @@ pub fn resolve_url(base: str, location: str) -> str {
         }
         return "${base[0u64..cut]}$loc"
     }
+    let suffix_at: u64 = loc.len()
+    for i in 0u64..loc.len() {
+        let b: u8 = loc.byte(i)
+        if b == 63u8 || b == 35u8 {
+            suffix_at = i
+            break
+        }
+    }
+    let loc_path: str = loc[0u64..suffix_at].clone()
+    let suffix: str = loc[suffix_at..loc.len()].clone()
+    if loc_path.starts_with("/") {
+        let norm: str = normalize_url_path(loc_path)
+        return "$orig$norm$suffix"
+    }
     let scheme_end: u64 = if is_https(base) { 8u64 } else if is_http(base) { 7u64 } else { 0u64 }
     let path_start: u64 = base.len()
     for i in scheme_end..base.len() {
@@ -300,7 +360,8 @@ pub fn resolve_url(base: str, location: str) -> str {
         }
     }
     if path_start == base.len() {
-        return "$orig/$loc"
+        let norm: str = normalize_url_path("/$loc_path")
+        return "$orig$norm$suffix"
     }
     let path_end: u64 = base.len()
     for i in path_start..base.len() {
@@ -314,8 +375,9 @@ pub fn resolve_url(base: str, location: str) -> str {
     for i in path_start..path_end {
         if base.byte(i) == 47u8 { last_slash = i }
     }
-    let prefix: str = base[0u64..(last_slash + 1u64)].clone()
-    "$prefix$loc"
+    let dir: str = base[path_start..last_slash].clone()
+    let norm: str = normalize_url_path("$dir/$loc_path")
+    "$orig$norm$suffix"
 }
 
 /// Validate a redirect hop: hop count <= `MAX_REDIRECTS`, safe URL (no userinfo),

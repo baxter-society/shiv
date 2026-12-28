@@ -388,3 +388,175 @@ test "UnixListener.bind unlinks stale dead socket on EADDRINUSE + ECONNREFUSED" 
         second.close()
     }
 }
+
+test "archive extracts tar entries including nested dirs and rejects drive letters, backslashes, control chars, and fifos" {
+    let t_ok: Vec<u8> = []
+    push_tar_entry(mut t_ok, "nested/", 53u8, "", [])
+    push_tar_entry(mut t_ok, "nested/mod.vpk", 48u8, "", std.bytes.of_str("vpk-payload"))
+    finish_tar(mut t_ok)
+
+    let t_drive: Vec<u8> = []
+    push_tar_entry(mut t_drive, "C:\\windows\\evil.txt", 48u8, "", std.bytes.of_str("nope"))
+    finish_tar(mut t_drive)
+
+    let t_bs_trav: Vec<u8> = []
+    push_tar_entry(mut t_bs_trav, "a\\..\\..\\evil.txt", 48u8, "", std.bytes.of_str("nope"))
+    finish_tar(mut t_bs_trav)
+
+    let t_ctrl: Vec<u8> = []
+    push_tar_entry(mut t_ctrl, "bad\x01name.txt", 48u8, "", std.bytes.of_str("nope"))
+    finish_tar(mut t_ctrl)
+
+    let t_fifo: Vec<u8> = []
+    push_tar_entry(mut t_fifo, "pipe.node", 54u8, "", [])
+    finish_tar(mut t_fifo)
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_plat_tar_")?
+        defer tmp.close_quiet()
+
+        let entries = list_archive_bytes(t_ok, ArchiveLimits.default())?
+        assert entries.len() == 2u64
+        assert entries[0].is_dir
+        assert entries[1].path == "nested/mod.vpk"
+
+        let one = extract_archive_entry_bytes(t_ok, "nested/mod.vpk", ArchiveLimits.default())?
+        assert std.text.from_utf8(one)? == "vpk-payload"
+
+        let tar_path = std.path.join(tmp.path(), "ok.tar")
+        std.sys.Fs.write(tar_path, t_ok)?
+        let dst = std.path.join(tmp.path(), "extracted")
+        extract_archive_all(tar_path, dst, ArchiveLimits.default())?
+        assert std.sys.Fs.read_text(std.path.join(dst, "nested/mod.vpk"))? == "vpk-payload"
+
+        assert (try list_archive_bytes(t_drive, ArchiveLimits.default())) is .Err(.PathTraversal)
+        assert (try list_archive_bytes(t_bs_trav, ArchiveLimits.default())) is .Err(.PathTraversal)
+        assert (try list_archive_bytes(t_ctrl, ArchiveLimits.default())) is .Err(.PathTraversal)
+        assert (try list_archive_bytes(t_fifo, ArchiveLimits.default())) is .Err(.ForbiddenType)
+
+        let over = try extract_archive_all(tar_path, std.path.join(tmp.path(), "over"), ArchiveLimits { max_entries: 10u64, max_total_bytes: 4u64 })
+        assert over is .Err(.TooLarge)
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), "over/nested/mod.vpk"))?
+
+        let missing = try list_archive_file(std.path.join(tmp.path(), "nope.tar"), ArchiveLimits.default())
+        assert missing is .Err(.NotFound)
+        let bad = try list_archive_bytes(std.bytes.of_str("not an archive at all"), ArchiveLimits.default())
+        assert bad is .Err(.Archive)
+    }
+}
+
+test "archive rejects symlink destination dir and reflink_or_copy rejects dir and symlink source" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_plat_sym_")?
+        defer tmp.close_quiet()
+
+        let zbytes = make_zip_bytes("safe.txt", "hello")?
+        let zip_path = std.path.join(tmp.path(), "safe.zip")
+        std.sys.Fs.write(zip_path, zbytes)?
+
+        let real_dir = std.path.join(tmp.path(), "real_dir")
+        std.sys.Fs.make_dir_all(real_dir)?
+        let sym_dir = std.path.join(tmp.path(), "sym_dir")
+        std.sys.Fs.symlink(real_dir, sym_dir)?
+        assert is_symlink(sym_dir)
+        assert (try extract_archive_all(zip_path, sym_dir, ArchiveLimits.default())) is .Err(.ForbiddenType)
+
+        let sym_src = std.path.join(tmp.path(), "sym_src")
+        std.sys.Fs.symlink(zip_path, sym_src)?
+        assert (try reflink_or_copy(sym_src, std.path.join(tmp.path(), "dst1"))) is .Err(.ForbiddenType)
+        assert (try reflink_or_copy(real_dir, std.path.join(tmp.path(), "dst2"))) is .Err(.ForbiddenType)
+
+        let st_nofollow = stat_path(sym_src, false)?
+        assert st_nofollow.is_symlink
+        let st_follow = stat_path(sym_src, true)?
+        assert !st_follow.is_symlink
+        assert st_follow.size == zbytes.len()
+
+        assert (try list_archive_file(sym_src, ArchiveLimits.default())) is .Err(.ForbiddenType)
+    }
+}
+
+test "write_atomic leaves no temp sibling and drop queue validates bounds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv_plat_atom_")?
+        defer tmp.close_quiet()
+
+        let target = std.path.join(tmp.path(), "state.json")
+        write_atomic(target, std.bytes.of_str("{\"v\":1}"))?
+        write_atomic(target, std.bytes.of_str("{\"v\":2}"))?
+        assert std.sys.Fs.read_text(target)? == "{\"v\":2}"
+        let entries = std.sys.Fs.list(tmp.path())?
+        assert entries.len() == 1u64
+        assert entries[0].name == "state.json"
+
+        assert validate_url("https://example.com/a")
+        let too_long = Vec.filled<u8>(5000u64, 97u8)
+        let long_url = "https://example.com/${std.text.from_utf8(too_long)?}"
+        assert !validate_url(long_url)
+    }
+}
+
+test "AF_UNIX IPC enforces timeouts, rejects world-writable parent dir, and refuses truncated discord frame" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PlatformSys } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "si_to_")?
+        defer tmp.close_quiet()
+        let sock = std.path.join(tmp.path(), "to.sock")
+
+        let direct = try UnixListener.bind("/tmp/shiv_direct_should_fail.sock")
+        let direct_rejected = match move direct {
+            .Err(.ForbiddenType) => true
+            .Err(_) => false
+            .Ok(l) => {
+                l.close()
+                false
+            }
+        }
+        assert direct_rejected
+
+        let listener = UnixListener.bind(sock)?
+        let acc_none = try listener.accept(25u32)
+        let timed_out = match move acc_none {
+            .Ok(.None) => true
+            .Ok(.Some(s)) => {
+                s.close()
+                false
+            }
+            .Err(_) => false
+        }
+        assert timed_out
+
+        let c_res = try UnixStream.connect(sock, 1000u32)
+        let client = match move c_res {
+            .Ok(c) => c
+            .Err(_) => {
+                listener.close()
+                assert false
+                return
+            }
+        }
+        let a_res = try listener.accept(1000u32)
+        let server = match move a_res {
+            .Ok(.Some(s)) => s
+            .Ok(.None) => {
+                client.close()
+                listener.close()
+                assert false
+                return
+            }
+            .Err(_) => {
+                client.close()
+                listener.close()
+                assert false
+                return
+            }
+        }
+
+        let s_res = try client.send_all(std.bytes.of_str("\x01\x00\x00\x00"), 1000u32)
+        client.close()
+        let r_trunc = try discord_recv_frame(server, 500u32)
+        server.close()
+        listener.close()
+        let _ = s_res?
+        assert r_trunc.is_err()
+    }
+}

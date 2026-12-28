@@ -494,12 +494,19 @@ int32_t shiv_plat_reflink_or_copy(const uint8_t *src, uint64_t src_len, const ui
     char *cdst = shiv_plat_i_cstr(dst, dst_len, SHIV_MAX_PATH_BYTES);
     if (!csrc || !cdst) { free(csrc); free(cdst); return SHIV_ERR_INVALID_ARG; }
 
-    int sfd = open(csrc, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int sfd = open(csrc, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (sfd < 0) {
-        int32_t err = (errno == ELOOP) ? SHIV_ERR_FORBIDDEN_TYPE : SHIV_ERR_IO;
+        int32_t err = (errno == ELOOP) ? SHIV_ERR_FORBIDDEN_TYPE : (errno == ENOENT ? SHIV_ERR_NOT_FOUND : SHIV_ERR_IO);
         free(csrc); free(cdst);
         return err;
     }
+    struct stat sst;
+    if (fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode)) {
+        close(sfd); free(csrc); free(cdst);
+        return SHIV_ERR_FORBIDDEN_TYPE;
+    }
+    int sfl = fcntl(sfd, F_GETFL, 0);
+    if (sfl >= 0 && (sfl & O_NONBLOCK)) (void)fcntl(sfd, F_SETFL, sfl & ~O_NONBLOCK);
 
     char tmp[SHIV_MAX_PATH_BYTES + 128u];
     if (!make_tmp_sibling(cdst, tmp, sizeof(tmp))) {
@@ -521,8 +528,8 @@ int32_t shiv_plat_reflink_or_copy(const uint8_t *src, uint64_t src_len, const ui
     if (!cloned) {
         close(dfd);
         (void)unlink(tmp);
-        // Try hardlink into temp sibling then atomic rename + dir fsync.
-        if (link(csrc, tmp) == 0) {
+        // Try hardlink into temp sibling then atomic rename + dir fsync (0 = do not follow symlinks).
+        if (linkat(AT_FDCWD, csrc, AT_FDCWD, tmp, 0) == 0) {
             bool ok = fsync_fd_retry(sfd);
             close(sfd);
             if (!ok || rename(tmp, cdst) != 0) {

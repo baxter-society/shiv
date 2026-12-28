@@ -139,7 +139,30 @@ pub fn parse_source_descriptor_bytes(descriptor_url: str, bytes: [u8]) -> Source
     let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
         _ => fail .Parse { detail: "invalid source descriptor JSON" },
     }
-    let .Some(source_id) = root.get_view("id").and_then { move v => v.as_str() } else {
+    let .Some(fmt) = root.get_view("format").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "the source descriptor has no format" }
+    }
+    if fmt != "dmm-source" {
+        fail .Parse { detail: "the document is a $fmt source, not dmm-source" }
+    }
+    let .Some(proto) = root.get_view("protocolVersion").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "the source descriptor has no protocolVersion" }
+    }
+    if proto != "1.0" {
+        fail .Parse { detail: "the source speaks protocol $proto, Shiv speaks 1.0" }
+    }
+    let .Some(game_id) = root.get_view("gameId").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "the source descriptor has no gameId" }
+    }
+    if game_id != "deadlock" {
+        fail .Parse { detail: "the source serves $game_id, not deadlock" }
+    }
+    let spec_source_id: Option<str> = root.get_view("sourceId").and_then { move v => v.as_str() }
+    let source_id_opt: Option<str> = match spec_source_id {
+        .Some(s) => .Some(s),
+        .None => root.get_view("id").and_then { move v => v.as_str() },
+    }
+    let .Some(source_id) = source_id_opt else {
         fail .Parse { detail: "the source descriptor has no id" }
     }
     if source_id.trim().is_empty() {
@@ -168,7 +191,10 @@ pub fn parse_source_descriptor_bytes(descriptor_url: str, bytes: [u8]) -> Source
     } else {
         fail .Parse { detail: "unsupported catalog kind: $cat_mode" }
     }
-    let origins_node: Option<view std.json.Value> = root.get_view("origins")
+    let origins_node: Option<view std.json.Value> = match root.get_view("networkOrigins") {
+        .Some(n) => .Some(n),
+        .None => root.get_view("origins"),
+    }
     let api_origins: Vec<str> = match origins_node {
         .Some(o) => validate_origin_list("API", o.get_view("api"))?,
         .None => [],
@@ -181,10 +207,18 @@ pub fn parse_source_descriptor_bytes(descriptor_url: str, bytes: [u8]) -> Source
         .Some(o) => validate_origin_list("media", o.get_view("media"))?,
         .None => [],
     }
-    if api_origins.is_empty() {
-        fail .Parse { detail: "the source descriptor declares no API origins" }
+    if api_origins.is_empty() || download_origins.is_empty() {
+        fail .Parse { detail: "the source declares no API or download origins" }
     }
-    let hist_tmpl: Option<str> = root.get_view("releaseHistoryUrlTemplate").and_then { move v => v.as_str() }
+    let cat_hist: Option<str> = cat_val.get_view("releaseHistoryUrlTemplate").and_then { move v => v.as_str() }
+    let top_hist: Option<str> = root.get_view("releaseHistoryUrlTemplate").and_then { move v => v.as_str() }
+    let hist_tmpl: Option<str> = match cat_hist {
+        .Some(t) if !t.trim().is_empty() => .Some(t.trim()),
+        _ => match top_hist {
+            .Some(t) if !t.trim().is_empty() => .Some(t.trim()),
+            _ => .None,
+        },
+    }
     let desc: SourceDescriptor = SourceDescriptor {
         descriptor_url: descriptor_url.clone(),
         source_id,
@@ -202,6 +236,18 @@ pub fn parse_source_descriptor_bytes(descriptor_url: str, bytes: [u8]) -> Source
 /// Alias matching `crates/shiv-api/src/native.rs` export.
 pub fn from_json_bytes(descriptor_url: str, bytes: [u8]) -> SourceDescriptor fails { ApiError } {
     parse_source_descriptor_bytes(descriptor_url, bytes)?
+}
+
+priv fn valid_hex_digest(raw: Option<str>, expect_len: u64) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    let low: str = lowercase_ascii(s.trim())
+    if low.len() != expect_len { return .None }
+    for i in 0u64..low.len() {
+        let b: u8 = low.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return .None }
+    }
+    .Some(low)
 }
 
 priv fn parse_release_value(
@@ -228,14 +274,23 @@ priv fn parse_release_value(
                 fail .Parse { detail: "artifact $aid has no filename" }
             }
             if !is_safe_basename(fname) {
-                fail .Parse { detail: "artifact $aid has unsafe filename: $fname" }
+                fail .Parse { detail: "artifact $aid has unsafe file name: $fname" }
             }
-            let raw_url: str = av.get_view("url").and_then { move v => v.as_str() } ?? ""
+            let dl_node: Option<view std.json.Value> = av.get_view("download")
+            let dl_url_opt: Option<str> = dl_node.and_then { move d => d.get_view("url") }.and_then { move v => v.as_str() }
+            let raw_url: str = match dl_url_opt {
+                .Some(u) => u,
+                .None => av.get_view("url").and_then { move v => v.as_str() } ?? "",
+            }
             let url: str = if raw_url.is_empty() { "" } else { resolve_url(base_url, raw_url) }
             if !url.is_empty() && !origin_allowed(url, source.download_origins.view_of()) {
                 fail .Parse { detail: "artifact $aid download URL is outside download origins: $url" }
             }
-            let raw_resolver: Option<str> = av.get_view("resolverUrl").and_then { move v => v.as_str() }
+            let dl_res_opt: Option<str> = dl_node.and_then { move d => d.get_view("resolverUrl") }.and_then { move v => v.as_str() }
+            let raw_resolver: Option<str> = match dl_res_opt {
+                .Some(ru) => .Some(ru),
+                .None => av.get_view("resolverUrl").and_then { move v => v.as_str() },
+            }
             let resolver_url: Option<str> = match raw_resolver {
                 .Some(ru) => {
                     let r: str = resolve_url(base_url, ru)
@@ -250,8 +305,19 @@ priv fn parse_release_value(
                 fail .Parse { detail: "artifact $aid has neither url nor resolverUrl" }
             }
             let size: Option<u64> = av.get_view("size").and_then { move v => v.as_u64() }
-            let sha256: Option<str> = av.get_view("sha256").and_then { move v => v.as_str() }
-            let md5: Option<str> = av.get_view("md5").and_then { move v => v.as_str() }
+            let hashes_node: Option<view std.json.Value> = av.get_view("hashes")
+            let h_sha_opt: Option<str> = hashes_node.and_then { move h => h.get_view("sha256") }.and_then { move v => v.as_str() }
+            let raw_sha256: Option<str> = match h_sha_opt {
+                .Some(s) => .Some(s),
+                .None => av.get_view("sha256").and_then { move v => v.as_str() },
+            }
+            let h_md5_opt: Option<str> = hashes_node.and_then { move h => h.get_view("md5") }.and_then { move v => v.as_str() }
+            let raw_md5: Option<str> = match h_md5_opt {
+                .Some(s) => .Some(s),
+                .None => av.get_view("md5").and_then { move v => v.as_str() },
+            }
+            let sha256: Option<str> = valid_hex_digest(raw_sha256, 64u64)
+            let md5: Option<str> = valid_hex_digest(raw_md5, 32u64)
             artifact_ids.insert(aid.clone())
             artifacts.push(NativeArtifact { id: aid, filename: fname, url, size, sha256, md5, resolver_url })
         }
@@ -332,13 +398,21 @@ pub fn parse_native_catalog_page(
             }
         }
         let problem: Option<str> = .None
+        let has_rel_url: bool = item.get_view("releaseUrl").and_then { move v => v.as_str() }.is_some()
         let release: Option<NativeRelease> = match item.get_view("release") {
-            .Some(rv) => match (try { parse_release_value(rv, page_url, source)? }) {
-                .Ok(r) => .Some(r),
-                .Err(e) => {
-                    problem = .Some(e.describe())
+            .Some(rv) => {
+                if has_rel_url {
+                    problem = .Some("listing $id declares both release and releaseUrl")
                     .None
-                },
+                } else {
+                    match (try { parse_release_value(rv, page_url, source)? }) {
+                        .Ok(r) => .Some(r),
+                        .Err(e) => {
+                            problem = .Some(e.describe())
+                            .None
+                        },
+                    }
+                }
             },
             .None => .None,
         }
@@ -419,6 +493,8 @@ pub fn NativeSourceClient.fetch_catalog(
         .Static { index_url } => index_url.clone(),
         .Api { list_url } => list_url.clone(),
     }
+    let is_static: bool = source.catalog is .Static { .. }
+    let snapshot: str = ""
     let listings: Vec<NativeListing> = []
     let seen_pages: Set<str> = Set.new<str>()
     let seen_ids: Set<str> = Set.new<str>()
@@ -441,6 +517,19 @@ pub fn NativeSourceClient.fetch_catalog(
             NATIVE_JSON_LIMIT,
             client.allow_http,
         )?
+        if is_static {
+            let p_root: std.json.Value = std.json.Value.parse_bytes(reply.body.view_of()) catch {
+                _ => fail .Parse { detail: "invalid native catalog page JSON" },
+            }
+            let page_snap: str = p_root.get_view("snapshotId").and_then { move v => v.as_str() } ?? ""
+            if !page_snap.is_empty() {
+                if snapshot.is_empty() {
+                    snapshot = page_snap
+                } else if snapshot != page_snap {
+                    fail .Parse { detail: "the catalog pages describe different snapshots: $snapshot and $page_snap" }
+                }
+            }
+        }
         let (page_items, next_opt) = parse_native_catalog_page(source, page_url, reply.body.view_of())?
         for i in 0u64..page_items.len() {
             let item: NativeListing = page_items[i].clone()
