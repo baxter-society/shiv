@@ -785,9 +785,8 @@ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t
 uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
 #if !UI_LINUX_HAS_WGPU
     // Report the missing renderer before a display connection can mask it.
-    fputs("ui linux: built without the wgpu-native v29 renderer; rebuild with webgpu/webgpu.h "
-          "and webgpu/wgpu.h on the include path. For a custom prefix use a BLOOD_CC wrapper "
-          "(see pkg/ui/README.md).\n", stderr);
+    fputs("ui linux: built without the EGL 1.5 + GLES 3.0 renderer; rebuild with "
+          "-DUI_LINUX_HAS_GLES=1 (see pkg/ui/README.md).\n", stderr);
     errno = ENOSYS;
     return 0;
 #endif
@@ -1703,6 +1702,15 @@ static uint64_t present_scene(
         eff_strokes, eff_sn, eff_images, eff_in, eff_clips, eff_cn, (float)sidebar_w_milli / 256.0f
     );
     linux_oob_filter_free(&oob_owned);
+    if (s->kind == UI_SURFACE_WAYLAND) {
+        uint8_t *snap_px = NULL;
+        uint32_t snap_w = 0u, snap_h = 0u, snap_stride = 0u;
+        if (ui_gpu_take_shm_snapshot(s->gpu, &snap_px, &snap_w, &snap_h, &snap_stride) && snap_px) {
+            (void)wayland_attach_shm_snapshot(s, snap_px, snap_w, snap_h, snap_stride);
+            free(snap_px);
+            wayland_drop_frame(s);
+        }
+    }
     // No frame, no commit: the compositor will never answer this request.
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
     if (us > 0) s->wl_scale_pending = false;
@@ -1835,7 +1843,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     if (save_png && s->kind == UI_SURFACE_HEADLESS && s->gpu && !s->headless_daemon && s->png_path) {
         bool ok = ui_gpu_save_png(s->gpu, s->png_path);
         printf("saved PNG: %s (%s)\n", s->png_path, ok ? "ok" : "FAILED");
-        printf("ui headless run (Blood + owned wgpu-native Vulkan + FreeType R8 atlas):\n");
+        printf("ui headless run (Blood + direct-dlopen EGL 1.5 / GLES 3.0 + FreeType R8 atlas):\n");
         printf("  last frame: %u quads, %u text runs, %u strokes, %u images, viewport %ux%u@%.0fx\n",
                s->last_quads, s->last_runs, s->last_strokes, s->last_images, s->w_pt, s->h_pt, (double)s->scale);
         printf("  frames: %u paint, %u relayout, %u rebuild\n", s->paint_n, s->relayout_n, s->rebuild_n);
@@ -1900,6 +1908,28 @@ void blood_linux_suspend_active_gpu(void) {
             (void)ui_gpu_suspend_to_shm(s->gpu, NULL, NULL, NULL, NULL);
         }
     }
+#endif
+}
+
+int32_t blood_linux_arm_gpu_suspend_snapshot(void) {
+#if UI_LINUX_HAS_WGPU
+    int32_t armed = 0;
+    uint64_t handles[UI_MAX_WINDOWS];
+    uint32_t n = 0u;
+    pthread_mutex_lock(&g_linux_slot_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        if (g_linux_slot_handle[i] != 0uLL) handles[n++] = g_linux_slot_handle[i];
+    }
+    pthread_mutex_unlock(&g_linux_slot_mu);
+    for (uint32_t i = 0u; i < n; i++) {
+        BORROW_SHELL(s, handles[i]);
+        if (s && s->kind == UI_SURFACE_WAYLAND && s->gpu && ui_gpu_is_active(s->gpu)) {
+            if (ui_gpu_arm_suspend_snapshot(s->gpu)) armed = 1;
+        }
+    }
+    return armed;
+#else
+    return 0;
 #endif
 }
 

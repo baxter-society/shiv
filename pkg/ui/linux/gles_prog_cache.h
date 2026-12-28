@@ -14,6 +14,9 @@
 #define SGPC_VERSION    1u
 #define SGPC_MAX_PROGS  8u
 #define SGPC_MAX_FILE   (4u * 1024u * 1024u)
+#ifndef GL_NUM_PROGRAM_BINARY_FORMATS
+#define GL_NUM_PROGRAM_BINARY_FORMATS 0x87FE
+#endif
 
 typedef struct {
     uint64_t src_hash;
@@ -28,6 +31,7 @@ typedef struct {
     uint64_t       driver_hash;
     uint32_t       count;
     bool           dirty;
+    bool           supported;
     GlesProgEntry  entries[SGPC_MAX_PROGS];
 } GlesProgCache;
 
@@ -110,6 +114,14 @@ static bool sgpc_write_all(int fd, const void *src, size_t n) {
     return true;
 }
 
+static void sgpc_fsync_dir(const char *dir_path) {
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        (void)close(dfd);
+    }
+}
+
 static void sgpc_free(GlesProgCache *c) {
     for (uint32_t i = 0u; i < SGPC_MAX_PROGS; i++) {
         free(c->entries[i].data);
@@ -118,24 +130,34 @@ static void sgpc_free(GlesProgCache *c) {
     }
     c->count = 0u;
     c->dirty = false;
+    c->supported = false;
 }
 
 static void sgpc_load(GlesProgCache *c, uint64_t driver_hash) {
     memset(c, 0, sizeof(*c));
     c->driver_hash = driver_hash;
+    GLint nfmt = 0;
+    if (g_api.glGetIntegerv) {
+        g_api.glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &nfmt);
+    }
+    if (nfmt <= 0 || !g_api.glProgramBinary || !g_api.glGetProgramBinary) {
+        c->supported = false;
+        return;
+    }
+    c->supported = true;
     sgpc_init_paths(c);
     if (!c->path[0]) return;
     int fd = open(c->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 20 || (uint64_t)st.st_size > SGPC_MAX_FILE) {
-        close(fd);
+        (void)close(fd);
         return;
     }
     size_t sz = (size_t)st.st_size;
     uint8_t *buf = malloc(sz);
-    if (!buf || !sgpc_read_all(fd, buf, sz)) { free(buf); close(fd); return; }
-    close(fd);
+    if (!buf || !sgpc_read_all(fd, buf, sz)) { free(buf); (void)close(fd); return; }
+    (void)close(fd);
 
     uint32_t magic = 0u, ver = 0u, count = 0u;
     uint64_t dhash = 0uLL;
@@ -170,7 +192,7 @@ static void sgpc_load(GlesProgCache *c, uint64_t driver_hash) {
 }
 
 static GLuint sgpc_try_load_prog(const GlesProgCache *c, uint64_t src_hash) {
-    if (!g_api.glProgramBinary) return 0u;
+    if (!c || !c->supported || !g_api.glProgramBinary) return 0u;
     for (uint32_t i = 0u; i < c->count; i++) {
         if (c->entries[i].src_hash != src_hash || !c->entries[i].data || c->entries[i].len == 0u) continue;
         GLuint p = g_api.glCreateProgram();
@@ -185,7 +207,7 @@ static GLuint sgpc_try_load_prog(const GlesProgCache *c, uint64_t src_hash) {
 }
 
 static void sgpc_put(GlesProgCache *c, uint64_t src_hash, GLuint prog) {
-    if (!g_api.glGetProgramBinary || !prog) return;
+    if (!c || !c->supported || !g_api.glGetProgramBinary || !prog) return;
     GLint blen = 0;
     g_api.glGetProgramiv(prog, GL_PROGRAM_BINARY_LENGTH, &blen);
     if (blen <= 0 || (uint32_t)blen > SGPC_MAX_FILE / 2u) return;
@@ -209,8 +231,10 @@ static void sgpc_put(GlesProgCache *c, uint64_t src_hash, GLuint prog) {
 }
 
 static void sgpc_save(GlesProgCache *c) {
-    if (!c->dirty || !c->path[0] || !c->dir[0] || c->count == 0u) return;
+    if (!c || !c->supported || !c->dirty || !c->path[0] || !c->dir[0] || c->count == 0u) return;
     (void)mkdir(c->dir, 0700);
+    struct stat dst;
+    if (lstat(c->dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) return;
     char tmp[4200];
     int tn = snprintf(tmp, sizeof(tmp), "%s/.gles-progs-%ld.tmp", c->dir, (long)getpid());
     if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return;
@@ -228,10 +252,12 @@ static void sgpc_save(GlesProgCache *c) {
              sgpc_write_all(fd, &c->entries[i].len, 4) &&
              sgpc_write_all(fd, c->entries[i].data, c->entries[i].len);
     }
+    if (ok && fsync(fd) != 0) ok = false;
     if (close(fd) != 0) ok = false;
     if (!ok || rename(tmp, c->path) != 0) {
         (void)unlink(tmp);
         return;
     }
+    sgpc_fsync_dir(c->dir);
     c->dirty = false;
 }

@@ -141,7 +141,7 @@ UI_LINUX_DEP_LIB("freetype");
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u
 #define MEASURE_REG_CAP   256u
-#define MEASURE_FB_CAP    8u
+#define MEASURE_FALLBACK_CAP 16u
 
 typedef struct {
     char     path[MEASURE_PATH_CAP];
@@ -170,19 +170,20 @@ typedef struct {
 } MeasureSizedFont;
 
 extern bool blood_linux_fc_find_for_char(uint32_t codepoint, char *out_path, size_t out_path_cap, int *out_index);
-extern bool blood_linux_text_get_sys_face(const UiText *t, uint32_t slot, char *out_path, size_t out_path_cap, int *out_index);
-extern bool blood_linux_text_get_base_fallback(const UiText *t, char *out_path, size_t out_path_cap, int *out_index);
+extern bool blood_linux_text_get_sys_face(UiText *t, uint32_t slot, char *out_path, size_t out_path_cap, int *out_index);
+extern bool blood_linux_text_get_base_fallback(UiText *t, char *out_path, size_t out_path_cap, int *out_index);
 
 typedef struct {
     bool              inited;
     bool              failed;
     bool              fc_inited;
+    bool              sys_tried[UI_FACE_USER];
+    bool              base_fb_tried;
     FT_Library        ft;
     hb_buffer_t      *buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
-    MeasureFaceFile   fallback;
-    MeasureFaceFile   fb_chain[MEASURE_FB_CAP];
-    uint32_t          fb_count;
+    MeasureFaceFile   fallbacks[MEASURE_FALLBACK_CAP];
+    uint32_t          fallback_count;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
@@ -264,66 +265,71 @@ static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len,
     return false;
 }
 
-static bool ui_measure_load_sys_from_text(const UiText *t) {
-    if (!t) return false;
-    bool got_any = false;
-    for (uint32_t s = 0u; s < UI_FACE_USER; s++) {
-        char path[MEASURE_PATH_CAP];
-        int fix = 0;
-        if (blood_linux_text_get_sys_face(t, s, path, sizeof(path), &fix)) {
-            MeasureFaceFile *ff = &g_measure.sys_faces[s];
-            snprintf(ff->path, sizeof(ff->path), "%s", path);
-            ff->path_hash = ui_measure_fnv1a((const uint8_t *)ff->path, strlen(ff->path));
-            ff->face_ix = fix;
-            ff->set = true;
-            got_any = true;
+static const MeasureFaceFile *ui_measure_ensure_sys_face_locked(UiText *t, uint32_t slot) {
+    if (slot >= UI_FACE_USER) return NULL;
+    if (!g_measure.sys_tried[slot]) {
+        g_measure.sys_tried[slot] = true;
+        if (slot == UI_FACE_TABULAR_MONO) {
+            const MeasureFaceFile *m = ui_measure_ensure_sys_face_locked(t, UI_FACE_MONO);
+            if (m) g_measure.sys_faces[slot] = *m;
+        } else {
+            char path[MEASURE_PATH_CAP];
+            int fix = 0;
+            if (t && blood_linux_text_get_sys_face(t, slot, path, sizeof(path), &fix)) {
+                MeasureFaceFile *ff = &g_measure.sys_faces[slot];
+                snprintf(ff->path, sizeof(ff->path), "%s", path);
+                ff->path_hash = ui_measure_fnv1a((const uint8_t *)ff->path, strlen(ff->path));
+                ff->face_ix = fix;
+                ff->set = true;
+            } else if (slot == UI_FACE_MONO) {
+                ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[slot]);
+            } else if (slot == UI_FACE_LIGHT) {
+                ui_measure_fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[slot]);
+            } else if (slot < 4u) {
+                ui_measure_fc_find(FC_FAMILY, "sans-serif", ui_measure_fc_weight(slot), false, &g_measure.sys_faces[slot]);
+            }
         }
     }
-    if (!g_measure.fallback.set) {
-        char path[MEASURE_PATH_CAP];
-        int fix = 0;
-        if (blood_linux_text_get_base_fallback(t, path, sizeof(path), &fix)) {
-            snprintf(g_measure.fallback.path, sizeof(g_measure.fallback.path), "%s", path);
-            g_measure.fallback.path_hash = ui_measure_fnv1a((const uint8_t *)g_measure.fallback.path, strlen(g_measure.fallback.path));
-            g_measure.fallback.face_ix = fix;
-            g_measure.fallback.set = true;
+    return g_measure.sys_faces[slot].set ? &g_measure.sys_faces[slot] : NULL;
+}
+
+static void ui_measure_ensure_base_fallback_locked(UiText *t) {
+    if (g_measure.base_fb_tried) return;
+    g_measure.base_fb_tried = true;
+    if (g_measure.fallback_count > 0u) return;
+    char path[MEASURE_PATH_CAP];
+    int fix = 0;
+    if (t && blood_linux_text_get_base_fallback(t, path, sizeof(path), &fix)) {
+        MeasureFaceFile *fb0 = &g_measure.fallbacks[0];
+        snprintf(fb0->path, sizeof(fb0->path), "%s", path);
+        fb0->path_hash = ui_measure_fnv1a((const uint8_t *)fb0->path, strlen(fb0->path));
+        fb0->face_ix = fix;
+        fb0->set = true;
+        g_measure.fallback_count = 1u;
+        return;
+    }
+    MeasureFaceFile base_fb = { 0 };
+    if (ui_measure_fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &base_fb) ||
+        ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &base_fb)) {
+        g_measure.fallbacks[0] = base_fb;
+        g_measure.fallback_count = 1u;
+    } else {
+        const MeasureFaceFile *f0 = ui_measure_ensure_sys_face_locked(t, 0u);
+        if (f0) {
+            g_measure.fallbacks[0] = *f0;
+            g_measure.fallback_count = 1u;
         }
     }
-    return got_any && g_measure.sys_faces[0].set;
 }
 
 static bool ui_measure_ensure_init_locked(const UiText *t) {
+    (void)t;
     if (g_measure.inited) return !g_measure.failed;
     g_measure.inited = true;
     g_measure.buf = hb_buffer_create();
     if (!hb_buffer_allocation_successful(g_measure.buf) || FT_Init_FreeType(&g_measure.ft) != 0) {
         if (g_measure.buf) { hb_buffer_destroy(g_measure.buf); g_measure.buf = NULL; }
         if (g_measure.ft) { FT_Done_FreeType(g_measure.ft); g_measure.ft = NULL; }
-        g_measure.failed = true;
-        return false;
-    }
-    // Reuse text_linux.c's already-resolved Fontconfig faces to avoid duplicate FcInit + 8x FcFontMatch.
-    if (ui_measure_load_sys_from_text(t)) {
-        g_measure.fc_inited = true;
-        if (!g_measure.fallback.set) g_measure.fallback = g_measure.sys_faces[0];
-        return true;
-    }
-    if (!FcInit()) {
-        g_measure.failed = true;
-        return false;
-    }
-    g_measure.fc_inited = true;
-    for (uint32_t w = 0; w < 4u; w++) {
-        ui_measure_fc_find(FC_FAMILY, "sans-serif", ui_measure_fc_weight(w), false, &g_measure.sys_faces[w]);
-    }
-    ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_MONO]);
-    ui_measure_fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[UI_FACE_LIGHT]);
-    ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_TABULAR_MONO]);
-    if (!ui_measure_fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
-        !ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
-        g_measure.fallback = g_measure.sys_faces[0];
-    }
-    if (!g_measure.sys_faces[0].set) {
         g_measure.failed = true;
         return false;
     }
@@ -465,37 +471,41 @@ void blood_linux_measure_forget_text(const UiText *t) {
     pthread_mutex_unlock(&g_measure_mu);
 }
 
-static bool ui_measure_fallback_advance_locked(uint32_t codepoint, uint32_t px_q4, double *out_adv_px) {
+static bool ui_measure_resolve_fallback_adv_locked(UiText *t, uint32_t codepoint, uint32_t px_q4, double *out_adv_px) {
     if (codepoint == 0u || codepoint > 0x10FFFFu) return false;
-    for (uint32_t k = 0u; k < g_measure.fb_count; k++) {
-        MeasureSizedFont *ff = ui_measure_get_sized_locked(&g_measure.fb_chain[k], px_q4);
-        if (!ff || !ff->used) continue;
-        FT_UInt fg = FT_Get_Char_Index(ff->ft, codepoint);
-        if (fg != 0u && FT_Load_Glyph(ff->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-            *out_adv_px = (double)ff->ft->glyph->advance.x / 64.0;
+    ui_measure_ensure_base_fallback_locked(t);
+    for (uint32_t k = 0u; k < g_measure.fallback_count; k++) {
+        MeasureSizedFont *fb = ui_measure_get_sized_locked(&g_measure.fallbacks[k], px_q4);
+        if (!fb || !fb->used) continue;
+        FT_UInt fg = FT_Get_Char_Index(fb->ft, codepoint);
+        if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+            *out_adv_px = (double)fb->ft->glyph->advance.x / 64.0;
             return true;
         }
     }
-    if (g_measure.fb_count >= MEASURE_FB_CAP) return false;
+    if (g_measure.fallback_count >= MEASURE_FALLBACK_CAP) return false;
     MeasureFaceFile found = { 0 };
     if (!blood_linux_fc_find_for_char(codepoint, found.path, sizeof(found.path), &found.face_ix)) {
         return false;
     }
     found.path_hash = ui_measure_fnv1a((const uint8_t *)found.path, strlen(found.path));
     found.set = true;
-    for (uint32_t k = 0u; k < g_measure.fb_count; k++) {
-        if (g_measure.fb_chain[k].face_ix == found.face_ix &&
-            strcmp(g_measure.fb_chain[k].path, found.path) == 0) {
+    for (uint32_t k = 0u; k < g_measure.fallback_count; k++) {
+        if (g_measure.fallbacks[k].face_ix == found.face_ix &&
+            g_measure.fallbacks[k].path_hash == found.path_hash &&
+            strcmp(g_measure.fallbacks[k].path, found.path) == 0) {
             return false;
         }
     }
-    uint32_t slot = g_measure.fb_count++;
-    g_measure.fb_chain[slot] = found;
-    MeasureSizedFont *ff = ui_measure_get_sized_locked(&g_measure.fb_chain[slot], px_q4);
-    if (!ff || !ff->used) return false;
-    FT_UInt fg = FT_Get_Char_Index(ff->ft, codepoint);
-    if (fg != 0u && FT_Load_Glyph(ff->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-        *out_adv_px = (double)ff->ft->glyph->advance.x / 64.0;
+    uint32_t slot = g_measure.fallback_count;
+    g_measure.fallbacks[slot] = found;
+    g_measure.fallback_count++;
+    for (uint32_t i = 0u; i < MEASURE_WIDTH_CAP; i++) g_measure.widths[i].used = false;
+    MeasureSizedFont *fb = ui_measure_get_sized_locked(&g_measure.fallbacks[slot], px_q4);
+    if (!fb || !fb->used) return false;
+    FT_UInt fg = FT_Get_Char_Index(fb->ft, codepoint);
+    if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+        *out_adv_px = (double)fb->ft->glyph->advance.x / 64.0;
         return true;
     }
     return false;
@@ -558,25 +568,21 @@ float ui_text_measure(
         if (face >= UI_FACE_USER) {
             if (custom_family) reg = ui_measure_find_reg_locked(t, face);
             if (reg) ff = &reg->file;
-        } else if (g_measure.sys_faces[face].set) {
-            ff = &g_measure.sys_faces[face];
+        } else {
+            ff = ui_measure_ensure_sys_face_locked(t, face);
         }
-        if (!ff) ff = &g_measure.sys_faces[0];
+        if (!ff) ff = ui_measure_ensure_sys_face_locked(t, 0u);
     }
 
-    MeasureSizedFont *fb = ui_measure_get_sized_locked(&g_measure.fallback, px_q4);
+    uint32_t fb_count_before = g_measure.fallback_count;
     MeasureSizedFont *f = ui_measure_get_sized_locked(ff, px_q4);
     if (!f) {
         pthread_mutex_unlock(&g_measure_mu);
         return 0.0f;
     }
-    if (fb && (!fb->used || fb->px_q4 != px_q4 || fb->path_hash != g_measure.fallback.path_hash ||
-               fb->face_ix != g_measure.fallback.face_ix || strcmp(fb->path, g_measure.fallback.path) != 0)) {
-        fb = NULL;
-    }
-    if (fb == f) fb = NULL;
 
     hb_buffer_clear_contents(g_measure.buf);
+    hb_buffer_set_cluster_level(g_measure.buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
     hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);
     hb_buffer_guess_segment_properties(g_measure.buf);
     hb_shape(f->hb, g_measure.buf, NULL, 0);
@@ -585,17 +591,27 @@ float ui_text_measure(
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
     double w_px = 0.0;
     for (unsigned int i = 0; i < count; i++) {
-        if (info[i].codepoint == 0u) {
-            uint32_t cp = ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster);
-            if (fb && fb->used) {
-                FT_UInt fg = FT_Get_Char_Index(fb->ft, cp);
-                if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-                    w_px += (double)fb->ft->glyph->advance.x / 64.0;
-                    continue;
+        uint32_t cl = info[i].cluster;
+        uint8_t ch = cl < text_len ? text[cl] : 0u;
+        if (ch == '\t' || ch == '\r' || ch == '\n') {
+            if (ch == '\t') {
+                hb_codepoint_t sg = 0;
+                if (hb_font_get_nominal_glyph(f->hb, ' ', &sg) && sg != 0) {
+                    w_px += (double)hb_font_get_glyph_h_advance(f->hb, sg) / 64.0;
+                } else {
+                    double sp_adv = 0.0;
+                    if (ui_measure_resolve_fallback_adv_locked(t, ' ', px_q4, &sp_adv)) {
+                        w_px += sp_adv;
+                    }
                 }
             }
+            continue;
+        }
+        if (info[i].codepoint == 0u) {
             double fb_adv = 0.0;
-            if (ui_measure_fallback_advance_locked(cp, px_q4, &fb_adv)) {
+            if (ui_measure_resolve_fallback_adv_locked(
+                t, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster), px_q4, &fb_adv
+            )) {
                 w_px += fb_adv;
                 continue;
             }
@@ -603,7 +619,7 @@ float ui_text_measure(
         w_px += (double)pos[i].x_advance / 64.0;
     }
     float out_pt = w_px > 0.0 ? (float)(w_px / (double)sc) : 0.0f;
-    if (cacheable) {
+    if (cacheable && fb_count_before == g_measure.fallback_count) {
         ui_measure_width_store(
             &g_measure.widths[wslot], owner_id, wh, out_pt,
             px_q4, scale_bits, size_milli, face, text, (size_t)text_len

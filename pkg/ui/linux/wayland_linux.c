@@ -108,6 +108,24 @@ static WaylandRegistry *wayland_registry(const LinuxShell *s) {
     return s->wl_reg ? wl_registry_get_user_data(s->wl_reg) : NULL;
 }
 
+static void wayland_commit_shm_boot(LinuxShell *s, WaylandRegistry *reg) {
+    if (!s || !reg || reg->shm_boot_attached || !reg->shm || s->wl_buffer_scale <= 0) return;
+    uint32_t bs = (uint32_t)s->wl_buffer_scale;
+    uint32_t bw = s->w_pt * bs;
+    uint32_t bh = s->h_pt * bs;
+    if (bw > 0u && bh > 0u && bw <= UI_MAX_IMAGE_DIM && bh <= UI_MAX_IMAGE_DIM) {
+        reg->shm_boot_attached = wayland_attach_shm_frame(s, reg, NULL, bw, bh, 0u);
+    }
+}
+
+UI_LINUX_INTERNAL bool wayland_attach_shm_snapshot(
+    LinuxShell *s, const uint8_t *bgra, uint32_t w, uint32_t h, uint32_t stride
+) {
+    WaylandRegistry *reg = wayland_registry(s);
+    if (!reg || !bgra) return false;
+    return wayland_attach_shm_frame(s, reg, bgra, w, h, stride);
+}
+
 #ifdef UI_LINUX_SHELL_UNITY
 uint64_t blood_linux_layer_active(uint64_t handle) {
     BORROW_SHELL(s, handle);
@@ -1509,19 +1527,15 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     }
     if (!s->configured) goto fail;
     // Instant CPU wl_shm first-frame map (~6 ms) before Fontconfig or EGL finish initializing.
-    if (ui_shell_core_is_visible(&s->core) && reg->shm && s->wl_buffer_scale > 0) {
-        uint32_t bs = (uint32_t)s->wl_buffer_scale;
-        uint32_t bw = s->w_pt * bs;
-        uint32_t bh = s->h_pt * bs;
-        if (bw > 0u && bh > 0u && bw <= UI_MAX_IMAGE_DIM && bh <= UI_MAX_IMAGE_DIM) {
-            reg->shm_boot_attached = wayland_attach_shm_frame(s, reg, NULL, bw, bh, 0u);
-        }
+    if (ui_shell_core_is_visible(&s->core)) {
+        wayland_commit_shm_boot(s, reg);
     }
     float es = effective_scale(s);
     uint32_t gw = s->w_pt, gh = s->h_pt;
     ui_linux_wayland_gpu_dims(s, es, &gw, &gh, &es);
     UiSurface sd = { .kind = UI_SURFACE_WAYLAND, .display = s->wl_dpy, .wl_surface = s->wl_surf };
-    s->gpu = reg->shm_boot_attached
+    bool defer_egl = reg->shm_boot_attached || !ui_shell_core_is_visible(&s->core);
+    s->gpu = defer_egl
         ? ui_gpu_create_lazy(&sd, gw, gh, es)
         : ui_gpu_create(&sd, gw, gh, es);
     if (!s->gpu) goto fail;
@@ -1651,17 +1665,23 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
         wl_surface_commit(s->wl_surf);
         if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }
         s->configured = false;
-    } else if (!s->configured) {
-        // Unmapping resets all layer state and hiding destroyed the toplevel. Replay the one or
-        // recreate the other before the empty remap commit.
-        if (!reg) goto fail;
-        if (reg->surface) layer_apply(s, reg);
-        else if (!create_toplevel(s, reg->app_id)) goto fail;
-        wl_surface_commit(s->wl_surf);
-        for (int i = 0; i < 50 && !s->configured; i++) {
-            if (wl_display_roundtrip(s->wl_dpy) < 0 || s->dead) { shell_die(s); goto fail; }
+        if (reg) reg->shm_boot_attached = false;
+    } else {
+        if (!s->configured) {
+            // Unmapping resets all layer state and hiding destroyed the toplevel. Replay the one or
+            // recreate the other before the empty remap commit.
+            if (!reg) goto fail;
+            if (reg->surface) layer_apply(s, reg);
+            else if (!create_toplevel(s, reg->app_id)) goto fail;
+            wl_surface_commit(s->wl_surf);
+            for (int i = 0; i < 50 && !s->configured; i++) {
+                if (wl_display_roundtrip(s->wl_dpy) < 0 || s->dead) { shell_die(s); goto fail; }
+            }
+            if (!s->configured) goto fail;
         }
-        if (!s->configured) goto fail;
+        if (reg && (!s->gpu || !ui_gpu_is_active(s->gpu))) {
+            wayland_commit_shm_boot(s, reg);
+        }
     }
     return 1;
 fail:

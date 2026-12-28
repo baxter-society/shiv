@@ -822,6 +822,7 @@ int32_t shiv_plat_malloc_trim_zero(void) {
 
 #if defined(__linux__)
 extern void blood_linux_suspend_active_gpu(void) __attribute__((weak));
+extern int32_t blood_linux_arm_gpu_suspend_snapshot(void) __attribute__((weak));
 extern void blood_linux_trim_gpu_scratch(void) __attribute__((weak));
 #endif
 
@@ -830,6 +831,17 @@ int32_t shiv_plat_suspend_idle_gpu(void) {
     if (blood_linux_suspend_active_gpu) {
         blood_linux_suspend_active_gpu();
         return 1;
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+int32_t shiv_plat_arm_gpu_suspend_snapshot(void) {
+#if defined(__linux__)
+    if (blood_linux_arm_gpu_suspend_snapshot) {
+        return blood_linux_arm_gpu_suspend_snapshot() ? 1 : 0;
     }
     return 0;
 #else

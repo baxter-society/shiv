@@ -645,6 +645,7 @@ priv struct LiveLoopState {
     pub window_focused: bool
     pub unfocused_since_ns: u64
     pub rest_trimmed: bool
+    pub pending_snapshot_suspend: bool
     pub had_host_event: bool
     pub force_poll_game: bool
     pub ipc_fired: bool
@@ -678,6 +679,7 @@ priv fn wa_new_loop_state(shell: ShellState, now_ns: u64) -> LiveLoopState {
         window_focused: true
         unfocused_since_ns: 0u64
         rest_trimmed: false
+        pending_snapshot_suspend: false
         had_host_event: true
         force_poll_game: false
         ipc_fired: true
@@ -822,6 +824,28 @@ priv fn wa_sync_thumb_window(mut ls: LiveLoopState, mut rt: WorkerRuntime, app: 
     }
 }
 
+priv fn wa_step_blur_suspend(
+    mut ls: LiveLoopState,
+    mut rt: WorkerRuntime,
+    mut sh: ui.Window,
+    mut scene: ui.Scene<ShellMsg>,
+    mut app: LiveApp,
+    now_ns: u64,
+) needs { ui.WindowHost, shiv_platform.PlatformSys } {
+    if ls.window_focused || ls.rest_trimmed || ls.pending_snapshot_suspend { return }
+    if now_ns < ls.unfocused_since_ns + 3_000_000_000u64 { return }
+    rt.trim_idle_caches()
+    trim_offscreen_thumbs(mut sh, mut app.shell, mut ls.requested_thumbs)
+    if shiv_platform.arm_gpu_suspend_snapshot() {
+        ls.pending_snapshot_suspend = true
+        scene.invalidate()
+        return
+    }
+    let _ = shiv_platform.suspend_idle_gpu()
+    let _ = shiv_app.release_freed_memory()
+    ls.rest_trimmed = true
+}
+
 priv fn wa_maybe_poll_and_trim(
     mut ls: LiveLoopState,
     mut rt: WorkerRuntime,
@@ -829,7 +853,7 @@ priv fn wa_maybe_poll_and_trim(
     mut scene: ui.Scene<ShellMsg>,
     mut app: LiveApp,
     now_ns: u64,
-) needs { std.sys.Threads, ui.WindowHost, shiv_platform.PlatformSys } {
+) needs { ui.WindowHost, shiv_platform.PlatformSys } {
     let game_session_active = app.shell.game_running
         || (app.shell.launch.activity is .Running)
         || (app.shell.launch.activity is .VanillaRunning)
@@ -844,13 +868,7 @@ priv fn wa_maybe_poll_and_trim(
             app.pending.items.push(.PollGameRunning)
         }
     }
-    if !ls.window_focused && !ls.rest_trimmed && now_ns >= ls.unfocused_since_ns + 3_000_000_000u64 {
-        rt.trim_idle_caches()
-        trim_offscreen_thumbs(mut sh, mut app.shell, mut ls.requested_thumbs)
-        let _ = shiv_platform.suspend_idle_gpu()
-        let _ = shiv_app.release_freed_memory()
-        ls.rest_trimmed = true
-    }
+    wa_step_blur_suspend(mut ls, mut rt, mut sh, mut scene, mut app, now_ns)
     if ls.window_focused && !ls.fg_scratch_trimmed && !ls.damage_anim.is_active() && !scene.wants_frame_now()
         && now_ns >= ls.last_paint_ns + 2_000_000_000u64
     {
@@ -957,7 +975,9 @@ priv fn wa_compute_wait_ms(
     let game_active = app.shell.game_running
         || (app.shell.launch.activity is .Running)
         || (app.shell.launch.activity is .VanillaRunning)
-    let wait_ms: u64 = if scene.wants_frame_now() || theme_tick_pending || (rt.has_inflight() && !worker_has_wake) || drained == 64u64 {
+    let wait_ms: u64 = if ls.pending_snapshot_suspend {
+        0u64
+    } else if scene.wants_frame_now() || theme_tick_pending || (rt.has_inflight() && !worker_has_wake) || drained == 64u64 {
         16u64
     } else if ls.damage_anim.is_active() {
         ls.damage_anim.next_frame_wait_ms(now_ns)
@@ -1047,11 +1067,16 @@ priv fn wa_present_if_dirty(
     mut scene: ui.Scene<ShellMsg>,
     app: LiveApp,
     now_ns: u64,
-) needs { ui.WindowHost } {
-    if !(needs_paint || scene.wants_frame_now()) { return }
-    if !ls.window_focused && ls.rest_trimmed { return }
+) needs { ui.WindowHost, shiv_platform.PlatformSys } {
+    if !(needs_paint || scene.wants_frame_now() || ls.pending_snapshot_suspend) { return }
+    if !ls.window_focused && ls.rest_trimmed && !ls.pending_snapshot_suspend { return }
     let kind = scene.step_host_with(app, mut sh, draw_live_shell)
     let _ = sh.present(mut scene, kind, false)
+    if ls.pending_snapshot_suspend {
+        ls.pending_snapshot_suspend = false
+        ls.rest_trimmed = true
+        let _ = shiv_app.release_freed_memory()
+    }
     ls.last_paint_ns = now_ns
     ls.fg_scratch_trimmed = false
 }
@@ -1073,6 +1098,7 @@ priv fn wa_process_host_events(
             if !ls.window_focused { ls.force_poll_game = true }
             ls.window_focused = true
             ls.rest_trimmed = false
+            ls.pending_snapshot_suspend = false
             scene.invalidate()
         } else if ek == ui.engine.EV_BLUR {
             if app.shell.drag_hovering {
@@ -1083,6 +1109,7 @@ priv fn wa_process_host_events(
                 ls.window_focused = false
                 ls.unfocused_since_ns = poll_ns
                 ls.rest_trimmed = false
+                ls.pending_snapshot_suspend = false
             }
         } else {
             ls.had_host_event = true

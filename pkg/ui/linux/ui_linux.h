@@ -218,8 +218,11 @@ uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
 UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 // Optional lazy Wayland boot: defers EGL/GLES3 initialization until the first real frame draw.
 UiGpu   *ui_gpu_create_lazy(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
-// Suspends EGL/GLES3 on blur: optionally reads back a premultiplied BGRA8 (Wayland ARGB8888 LE)
-// snapshot into *out_px (caller frees with free()), destroys context/surface, and calls eglTerminate.
+// Arms a pre-swap FB0 readback + eglTerminate on the next rendered frame (race-free blur snapshot).
+bool     ui_gpu_arm_suspend_snapshot(UiGpu *g);
+// Transfers ownership of a pending top-down BGRA8 wl_shm snapshot (caller frees with free()).
+bool     ui_gpu_take_shm_snapshot(UiGpu *g, uint8_t **out_px, uint32_t *out_w, uint32_t *out_h, uint32_t *out_stride);
+// Suspends EGL/GLES3 immediately: destroys context/surface and calls eglTerminate.
 bool     ui_gpu_suspend_to_shm(UiGpu *g, uint8_t **out_px, uint32_t *out_w, uint32_t *out_h, uint32_t *out_stride);
 // Drops transient off-screen sRGB/linear scratch FBO/renderbuffer while idle in the foreground.
 void     ui_gpu_trim_scratch(UiGpu *g);

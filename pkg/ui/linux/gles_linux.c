@@ -144,6 +144,9 @@ struct UiGpu {
     bool        use_lin_fbo;  // fallback: draw to RGBA16F and blit with lin2srgb()
     bool        has_srgb_ctrl;
     bool        buffer_preserved;
+    bool        suspend_snapshot_pending;
+    uint8_t    *pending_shm_px;
+    uint32_t    pending_shm_w, pending_shm_h, pending_shm_stride;
     uint32_t    frames_presented;
 
     EGLDisplay  dpy;
@@ -376,12 +379,39 @@ static uint32_t list_headless_displays(EGLDisplay *out, uint32_t cap) {
     uint32_t n = 0u;
     const char *sw = getenv("LIBGL_ALWAYS_SOFTWARE");
     bool prefer_sw = sw && sw[0] == '1';
+    if (prefer_sw) {
+        if (n < cap && g_api.getPlatformDisplay) {
+            EGLDisplay d = g_api.getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+            if (d != EGL_NO_DISPLAY) out[n++] = d;
+        }
+        if (n < cap && g_api.getPlatformDisplayEXT) {
+            EGLDisplay d = g_api.getPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+            if (d != EGL_NO_DISPLAY) out[n++] = d;
+        }
+        if (g_api.queryDevicesEXT && g_api.queryDeviceStringEXT && g_api.getPlatformDisplayEXT) {
+            EGLDeviceEXT devs[8];
+            EGLint ndev = 0;
+            if (g_api.queryDevicesEXT(8, devs, &ndev) && ndev > 0) {
+                for (EGLint i = 0; i < ndev && n < cap; i++) {
+                    const char *dext = g_api.queryDeviceStringEXT(devs[i], EGL_EXTENSIONS);
+                    if (!dext || strstr(dext, "EGL_MESA_device_software") == NULL) continue;
+                    EGLDisplay d = g_api.getPlatformDisplayEXT(EGL_PLATFORM_DEVICE_EXT, devs[i], NULL);
+                    if (d != EGL_NO_DISPLAY) out[n++] = d;
+                }
+            }
+        }
+        if (n < cap && g_api.getDisplay) {
+            EGLDisplay d = g_api.getDisplay(EGL_DEFAULT_DISPLAY);
+            if (d != EGL_NO_DISPLAY) out[n++] = d;
+        }
+        return n;
+    }
     if (g_api.queryDevicesEXT && g_api.queryDeviceStringEXT && g_api.getPlatformDisplayEXT) {
         EGLDeviceEXT devs[8];
         EGLint ndev = 0;
         if (g_api.queryDevicesEXT(8, devs, &ndev) && ndev > 0) {
             for (int pass = 0; pass < 2; pass++) {
-                bool want_sw = prefer_sw ? (pass == 0) : (pass == 1);
+                bool want_sw = (pass == 1);
                 for (EGLint i = 0; i < ndev && n < cap; i++) {
                     const char *dext = g_api.queryDeviceStringEXT(devs[i], EGL_EXTENSIONS);
                     bool is_sw = dext && strstr(dext, "EGL_MESA_device_software") != NULL;
@@ -714,15 +744,14 @@ static UiGpu *alloc_gpu(const UiSurface *surf, uint32_t width_pt, uint32_t heigh
     return g;
 }
 
-UiGpu *ui_gpu_create_lazy(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
-    UiGpu *g = alloc_gpu(surf, width_pt, height_pt, scale);
+static UiText *ensure_text(UiGpu *g) {
     if (!g) return NULL;
-    g->text = ui_text_create(g->scale);
-    if (!g->text) {
-        ui_gpu_destroy(g);
-        return NULL;
-    }
-    return g;
+    if (!g->text) g->text = ui_text_create(g->scale);
+    return g->text;
+}
+
+UiGpu *ui_gpu_create_lazy(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
+    return alloc_gpu(surf, width_pt, height_pt, scale);
 }
 
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -738,6 +767,59 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
         return NULL;
     }
     return g;
+}
+
+bool ui_gpu_arm_suspend_snapshot(UiGpu *g) {
+    if (!g || g->headless || !g->active) return false;
+    g->suspend_snapshot_pending = true;
+    return true;
+}
+
+bool ui_gpu_take_shm_snapshot(UiGpu *g, uint8_t **out_px, uint32_t *out_w, uint32_t *out_h, uint32_t *out_stride) {
+    if (out_px) *out_px = NULL;
+    if (out_w) *out_w = 0u;
+    if (out_h) *out_h = 0u;
+    if (out_stride) *out_stride = 0u;
+    if (!g || !g->pending_shm_px) return false;
+    if (out_px) *out_px = g->pending_shm_px;
+    else free(g->pending_shm_px);
+    if (out_w) *out_w = g->pending_shm_w;
+    if (out_h) *out_h = g->pending_shm_h;
+    if (out_stride) *out_stride = g->pending_shm_stride;
+    g->pending_shm_px = NULL;
+    g->pending_shm_w = g->pending_shm_h = g->pending_shm_stride = 0u;
+    return true;
+}
+
+static void capture_fb0_to_pending_shm(UiGpu *g) {
+    if (!g || g->px_w == 0u || g->px_h == 0u) return;
+    size_t stride = (size_t)g->px_w * 4u;
+    size_t total = stride * (size_t)g->px_h;
+    if (total == 0u || total > 256u * 1024u * 1024u) return;
+    uint8_t *rgba = malloc(total);
+    uint8_t *bgra = malloc(total);
+    if (!rgba || !bgra) { free(rgba); free(bgra); return; }
+    g_api.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0u);
+    g_api.glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    g_api.glReadPixels(0, 0, (GLsizei)g->px_w, (GLsizei)g->px_h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    // Flip bottom-up GL RGBA -> top-down Wayland WL_SHM_FORMAT_ARGB8888 (LE: B,G,R,A).
+    for (uint32_t y = 0u; y < g->px_h; y++) {
+        const uint8_t *sr = rgba + (size_t)(g->px_h - 1u - y) * stride;
+        uint8_t *dr = bgra + (size_t)y * stride;
+        for (uint32_t x = 0u; x < g->px_w; x++) {
+            size_t o = (size_t)x * 4u;
+            dr[o + 0u] = sr[o + 2u];
+            dr[o + 1u] = sr[o + 1u];
+            dr[o + 2u] = sr[o + 0u];
+            dr[o + 3u] = sr[o + 3u];
+        }
+    }
+    free(rgba);
+    free(g->pending_shm_px);
+    g->pending_shm_px = bgra;
+    g->pending_shm_w = g->px_w;
+    g->pending_shm_h = g->px_h;
+    g->pending_shm_stride = (uint32_t)stride;
 }
 
 bool ui_gpu_suspend_to_shm(UiGpu *g, uint8_t **out_px, uint32_t *out_w, uint32_t *out_h, uint32_t *out_stride) {
@@ -834,9 +916,10 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
 void ui_gpu_retire_swapchain(UiGpu *g) { (void)g; }
 
 bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
-    if (!g || !g->text) return false;
-    bool ok = ui_text_register_face(g->text, face, spec, spec_len, weight);
-    blood_linux_measure_note_face(g->text, face, spec, spec_len, weight, ok);
+    UiText *txt = ensure_text(g);
+    if (!txt) return false;
+    bool ok = ui_text_register_face(txt, face, spec, spec_len, weight);
+    blood_linux_measure_note_face(txt, face, spec, spec_len, weight, ok);
     return ok;
 }
 
@@ -888,7 +971,7 @@ void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) {
 }
 
 UiText *ui_gpu_text(UiGpu *g) {
-    return g ? g->text : NULL;
+    return ensure_text(g);
 }
 
 bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
@@ -1111,7 +1194,7 @@ uint64_t ui_gpu_render_scene(
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
     if (!g->active && !init_egl_and_gl(g)) return 0uLL;
-    if (!g->text) return 0uLL;
+    if (!ensure_text(g)) return 0uLL;
 
     // Ensure context is current for this window.
     g_api.makeCurrent(g->dpy, g->egl_surf, g->egl_surf, g->ctx);
@@ -1381,8 +1464,15 @@ uint64_t ui_gpu_render_scene(
             g_api.glBlitFramebuffer(0, 0, (GLint)g->px_w, (GLint)g->px_h, 0, 0, (GLint)g->px_w, (GLint)g->px_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             g_api.glBindFramebuffer(GL_FRAMEBUFFER, 0u);
         }
-        presented = g_api.swapBuffers(g->dpy, g->egl_surf) == EGL_TRUE;
-        if (presented) g->frames_presented++;
+        if (g->suspend_snapshot_pending) {
+            g->suspend_snapshot_pending = false;
+            capture_fb0_to_pending_shm(g);
+            teardown_egl_and_gl(g, true);
+            presented = true;
+        } else {
+            presented = g_api.swapBuffers(g->dpy, g->egl_surf) == EGL_TRUE;
+            if (presented) g->frames_presented++;
+        }
     } else {
         g_api.glFinish();
         g->frames_presented++;
@@ -1456,9 +1546,12 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
 void ui_gpu_destroy(UiGpu *g) {
     if (!g) return;
     if (g->active) teardown_egl_and_gl(g, false);
+    free(g->pending_shm_px); g->pending_shm_px = NULL;
     for (uint32_t i = 0u; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) free(g->images[i].saved_rgba);
-    blood_linux_measure_forget_text(g->text);
-    ui_text_destroy(g->text);
+    if (g->text) {
+        blood_linux_measure_forget_text(g->text);
+        ui_text_destroy(g->text);
+    }
     free(g->quads); free(g->tris); free(g->glyphs); free(g->clips); free(g->strokes); free(g->imgs);
     free(g);
 }
@@ -1467,6 +1560,8 @@ void ui_gpu_destroy(UiGpu *g) {
 #include <errno.h>
 UiGpu *ui_gpu_create(const UiSurface *s, uint32_t w, uint32_t h, float sc) { (void)s;(void)w;(void)h;(void)sc; errno=ENOSYS; return NULL; }
 UiGpu *ui_gpu_create_lazy(const UiSurface *s, uint32_t w, uint32_t h, float sc) { (void)s;(void)w;(void)h;(void)sc; errno=ENOSYS; return NULL; }
+bool ui_gpu_arm_suspend_snapshot(UiGpu *g) { (void)g; return false; }
+bool ui_gpu_take_shm_snapshot(UiGpu *g, uint8_t **p, uint32_t *w, uint32_t *h, uint32_t *st) { (void)g;(void)p;(void)w;(void)h;(void)st; return false; }
 bool ui_gpu_suspend_to_shm(UiGpu *g, uint8_t **p, uint32_t *w, uint32_t *h, uint32_t *st) { (void)g;(void)p;(void)w;(void)h;(void)st; return false; }
 void ui_gpu_trim_scratch(UiGpu *g) { (void)g; }
 bool ui_gpu_resume(UiGpu *g) { (void)g; return false; }
