@@ -221,6 +221,8 @@ UiGpu   *ui_gpu_create_lazy(const UiSurface *surf, uint32_t width_pt, uint32_t h
 // Suspends EGL/GLES3 on blur: optionally reads back a premultiplied BGRA8 (Wayland ARGB8888 LE)
 // snapshot into *out_px (caller frees with free()), destroys context/surface, and calls eglTerminate.
 bool     ui_gpu_suspend_to_shm(UiGpu *g, uint8_t **out_px, uint32_t *out_w, uint32_t *out_h, uint32_t *out_stride);
+// Drops transient off-screen sRGB/linear scratch FBO/renderbuffer while idle in the foreground.
+void     ui_gpu_trim_scratch(UiGpu *g);
 // Resumes EGL/GLES3 after ui_gpu_suspend_to_shm (no-op if already active).
 bool     ui_gpu_resume(UiGpu *g);
 // Whether EGL/GLES3 is currently initialized and active (false while lazy or suspended).

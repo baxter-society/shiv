@@ -78,7 +78,9 @@ static bool load_gles_api(void) {
     LG(glTexParameteri); LG(glTexImage2D); LG(glTexSubImage2D); LG(glGenBuffers); LG(glDeleteBuffers); LG(glBindBuffer); LG(glBufferData); LG(glBufferSubData);
     LG(glGenVertexArrays); LG(glDeleteVertexArrays); LG(glBindVertexArray); LG(glEnableVertexAttribArray); LG(glVertexAttribPointer);
     LG(glVertexAttribIPointer); LG(glVertexAttribDivisor); LG(glDrawArraysInstanced); LG(glDrawArrays); LG(glGenFramebuffers);
-    LG(glDeleteFramebuffers); LG(glBindFramebuffer); LG(glFramebufferTexture2D); LG(glGetFramebufferAttachmentParameteriv); LG(glBlitFramebuffer); LG(glCheckFramebufferStatus); LG(glCreateShader);
+    LG(glDeleteFramebuffers); LG(glBindFramebuffer); LG(glFramebufferTexture2D);
+    LG(glGenRenderbuffers); LG(glDeleteRenderbuffers); LG(glBindRenderbuffer); LG(glRenderbufferStorage); LG(glFramebufferRenderbuffer);
+    LG(glGetFramebufferAttachmentParameteriv); LG(glBlitFramebuffer); LG(glCheckFramebufferStatus); LG(glCreateShader);
     LG(glShaderSource); LG(glCompileShader); LG(glGetShaderiv); LG(glGetShaderInfoLog); LG(glDeleteShader); LG(glCreateProgram);
     LG(glAttachShader); LG(glLinkProgram); LG(glGetProgramiv); LG(glGetProgramInfoLog); LG(glDeleteProgram); LG(glUseProgram);
     LG(glProgramParameteri); LG(glGetProgramBinary); LG(glProgramBinary); LG(glReleaseShaderCompiler);
@@ -113,11 +115,21 @@ typedef struct {
     GLint    u_tex;
 } GlesProg;
 
+#define UI_THUMB_TILE_W 480u
+#define UI_THUMB_TILE_H 270u
+#define UI_THUMB_ATLAS_COLS 4u
+#define UI_THUMB_ATLAS_ROWS 4u
+#define UI_THUMB_ATLAS_W 1920u
+#define UI_THUMB_ATLAS_H 1080u
+#define UI_THUMB_ATLAS_SLOTS 16u
+#define UI_THUMB_ATLAS_PAGES 8u
+typedef struct { GLuint tex; uint16_t used_mask; } ThumbAtlasPage;
 typedef struct {
     GLuint   tex;
     uint32_t w, h;
-    // Populated ONLY while EGL is suspended via eglTerminate; freed immediately on resume.
-    uint8_t *saved_rgba;
+    int8_t   atlas_page; // -1 for standalone GL_TEXTURE_2D
+    uint8_t  atlas_slot;
+    uint8_t *saved_rgba; // Populated only across eglTerminate suspend.
     uint32_t saved_w, saved_h;
 } ImageSlot;
 
@@ -151,11 +163,9 @@ struct UiGpu {
     uint32_t    clip_tex_rows;
     bool        atlas_dirty_full;
 
-    // Headless or linear-fallback offscreen FBO.
-    GLuint      fbo;
-    GLuint      fbo_tex;
+    GLuint      fbo, fbo_rbo, fbo_tex, save_fbo; // RBO for sRGB blit saves 22 MiB on NVIDIA.
     uint32_t    fbo_w, fbo_h;
-    GLuint      save_fbo;
+    ThumbAtlasPage thumb_pages[UI_THUMB_ATLAS_PAGES];
 
     ImageSlot   images[MAX_IMAGES + UI_MAX_EXTERNAL];
 
@@ -176,6 +186,7 @@ struct UiGpu {
     uint32_t    quad_cap, tri_cap, glyph_cap, clip_cap, stroke_cap, image_cap;
     uint32_t    prev_clip_count;
 };
+#include "gles_thumb_atlas.h"
 
 static uint64_t now_ns(void) {
     struct timespec ts;
@@ -303,34 +314,32 @@ static bool ensure_blit_prog(UiGpu *g) {
 }
 
 static bool ensure_fbo(UiGpu *g, uint32_t w, uint32_t h) {
-    if (g->fbo && g->fbo_tex && g->fbo_w == w && g->fbo_h == h) return true;
+    if (g->fbo && (g->fbo_rbo || g->fbo_tex) && g->fbo_w == w && g->fbo_h == h) return true;
+    if (g->fbo_rbo) { g_api.glDeleteRenderbuffers(1, &g->fbo_rbo); g->fbo_rbo = 0u; }
     if (g->fbo_tex) { g_api.glDeleteTextures(1, &g->fbo_tex); g->fbo_tex = 0u; }
     if (g->fbo) { g_api.glDeleteFramebuffers(1, &g->fbo); g->fbo = 0u; }
-    g_api.glGenTextures(1, &g->fbo_tex);
-    g_api.glBindTexture(GL_TEXTURE_2D, g->fbo_tex);
+    g_api.glGenFramebuffers(1, &g->fbo); g_api.glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
+    GLenum st = 0u;
+    if (g->use_srgb_fbo && !g->headless) {
+        g_api.glGenRenderbuffers(1, &g->fbo_rbo); g_api.glBindRenderbuffer(GL_RENDERBUFFER, g->fbo_rbo);
+        g_api.glRenderbufferStorage(GL_RENDERBUFFER, GL_SRGB8_ALPHA8, (GLsizei)w, (GLsizei)h);
+        g_api.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, g->fbo_rbo);
+        if (g_api.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) { g->fbo_w = w; g->fbo_h = h; return true; }
+        g_api.glDeleteRenderbuffers(1, &g->fbo_rbo); g->fbo_rbo = 0u;
+        g->use_srgb_fbo = false; g->use_lin_fbo = true;
+    }
+    g_api.glGenTextures(1, &g->fbo_tex); g_api.glBindTexture(GL_TEXTURE_2D, g->fbo_tex);
     g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    GLint ifmt = g->use_lin_fbo ? GL_RGBA16F : GL_SRGB8_ALPHA8;
-    GLenum type = g->use_lin_fbo ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE;
-    g_api.glTexImage2D(GL_TEXTURE_2D, 0, ifmt, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, type, NULL);
-    g_api.glGenFramebuffers(1, &g->fbo);
-    g_api.glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
+    g_api.glTexImage2D(GL_TEXTURE_2D, 0, g->use_lin_fbo ? GL_RGBA16F : GL_SRGB8_ALPHA8, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, g->use_lin_fbo ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE, NULL);
     g_api.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->fbo_tex, 0);
-    GLenum st = g_api.glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (st != GL_FRAMEBUFFER_COMPLETE && !g->use_lin_fbo) {
-        g->use_srgb_fbo = false; g->use_lin_fbo = true;
-        g_api.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_HALF_FLOAT, NULL);
-        st = g_api.glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    }
+    st = g_api.glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (st != GL_FRAMEBUFFER_COMPLETE) {
         fprintf(stderr, "ui gles: FBO incomplete (0x%x)\n", st);
-        g_api.glDeleteTextures(1, &g->fbo_tex); g->fbo_tex = 0u;
-        g_api.glDeleteFramebuffers(1, &g->fbo); g->fbo = 0u;
+        g_api.glDeleteTextures(1, &g->fbo_tex); g->fbo_tex = 0u; g_api.glDeleteFramebuffers(1, &g->fbo); g->fbo = 0u;
         return false;
     }
-    g->fbo_w = w;
-    g->fbo_h = h;
-    return true;
+    g->fbo_w = w; g->fbo_h = h; return true;
 }
 
 static bool ensure_clip_tex(UiGpu *g, uint32_t need_clips) {
@@ -348,18 +357,19 @@ static bool ensure_clip_tex(UiGpu *g, uint32_t need_clips) {
     return true;
 }
 
-static bool upload_image_gl(ImageSlot *im, const uint8_t *rgba, uint32_t w, uint32_t h) {
+static bool upload_image_gl(UiGpu *g, ImageSlot *im, const uint8_t *rgba, uint32_t w, uint32_t h) {
+    if (w == UI_THUMB_TILE_W && h == UI_THUMB_TILE_H) {
+        if (im->atlas_page < 0 && im->tex) { g_api.glDeleteTextures(1, &im->tex); im->tex = 0u; }
+        if (thumb_atlas_upload(g, im, rgba)) return true;
+    } else if (im->atlas_page >= 0) thumb_atlas_release(g, im);
     if (!im->tex) g_api.glGenTextures(1, &im->tex);
-    g_api.glActiveTexture(GL_TEXTURE1);
-    g_api.glBindTexture(GL_TEXTURE_2D, im->tex);
+    im->atlas_page = -1; im->atlas_slot = 0u;
+    g_api.glActiveTexture(GL_TEXTURE1); g_api.glBindTexture(GL_TEXTURE_2D, im->tex);
     g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    g_api.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    g_api.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    g_api.glPixelStorei(GL_UNPACK_ALIGNMENT, 1); g_api.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     g_api.glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-    im->w = w;
-    im->h = h;
-    return true;
+    im->w = w; im->h = h; return true;
 }
 
 static uint32_t list_headless_displays(EGLDisplay *out, uint32_t cap) {
@@ -532,18 +542,8 @@ static bool init_egl_and_gl(UiGpu *g) {
     }
 
     g->buffer_preserved = false;
-    if (!g->headless && surf != EGL_NO_SURFACE) {
-        if (g_api.swapInterval) {
-            g_api.swapInterval(dpy, g->surf_desc.kind == UI_SURFACE_WAYLAND ? 0 : 1);
-        }
-        if (g_api.surfaceAttrib && g_api.querySurface) {
-            (void)g_api.surfaceAttrib(dpy, surf, EGL_SWAP_BEHAVIOR, EGL_BUFFER_PRESERVED);
-            EGLint sb = 0;
-            if (g_api.querySurface(dpy, surf, EGL_SWAP_BEHAVIOR, &sb) && sb == EGL_BUFFER_PRESERVED) {
-                g->buffer_preserved = true;
-            }
-        }
-    }
+    if (!g->headless && surf != EGL_NO_SURFACE && g_api.swapInterval)
+        g_api.swapInterval(dpy, g->surf_desc.kind == UI_SURFACE_WAYLAND ? 0 : 1);
 
     g->dpy = dpy;
     g->cfg = cfg;
@@ -560,7 +560,7 @@ static bool init_egl_and_gl(UiGpu *g) {
     }
     g->has_srgb_ctrl = has_ext(gl_exts, "GL_EXT_sRGB_write_control");
     bool need_fbo = (!g->headless && !fb0_srgb);
-    g->use_srgb_fbo = need_fbo && (g_api.glBlitFramebuffer != NULL);
+    g->use_srgb_fbo = need_fbo && g->has_srgb_ctrl && (g_api.glBlitFramebuffer != NULL) && (g_api.glRenderbufferStorage != NULL);
     g->use_lin_fbo = need_fbo && !g->use_srgb_fbo;
     g->srgb_target = (g->headless || fb0_srgb || g->use_srgb_fbo);
 
@@ -615,11 +615,8 @@ static bool init_egl_and_gl(UiGpu *g) {
     for (uint32_t i = 0u; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) {
         ImageSlot *im = &g->images[i];
         if (im->saved_rgba && im->saved_w > 0u && im->saved_h > 0u) {
-            upload_image_gl(im, im->saved_rgba, im->saved_w, im->saved_h);
-            free(im->saved_rgba);
-            im->saved_rgba = NULL;
-            im->saved_w = 0u;
-            im->saved_h = 0u;
+            upload_image_gl(g, im, im->saved_rgba, im->saved_w, im->saved_h);
+            free(im->saved_rgba); im->saved_rgba = NULL; im->saved_w = 0u; im->saved_h = 0u;
         }
     }
 
@@ -647,24 +644,22 @@ static void teardown_egl_and_gl(UiGpu *g, bool save_images) {
             if (!buf) continue;
             g_api.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, im->tex, 0);
             if (g_api.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
-                g_api.glReadPixels(0, 0, (GLsizei)im->w, (GLsizei)im->h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
-                free(im->saved_rgba);
-                im->saved_rgba = buf;
-                im->saved_w = im->w;
-                im->saved_h = im->h;
-                saved_total += bytes;
-            } else {
-                free(buf);
-            }
+                uint32_t rx = 0u, ry = 0u;
+                if (im->atlas_page >= 0) thumb_atlas_tile_origin(im->atlas_slot, &rx, &ry);
+                g_api.glReadPixels((GLint)rx, (GLint)ry, (GLsizei)im->w, (GLsizei)im->h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+                free(im->saved_rgba); im->saved_rgba = buf; im->saved_w = im->w; im->saved_h = im->h; saved_total += bytes;
+            } else { free(buf); }
         }
         g_api.glBindFramebuffer(GL_FRAMEBUFFER, 0u);
     }
     for (uint32_t i = 0u; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) {
         ImageSlot *im = &g->images[i];
-        if (im->tex) { g_api.glDeleteTextures(1, &im->tex); im->tex = 0u; }
-        im->w = 0u; im->h = 0u;
+        if (im->atlas_page < 0 && im->tex) g_api.glDeleteTextures(1, &im->tex);
+        im->tex = 0u; im->atlas_page = -1; im->atlas_slot = 0u; im->w = im->h = 0u;
     }
+    thumb_atlas_destroy_all(g);
     if (g->save_fbo) { g_api.glDeleteFramebuffers(1, &g->save_fbo); g->save_fbo = 0u; }
+    if (g->fbo_rbo) { g_api.glDeleteRenderbuffers(1, &g->fbo_rbo); g->fbo_rbo = 0u; }
     if (g->fbo_tex) { g_api.glDeleteTextures(1, &g->fbo_tex); g->fbo_tex = 0u; }
     if (g->fbo) { g_api.glDeleteFramebuffers(1, &g->fbo); g->fbo = 0u; }
     g->fbo_w = g->fbo_h = 0u;
@@ -700,6 +695,7 @@ static UiGpu *alloc_gpu(const UiSurface *surf, uint32_t width_pt, uint32_t heigh
     g->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
     g->max_dim = UI_MAX_IMAGE_DIM;
     g->headless = !surf || surf->kind == UI_SURFACE_HEADLESS;
+    for (uint32_t i = 0u; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) g->images[i].atlas_page = -1;
     if (surf) g->surf_desc = *surf;
     g->quad_cap = INITIAL_QUADS;
     g->tri_cap = INITIAL_TRIS;
@@ -784,6 +780,16 @@ bool ui_gpu_suspend_to_shm(UiGpu *g, uint8_t **out_px, uint32_t *out_w, uint32_t
     return true;
 }
 
+void ui_gpu_trim_scratch(UiGpu *g) {
+    if (!g || !g->active || g->headless || (!g->use_srgb_fbo && !g->use_lin_fbo) || (!g->fbo && !g->fbo_rbo && !g->fbo_tex)) return;
+    if (!g_api.makeCurrent(g->dpy, g->egl_surf, g->egl_surf, g->ctx)) return;
+    if (g->fbo_rbo) { g_api.glDeleteRenderbuffers(1, &g->fbo_rbo); g->fbo_rbo = 0u; }
+    if (g->fbo_tex) { g_api.glDeleteTextures(1, &g->fbo_tex); g->fbo_tex = 0u; }
+    if (g->fbo) { g_api.glDeleteFramebuffers(1, &g->fbo); g->fbo = 0u; }
+    g->fbo_w = g->fbo_h = 0u;
+    if (g_api.glFinish) g_api.glFinish();
+}
+
 bool ui_gpu_resume(UiGpu *g) {
     if (!g) return false;
     if (g->active) return true;
@@ -850,10 +856,8 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     }
     ImageSlot *im = &g->images[slot];
     if (g->active) {
-        free(im->saved_rgba);
-        im->saved_rgba = NULL;
-        im->saved_w = im->saved_h = 0u;
-        upload_image_gl(im, rgba, w, h);
+        free(im->saved_rgba); im->saved_rgba = NULL; im->saved_w = im->saved_h = 0u;
+        upload_image_gl(g, im, rgba, w, h);
     } else {
         size_t bytes = (size_t)w * (size_t)h * 4u;
         uint8_t *cp = malloc(bytes);
@@ -871,12 +875,12 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
     uint32_t slot = image_index(image);
     if (!g || slot == UINT32_MAX) return;
     ImageSlot *im = &g->images[slot];
-    if (g->active && im->tex) g_api.glDeleteTextures(1, &im->tex);
-    im->tex = 0u;
-    im->w = im->h = 0u;
-    free(im->saved_rgba);
-    im->saved_rgba = NULL;
-    im->saved_w = im->saved_h = 0u;
+    if (g->active) {
+        if (im->atlas_page >= 0) thumb_atlas_release(g, im);
+        else if (im->tex) g_api.glDeleteTextures(1, &im->tex);
+    }
+    im->tex = 0u; im->atlas_page = -1; im->atlas_slot = 0u; im->w = im->h = 0u;
+    free(im->saved_rgba); im->saved_rgba = NULL; im->saved_w = im->saved_h = 0u;
 }
 
 void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) {
@@ -961,8 +965,7 @@ static void bind_image_attribs(uint32_t first) {
 }
 
 static void bind_tri_attribs(uint32_t first) {
-    const uint8_t *base = (const uint8_t *)((uintptr_t)first * sizeof(TriInst));
-    GLsizei s = (GLsizei)sizeof(TriInst);
+    const uint8_t *base = (const uint8_t *)((uintptr_t)first * sizeof(TriInst)); GLsizei s = (GLsizei)sizeof(TriInst);
     g_api.glEnableVertexAttribArray(0); g_api.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, s, base + offsetof(TriInst, a));
     g_api.glEnableVertexAttribArray(1); g_api.glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, s, base + offsetof(TriInst, b));
     g_api.glEnableVertexAttribArray(2); g_api.glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, s, base + offsetof(TriInst, c));
@@ -997,12 +1000,9 @@ static void draw_quads(const UiGpu *g, uint32_t first, uint32_t count, uint32_t 
 }
 
 static void draw_tris(const UiGpu *g, uint32_t first, uint32_t count, uint32_t clip_cn) {
-    if (count == 0u) return;
-    g_api.glBindVertexArray(g->vao_tri);
-    g_api.glBindBuffer(GL_ARRAY_BUFFER, g->vbo_tri);
-    use_prog(g, &g->tri_p, clip_cn);
-    bind_tri_attribs(first);
-    g_api.glDrawArraysInstanced(GL_TRIANGLES, 0, 3, (GLsizei)count);
+    if (!count) return;
+    g_api.glBindVertexArray(g->vao_tri); g_api.glBindBuffer(GL_ARRAY_BUFFER, g->vbo_tri);
+    use_prog(g, &g->tri_p, clip_cn); bind_tri_attribs(first); g_api.glDrawArraysInstanced(GL_TRIANGLES, 0, 3, (GLsizei)count);
 }
 
 static void draw_images(const UiGpu *g, uint32_t first, uint32_t count, uint32_t clip_cn) {
@@ -1013,37 +1013,29 @@ static void draw_images(const UiGpu *g, uint32_t first, uint32_t count, uint32_t
     g_api.glActiveTexture(GL_TEXTURE1);
     uint32_t i = first, end = first + count;
     while (i < end) {
-        uint32_t img = g->imgs[i].image;
-        uint32_t j = i + 1u;
-        while (j < end && g->imgs[j].image == img) j++;
-        uint32_t slot = image_index(img);
-        if (slot != UINT32_MAX && g->images[slot].tex) {
-            g_api.glBindTexture(GL_TEXTURE_2D, g->images[slot].tex);
-            bind_image_attribs(i);
-            g_api.glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)(j - i));
+        uint32_t slot = image_index(g->imgs[i].image), j = i + 1u;
+        GLuint tex = (slot != UINT32_MAX) ? g->images[slot].tex : 0u;
+        while (j < end) {
+            uint32_t ns = image_index(g->imgs[j].image);
+            if (((ns != UINT32_MAX) ? g->images[ns].tex : 0u) != tex) break;
+            j++;
         }
+        if (tex) { g_api.glBindTexture(GL_TEXTURE_2D, tex); bind_image_attribs(i); g_api.glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)(j - i)); }
         i = j;
     }
 }
 
 static void draw_strokes(const UiGpu *g, uint32_t first, uint32_t count, uint32_t clip_cn) {
-    if (count == 0u) return;
-    g_api.glBindVertexArray(g->vao_stroke);
-    g_api.glBindBuffer(GL_ARRAY_BUFFER, g->vbo_stroke);
-    use_prog(g, &g->stroke_p, clip_cn);
-    bind_stroke_attribs(first);
-    g_api.glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)count);
+    if (!count) return;
+    g_api.glBindVertexArray(g->vao_stroke); g_api.glBindBuffer(GL_ARRAY_BUFFER, g->vbo_stroke);
+    use_prog(g, &g->stroke_p, clip_cn); bind_stroke_attribs(first); g_api.glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)count);
 }
 
 static void draw_glyphs(const UiGpu *g, uint32_t first, uint32_t count, uint32_t clip_cn) {
-    if (count == 0u) return;
-    g_api.glBindVertexArray(g->vao_glyph);
-    g_api.glBindBuffer(GL_ARRAY_BUFFER, g->vbo_glyph);
-    use_prog(g, &g->glyph_p, clip_cn);
-    g_api.glActiveTexture(GL_TEXTURE1);
-    g_api.glBindTexture(GL_TEXTURE_2D, g->atlas_tex);
-    bind_glyph_attribs(first);
-    g_api.glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)count);
+    if (!count) return;
+    g_api.glBindVertexArray(g->vao_glyph); g_api.glBindBuffer(GL_ARRAY_BUFFER, g->vbo_glyph);
+    use_prog(g, &g->glyph_p, clip_cn); g_api.glActiveTexture(GL_TEXTURE1); g_api.glBindTexture(GL_TEXTURE_2D, g->atlas_tex);
+    bind_glyph_attribs(first); g_api.glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)count);
 }
 
 static void draw_layer(
@@ -1319,6 +1311,10 @@ uint64_t ui_gpu_render_scene(
     g->prev_clip_count = cn;
 
     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
+    for (uint32_t k = 0u; k < in_n; k++) {
+        uint32_t sl = image_index(g->imgs[k].image);
+        if (sl != UINT32_MAX && g->images[sl].atlas_page >= 0) g->imgs[k].uv = thumb_atlas_remap_uv(&g->images[sl], g->imgs[k].uv);
+    }
     if (qn) upload_vbo(g->vbo_quad, g->quads, (size_t)qn * sizeof(QuadInst));
     if (tn) upload_vbo(g->vbo_tri, g->tris, (size_t)tn * sizeof(TriInst));
     if (in_n) upload_vbo(g->vbo_image, g->imgs, (size_t)in_n * sizeof(ImageInst));
@@ -1342,13 +1338,9 @@ uint64_t ui_gpu_render_scene(
     g_api.glDisable(GL_CULL_FACE);
     g_api.glDisable(GL_SCISSOR_TEST);
     g_api.glDisable(GL_DITHER);
-    if (g->transparent) {
-        g_api.glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    } else if (g->theme_light) {
-        g_api.glClearColor(srgb_to_lin(236), srgb_to_lin(236), srgb_to_lin(236), 1.0f);
-    } else {
-        g_api.glClearColor(srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0f);
-    }
+    if (g->transparent) g_api.glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    else if (g->theme_light) g_api.glClearColor(srgb_to_lin(236), srgb_to_lin(236), srgb_to_lin(236), 1.0f);
+    else g_api.glClearColor(srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0f);
     g_api.glClear(GL_COLOR_BUFFER_BIT);
     g_api.glEnable(GL_BLEND);
     g_api.glBlendEquation(GL_FUNC_ADD);
@@ -1476,6 +1468,7 @@ void ui_gpu_destroy(UiGpu *g) {
 UiGpu *ui_gpu_create(const UiSurface *s, uint32_t w, uint32_t h, float sc) { (void)s;(void)w;(void)h;(void)sc; errno=ENOSYS; return NULL; }
 UiGpu *ui_gpu_create_lazy(const UiSurface *s, uint32_t w, uint32_t h, float sc) { (void)s;(void)w;(void)h;(void)sc; errno=ENOSYS; return NULL; }
 bool ui_gpu_suspend_to_shm(UiGpu *g, uint8_t **p, uint32_t *w, uint32_t *h, uint32_t *st) { (void)g;(void)p;(void)w;(void)h;(void)st; return false; }
+void ui_gpu_trim_scratch(UiGpu *g) { (void)g; }
 bool ui_gpu_resume(UiGpu *g) { (void)g; return false; }
 bool ui_gpu_is_active(const UiGpu *g) { (void)g; return false; }
 uint32_t ui_gpu_max_dim(const UiGpu *g) { (void)g; return UI_MAX_IMAGE_DIM; }

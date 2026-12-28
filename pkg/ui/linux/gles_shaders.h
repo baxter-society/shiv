@@ -926,6 +926,7 @@ typedef ptrdiff_t    GLintptr;
 #define GL_ARRAY_BUFFER                0x8892
 #define GL_STREAM_DRAW                 0x88E0
 #define GL_FRAMEBUFFER                 0x8D40
+#define GL_RENDERBUFFER                0x8D41
 #define GL_READ_FRAMEBUFFER            0x8CA8
 #define GL_DRAW_FRAMEBUFFER            0x8CA9
 #define GL_BACK                        0x0405
@@ -1011,6 +1012,11 @@ typedef struct {
     void (*glDeleteFramebuffers)(GLsizei, const GLuint *);
     void (*glBindFramebuffer)(GLenum, GLuint);
     void (*glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+    void (*glGenRenderbuffers)(GLsizei, GLuint *);
+    void (*glDeleteRenderbuffers)(GLsizei, const GLuint *);
+    void (*glBindRenderbuffer)(GLenum, GLuint);
+    void (*glRenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei);
+    void (*glFramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
     void (*glGetFramebufferAttachmentParameteriv)(GLenum, GLenum, GLenum, GLint *);
     void (*glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
     GLenum (*glCheckFramebufferStatus)(GLenum);

@@ -1903,6 +1903,24 @@ void blood_linux_suspend_active_gpu(void) {
 #endif
 }
 
+void blood_linux_trim_gpu_scratch(void) {
+#if UI_LINUX_HAS_WGPU
+    uint64_t handles[UI_MAX_WINDOWS];
+    uint32_t n = 0u;
+    pthread_mutex_lock(&g_linux_slot_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        if (g_linux_slot_handle[i] != 0uLL) handles[n++] = g_linux_slot_handle[i];
+    }
+    pthread_mutex_unlock(&g_linux_slot_mu);
+    for (uint32_t i = 0u; i < n; i++) {
+        BORROW_SHELL(s, handles[i]);
+        if (s && s->kind != UI_SURFACE_HEADLESS && s->gpu && ui_gpu_is_active(s->gpu)) {
+            ui_gpu_trim_scratch(s->gpu);
+        }
+    }
+#endif
+}
+
 
 uint64_t blood_ui_capabilities(void) {
 #if !UI_LINUX_HAS_WGPU

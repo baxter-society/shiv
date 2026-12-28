@@ -961,6 +961,8 @@ pub fn run_live_window(
     let last_thumb_screen = app.shell.screen
     let last_thumb_inst_rev: u64 = 0u64
     let last_poll_ns: u64 = std.sys.Clock.now()
+    let last_paint_ns: u64 = last_poll_ns
+    let fg_scratch_trimmed = false
     let damage_anim = DamageAnimPlayer.new()
     let last_xh_hash: u64 = 0u64
     let window_focused = true
@@ -1153,6 +1155,12 @@ pub fn run_live_window(
             let _ = shiv_platform.malloc_trim_zero()
             rest_trimmed = true
         }
+        if window_focused && !fg_scratch_trimmed && !damage_anim.is_active() && !scene.wants_frame_now()
+            && now_ns >= last_paint_ns + 2_000_000_000u64
+        {
+            let _ = shiv_platform.trim_idle_gpu()
+            fg_scratch_trimmed = true
+        }
 
         let staged = app.pending.take_all()
         for cmd in move staged {
@@ -1262,6 +1270,8 @@ pub fn run_live_window(
         if (needs_paint || scene.wants_frame_now()) && (window_focused || !rest_trimmed) {
             let kind = scene.step_host_with(app, mut sh, draw_live_shell)
             let _ = sh.present(mut scene, kind, false)
+            last_paint_ns = now_ns
+            fg_scratch_trimmed = false
         }
         let wait_ms: u64 = if scene.wants_frame_now() || (rt.has_inflight() && worker_wake.is_none()) || drained == 64u64 {
             16u64
@@ -1273,6 +1283,13 @@ pub fn run_live_window(
                 0u64
             } else {
                 std.num.max<u64>(50u64, (3_000_000_000u64 - elapsed + 999_999u64) / 1_000_000u64)
+            }
+        } else if window_focused && !fg_scratch_trimmed {
+            let elapsed = if now_ns >= last_paint_ns { now_ns - last_paint_ns } else { 0u64 }
+            if elapsed >= 2_000_000_000u64 {
+                0u64
+            } else {
+                std.num.max<u64>(50u64, (2_000_000_000u64 - elapsed + 999_999u64) / 1_000_000u64)
             }
         } else if worker_wake.is_some() && ipc_fd_ready {
             if window_focused {
