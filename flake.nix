@@ -2,7 +2,7 @@
   description = "Shiv — native Deadlock mod manager written in Blood";
 
   inputs = {
-    blood-nix.url = "github:grisetio/blood-nix/999e0a1abf1d38da02fd526a6f5d6033cc507404";
+    blood-nix.url = "github:grisetio/blood-nix/de6fe54b484a098be4a10147310fe958591a29f4";
     nixpkgs.follows = "blood-nix/nixpkgs";
   };
 
@@ -16,6 +16,12 @@
 
     runtimeDeps = pkgs:
       nixpkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
+        fontconfig
+        freetype
+        harfbuzz
+        libxcb
+        libxkbcommon
+        wayland
         zstd
         zlib
         libarchive
@@ -89,6 +95,15 @@
           pkgs.pkg-config
           pkgs.makeWrapper
         ];
+        env = nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          NIX_CFLAGS_COMPILE = builtins.concatStringsSep " " [
+            "-isystem ${pkgs.lib.getDev pkgs.harfbuzz}/include/harfbuzz"
+            "-isystem ${pkgs.lib.getDev pkgs.freetype}/include/freetype2"
+            "-DUI_LINUX_HAS_SHELL=1"
+            "-DUI_LINUX_HAS_TEXT=1"
+            "-DUI_LINUX_HAS_GLES=1"
+          ];
+        };
         postInstall = nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
           mkdir -p "$out/share/shiv"
           cp -r ${./blood/shiv_ui/assets} "$out/share/shiv/ui-assets"
@@ -111,6 +126,9 @@
         doCheck = true;
         checkPhase = ''
           runHook preCheck
+          ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [pkgs.libarchive pkgs.libglvnd pkgs.wayland]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          ''}
           blood check ${pkgs.lib.escapeShellArgs checkPkgs}
           blood test ${pkgs.lib.escapeShellArgs testFiles}
           runHook postCheck

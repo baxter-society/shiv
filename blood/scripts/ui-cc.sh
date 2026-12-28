@@ -9,7 +9,7 @@ set -eu
 cc="${BLOOD_HOST_CC:-clang}"
 
 flags="${NIX_CFLAGS_COMPILE:-} -DUI_LINUX_HAS_GLES=1"
-libs="-larchive -lz -ldbus-1"
+libs="-lz"
 
 if [ -z "${NIX_BUILD_TOP:-}" ]; then
     for dir in /nix/store/*-libxcb-*-dev/include; do
@@ -34,7 +34,7 @@ if [ -z "${NIX_BUILD_TOP:-}" ]; then
 fi
 
 if command -v pkg-config >/dev/null 2>&1; then
-    for pkg in wayland-client xkbcommon fontconfig freetype2 harfbuzz xcb xcb-randr libarchive zlib dbus-1; do
+    for pkg in wayland-client xkbcommon fontconfig freetype2 harfbuzz xcb xcb-randr zlib; do
         add=$(pkg-config --cflags --libs "$pkg" 2>/dev/null) && flags="$flags $add"
     done
 fi
