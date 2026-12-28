@@ -4,7 +4,7 @@ set positional-arguments := true
 pkgs := "kv_parser vpk_parser source2 shiv_platform shiv_api shiv_core shiv_repair shiv_app shiv_ui shiv_tool"
 
 # Run full Blood CI checks (run inside `devenv shell` or `nix develop`)
-ci: check lint test guards bandage
+ci: check lint test guards bandage c-check
 
 # Type-check all first-party Blood packages
 check:
@@ -40,6 +40,14 @@ guards *args:
 bandage:
     bandage --fail-on warn blood --top 0
     bandage complexity --fail-on warn blood --top 0
+
+# Strict C11 warning-as-error syntax check on first-party platform shims
+c-check:
+    clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument -fsyntax-only -Iblood/shiv_platform blood/shiv_platform/platform_shim.c blood/shiv_platform/platform_ipc_fs.c
+
+# Black-box E2E smoke suite against compiled release binary
+e2e-smoke bin="target/shiv":
+    python3 scripts/app_e2e_smoke.py --bin "{{bin}}"
 
 # Run live upstream API contract checks (requires network access)
 api-contract:

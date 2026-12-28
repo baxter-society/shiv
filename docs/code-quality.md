@@ -25,12 +25,14 @@ mechanism is visible in review.
 | KeyValues token limits & faithful roundtrip | `kv_parser/tokenizer.blood` (1024 B default UTF-8 limit), serializer preserving comments/order; 27 hermetic tests in `kv_parser` |
 | VPK v1/v2 integrity & Source 2 KV3 bounds | `vpk_parser` (CRC32/XXH64/SHA-256, 8 tests) + `source2` (`std.compress.zstd` prefix scan + `pkg/lz4`, `resource_id`, `pack_directory`, `VpkArchive`, 8 tests) |
 | Never block the UI event loop | Keep filesystem, process, HTTP/TLS, archive, `CatalogIndex.build`, C FFI, and `sleep` off `shiv_ui` view/widget/theme modules; enforced by `shiv_tool guards --strict` |
-| C-shim safety (`O_CLOEXEC`, `EINTR`, `lstat`/`O_NOFOLLOW`, parent `fsync`, `sd_bus_error_free`) | Code review + `clang -std=c11 -Wall -Wextra -Werror` on `blood/shiv_platform/platform_shim.c` and `-std=c23 -Wall -Wextra` on `pkg/ui/linux/shell_linux.c` |
+| C-shim safety (`O_CLOEXEC`, `EINTR`, `lstat`/`O_NOFOLLOW`, parent `fsync`, `sd_bus_error_free`) | Code review + `just c-check` (`clang -std=c11 -Wall -Wextra -Werror -fsyntax-only` on `platform_shim.c` & `platform_ipc_fs.c`) |
 | File size (`<= 1500` lines `.blood`/`.c`) & folder shape (`<= 40` `.blood` files/dir) | `shiv_tool guards --strict` (all `.blood`/`.c` files `<= 1500` lines; `platform_shim.c` split under limit) |
 | Private paths / hostnames / CGNAT IPs forbidden | `shiv_tool guards --strict` |
 | Zero dead code, duplication, or functions > 25 complexity | `bandage --fail-on warn blood --top 0` & `bandage complexity --fail-on warn blood --top 0` (`v0.2.1`) + Guard 13 (no `bandage-ignore` or weakened `bandage.toml`) |
 | No host desktop side-effects from tests | Guard 11 (`WorkerContext { isolated: true }`, `SimSysEnv`), Guard 12 (`ctx.isolated` before host launchers/openers/pickers/clipboard), and runtime kill-switch `SHIV_TEST_BLOCK_HOST_OPEN=1` in `platform_shim.c` |
 | CompLock origin & revision invariants + flake test sync | Guard 14 (no `deadlockconfig.com` endpoints in CompLock UI, `complock_revision` required on unpack) + Guard 15 (every `*test*.blood` listed in `flake.nix` `testFiles`) |
+| Renderer strings, brand icon parity & worker wake pairing | Guard 16 (no stale `Rune wgpu`/`wgpu-native` strings in `shiv_ui`/`i18n`), Guard 17 (Throwing Knife SVG parity + packaging icons), Guard 18 (`mark_worker_ready(` paired near every `ev_tx.try_send(`) |
+| Multi-step real user journeys & black-box binary E2E smoke | `blood/shiv_ui/tests/app_journey_tests.blood` (5 journeys + layout lint) & `scripts/app_e2e_smoke.py` (`just e2e-smoke`: ELF hygiene, 14-scene SW-EGL smoke, CLI/security lifecycle, real `AF_UNIX` IPC) |
 | Live upstream API & mirror contracts | `blood/shiv_api/live_contract.blood` via `just api-contract` and daily `.github/workflows/api-contract.yml` |
 | Differential CLI & on-disk parity vs Rust `v0.34.0` | `scripts/differential_parity.py` (`just diff-parity` and `.github/workflows/blood-ci.yml`) |
 | Single Blood `v0.0.25` / `blood-nix` (`de6fe54`) pin | `workspace.blood` (`toolchain: "0.0.25"`), `flake.nix`, `flake.lock`, `.github/workflows/blood-ci.yml` |

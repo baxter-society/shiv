@@ -86,6 +86,7 @@
         "blood/shiv_app/tests/core_app_tests.blood"
         "blood/shiv_app/tests/media_rpc_bridge_tests.blood"
         "blood/shiv_app/tests/parity_tests.blood"
+        "blood/shiv_ui/tests/app_journey_tests.blood"
         "blood/shiv_ui/tests/catalog_ui_tests.blood"
         "blood/shiv_ui/tests/complock_parity_tests.blood"
         "blood/shiv_ui/tests/crosshair_parity_tests.blood"
@@ -142,6 +143,10 @@
           if [ -f ${./packaging/flatpak/io.github.baxter_society.shiv.128.png} ]; then
             install -Dm644 ${./packaging/flatpak/io.github.baxter_society.shiv.128.png} \
               "$out/share/icons/hicolor/128x128/apps/io.github.baxter_society.shiv.png"
+          fi
+          if [ -f ${./style/svg/shiv-icon.svg} ]; then
+            install -Dm644 ${./style/svg/shiv-icon.svg} \
+              "$out/share/icons/hicolor/scalable/apps/io.github.baxter_society.shiv.svg"
           fi
           wrapProgram "$out/bin/shiv" \
             --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath [pkgs.libarchive pkgs.libglvnd pkgs.wayland]}"
