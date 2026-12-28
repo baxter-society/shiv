@@ -169,7 +169,11 @@ class Sandbox:
             "XDG_RUNTIME_DIR": str(self.xdg_runtime),
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
+            "SHIV_TEST_BLOCK_HOST_OPEN": "1",
         }
+        ld_path = os.environ.get("LD_LIBRARY_PATH")
+        if ld_path:
+            e["LD_LIBRARY_PATH"] = ld_path
         return e
 
     def run(self, binary: str, args: list[str], timeout: float = 20.0) -> RunResult:

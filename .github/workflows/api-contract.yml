@@ -1,8 +1,8 @@
 name: API contract
 
-# Daily check that the Deadlock Mods API still looks the way Shiv expects. A
-# failure is retried once after ten minutes (the API may just be down); a second
-# failure opens an issue.
+# Daily check that the Deadlock Mods API and CompLock mirror still match what
+# Shiv expects. A failure is retried once after one minute (the API may just be
+# down); a second failure opens an issue.
 on:
   schedule:
     - cron: "17 6 * * *"
@@ -13,41 +13,57 @@ permissions:
   issues: write
 
 env:
-  CARGO_TERM_COLOR: always
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_LINUX_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
 
 jobs:
   contract:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - name: Rust toolchain
-        run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-          cache-bin: false
-      - name: Run the live API tests
+          persist-credentials: false
+
+      - name: Install native deps for Blood test runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld pkg-config
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/$archive"
+          echo "${BLOOD_LINUX_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.local/blood"
+          chmod +x "$HOME/.local/blood/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Run the live API contract tests
         id: first
         continue-on-error: true
-        run: cargo test --locked -p shiv-api --test live_api -- --ignored
+        run: BLOOD_HOST_CC=clang blood test blood/shiv_api/live_contract.blood
+
       - name: Retry once after one minute
         id: second
         if: steps.first.outcome == 'failure'
         run: |
           sleep 60
-          cargo test --locked -p shiv-api --test live_api -- --ignored
+          BLOOD_HOST_CC=clang blood test blood/shiv_api/live_contract.blood
+
       - name: Open an issue
         if: failure() && steps.second.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh label create api-contract --color B60205 --description "The Deadlock Mods API changed" || true
+          gh label create api-contract --color B60205 --description "The Deadlock Mods API or CompLock mirror changed" || true
           if [[ -n "$(gh issue list --label api-contract --state open --json number --jq '.[0].number')" ]]; then
             echo "An api-contract issue is already open."
             exit 0
           fi
           gh issue create --label api-contract \
-            --title "The Deadlock Mods API no longer matches Shiv" \
-            --body "The daily live API test failed twice, ten minutes apart. Shiv may show no mods or fail to download. Run: \`cargo test -p shiv-api --test live_api -- --ignored\`. Failing run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            --title "The Deadlock Mods API or CompLock mirror no longer matches Shiv" \
+            --body "The daily live API contract test failed twice, one minute apart. Shiv may show no mods or fail to download. Run: \`just api-contract\` (or \`blood test blood/shiv_api/live_contract.blood\`). Failing run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

@@ -1086,9 +1086,15 @@ static void trim_trailing_newlines(ByteBuf *b) {
     }
 }
 
+static int shiv_plat_host_open_blocked(void) {
+    const char *v = getenv("SHIV_TEST_BLOCK_HOST_OPEN");
+    return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+}
+
 int32_t shiv_plat_open_url(const uint8_t *url, uint64_t len) {
     int32_t v = shiv_plat_validate_url(url, len);
     if (v != SHIV_OK) return v;
+    if (shiv_plat_host_open_blocked()) return SHIV_ERR_FAILED;
     char *curl = shiv_plat_i_cstr(url, len, SHIV_MAX_URL_BYTES);
     if (!curl) return SHIV_ERR_INVALID_URL;
 
@@ -1270,6 +1276,11 @@ int32_t shiv_plat_pick_files(
     uint32_t multi,
     uint64_t *out_tok, uint64_t *out_len
 ) {
+    if (shiv_plat_host_open_blocked()) {
+        if (out_tok) *out_tok = 0u;
+        if (out_len) *out_len = 0u;
+        return SHIV_ERR_FAILED;
+    }
     return run_picker_common(0, title, title_len, start_dir, dir_len, NULL, 0u, exts_nl, exts_len, multi, out_tok, out_len);
 }
 
@@ -1280,6 +1291,11 @@ int32_t shiv_plat_save_file(
     const uint8_t *exts_nl, uint64_t exts_len,
     uint64_t *out_tok, uint64_t *out_len
 ) {
+    if (shiv_plat_host_open_blocked()) {
+        if (out_tok) *out_tok = 0u;
+        if (out_len) *out_len = 0u;
+        return SHIV_ERR_FAILED;
+    }
     return run_picker_common(1, title, title_len, start_dir, dir_len, default_name, name_len, exts_nl, exts_len, 0u, out_tok, out_len);
 }
 
@@ -1288,12 +1304,18 @@ int32_t shiv_plat_pick_folder(
     const uint8_t *start_dir, uint64_t dir_len,
     uint64_t *out_tok, uint64_t *out_len
 ) {
+    if (shiv_plat_host_open_blocked()) {
+        if (out_tok) *out_tok = 0u;
+        if (out_len) *out_len = 0u;
+        return SHIV_ERR_FAILED;
+    }
     return run_picker_common(2, title, title_len, start_dir, dir_len, NULL, 0u, NULL, 0u, 0u, out_tok, out_len);
 }
 
 int32_t shiv_plat_clipboard_write(const uint8_t *data, uint64_t len) {
     if (len > SHIV_MAX_CLIP_BYTES) return SHIV_ERR_TOO_LARGE;
     if (len > 0u && !data) return SHIV_ERR_INVALID_ARG;
+    if (shiv_plat_host_open_blocked()) return SHIV_ERR_FAILED;
     static const uint8_t empty = 0u;
     const uint8_t *src = (len > 0u) ? data : &empty;
 
@@ -1319,6 +1341,7 @@ int32_t shiv_plat_clipboard_read(uint64_t *out_tok, uint64_t *out_len) {
     if (!out_tok || !out_len) return SHIV_ERR_INVALID_ARG;
     *out_tok = 0u;
     *out_len = 0u;
+    if (shiv_plat_host_open_blocked()) return SHIV_ERR_FAILED;
     const char *wl = getenv("WAYLAND_DISPLAY");
     ByteBuf out = { 0 };
     int exit_code = -1;

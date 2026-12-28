@@ -151,3 +151,103 @@ pub fn check_bandage_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
     }
     errors
 }
+
+priv fn scan_forbidden_needle(rel: str, text: str, needle: str, reason: str, mut errors: Vec<str>) {
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let code = strip_line_comment_keep_strings(lines[i])
+        if code.contains(needle) {
+            let lineno = i + 1u64
+            errors.push("$rel:$lineno: $reason")
+        }
+    }
+}
+
+priv fn check_complock_deadlockconfig(root: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let view_rel = "blood/shiv_ui/complock_view.blood"
+    if read_text_opt(join_path(root, view_rel)) is .Some(text) {
+        scan_forbidden_needle(view_rel, text, "deadlockconfig.com", "`deadlockconfig.com` forbidden in CompLock view; use `COMPLOCK_MIRROR_SITE`", mut errors)
+    }
+    let state_rel = "blood/shiv_ui/complock_state.blood"
+    if read_text_opt(join_path(root, state_rel)) is .Some(text) {
+        scan_forbidden_needle(state_rel, text, "deadlockconfig.com/", "`deadlockconfig.com/` endpoint URL forbidden; use `COMPLOCK_MIRROR_SITE`", mut errors)
+    }
+    let dir = join_path(root, "blood/shiv_ui/complock")
+    if !is_dir(dir) { return }
+    let blood_exts: [str; 1] = [".blood"]
+    let files: Vec<str> = []
+    collect_files_rec_exts(dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+    for path in files {
+        let rel = std.path.relative(root, path)
+        let text = read_text_opt(path) ?? continue
+        scan_forbidden_needle(rel, text, "deadlockconfig.com", "`deadlockconfig.com` forbidden in CompLock module; use `COMPLOCK_MIRROR_SITE`", mut errors)
+    }
+}
+
+priv fn check_complock_revision_tracking(root: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let rel = "blood/shiv_ui/workers/studios.blood"
+    let text = match read_text_opt(join_path(root, rel)) {
+        .Some(t) => t
+        .None => return
+    }
+    let spans = extract_fn_spans(text)
+    for span in spans {
+        let has_unpack = false
+        let has_revision = false
+        let unpack_line: u64 = 0u64
+        for pair in span.lines {
+            let (lineno, line) = pair
+            let code = strip_comments_and_strings(line)
+            if code.contains("complock_unpack_pak(") {
+                has_unpack = true
+                if unpack_line == 0u64 { unpack_line = lineno }
+            }
+            if code.contains("complock_revision(") {
+                has_revision = true
+            }
+        }
+        if has_unpack && !has_revision {
+            errors.push("$rel:$unpack_line: `${span.name}` unpacks CompLock pak without recording `complock_revision(...)`")
+        }
+    }
+}
+
+/// Guard 14: Ban `deadlockconfig.com` builder/download endpoints in CompLock UI modules
+/// and require `complock_revision(...)` whenever `studios.blood` unpacks a CompLock pak.
+pub fn check_complock_invariants(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    check_complock_deadlockconfig(root, mut errors)
+    check_complock_revision_tracking(root, mut errors)
+    errors
+}
+
+/// Guard 15: Verify every `*test*.blood` file in the 10 workspace packages is listed in `flake.nix`.
+pub fn check_flake_test_sync(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let flake_rel = "flake.nix"
+    let flake_text = match read_text_opt(join_path(root, flake_rel)) {
+        .Some(t) => t
+        .None => return []
+    }
+    let errors: Vec<str> = []
+    let pkgs: [str; 10] = [
+        "kv_parser", "vpk_parser", "source2",
+        "shiv_platform", "shiv_api", "shiv_core",
+        "shiv_repair", "shiv_app", "shiv_ui", "shiv_tool",
+    ]
+    let blood_exts: [str; 1] = [".blood"]
+    for i in 0u64..pkgs.len() {
+        let dir = join_path(root, "blood/${pkgs[i]}")
+        if !is_dir(dir) { continue }
+        let files: Vec<str> = []
+        collect_files_rec_exts(dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+        for path in files {
+            let base = (try std.path.file_name(path)).ok() ?? ""
+            if !base.contains("test") { continue }
+            let rel = std.path.relative(root, path)
+            if !flake_text.contains("\"$rel\"") {
+                errors.push("$flake_rel: test file `$rel` is missing from `testFiles`")
+            }
+        }
+    }
+    errors
+}

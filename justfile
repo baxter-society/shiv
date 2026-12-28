@@ -18,6 +18,7 @@ lint:
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    export SHIV_TEST_BLOCK_HOST_OPEN=1
     if [ "$(uname -s)" = "Linux" ]; then
         export BLOOD_HOST_CC="${BLOOD_HOST_CC:-clang}"
         export BLOOD_CC="${BLOOD_CC:-$PWD/blood/scripts/ui-cc.sh}"
@@ -39,6 +40,14 @@ guards *args:
 bandage:
     bandage --fail-on warn blood --top 0
     bandage complexity --fail-on warn blood --top 0
+
+# Run live upstream API contract checks (requires network access)
+api-contract:
+    blood test blood/shiv_api/live_contract.blood
+
+# Check canonical headless screenshots against docs/assets baselines
+check-screenshots bin="target/shiv":
+    python3 scripts/check_screenshots.py --bin "{{bin}}" --baseline-dir docs/assets --render
 
 # Activate tracked Git hooks (.githooks/pre-commit and .githooks/pre-push)
 install-hooks:

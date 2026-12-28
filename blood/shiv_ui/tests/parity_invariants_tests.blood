@@ -437,3 +437,104 @@ test "invariants 11 and 12: UiPrefs round-trips completely and FilesDropped IDs 
         assert sh.activity.queue[0].id != state.next_queue_id
     }
 }
+
+priv fn inv_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn inv_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn inv_make_stored_zip(name: str, payload: [u8], ext_attrs: u32) -> Vec<u8> {
+    let nb = std.bytes.of_str(name)
+    let crc = std.hash.crc32(payload)
+    let nlen: u16 = nb.len().to_u16()
+    let plen: u32 = payload.len().to_u32()
+    let out: Vec<u8> = []
+    inv_push_u32_le(mut out, 0x0403_4B50u32)
+    inv_push_u16_le(mut out, 20u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u32_le(mut out, crc)
+    inv_push_u32_le(mut out, plen)
+    inv_push_u32_le(mut out, plen)
+    inv_push_u16_le(mut out, nlen)
+    inv_push_u16_le(mut out, 0u16)
+    for i in 0u64..nb.len() { out.push(nb[i]) }
+    for i in 0u64..payload.len() { out.push(payload[i]) }
+    let cd_off: u32 = out.len().to_u32()
+    inv_push_u32_le(mut out, 0x0201_4B50u32)
+    inv_push_u16_le(mut out, 0x031Eu16)
+    inv_push_u16_le(mut out, 20u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u32_le(mut out, crc)
+    inv_push_u32_le(mut out, plen)
+    inv_push_u32_le(mut out, plen)
+    inv_push_u16_le(mut out, nlen)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u32_le(mut out, ext_attrs)
+    inv_push_u32_le(mut out, 0u32)
+    for i in 0u64..nb.len() { out.push(nb[i]) }
+    let cd_size: u32 = out.len().to_u32() - cd_off
+    inv_push_u32_le(mut out, 0x0605_4B50u32)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 1u16)
+    inv_push_u16_le(mut out, 1u16)
+    inv_push_u32_le(mut out, cd_size)
+    inv_push_u32_le(mut out, cd_off)
+    inv_push_u16_le(mut out, 0u16)
+    out
+}
+
+// Invariant 13: Archive extraction rejects symlink and special Unix zip entry modes.
+test "invariant 13: archive extraction rejects symlink and special Unix zip modes" {
+    provide {
+        std.sys.SystemFs,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-inv-zip-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let limits = shiv_platform.ArchiveLimits.default()
+        let payload = std.bytes.of_str("target")
+        // libarchive 3.8 maps S_IFIFO (0x1000) to AE_IFREG; pure-Blood fallback rejects it too.
+        let bad_modes: [u32; 4] = [
+            0xA1FF_0000u32,
+            0x2180_0000u32,
+            0x6180_0000u32,
+            0xC1ED_0000u32,
+        ]
+        for i in 0u64..bad_modes.len() {
+            let zpath = std.path.join(tmp.path(), "bad_$i.zip")
+            let dst = std.path.join(tmp.path(), "out_bad_$i")
+            let wire = inv_make_stored_zip("pak01_dir.vpk", payload.view_of(), bad_modes[i])
+            std.sys.Fs.write(zpath, wire)?
+            assert (try shiv_core.extract_archive_vpks(zpath, dst, limits)).is_err()
+        }
+        let ok_modes: [u32; 2] = [0x81A4_0000u32, 0u32]
+        for i in 0u64..ok_modes.len() {
+            let zpath = std.path.join(tmp.path(), "ok_$i.zip")
+            let dst = std.path.join(tmp.path(), "out_ok_$i")
+            let wire = inv_make_stored_zip("pak01_dir.vpk", payload.view_of(), ok_modes[i])
+            std.sys.Fs.write(zpath, wire)?
+            let extracted = shiv_core.extract_archive_vpks(zpath, dst, limits)?
+            assert extracted.len() == 1u64
+        }
+    }
+}

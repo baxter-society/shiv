@@ -1,9 +1,9 @@
 # How Shiv stays correct
 
 This document is Shiv's project-specific bug-to-enforcer registry on top of
-`docs/engineering-core.md` (`Exemplar` profile), adapted to the **Blood `v0.0.24`**
-workspace (`blood/*` + vendored `pkg/*`). Run all checks inside `nix develop`
-(Blood `v0.0.24` + `blood-ui` `wgpu-native v29.0.1.1`).
+`docs/engineering-core.md` (`Exemplar` profile), adapted to the **Blood `v0.0.25`**
+workspace (`blood/*` + vendored `pkg/*`). Run all checks inside `devenv shell`
+or `nix develop` (Blood `v0.0.25`, EGL 1.5 / GLES 3.0 renderer).
 
 Every rule names the mechanism that enforces it (type system, capability check,
 compiler lint, static guard, or test) so a future change that weakens the
@@ -15,7 +15,7 @@ mechanism is visible in review.
 |---|---|
 | Type safety, ownership, zero warnings, zero `allow` suppressions | `blood check` + `blood lint` + `blood-lint.json` (`"allow": []`; affine handles registered) |
 | Explicit capability & FFI confinement | Blood `caps` / `test_caps` in each `package.blood`; `allow_ffi: true` required on every dependent of `shiv_platform` (`source2`, `vpk_parser`, `kv_parser`, `shiv_api` are pure Blood, zero FFI) |
-| Pak numbers come from one occupied set (`addons` + `addons2..10` + sidecars) | Private file-only helper in `shiv_core/pak_slot.blood` + `shiv_core` occupancy tests + `shiv_tool guards` *(Wave 4)* |
+| Pak numbers come from one occupied set (`addons` + `addons2..10` + sidecars) | Private file-only helper in `shiv_core/pak_slot.blood` + `shiv_core` occupancy tests + `shiv_tool guards --strict` |
 | One lock for everything touching pak numbers (`InstallPermit`) | `InstallGuard` mints private/linear `InstallPermit` required by pak rename and slot-allocation functions in `shiv_core` |
 | Bounded archive extraction (`.zip`/`.7z`/`.rar`/`.rar5`/`.tar`) & raw-DEFLATE | `shiv_platform/archive.blood` + `platform_shim.c` (`libarchive` + `zlib`): rejects `..`, absolute/drive paths, control chars, symlinks/hardlinks/FIFOs/devices/sockets, enforces `max_entries` & `max_total_bytes` on metadata and streamed reads; `ensure_dir_no_symlink_under` + `O_NOFOLLOW`; hermetic tests in `platform_tests.blood` |
 | Bounded HTTP/TLS, no userinfo, no HTTPS→HTTP downgrade, redirect hop cap `<= 5` | `shiv_api/http.blood`: `MAX_REDIRECTS = 5`, `validate_safe_url`, `validate_redirect_hop`, `origin_allowed`, `append_bounded` (compensating for `pkg/http`'s streaming `open` not enforcing `max_response_bytes`); 15 hermetic tests in `shiv_api` |
@@ -24,12 +24,17 @@ mechanism is visible in review.
 | Compact SoA catalog & zero-alloc hot paths | `shiv_api/query.blood` (`ModRow` 36 B `<= 40 B` budget, contiguous UTF-8 & ASCII-folded search slabs, reusable `Vec<u32>` buffer; 14k-mod search `0.021–0.032 ms` in `--release`) + `@budget(max_heap_allocs: 0)` tests |
 | KeyValues token limits & faithful roundtrip | `kv_parser/tokenizer.blood` (1024 B default UTF-8 limit), serializer preserving comments/order; 27 hermetic tests in `kv_parser` |
 | VPK v1/v2 integrity & Source 2 KV3 bounds | `vpk_parser` (CRC32/XXH64/SHA-256, 8 tests) + `source2` (`std.compress.zstd` prefix scan + `pkg/lz4`, `resource_id`, `pack_directory`, `VpkArchive`, 8 tests) |
-| Never block the UI event loop | Keep filesystem, process, HTTP/TLS, archive, `CatalogIndex.build`, C FFI, and `sleep` off `shiv_ui` view/widget/theme modules; enforced by `shiv_tool guards` *(Wave 4)* |
+| Never block the UI event loop | Keep filesystem, process, HTTP/TLS, archive, `CatalogIndex.build`, C FFI, and `sleep` off `shiv_ui` view/widget/theme modules; enforced by `shiv_tool guards --strict` |
 | C-shim safety (`O_CLOEXEC`, `EINTR`, `lstat`/`O_NOFOLLOW`, parent `fsync`, `sd_bus_error_free`) | Code review + `clang -std=c11 -Wall -Wextra -Werror` on `blood/shiv_platform/platform_shim.c` and `-std=c23 -Wall -Wextra` on `pkg/ui/linux/shell_linux.c` |
-| File size (`<= 1500` lines `.blood`/`.c`) & folder shape (`<= 40` `.blood` files/dir) | `shiv_tool guards` *(Wave 4)*. Known Wave 1 debt: `blood/shiv_platform/platform_shim.c` is 1,698 lines (tracked in `docs/blood-ui-gaps.md`) |
-| Private paths / hostnames / CGNAT IPs forbidden | `shiv_tool guards` *(Wave 4)* |
-| Single Blood `v0.0.24` / `blood-nix` (`999e0a1`) pin | `workspace.blood` (`toolchain: "0.0.24"`), `flake.nix`, `flake.lock` |
-| Headless UI & showcase screenshot integrity | `ui.Scene` tests + `target/shiv --scene <name> --headless-render <png>` + `docs/screenshots.md` |
+| File size (`<= 1500` lines `.blood`/`.c`) & folder shape (`<= 40` `.blood` files/dir) | `shiv_tool guards --strict` (all `.blood`/`.c` files `<= 1500` lines; `platform_shim.c` split under limit) |
+| Private paths / hostnames / CGNAT IPs forbidden | `shiv_tool guards --strict` |
+| Zero dead code, duplication, or functions > 25 complexity | `bandage --fail-on warn blood --top 0` & `bandage complexity --fail-on warn blood --top 0` (`v0.2.1`) + Guard 13 (no `bandage-ignore` or weakened `bandage.toml`) |
+| No host desktop side-effects from tests | Guard 11 (`WorkerContext { isolated: true }`, `SimSysEnv`), Guard 12 (`ctx.isolated` before host launchers/openers/pickers/clipboard), and runtime kill-switch `SHIV_TEST_BLOCK_HOST_OPEN=1` in `platform_shim.c` |
+| CompLock origin & revision invariants + flake test sync | Guard 14 (no `deadlockconfig.com` endpoints in CompLock UI, `complock_revision` required on unpack) + Guard 15 (every `*test*.blood` listed in `flake.nix` `testFiles`) |
+| Live upstream API & mirror contracts | `blood/shiv_api/live_contract.blood` via `just api-contract` and daily `.github/workflows/api-contract.yml` |
+| Differential CLI & on-disk parity vs Rust `v0.34.0` | `scripts/differential_parity.py` (`just diff-parity` and `.github/workflows/blood-ci.yml`) |
+| Single Blood `v0.0.25` / `blood-nix` (`de6fe54`) pin | `workspace.blood` (`toolchain: "0.0.25"`), `flake.nix`, `flake.lock`, `.github/workflows/blood-ci.yml` |
+| Headless UI & showcase screenshot integrity | `ui.Scene` tests + `scripts/check_screenshots.py` (`just check-screenshots`, `1440x810`, luma/variance/diff bounds vs `docs/assets/shiv-*.webp`) |
 | Honest `default-features = false` dependency surface | Optional Mod Foundry codecs (`symphonia`, `bcdec_rs`, `intel_tex_2`, `meshopt`, `texture2ddecoder`) excluded by design from `source2` and `shiv_repair` |
 
 ## Honest Error Variants

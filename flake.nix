@@ -163,6 +163,7 @@
           ''}
           blood check ${pkgs.lib.escapeShellArgs checkPkgs}
           blood lint ${pkgs.lib.escapeShellArgs checkPkgs}
+          export SHIV_TEST_BLOCK_HOST_OPEN=1
           blood test ${pkgs.lib.escapeShellArgs testFiles}
           mkdir -p target
           blood build shiv_tool.main -o target/shiv-tool
