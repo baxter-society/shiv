@@ -225,7 +225,9 @@ priv fn cli_install_remote_archive(
     let meta = shiv_core.InstallMeta {
         mod_id: spec.mod_id.clone()
         name: spec.display_name.clone()
-        version: spec.version.clone()
+        catalog: shiv_core.ModCatalogMeta {
+            version: spec.version.clone()
+        }
     }
     let res = try { shiv_core.install_from_path(paths.addons, tmp_path, meta, shiv_platform.ArchiveLimits.default(), guard.permit())? } catch { e => return .Err(e.message()) }
     try { shiv_core.sync_shard_mounts(paths)? } catch { e => return .Err("installed but failed to sync shard mounts: ${e.message()}") }
@@ -351,11 +353,7 @@ priv fn cli_on_list(show_conflicts: bool) -> Result<(Vec<shiv_app.CliModInfo>, V
     .Ok((mods, pairs))
 }
 
-priv fn cli_on_set_enabled(query: str, enabled: bool) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Env, std.sys.Fs } {
-    let paths = locate_paths()?
-    if shiv_core.running_at(paths.root) {
-        return .Err("cannot toggle mods while Deadlock is running")
-    }
+priv fn cli_resolve_mod_entry(paths: shiv_core.GamePaths, query: str) -> Result<(shiv_app.CliModInfo, shiv_core.InstalledMod), str> needs { shiv_platform.PlatformSys, std.sys.Fs } {
     let entries = collect_cli_mod_entries(paths)?
     let mods: Vec<shiv_app.CliModInfo> = []
     for i in 0u64..entries.len() {
@@ -363,7 +361,15 @@ priv fn cli_on_set_enabled(query: str, enabled: bool) -> Result<str, str> needs 
         mods.push(info.clone())
     }
     let idx = shiv_app.find_installed_mod(mods.view_of(), query)?
-    let (_, target_mod) = entries[idx]
+    .Ok(entries[idx].clone())
+}
+
+priv fn cli_on_set_enabled(query: str, enabled: bool) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Env, std.sys.Fs } {
+    let paths = locate_paths()?
+    if shiv_core.running_at(paths.root) {
+        return .Err("cannot toggle mods while Deadlock is running")
+    }
+    let (target_info, target_mod) = cli_resolve_mod_entry(paths, query)?
     let changed = 0u64
     for j in 0u64..target_mod.vpks.len() {
         let v = target_mod.vpks[j]
@@ -376,9 +382,9 @@ priv fn cli_on_set_enabled(query: str, enabled: bool) -> Result<str, str> needs 
     let verb = if enabled { "Enabled" } else { "Disabled" }
     if changed == 0u64 {
         let state = if enabled { "enabled" } else { "disabled" }
-        .Ok("${mods[idx].name} is already $state.\n")
+        .Ok("${target_info.name} is already $state.\n")
     } else {
-        .Ok("$verb ${mods[idx].name} ($changed VPK file(s)).\n")
+        .Ok("$verb ${target_info.name} ($changed VPK file(s)).\n")
     }
 }
 
@@ -387,21 +393,14 @@ priv fn cli_on_remove(query: str) -> Result<str, str> needs { shiv_platform.Plat
     if shiv_core.running_at(paths.root) {
         return .Err("cannot remove mods while Deadlock is running")
     }
-    let entries = collect_cli_mod_entries(paths)?
-    let mods: Vec<shiv_app.CliModInfo> = []
-    for i in 0u64..entries.len() {
-        let (info, _) = entries[i]
-        mods.push(info.clone())
-    }
-    let idx = shiv_app.find_installed_mod(mods.view_of(), query)?
-    let (_, target_mod) = entries[idx]
+    let (target_info, target_mod) = cli_resolve_mod_entry(paths, query)?
     let guard = try { shiv_core.InstallGuard.acquire(paths.addons)? } catch { e => return .Err(e.message()) }
     defer { guard.release() }
-    if mods[idx].mod_id is .Some(mid) {
+    if target_info.mod_id is .Some(mid) {
         match (try shiv_core.uninstall_mod(paths.addons, mid, guard.permit())) {
             .Ok(true) => {
                 try { shiv_core.sync_shard_mounts(paths)? } catch { e => return .Err("removed mod but failed to sync shard mounts: ${e.message()}") }
-                return .Ok("Removed ${mods[idx].name}.\n")
+                return .Ok("Removed ${target_info.name}.\n")
             }
             .Ok(false) => {}
             .Err(e) => return .Err(e.message())
@@ -418,7 +417,7 @@ priv fn cli_on_remove(query: str) -> Result<str, str> needs { shiv_platform.Plat
     }
     try { shiv_core.sync_shard_mounts(paths)? } catch { e => return .Err("removed mod but failed to sync shard mounts: ${e.message()}") }
     let suffix = if warnings.is_empty() { "" } else { " (${count_noun(warnings.len(), "cleanup warning", "cleanup warnings")})" }
-    .Ok("Removed ${mods[idx].name}$suffix.\n")
+    .Ok("Removed ${target_info.name}$suffix.\n")
 }
 
 priv fn cli_on_install(source: str, file_selector: Option<str>) -> Result<str, str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
@@ -834,7 +833,9 @@ priv fn cli_on_complock_update() -> Result<str, str> needs { shiv_platform.Platf
                         let new_meta = shiv_core.InstallMeta {
                             mod_id: sc.mod_id.clone()
                             name: sc.name.clone()
-                            version: .Some(artifact_meta_version(meta))
+                            catalog: shiv_core.ModCatalogMeta {
+                                version: .Some(artifact_meta_version(meta))
+                            }
                         }
                         if (try shiv_core.install_from_path(paths.addons, unpacked_vpks[0], new_meta, shiv_platform.ArchiveLimits.default(), guard.permit())).is_ok() {
                             try { shiv_core.sync_shard_mounts(paths)? } catch { e => return .Err("failed to sync shard mounts after CompLock update: ${e.message()}") }
@@ -920,26 +921,26 @@ priv fn lookup_remote_origin(id: str) -> Option<shiv_core.PortableOrigin> needs 
     .None
 }
 
-priv fn cli_on_profile_export_code(target: str, include_gameinfo: bool, include_crosshair: bool) -> Result<(str, str), str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+priv fn cli_prepare_profile_export(target: str, include_gameinfo: bool, include_crosshair: bool) -> Result<(shiv_core.ModProfileDoc, str), str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let paths = locate_paths()?
     let list = cli_on_profiles_list()?
     let pid = shiv_app.find_profile_id(list.view_of(), target)?
     let exp = try { shiv_core.export_portable(paths, pid, lookup_remote_origin, include_gameinfo, include_crosshair)? } catch { e => return .Err(e.message()) }
     let doc = exp.doc
     cli_attach_gameinfo_if_requested(paths, pid, mut doc, include_gameinfo)?
+    .Ok((doc, cli_format_warnings(exp.warnings.view_of())))
+}
+
+priv fn cli_on_profile_export_code(target: str, include_gameinfo: bool, include_crosshair: bool) -> Result<(str, str), str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let (doc, warns) = cli_prepare_profile_export(target, include_gameinfo, include_crosshair)?
     let code = try { shiv_core.modprofile_encode_share_code(doc, .PortableShare)? } catch { e => return .Err(e.message()) }
-    .Ok((code, cli_format_warnings(exp.warnings.view_of())))
+    .Ok((code, warns))
 }
 
 priv fn cli_on_profile_export_file(target: str, out_path: str, include_gameinfo: bool, include_crosshair: bool) -> Result<(str, str), str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    let paths = locate_paths()?
-    let list = cli_on_profiles_list()?
-    let pid = shiv_app.find_profile_id(list.view_of(), target)?
-    let exp = try { shiv_core.export_portable(paths, pid, lookup_remote_origin, include_gameinfo, include_crosshair)? } catch { e => return .Err(e.message()) }
-    let doc = exp.doc
-    cli_attach_gameinfo_if_requested(paths, pid, mut doc, include_gameinfo)?
+    let (doc, warns) = cli_prepare_profile_export(target, include_gameinfo, include_crosshair)?
     try { shiv_core.modprofile_write_file(out_path, doc)? } catch { e => return .Err(e.message()) }
-    .Ok(("Exported ${doc.mods.len()} mod(s) to $out_path\n", cli_format_warnings(exp.warnings.view_of())))
+    .Ok(("Exported ${doc.mods.len()} mod(s) to $out_path\n", warns))
 }
 
 priv fn cli_doc_has_extensions(doc: shiv_core.ModProfileDoc) -> bool {
@@ -983,23 +984,14 @@ priv fn cli_on_profile_import(source: str, name_override: Option<str>) -> Result
     if sw_res is .Err(e) { return .Err(e.message()) }
 
     // Download any remote GameBanana mods not already present in Vault/addons.
-    let installed_ids: Set<str> = Set.new()
-    if (try shiv_core.sidecar_list_all(paths.addons)) is .Ok(scs) {
-        for sc in scs { let _ = installed_ids.insert(sc.mod_id.clone()) }
-    }
+    let installed_ids = installed_sidecar_ids(paths.addons)
     let downloaded: u64 = 0u64
     let warnings: Vec<str> = []
     for i in 0u64..doc.mods.len() {
-        if doc.mods[i].mod_ref is .GameBanana { submission_id, section, .. } && submission_id > 0u64 {
-            let gid = "gb-$submission_id"
-            if installed_ids.contains(gid) || installed_ids.contains("$submission_id") { continue }
-            let kind: shiv_api.SubmissionKind = match section {
-                .Some(sec) => shiv_api.SubmissionKind.from_name(sec) ?? .Mod
-                .None => .Mod
-            }
+        if missing_gb_profile_target(doc.mods[i].mod_ref, installed_ids) is .Some((submission_id, gid, kind)) {
             match cli_install_gamebanana(paths, "$submission_id", kind, .None) {
                 .Ok(_) => downloaded += 1u64
-                .Err(e) => warnings.push("gb-$submission_id: $e")
+                .Err(e) => warnings.push("$gid: $e")
             }
         }
     }

@@ -63,31 +63,19 @@ pub struct OneClickUri {
     pub file_id: Option<str> = .None,
 }
 
-priv fn starts_with_ascii_ci_gb(s: str, prefix: str) -> bool {
-    if s.len() < prefix.len() { return false }
-    for i in 0u64..prefix.len() {
-        let a: u8 = s.byte(i)
-        let b: u8 = prefix.byte(i)
-        let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
-        let bl: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-        if al != bl { return false }
-    }
-    true
-}
-
 /// Parse GameBanana / DMM 1-click install URI (both hierarchical `scheme://...` and opaque
 /// `scheme:https://...` across `deadlock-mod-manager:`, `deadlock-modmanager:`, `dlmm:`,
 /// `grimoire:`, `gb1click:`, and `shiv:`).
 pub fn parse_one_click_uri(uri: str) -> Option<OneClickUri> {
     let trimmed: str = uri.trim()
     if trimmed.is_empty() || has_control_or_ws(trimmed) { return .None }
-    let prefix_len: u64 = if starts_with_ascii_ci_gb(trimmed, "deadlock-mod-manager:") {
+    let prefix_len: u64 = if starts_with_ascii_ci(trimmed, "deadlock-mod-manager:") {
         21u64
-    } else if starts_with_ascii_ci_gb(trimmed, "deadlock-modmanager:") {
+    } else if starts_with_ascii_ci(trimmed, "deadlock-modmanager:") {
         20u64
-    } else if starts_with_ascii_ci_gb(trimmed, "grimoire:") || starts_with_ascii_ci_gb(trimmed, "gb1click:") {
+    } else if starts_with_ascii_ci(trimmed, "grimoire:") || starts_with_ascii_ci(trimmed, "gb1click:") {
         9u64
-    } else if starts_with_ascii_ci_gb(trimmed, "dlmm:") || starts_with_ascii_ci_gb(trimmed, "shiv:") {
+    } else if starts_with_ascii_ci(trimmed, "dlmm:") || starts_with_ascii_ci(trimmed, "shiv:") {
         5u64
     } else {
         return .None
@@ -334,11 +322,7 @@ pub fn parse_gb_collection_bytes(id: str, bytes: [u8]) -> GameBananaCollection f
                 .Some(inner) if inner.is_object() => inner,
                 _ => outer,
             }
-            let item_id_num: Option<u64> = rec.get_view("_idRow").and_then { move v => v.as_u64() }
-            let item_id: str = match item_id_num {
-                .Some(n) => "$n",
-                .None => rec.get_view("_idRow").and_then { move v => v.as_str() } ?? "",
-            }
+            let item_id: str = gb_record_id(rec)
             if item_id.is_empty() { continue }
             let item_name: str = rec.get_view("_sName").and_then { move v => v.as_str() } ?? ""
             let model_name: str = rec.get_view("_sModelName").and_then { move v => v.as_str() } ?? "Mod"
@@ -360,11 +344,7 @@ pub fn parse_gb_search_bytes(bytes: [u8], kind: SubmissionKind) -> Page<ModDto> 
     if root.get_view("_aRecords") is .Some(arr) && arr.is_array() {
         for i in 0u64..arr.len() {
             let .Some(rec) = arr.at_view(i) else { continue }
-            let rid_num: Option<u64> = rec.get_view("_idRow").and_then { move v => v.as_u64() }
-            let rid: str = match rid_num {
-                .Some(n) => "$n",
-                .None => rec.get_view("_idRow").and_then { move v => v.as_str() } ?? "",
-            }
+            let rid: str = gb_record_id(rec)
             if rid.is_empty() { continue }
             let .Some(name) = rec.get_view("_sName").and_then { move v => v.as_str() } else { continue }
             let id: str = if kind == .Wip { "$WIP_ID_PREFIX$rid" } else { rid.clone() }
@@ -500,6 +480,38 @@ priv fn extract_gb_preview_images(val: Option<view std.json.Value>) -> Vec<str> 
     out
 }
 
+priv fn gb_record_id(rec: view std.json.Value) -> str {
+    let id_num: Option<u64> = rec.get_view("_idRow").and_then { move v => v.as_u64() }
+    match id_num {
+        .Some(n) => "$n",
+        .None => rec.get_view("_idRow").and_then { move v => v.as_str() } ?? "",
+    }
+}
+
+priv fn gb_category_name(rec: view std.json.Value) -> Option<str> {
+    let sub_cat: Option<str> = rec.get_view("_aCategory").and_then { move c => c.get_view("_sName") }.and_then { move v => v.as_str() }
+    if sub_cat is .Some(s) && !s.trim().is_empty() {
+        return .Some(s.trim())
+    }
+    let root_cat: Option<str> = rec.get_view("_aRootCategory").and_then { move c => c.get_view("_sName") }.and_then { move v => v.as_str() }
+    if root_cat is .Some(r) && !r.trim().is_empty() {
+        return .Some(r.trim())
+    }
+    .None
+}
+
+priv fn gb_description(root: view std.json.Value) -> Option<str> {
+    let text_opt: Option<str> = root.get_view("_sText").and_then { move v => v.as_str() }
+    if text_opt is .Some(t) && !t.trim().is_empty() {
+        return .Some(t)
+    }
+    let desc_opt: Option<str> = root.get_view("_sDescription").and_then { move v => v.as_str() }
+    if desc_opt is .Some(d) && !d.trim().is_empty() {
+        return .Some(d)
+    }
+    .None
+}
+
 priv fn gb_is_nsfw_visibility(vis: Option<str>) -> bool {
     let .Some(v) = vis else { return false }
     let low: str = lowercase_ascii(v.trim())
@@ -541,30 +553,14 @@ pub fn parse_gb_mod_summary_bytes(remote_id: str, kind: SubmissionKind, bytes: [
     }
     let images: Vec<str> = extract_gb_preview_images(root.get_view("_aPreviewMedia"))
     let thumbnail_url: Option<str> = if images.len() > 0u64 { .Some(images[0u64].clone()) } else { .None }
-    let sub_cat: Option<str> = root.get_view("_aCategory").and_then { move c => c.get_view("_sName") }.and_then { move v => v.as_str() }
-    let root_cat: Option<str> = root.get_view("_aRootCategory").and_then { move c => c.get_view("_sName") }.and_then { move v => v.as_str() }
-    let category: Option<str> = match sub_cat {
-        .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
-        _ => match root_cat {
-            .Some(r) if !r.trim().is_empty() => .Some(r.trim()),
-            _ => .None,
-        },
-    }
+    let category: Option<str> = gb_category_name(root)
     let files: Vec<ModFile> = parse_gb_profile_files_non_archived(root)
     let downloadable: bool = for i in 0u64..files.len() {
         if files[i].download_url.is_some() { break true }
     } else {
         false
     }
-    let text_opt: Option<str> = root.get_view("_sText").and_then { move v => v.as_str() }
-    let desc_opt: Option<str> = root.get_view("_sDescription").and_then { move v => v.as_str() }
-    let description: Option<str> = match text_opt {
-        .Some(t) if !t.trim().is_empty() => .Some(t),
-        _ => match desc_opt {
-            .Some(d) if !d.trim().is_empty() => .Some(d),
-            _ => .None,
-        },
-    }
+    let description: Option<str> = gb_description(root)
     let is_nsfw_flag: bool = root.get_view("_bIsNsfw").and_then { move v => v.as_bool() } ?? false
     let init_vis: Option<str> = root.get_view("_sInitialVisibility").and_then { move v => v.as_str() }
     let is_nsfw: bool = is_nsfw_flag || gb_is_nsfw_visibility(init_vis)
@@ -601,15 +597,7 @@ pub fn parse_gb_profile_hydration_bytes(bytes: [u8]) -> ProfileHydration fails {
     let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
         _ => fail .Parse { detail: "invalid GameBanana profile JSON" },
     }
-    let text_opt: Option<str> = root.get_view("_sText").and_then { move v => v.as_str() }
-    let desc_opt: Option<str> = root.get_view("_sDescription").and_then { move v => v.as_str() }
-    let description: Option<str> = match text_opt {
-        .Some(t) if !t.trim().is_empty() => .Some(t),
-        _ => match desc_opt {
-            .Some(d) if !d.trim().is_empty() => .Some(d),
-            _ => .None,
-        },
-    }
+    let description: Option<str> = gb_description(root)
     let download_count: Option<u64> = root.get_view("_nDownloadCount").and_then { move v => v.as_u64() }
     let images: Vec<str> = extract_gb_preview_images(root.get_view("_aPreviewMedia"))
     let files: Vec<ModFile> = parse_gb_profile_files_non_archived(root)
@@ -642,11 +630,7 @@ pub fn parse_gb_feed_page_bytes(bytes: [u8], wips_only: bool) -> (Vec<ModDto>, b
     if root.get_view("_aRecords") is .Some(arr) && arr.is_array() {
         for i in 0u64..arr.len() {
             let .Some(rec) = arr.at_view(i) else { continue }
-            let rid_num: Option<u64> = rec.get_view("_idRow").and_then { move v => v.as_u64() }
-            let rid: str = match rid_num {
-                .Some(n) => "$n",
-                .None => rec.get_view("_idRow").and_then { move v => v.as_str() } ?? "",
-            }
+            let rid: str = gb_record_id(rec)
             if rid.is_empty() { continue }
             let model: str = rec.get_view("_sModelName").and_then { move v => v.as_str() } ?? (if wips_only { "Wip" } else { "Mod" })
             if wips_only && model != "Wip" { continue }
@@ -657,15 +641,7 @@ pub fn parse_gb_feed_page_bytes(bytes: [u8], wips_only: bool) -> (Vec<ModDto>, b
             let images: Vec<str> = extract_gb_preview_images(rec.get_view("_aPreviewMedia"))
             let thumbnail_url: Option<str> = if images.len() > 0u64 { .Some(images[0u64].clone()) } else { .None }
             let id: str = if kind.is_wip() { "$WIP_ID_PREFIX$rid" } else { "gb-$rid" }
-            let sub_cat: Option<str> = rec.get_view("_aCategory").and_then { move c => c.get_view("_sName") }.and_then { move v => v.as_str() }
-            let root_cat: Option<str> = rec.get_view("_aRootCategory").and_then { move c => c.get_view("_sName") }.and_then { move v => v.as_str() }
-            let category: Option<str> = match sub_cat {
-                .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
-                _ => match root_cat {
-                    .Some(r) if !r.trim().is_empty() => .Some(r.trim()),
-                    _ => .None,
-                },
-            }
+            let category: Option<str> = gb_category_name(rec)
             let prof_url: Option<str> = sanitize_https_url(rec.get_view("_sProfileUrl").and_then { move v => v.as_str() })
             let remote_url: Option<str> = match prof_url {
                 .Some(u) => .Some(u),

@@ -225,11 +225,7 @@ pub fn worker_exec_boot_load(
         emit(.AppSettingsLoaded { settings: settings.clone() })
     }
 
-    let scheme = shiv_app.detect_color_scheme()
-    let omarchy = shiv_app.load_omarchy_theme()
-    let is_dark = !(scheme is .Light)
-    emit(.OmarchyThemeLoaded { system_dark: is_dark, theme: omarchy.clone() })
-    emit(.OmarchyUpdated { system_dark: is_dark, theme_name: match omarchy { .Some(t) => t.name.clone(), .None => .None } })
+    emit_omarchy_theme_state(emit)
 
     let cat_count = 0u64
     if worker_effective_cache_dir(ctx) is .Some(cdir) {
@@ -374,22 +370,10 @@ pub fn worker_exec_refresh_catalog(
             }
             let merged_any = false
             if has_enabled_reg {
-                if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                    if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
-                        let base_count = cached.mods.len()
-                        let all_mods = cached.mods
-                        let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
-                        if cached.from_binary {
-                            worker_index_catalog_shvc(mut state, cdir, all_mods.view_of(), base_count)
-                        } else {
-                            worker_index_catalog(mut state, all_mods.view_of())
-                        }
-                        if extra > 0u64 {
-                            merged_any = true
-                            let count = all_mods.len()
-                            emit(.CatalogLoaded { mods: all_mods, etag: cached.etag, from_cache: true, notice: .Some("Catalog up to date (${count_noun(count, "mod", "mods")}, incl. $extra from custom registries).") })
-                        }
-                    }
+                if reload_cached_catalog_with_registries(ctx, mut state, emit) is .Some((all_mods, etag, extra)) && extra > 0u64 {
+                    merged_any = true
+                    let count = all_mods.len()
+                    emit(.CatalogLoaded { mods: all_mods, etag, from_cache: true, notice: .Some("Catalog up to date (${count_noun(count, "mod", "mods")}, incl. $extra from custom registries).") })
                 }
             }
             if !merged_any {
@@ -398,21 +382,11 @@ pub fn worker_exec_refresh_catalog(
             let _ = shiv_app.release_freed_memory()
         }
         .Err(err) => {
-            if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
-                    let base_count = cached.mods.len()
-                    let all_mods = cached.mods
-                    let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
-                    if cached.from_binary {
-                        worker_index_catalog_shvc(mut state, cdir, all_mods.view_of(), base_count)
-                    } else {
-                        worker_index_catalog(mut state, all_mods.view_of())
-                    }
-                    let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
-                    emit(.CatalogLoaded { mods: all_mods, etag: cached.etag, from_cache: true, notice: .Some("Offline: showing cached catalog$suffix.") })
-                    let _ = shiv_app.release_freed_memory()
-                    return
-                }
+            if reload_cached_catalog_with_registries(ctx, mut state, emit) is .Some((all_mods, etag, extra)) {
+                let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
+                emit(.CatalogLoaded { mods: all_mods, etag, from_cache: true, notice: .Some("Offline: showing cached catalog$suffix.") })
+                let _ = shiv_app.release_freed_memory()
+                return
             }
             // Fallback to GameBanana direct feed if primary API fails and no cache exists.
             if !ctx.allow_http {
@@ -505,12 +479,16 @@ pub fn worker_exec_install_catalog_mod(
         .Some(entry) => shiv_core.InstallMeta {
             mod_id: mod_id.clone()
             name: if !entry.name.trim().is_empty() { entry.name.clone() } else { safe_name.clone() }
-            version: entry.version.clone()
-            thumbnail_url: entry.thumb_url.clone()
-            nsfw: .Some(entry.is_nsfw)
-            hero: entry.hero.clone()
-            category: entry.category.clone()
-            source: .Some("gamebanana")
+            catalog: shiv_core.ModCatalogMeta {
+                version: entry.version.clone()
+                thumbnail_url: entry.thumb_url.clone()
+                nsfw: .Some(entry.is_nsfw)
+                hero: entry.hero.clone()
+                category: entry.category.clone()
+            }
+            install: shiv_core.ModInstallMeta {
+                source: .Some("gamebanana")
+            }
         }
         .None => shiv_core.InstallMeta { mod_id: mod_id.clone(), name: safe_name.clone() }
     }
@@ -739,6 +717,65 @@ pub fn worker_exec_review_registry(url: str, ctx: WorkerContext, emit: |move Wor
     }
 }
 
+priv fn reload_cached_catalog_with_registries(
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) -> Option<(Vec<shiv_api.ModDto>, Option<str>, u64)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+    let .Some(cdir) = worker_effective_cache_dir(ctx) else { return .None }
+    let .Some(cached) = shiv_app.catalog_cache_load_slim_from(cdir) else { return .None }
+    let base_count = cached.mods.len()
+    let all_mods = cached.mods
+    let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
+    if cached.from_binary {
+        worker_index_catalog_shvc(mut state, cdir, all_mods.view_of(), base_count)
+    } else {
+        worker_index_catalog(mut state, all_mods.view_of())
+    }
+    .Some((all_mods, cached.etag, extra))
+}
+
+priv fn load_registry_or_emit(paths: shiv_core.GamePaths, emit: |move WorkerEvent| -> ()) -> Option<shiv_core.Registry> needs { std.sys.Fs } {
+    match (try shiv_core.Registry.load(paths)) {
+        .Ok(r) => .Some(r)
+        .Err(e) => {
+            emit(.ErrorToast { context: "Registry load", detail: e.message() })
+            .None
+        }
+    }
+}
+
+priv fn save_registry_and_reload(
+    move reg: shiv_core.Registry,
+    notice: str,
+    with_catalog_notice: bool,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+    match (try reg.save()) {
+        .Ok(()) => {
+            let (gb_enabled, src_filter) = worker_load_browse_source_prefs(ctx)
+            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: gb_enabled, source_filter: src_filter })
+            emit(.Notice { message: notice.clone() })
+            if worker_effective_cache_dir(ctx) is .Some(cdir) {
+                if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
+                    let all_mods = cached.mods
+                    let dummy_dl: Map<str, Vec<shiv_api.DownloadFile>> = Map.new()
+                    let extra = merge_custom_registries(ctx, mut all_mods, mut dummy_dl, emit)
+                    let cat_notice: Option<str> = if with_catalog_notice {
+                        let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
+                        .Some("Updated catalog$suffix.")
+                    } else {
+                        .None
+                    }
+                    emit(.CatalogLoaded { mods: all_mods, etag: cached.etag, from_cache: true, notice: cat_notice })
+                }
+            }
+        }
+        .Err(e) => emit(.ErrorToast { context: "Registry save", detail: e.message() })
+    }
+}
+
 pub fn worker_exec_add_registry(url: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
     let clean = url.trim()
     if !worker_is_safe_http_url(clean, ctx.allow_http) {
@@ -757,13 +794,7 @@ pub fn worker_exec_add_registry(url: str, ctx: WorkerContext, emit: |move Worker
         emit(.ErrorToast { context: "Registry trust", detail: e.describe() })
         return
     }
-    let reg = match (try shiv_core.Registry.load(paths)) {
-        .Ok(r) => r
-        .Err(e) => {
-            emit(.ErrorToast { context: "Registry load", detail: e.message() })
-            return
-        }
-    }
+    let .Some(reg) = load_registry_or_emit(paths, emit) else { return }
     let src_origin = shiv_api.origin_of(clean) ?? clean.clone()
     let src = shiv_core.AddedSource {
         descriptor_url: clean.clone(), origin: src_origin, source_id: desc.source_id.clone()
@@ -773,34 +804,12 @@ pub fn worker_exec_add_registry(url: str, ctx: WorkerContext, emit: |move Worker
         emit(.ErrorToast { context: "Registry add", detail: e.message() })
         return
     }
-    match (try reg.save()) {
-        .Ok(()) => {
-            let (gb_enabled, src_filter) = worker_load_browse_source_prefs(ctx)
-            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: gb_enabled, source_filter: src_filter })
-            emit(.Notice { message: "Added registry '${desc.name}'." })
-            if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
-                    let all_mods = cached.mods
-                    let dummy_dl: Map<str, Vec<shiv_api.DownloadFile>> = Map.new()
-                    let extra = merge_custom_registries(ctx, mut all_mods, mut dummy_dl, emit)
-                    let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
-                    emit(.CatalogLoaded { mods: all_mods, etag: cached.etag, from_cache: true, notice: .Some("Updated catalog$suffix.") })
-                }
-            }
-        }
-        .Err(e) => emit(.ErrorToast { context: "Registry save", detail: e.message() })
-    }
+    save_registry_and_reload(move reg, "Added registry '${desc.name}'.", true, ctx, emit)
 }
 
 pub fn worker_exec_toggle_registry(id: str, enabled: bool, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
     let .Some(paths) = worker_require_paths(ctx, "Registry", emit) else { return }
-    let reg = match (try shiv_core.Registry.load(paths)) {
-        .Ok(r) => r
-        .Err(e) => {
-            emit(.ErrorToast { context: "Registry load", detail: e.message() })
-            return
-        }
-    }
+    let .Some(reg) = load_registry_or_emit(paths, emit) else { return }
     let updated = false
     for i in 0u64..reg.sources.len() {
         if reg.sources[i].source_id == id || reg.sources[i].descriptor_url == id {
@@ -812,33 +821,13 @@ pub fn worker_exec_toggle_registry(id: str, enabled: bool, ctx: WorkerContext, e
         emit(.ErrorToast { context: "Registry toggle", detail: "registry '$id' not found" })
         return
     }
-    match (try reg.save()) {
-        .Ok(()) => {
-            let (gb_enabled, src_filter) = worker_load_browse_source_prefs(ctx)
-            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: gb_enabled, source_filter: src_filter })
-            emit(.Notice { message: if enabled { "Enabled registry '$id'." } else { "Disabled registry '$id'." } })
-            if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
-                    let all_mods = cached.mods
-                    let dummy_dl: Map<str, Vec<shiv_api.DownloadFile>> = Map.new()
-                    let _ = merge_custom_registries(ctx, mut all_mods, mut dummy_dl, emit)
-                    emit(.CatalogLoaded { mods: all_mods, etag: cached.etag, from_cache: true, notice: .None })
-                }
-            }
-        }
-        .Err(e) => emit(.ErrorToast { context: "Registry save", detail: e.message() })
-    }
+    let msg = if enabled { "Enabled registry '$id'." } else { "Disabled registry '$id'." }
+    save_registry_and_reload(move reg, msg, false, ctx, emit)
 }
 
 pub fn worker_exec_remove_registry(id: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
     let .Some(paths) = worker_require_paths(ctx, "Registry", emit) else { return }
-    let reg = match (try shiv_core.Registry.load(paths)) {
-        .Ok(r) => r
-        .Err(e) => {
-            emit(.ErrorToast { context: "Registry load", detail: e.message() })
-            return
-        }
-    }
+    let .Some(reg) = load_registry_or_emit(paths, emit) else { return }
     let removed = false
     for i in 0u64..reg.sources.len() {
         if reg.sources[i].source_id == id || reg.sources[i].descriptor_url == id {
@@ -850,20 +839,5 @@ pub fn worker_exec_remove_registry(id: str, ctx: WorkerContext, emit: |move Work
         emit(.ErrorToast { context: "Registry remove", detail: "registry '$id' not found" })
         return
     }
-    match (try reg.save()) {
-        .Ok(()) => {
-            let (gb_enabled, src_filter) = worker_load_browse_source_prefs(ctx)
-            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: gb_enabled, source_filter: src_filter })
-            emit(.Notice { message: "Removed registry '$id'." })
-            if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
-                    let all_mods = cached.mods
-                    let dummy_dl: Map<str, Vec<shiv_api.DownloadFile>> = Map.new()
-                    let _ = merge_custom_registries(ctx, mut all_mods, mut dummy_dl, emit)
-                    emit(.CatalogLoaded { mods: all_mods, etag: cached.etag, from_cache: true, notice: .None })
-                }
-            }
-        }
-        .Err(e) => emit(.ErrorToast { context: "Registry save", detail: e.message() })
-    }
+    save_registry_and_reload(move reg, "Removed registry '$id'.", false, ctx, emit)
 }

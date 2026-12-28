@@ -128,6 +128,28 @@ pub fn poll_worker_background(
     }
 }
 
+priv fn apply_validated_game_root(
+    paths: shiv_core.GamePaths,
+    reload_installed: bool,
+    mut ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys } {
+    ctx.game_root = .Some(paths.root.clone())
+    if worker_effective_settings_path(ctx) is .Ok(sp) {
+        let st = shiv_core.settings_load_from(sp)
+        st.game_path_override = .Some(paths.root.clone())
+        if (try shiv_core.settings_save_to(sp, st)) is .Err(e) {
+            emit(.ErrorToast { context: "Save settings", detail: e.message() })
+        }
+        emit(.AppSettingsLoaded { settings: st })
+    }
+    worker_emit_game_detected(paths, ctx, emit)
+    if reload_installed {
+        worker_emit_installed_reload(paths.addons, .None, emit)
+    }
+    emit(.Notice { message: "Game folder set to ${paths.root}." })
+}
+
 /// Execute one `WorkerCmd` against real `shiv_core`/`shiv_api`/`shiv_repair`/`shiv_app`/`shiv_platform` APIs.
 /// Zero stub arms remain. Returns `false` only for `WorkerCmd.Shutdown`.
 pub fn execute_worker_cmd(
@@ -148,13 +170,7 @@ pub fn execute_worker_cmd(
         // Boot & discovery
         .BootLoad { api_url } => worker_exec_boot_load(api_url, mut ctx, mut state, emit)
         .RefreshCatalog { force } => worker_exec_refresh_catalog(force, ctx, mut state, emit)
-        .RefreshOmarchyTheme => {
-            let scheme = shiv_app.detect_color_scheme()
-            let omarchy = shiv_app.load_omarchy_theme()
-            let is_dark = !(scheme is .Light)
-            emit(.OmarchyThemeLoaded { system_dark: is_dark, theme: omarchy.clone() })
-            emit(.OmarchyUpdated { system_dark: is_dark, theme_name: match omarchy { .Some(t) => t.name.clone(), .None => .None } })
-        }
+        .RefreshOmarchyTheme => emit_omarchy_theme_state(emit)
 
         // Shell, global, launch & clipboard
         .OpenUrl { url } => match (try shiv_app.open_system_link(url.trim())) {
@@ -712,39 +728,14 @@ pub fn execute_worker_cmd(
         }
         .PickGameFolder => match (try shiv_platform.pick_folder("Select Deadlock folder", ctx.game_root ?? ".")) {
             .Ok(.Some(dir)) => match (try shiv_core.validate_root(dir)) {
-                .Ok(paths) => {
-                    ctx.game_root = .Some(paths.root.clone())
-                    if worker_effective_settings_path(ctx) is .Ok(sp) {
-                        let st = shiv_core.settings_load_from(sp)
-                        st.game_path_override = .Some(paths.root.clone())
-                        if (try shiv_core.settings_save_to(sp, st)) is .Err(e) {
-                        emit(.ErrorToast { context: "Save settings", detail: e.message() })
-                    }
-                        emit(.AppSettingsLoaded { settings: st })
-                    }
-                    worker_emit_game_detected(paths, ctx, emit)
-                    emit(.Notice { message: "Game folder set to ${paths.root}." })
-                }
+                .Ok(paths) => apply_validated_game_root(paths, false, mut ctx, emit)
                 .Err(e) => emit(.ErrorToast { context: "Game folder", detail: e.message() })
             }
             .Ok(.None) => {}
             .Err(e) => emit(.ErrorToast { context: "Folder picker", detail: "$e" })
         }
         .ApplyGamePath { path } => match (try shiv_core.validate_root(path.trim())) {
-            .Ok(paths) => {
-                ctx.game_root = .Some(paths.root.clone())
-                if worker_effective_settings_path(ctx) is .Ok(sp) {
-                    let st = shiv_core.settings_load_from(sp)
-                    st.game_path_override = .Some(paths.root.clone())
-                    if (try shiv_core.settings_save_to(sp, st)) is .Err(e) {
-                        emit(.ErrorToast { context: "Save settings", detail: e.message() })
-                    }
-                    emit(.AppSettingsLoaded { settings: st })
-                }
-                worker_emit_game_detected(paths, ctx, emit)
-                worker_emit_installed_reload(paths.addons, .None, emit)
-                emit(.Notice { message: "Game folder set to ${paths.root}." })
-            }
+            .Ok(paths) => apply_validated_game_root(paths, true, mut ctx, emit)
             .Err(e) => emit(.ErrorToast { context: "Game folder", detail: e.message() })
         }
         .ResetGamePath => {

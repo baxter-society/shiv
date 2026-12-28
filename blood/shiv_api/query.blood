@@ -139,96 +139,87 @@ priv fn push_lower_bytes(mut slab: Vec<u8>, s: str) -> bool {
     has_nonascii
 }
 
-/// Measure stripped description byte length capped at `max_bytes` (zero heap allocations).
-priv fn desc_snippet_len(s: str, max_bytes: u64) -> u64 {
+@derive(Copy)
+priv struct DescScanState {
+    i: u64 = 0u64,
+    written: u64 = 0u64,
+    in_tag: bool = false,
+    pending_space: bool = false,
+}
+
+@derive(Copy)
+priv struct DescStep {
+    space: bool,
+    start: u64,
+    len: u64,
+    nonascii: bool,
+}
+
+/// Step through HTML-stripped, whitespace-collapsed UTF-8 description tokens (zero heap allocs).
+priv fn next_desc_step(s: str, mut st: DescScanState, max_bytes: u64) -> Option<DescStep> {
     let n: u64 = s.len()
-    let i: u64 = 0u64
-    let written: u64 = 0u64
-    let in_tag: bool = false
-    let pending_space: bool = false
-    while i < n && written < max_bytes {
-        let b: u8 = s.byte(i)
-        if in_tag {
-            if b == 62u8 { in_tag = false }
-            i += 1u64
+    while st.i < n && st.written < max_bytes {
+        let b: u8 = s.byte(st.i)
+        if st.in_tag {
+            if b == 62u8 { st.in_tag = false }
+            st.i += 1u64
             continue
         }
         if b == 60u8 {
-            in_tag = true
-            if written > 0u64 { pending_space = true }
-            i += 1u64
+            st.in_tag = true
+            if st.written > 0u64 { st.pending_space = true }
+            st.i += 1u64
             continue
         }
         if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
-            if written > 0u64 { pending_space = true }
-            i += 1u64
+            if st.written > 0u64 { st.pending_space = true }
+            st.i += 1u64
             continue
         }
-        if pending_space {
-            if written + 1u64 >= max_bytes { break }
-            written += 1u64
-            pending_space = false
+        let space: bool = st.pending_space
+        if space {
+            if st.written + 1u64 >= max_bytes { return .None }
+            st.written += 1u64
+            st.pending_space = false
         }
         if b >= 128u8 {
-            let dec = std.text.decode_char(s, i)
+            let dec = std.text.decode_char(s, st.i)
             let clen: u64 = if dec.len == 0u64 { 1u64 } else { dec.len }
-            if written + clen > max_bytes { break }
-            written += clen
-            i += clen
-        } else {
-            written += 1u64
-            i += 1u64
+            if st.written + clen > max_bytes { return .None }
+            let start: u64 = st.i
+            st.written += clen
+            st.i += clen
+            return .Some(DescStep { space, start, len: clen, nonascii: true })
         }
+        let start: u64 = st.i
+        st.written += 1u64
+        st.i += 1u64
+        return .Some(DescStep { space, start, len: 1u64, nonascii: false })
     }
-    written
+    .None
+}
+
+/// Measure stripped description byte length capped at `max_bytes` (zero heap allocations).
+priv fn desc_snippet_len(s: str, max_bytes: u64) -> u64 {
+    let st: DescScanState = DescScanState {}
+    while next_desc_step(s, mut st, max_bytes) is .Some(_) {}
+    st.written
 }
 
 /// Append a lowercased, ASCII-HTML-stripped, UTF-8-safe snippet capped at `max_bytes`.
 priv fn push_lower_desc_snippet(mut slab: Vec<u8>, s: str, max_bytes: u64) -> bool {
     let has_nonascii: bool = false
-    let n: u64 = s.len()
-    let i: u64 = 0u64
-    let written: u64 = 0u64
-    let in_tag: bool = false
-    let pending_space: bool = false
-    while i < n && written < max_bytes {
-        let b: u8 = s.byte(i)
-        if in_tag {
-            if b == 62u8 { in_tag = false }
-            i += 1u64
-            continue
-        }
-        if b == 60u8 {
-            in_tag = true
-            if written > 0u64 { pending_space = true }
-            i += 1u64
-            continue
-        }
-        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
-            if written > 0u64 { pending_space = true }
-            i += 1u64
-            continue
-        }
-        if pending_space {
-            if written + 1u64 >= max_bytes { break }
-            slab.push(32u8)
-            written += 1u64
-            pending_space = false
-        }
-        if b >= 128u8 {
-            let dec = std.text.decode_char(s, i)
-            let clen: u64 = if dec.len == 0u64 { 1u64 } else { dec.len }
-            if written + clen > max_bytes { break }
+    let st: DescScanState = DescScanState {}
+    loop {
+        let .Some(step) = next_desc_step(s, mut st, max_bytes) else { break }
+        if step.space { slab.push(32u8) }
+        if step.nonascii {
             has_nonascii = true
-            for j in 0u64..clen {
-                slab.push(s.byte(i + j))
+            for j in 0u64..step.len {
+                slab.push(s.byte(step.start + j))
             }
-            written += clen
-            i += clen
         } else {
-            slab.push(ascii_lower(b))
-            written += 1u64
-            i += 1u64
+            slab.push(ascii_lower(s.byte(step.start)))
         }
     }
     has_nonascii

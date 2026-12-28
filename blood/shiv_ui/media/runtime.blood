@@ -443,18 +443,10 @@ priv fn take_next_media_item(
                 .None => false
             }
             if retry_waiting || q.ram_thumbs.has_failed(ckey, now_ns) {
-                let next_vis: Vec<(str, bool)> = []
-                for j in 0u64..q.visible_thumbs.len() {
-                    if j != ti { next_vis.push(q.visible_thumbs[j].clone()) }
-                }
-                q.visible_thumbs = next_vis
+                remove_visible_thumb_at(mut q, ti)
                 continue
             }
-            let next_vis: Vec<(str, bool)> = []
-            for j in 0u64..q.visible_thumbs.len() {
-                if j != ti { next_vis.push(q.visible_thumbs[j].clone()) }
-            }
-            q.visible_thumbs = next_vis
+            remove_visible_thumb_at(mut q, ti)
             let _ = q.inflight.insert(ckey.clone())
             wake.with { w => let _ = w.media_active.fetch_add(1u64, .AcqRel) }
             picked = .Cmd { key: ckey, cmd: .FetchThumbnail { url, nsfw } }
@@ -492,6 +484,66 @@ priv fn take_next_media_item(
     })
     wake.with { w => w.media_pending.store(pending, .Release) }
     move picked
+}
+
+priv fn remove_visible_thumb_at(mut q: MediaQueueState, ti: u64) {
+    let next_vis: Vec<(str, bool)> = []
+    for j in 0u64..q.visible_thumbs.len() {
+        if j != ti { next_vis.push(q.visible_thumbs[j].clone()) }
+    }
+    q.visible_thumbs = next_vis
+}
+
+priv fn media_fetch_image_cached_or_remote(
+    cache_dir_opt: Option<str>,
+    url: str,
+    api_url: str,
+    allow_http: bool,
+    max_bytes: u64,
+    mut wrote_disk: bool,
+) -> Result<Vec<u8>, shiv_api.ApiError> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+    let raw_opt: Option<Vec<u8>> = match cache_dir_opt {
+        .Some(cdir) => media_disk_cache_read(cdir, url)
+        .None => .None
+    }
+    match raw_opt {
+        .Some(disk_bytes) => .Ok(disk_bytes)
+        .None => match fetch_image_bytes_with_fallback(url, api_url, allow_http, max_bytes) {
+            .Ok((_, bytes)) => {
+                if cache_dir_opt is .Some(cdir) {
+                    wrote_disk = media_disk_cache_write(cdir, url, bytes.view_of())
+                }
+                .Ok(bytes)
+            }
+            .Err(err) => .Err(err)
+        }
+    }
+}
+
+priv fn media_check_skip_or_unsafe(
+    queue: std.sync.Shared<std.sync.Mutex<MediaQueueState>>,
+    key: str,
+    url: str,
+    now_ns: u64,
+    allow_http: bool,
+    is_hero: bool,
+) -> bool {
+    let skip = false
+    std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+        let failed = if is_hero {
+            media_failed_recently(q.failed_heroes, url, now_ns)
+        } else {
+            media_failed_recently(q.failed_previews, url, now_ns)
+        }
+        if failed { skip = true }
+    })
+    if skip || !worker_is_safe_http_url(url, allow_http) {
+        std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+            let _ = q.inflight.remove(key)
+        })
+        return true
+    }
+    false
 }
 
 priv fn media_worker_entry(move arg: MediaThreadArg)
@@ -559,15 +611,7 @@ priv fn media_worker_entry(move arg: MediaThreadArg)
                                         })
                                         break
                                     }
-                                    match fetch_image_bytes_with_fallback(url, ctx.api_url, ctx.allow_http, shiv_app.THUMB_MAX_DOWNLOAD_BYTES) {
-                                        .Ok((_, bytes)) => {
-                                            if cache_dir_opt is .Some(cdir) {
-                                                wrote_disk = media_disk_cache_write(cdir, url, bytes.view_of())
-                                            }
-                                            .Ok(bytes)
-                                        }
-                                        .Err(err) => .Err(err)
-                                    }
+                                    media_fetch_image_cached_or_remote(.None, url, ctx.api_url, ctx.allow_http, shiv_app.THUMB_MAX_DOWNLOAD_BYTES, mut wrote_disk)
                                 }
                             }
                             let done_ns = std.sys.Clock.now()
@@ -621,32 +665,10 @@ priv fn media_worker_entry(move arg: MediaThreadArg)
                             }
                         }
                         .FetchPreviewImage { url, max_w, max_h, fill } => {
-                            let skip = false
-                            std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
-                                if media_failed_recently(q.failed_previews, url, now_ns) { skip = true }
-                            })
-                            if skip || !worker_is_safe_http_url(url, ctx.allow_http) {
-                                std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
-                                    let _ = q.inflight.remove(key)
-                                })
+                            if media_check_skip_or_unsafe(queue, key, url, now_ns, ctx.allow_http, false) {
                                 continue
                             }
-                            let raw_opt: Option<Vec<u8>> = match cache_dir_opt {
-                                .Some(cdir) => media_disk_cache_read(cdir, url)
-                                .None => .None
-                            }
-                            let fetched_res: Result<Vec<u8>, shiv_api.ApiError> = match raw_opt {
-                                .Some(disk_bytes) => .Ok(disk_bytes)
-                                .None => match fetch_image_bytes_with_fallback(url, ctx.api_url, ctx.allow_http, MEDIA_PREVIEW_MAX_BYTES) {
-                                    .Ok((_, bytes)) => {
-                                        if cache_dir_opt is .Some(cdir) {
-                                            wrote_disk = media_disk_cache_write(cdir, url, bytes.view_of())
-                                        }
-                                        .Ok(bytes)
-                                    }
-                                    .Err(err) => .Err(err)
-                                }
-                            }
+                            let fetched_res = media_fetch_image_cached_or_remote(cache_dir_opt, url, ctx.api_url, ctx.allow_http, MEDIA_PREVIEW_MAX_BYTES, mut wrote_disk)
                             let shape: shiv_app.ThumbShape = if fill { .Fill { w: max_w, h: max_h } } else { .Fit { w: max_w, h: max_h } }
                             let done_ns = std.sys.Clock.now()
                             match fetched_res {
@@ -685,32 +707,10 @@ priv fn media_worker_entry(move arg: MediaThreadArg)
                             }
                         }
                         .FetchHeroIcon { hero, url } => {
-                            let skip = false
-                            std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
-                                if media_failed_recently(q.failed_heroes, url, now_ns) { skip = true }
-                            })
-                            if skip || !worker_is_safe_http_url(url, ctx.allow_http) {
-                                std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
-                                    let _ = q.inflight.remove(key)
-                                })
+                            if media_check_skip_or_unsafe(queue, key, url, now_ns, ctx.allow_http, true) {
                                 continue
                             }
-                            let raw_opt: Option<Vec<u8>> = match cache_dir_opt {
-                                .Some(cdir) => media_disk_cache_read(cdir, url)
-                                .None => .None
-                            }
-                            let fetched_res: Result<Vec<u8>, shiv_api.ApiError> = match raw_opt {
-                                .Some(disk_bytes) => .Ok(disk_bytes)
-                                .None => match fetch_image_bytes_with_fallback(url, ctx.api_url, ctx.allow_http, shiv_app.THUMB_MAX_DOWNLOAD_BYTES) {
-                                    .Ok((_, bytes)) => {
-                                        if cache_dir_opt is .Some(cdir) {
-                                            wrote_disk = media_disk_cache_write(cdir, url, bytes.view_of())
-                                        }
-                                        .Ok(bytes)
-                                    }
-                                    .Err(err) => .Err(err)
-                                }
-                            }
+                            let fetched_res = media_fetch_image_cached_or_remote(cache_dir_opt, url, ctx.api_url, ctx.allow_http, shiv_app.THUMB_MAX_DOWNLOAD_BYTES, mut wrote_disk)
                             let done_ns = std.sys.Clock.now()
                             match fetched_res {
                                 .Ok(raw) => match shiv_app.decode_thumbnail(raw.view_of(), .Fit { w: 48u32, h: 48u32 }) {
@@ -852,64 +852,60 @@ priv fn reap_dead_media_slots(mut rt: WorkerRuntime) {
     }
 }
 
+priv fn spawn_media_slot(mut rt: WorkerRuntime, slot: u64)
+    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys }
+{
+    let ch = std.sync.Channel.new<u8>(8u64)
+    let tx = ch.sink()
+    let q = rt.media_queue.share()
+    let ev_tx = rt.ev_ch.sink()
+    let w = rt.wake.share()
+    rt.wake.with { ws =>
+        if slot == 0u64 {
+            ws.media_live0.store(true, .Release)
+        } else {
+            ws.media_live1.store(true, .Release)
+        }
+    }
+    match spawn_one_media_thread(slot, move q, move ch, move ev_tx, rt.media_env.clone(), rt.ctx, move w) {
+        .Ok(th) => {
+            let old_tx = if slot == 0u64 {
+                std.mem.replace(mut rt.wake_tx0, .Some(move tx))
+            } else {
+                std.mem.replace(mut rt.wake_tx1, .Some(move tx))
+            }
+            match move old_tx {
+                .Some(t) => { std.sync.Sink.close(t); std.sync.Sink.release(move t) }
+                .None => {}
+            }
+            let old_th = if slot == 0u64 {
+                std.mem.replace(mut rt.media_t0, .Some(move th))
+            } else {
+                std.mem.replace(mut rt.media_t1, .Some(move th))
+            }
+            match move old_th {
+                .Some(t) => std.sys.Thread.join(move t)
+                .None => {}
+            }
+        }
+        .Err(_) => {
+            mark_media_slot_dead(rt.wake, slot)
+            std.sync.Sink.close(tx)
+            std.sync.Sink.release(move tx)
+        }
+    }
+}
+
 priv fn ensure_media_workers(mut rt: WorkerRuntime, want: u64)
     needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys }
 {
     if rt.is_stopping() || want == 0u64 { return }
     reap_dead_media_slots(mut rt)
     if rt.media_t0.is_none() {
-        let ch = std.sync.Channel.new<u8>(8u64)
-        let tx = ch.sink()
-        let q = rt.media_queue.share()
-        let ev_tx = rt.ev_ch.sink()
-        let w = rt.wake.share()
-        rt.wake.with { ws => ws.media_live0.store(true, .Release) }
-        match spawn_one_media_thread(0u64, move q, move ch, move ev_tx, rt.media_env.clone(), rt.ctx, move w) {
-            .Ok(th) => {
-                let old_tx = std.mem.replace(mut rt.wake_tx0, .Some(move tx))
-                match move old_tx {
-                    .Some(t) => { std.sync.Sink.close(t); std.sync.Sink.release(move t) }
-                    .None => {}
-                }
-                let old_th = std.mem.replace(mut rt.media_t0, .Some(move th))
-                match move old_th {
-                    .Some(t) => std.sys.Thread.join(move t)
-                    .None => {}
-                }
-            }
-            .Err(_) => {
-                mark_media_slot_dead(rt.wake, 0u64)
-                std.sync.Sink.close(tx)
-                std.sync.Sink.release(move tx)
-            }
-        }
+        spawn_media_slot(mut rt, 0u64)
     }
     if want >= 2u64 && rt.media_t1.is_none() {
-        let ch = std.sync.Channel.new<u8>(8u64)
-        let tx = ch.sink()
-        let q = rt.media_queue.share()
-        let ev_tx = rt.ev_ch.sink()
-        let w = rt.wake.share()
-        rt.wake.with { ws => ws.media_live1.store(true, .Release) }
-        match spawn_one_media_thread(1u64, move q, move ch, move ev_tx, rt.media_env.clone(), rt.ctx, move w) {
-            .Ok(th) => {
-                let old_tx = std.mem.replace(mut rt.wake_tx1, .Some(move tx))
-                match move old_tx {
-                    .Some(t) => { std.sync.Sink.close(t); std.sync.Sink.release(move t) }
-                    .None => {}
-                }
-                let old_th = std.mem.replace(mut rt.media_t1, .Some(move th))
-                match move old_th {
-                    .Some(t) => std.sys.Thread.join(move t)
-                    .None => {}
-                }
-            }
-            .Err(_) => {
-                mark_media_slot_dead(rt.wake, 1u64)
-                std.sync.Sink.close(tx)
-                std.sync.Sink.release(move tx)
-            }
-        }
+        spawn_media_slot(mut rt, 1u64)
     }
 }
 

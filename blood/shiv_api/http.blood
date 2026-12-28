@@ -103,14 +103,11 @@ pub fn encode_segment(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => s.clone() }
 }
 
-priv fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+/// True when `s` starts with `prefix` under ASCII case-insensitive comparison.
+pub fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
     if s.len() < prefix.len() { return false }
     for i in 0u64..prefix.len() {
-        let a: u8 = s.byte(i)
-        let b: u8 = prefix.byte(i)
-        let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
-        let bl: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-        if al != bl { return false }
+        if ascii_lower(s.byte(i)) != ascii_lower(prefix.byte(i)) { return false }
     }
     true
 }
@@ -513,6 +510,33 @@ priv fn drain_opened_bounded(
     }
 }
 
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn open_client_request(
+    req: http.ClientRequest,
+) -> http.OpenedResponse needs { http.Client } fails { ApiError } {
+    http.Client.open(req) catch {
+        e => fail .Network { detail: e.describe() },
+    }
+}
+
+priv fn follow_redirect(
+    move opened: http.OpenedResponse,
+    current: str,
+    hop: u64,
+    allowed_origins: Option<Vec<str>>,
+) -> str needs { http.Client } fails { ApiError } {
+    let status: u16 = opened.status
+    let (_, rheaders, rhandle) = http.OpenedResponse.into_parts(move opened)
+    let loc_opt: Option<str> = rheaders.get("location")
+    let close_err: Option<http.ClientError> = (try { http.Client.close_body(move rhandle)? }).err()
+    if close_err is .Some(e) { fail .Network { detail: e.describe() } }
+    let .Some(loc) = loc_opt else { fail .Http { status, url: current.clone() } }
+    validate_redirect_hop(current, loc, hop, allowed_origins)?
+}
+
 /// Perform a bounded HTTP(S) GET with explicit redirect enforcement (<= 5 hops, no userinfo,
 /// no HTTPS->HTTP downgrade, optional origin pinning) and automatic gzip/deflate/zstd decoding.
 pub fn http_get_bounded(
@@ -549,27 +573,16 @@ pub fn http_get_bounded(
                 max_bytes,
                 STREAM_READ_TIMEOUT_MS,
             )?
-            let opened: http.OpenedResponse = http.Client.open(req) catch {
-                e => fail .Network { detail: e.describe() },
-            }
+            let opened: http.OpenedResponse = open_client_request(req)?
             let status: u16 = opened.status
-            let is_redir: bool = status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
-            if !is_redir {
+            if !is_redirect_status(status) {
                 let reply: HttpReply = drain_opened_bounded(move opened, current, max_bytes)?
                 if status == 304u16 || (status >= 200u16 && status < 300u16) {
                     break reply
                 }
                 fail .Http { status, url: reply.url }
             }
-            let (_, rheaders, rhandle) = http.OpenedResponse.into_parts(move opened)
-            let loc_opt: Option<str> = rheaders.get("location")
-            let close_err: Option<http.ClientError> = (try { http.Client.close_body(move rhandle)? }).err()
-            if close_err is .Some(e) { fail .Network { detail: e.describe() } }
-            let .Some(loc) = loc_opt else {
-                fail .Http { status, url: current }
-            }
-            let next: str = validate_redirect_hop(current, loc, hop, allowed_origins)?
-            current = next
+            current = follow_redirect(move opened, current, hop, allowed_origins)?
             continue(hop + 1u64)
         }
     }
@@ -625,18 +638,10 @@ pub fn http_download_stream(
                 max_bytes,
                 0u64,
             )?
-            let opened: http.OpenedResponse = http.Client.open(req) catch {
-                e => fail .Network { detail: e.describe() },
-            }
+            let opened: http.OpenedResponse = open_client_request(req)?
             let status: u16 = opened.status
-            let is_redir: bool = status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
-            if is_redir {
-                let (_, rheaders, rhandle) = http.OpenedResponse.into_parts(move opened)
-                let loc_opt: Option<str> = rheaders.get("location")
-                let close_err: Option<http.ClientError> = (try { http.Client.close_body(move rhandle)? }).err()
-                if close_err is .Some(e) { fail .Network { detail: e.describe() } }
-                let .Some(loc) = loc_opt else { fail .Http { status, url: current } }
-                current = validate_redirect_hop(current, loc, hop, .None)?
+            if is_redirect_status(status) {
+                current = follow_redirect(move opened, current, hop, .None)?
                 continue(hop + 1u64)
             }
             if status < 200u16 || status >= 300u16 {
@@ -712,17 +717,10 @@ pub fn http_post_json_bounded(
                 max_bytes,
                 STREAM_READ_TIMEOUT_MS,
             )?
-            let opened: http.OpenedResponse = http.Client.open(req) catch {
-                e => fail .Network { detail: e.describe() },
-            }
+            let opened: http.OpenedResponse = open_client_request(req)?
             let status: u16 = opened.status
             if status == 307u16 || status == 308u16 {
-                let (_, rheaders, rhandle) = http.OpenedResponse.into_parts(move opened)
-                let loc_opt: Option<str> = rheaders.get("location")
-                let close_err: Option<http.ClientError> = (try { http.Client.close_body(move rhandle)? }).err()
-                if close_err is .Some(e) { fail .Network { detail: e.describe() } }
-                let .Some(loc) = loc_opt else { fail .Http { status, url: current } }
-                current = validate_redirect_hop(current, loc, hop, .None)?
+                current = follow_redirect(move opened, current, hop, .None)?
                 continue(hop + 1u64)
             }
             let reply: HttpReply = drain_opened_bounded(move opened, current, max_bytes)?

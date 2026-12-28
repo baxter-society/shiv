@@ -313,15 +313,7 @@ priv fn discover_mods(addons_dir: str) -> Vec<DiscoveredMod> needs { std.sys.Fs 
                 pak: min_pak,
             })
         }
-        mods.sort_by { a, b =>
-            let ap = a.pak ?? std.u32.MAX
-            let bp = b.pak ?? std.u32.MAX
-            if ap < bp { .Less }
-            else if ap > bp { .Greater }
-            else if a.name < b.name { .Less }
-            else if a.name > b.name { .Greater }
-            else { .Equal }
-        }
+        sort_discovered_mods(mut mods)
         return mods
     }
     // Fallback if addons listing fails on exotic layouts.
@@ -348,6 +340,11 @@ priv fn discover_mods(addons_dir: str) -> Vec<DiscoveredMod> needs { std.sys.Fs 
             pak,
         })
     }
+    sort_discovered_mods(mut mods)
+    mods
+}
+
+priv fn sort_discovered_mods(mut mods: Vec<DiscoveredMod>) {
     mods.sort_by { a, b =>
         let ap = a.pak ?? std.u32.MAX
         let bp = b.pak ?? std.u32.MAX
@@ -357,7 +354,14 @@ priv fn discover_mods(addons_dir: str) -> Vec<DiscoveredMod> needs { std.sys.Fs 
         else if a.name > b.name { .Greater }
         else { .Equal }
     }
-    mods
+}
+
+priv fn load_observed_history(ctx: RepairContext) -> VdataHistoryIndex needs { std.sys.Fs } {
+    let obs_path = std.path.join(ctx.overlay_dir(), HISTORY_NAME)
+    match (try read_regular_bytes_limited(obs_path, MAX_VDATA_HISTORY_PACKED_BYTES)) {
+        .Ok(raw) => (try VdataHistoryIndex.from_bytes(raw.view_of())).ok() ?? VdataHistoryIndex.empty()
+        .Err(_) => VdataHistoryIndex.empty()
+    }
 }
 
 priv fn load_vdata_history(ctx: RepairContext) -> VdataHistoryIndex needs { std.sys.Fs, std.sys.Env } {
@@ -386,11 +390,7 @@ priv fn load_vdata_history(ctx: RepairContext) -> VdataHistoryIndex needs { std.
     let _ = try load_bundled_hero_model_bindings_json()
 
     // 2. Layer locally observed build snapshots from citadel/shiv_repair/observed-history.bin.
-    let obs_path = std.path.join(ctx.overlay_dir(), HISTORY_NAME)
-    let observed = match (try read_regular_bytes_limited(obs_path, MAX_VDATA_HISTORY_PACKED_BYTES)) {
-        .Ok(raw) => (try VdataHistoryIndex.from_bytes(raw.view_of())).ok() ?? VdataHistoryIndex.empty()
-        .Err(_) => VdataHistoryIndex.empty()
-    }
+    let observed = load_observed_history(ctx)
     if base.is_empty() {
         observed
     } else if observed.is_empty() {
@@ -403,10 +403,7 @@ priv fn load_vdata_history(ctx: RepairContext) -> VdataHistoryIndex needs { std.
 priv fn persist_observed_history(ctx: RepairContext, build: Option<u32>) needs { std.sys.Fs } {
     let .Some(ver) = build else { return }
     let obs_path = std.path.join(ctx.overlay_dir(), HISTORY_NAME)
-    let observed = match (try read_regular_bytes_limited(obs_path, MAX_VDATA_HISTORY_PACKED_BYTES)) {
-        .Ok(raw) => (try VdataHistoryIndex.from_bytes(raw.view_of())).ok() ?? VdataHistoryIndex.empty()
-        .Err(_) => VdataHistoryIndex.empty()
-    }
+    let observed = load_observed_history(ctx)
     let .Ok(res) = (try ResourceSnapshot.open(ctx.citadel_dir(), [])) else { return }
     let changed = false
     for rel in [HEROES_VDATA_PATH, ABILITIES_VDATA_PATH] {
@@ -701,6 +698,22 @@ priv fn analyze_one_mod(
     }
 }
 
+priv fn push_review_warning(
+    mut warnings: Vec<ReviewWarningItem>,
+    category: str,
+    mod_id: str,
+    file_path: str,
+    detail: str,
+) {
+    warnings.push(ReviewWarningItem {
+        category: category.clone(),
+        mod_id: .Some(mod_id.clone()),
+        mod_name: .None,
+        file_path: file_path.clone(),
+        detail: detail.clone(),
+    })
+}
+
 /// Full cross-mod compatibility review across all enabled mods.
 pub fn analyze_combined(ctx: RepairContext) -> CombinedReview needs { std.sys.Fs, std.sys.Env } fails { RepairError } {
     let build = game_build(ctx)
@@ -720,22 +733,10 @@ pub fn analyze_combined(ctx: RepairContext) -> CombinedReview needs { std.sys.Fs
     let plan = build_overlay_plan(ctx.citadel_dir(), inputs.view_of(), enabled_ids, history, resolutions.view_of())?
     let warnings: Vec<ReviewWarningItem> = []
     for w in plan.analysis.asset_warnings {
-        warnings.push(ReviewWarningItem {
-            category: w.kind.clone(),
-            mod_id: .Some(w.mod_id.clone()),
-            mod_name: .None,
-            file_path: w.file_path.clone(),
-            detail: w.detail.clone(),
-        })
+        push_review_warning(mut warnings, w.kind, w.mod_id, w.file_path, w.detail)
     }
     for w in plan.analysis.data_warnings {
-        warnings.push(ReviewWarningItem {
-            category: w.kind.clone(),
-            mod_id: .Some(w.mod_id.clone()),
-            mod_name: .None,
-            file_path: w.file_path.clone(),
-            detail: w.detail.clone(),
-        })
+        push_review_warning(mut warnings, w.kind, w.mod_id, w.file_path, w.detail)
     }
     let overlaps = scan_file_overlaps(ctx)?
     CombinedReview {
