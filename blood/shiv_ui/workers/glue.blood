@@ -324,6 +324,19 @@ priv fn glue_swap_ids(entries: [InstalledEntry], from_idx: u64, to_idx: u64) -> 
     ids
 }
 
+pub const CONVAR_COMMENT_OUT_SENTINEL: str = "__shiv_comment_out__"
+
+priv fn glue_share_selected_mods(s: ShellState) -> Option<Vec<str>> {
+    if s.profiles.share_selected_mods.is_empty() {
+        return .None
+    }
+    let out: Vec<str> = []
+    for mid in s.profiles.share_selected_mods.items_view() {
+        out.push(mid.clone())
+    }
+    .Some(out)
+}
+
 /// Emit `WorkerCmd` effects for Profiles messages.
 pub fn emit_effects_profiles(s: ShellState, pmsg: ProfilesMsg, mut out: Vec<WorkerCmd>) {
     match pmsg {
@@ -349,13 +362,13 @@ pub fn emit_effects_profiles(s: ShellState, pmsg: ProfilesMsg, mut out: Vec<Work
             }
         }
         .OpenExportCode { id, .. } | .OpenShareModal { id, .. } => {
-            out.push(.ExportProfileCode { id: id.clone(), include_gameinfo: true, include_crosshair: false })
+            out.push(.ExportProfileCode { id: id.clone(), include_gameinfo: true, include_crosshair: false, selected_mods: glue_share_selected_mods(s) })
         }
         .ToggleIncludeGameinfo => {
             match s.profiles.modal {
                 .ExportCode { id, include_gameinfo, include_crosshair, .. }
                 | .ShareUnified { id, include_gameinfo, include_crosshair, .. } => {
-                    out.push(.ExportProfileCode { id: id.clone(), include_gameinfo: !include_gameinfo, include_crosshair })
+                    out.push(.ExportProfileCode { id: id.clone(), include_gameinfo: !include_gameinfo, include_crosshair, selected_mods: glue_share_selected_mods(s) })
                 }
                 _ => {}
             }
@@ -364,29 +377,43 @@ pub fn emit_effects_profiles(s: ShellState, pmsg: ProfilesMsg, mut out: Vec<Work
             match s.profiles.modal {
                 .ExportCode { id, include_gameinfo, include_crosshair, .. }
                 | .ShareUnified { id, include_gameinfo, include_crosshair, .. } => {
-                    out.push(.ExportProfileCode { id: id.clone(), include_gameinfo, include_crosshair: !include_crosshair })
+                    out.push(.ExportProfileCode { id: id.clone(), include_gameinfo, include_crosshair: !include_crosshair, selected_mods: glue_share_selected_mods(s) })
+                }
+                _ => {}
+            }
+        }
+        .ToggleShareMod { mod_id } => {
+            match s.profiles.modal {
+                .ExportCode { id, include_gameinfo, include_crosshair, .. }
+                | .ShareUnified { id, include_gameinfo, include_crosshair, .. } => {
+                    let sel: Vec<str> = []
+                    for mid in s.profiles.share_selected_mods.items_view() {
+                        sel.push(mid.clone())
+                    }
+                    let _ = mod_id
+                    out.push(.ExportProfileCode { id: id.clone(), include_gameinfo, include_crosshair, selected_mods: .Some(sel) })
                 }
                 _ => {}
             }
         }
         .OpenExportFile { id, .. } => {
-            out.push(.ExportProfileFile { id: id.clone(), include_gameinfo: true, include_crosshair: false })
+            out.push(.ExportProfileFile { id: id.clone(), include_gameinfo: true, include_crosshair: false, selected_mods: glue_share_selected_mods(s) })
         }
         .SaveShareFile => {
             match s.profiles.modal {
                 .ShareUnified { id, include_gameinfo, include_crosshair, .. }
                 | .ExportFile { id, include_gameinfo, include_crosshair, .. } => {
-                    out.push(.ExportProfileFile { id: id.clone(), include_gameinfo, include_crosshair })
+                    out.push(.ExportProfileFile { id: id.clone(), include_gameinfo, include_crosshair, selected_mods: glue_share_selected_mods(s) })
                 }
                 _ => {}
             }
         }
         .OpenDmmShare { id } => {
-            out.push(.UploadDmmShare { id: id.clone(), include_gameinfo: true, include_crosshair: false })
+            out.push(.UploadDmmShare { id: id.clone(), include_gameinfo: true, include_crosshair: false, selected_mods: glue_share_selected_mods(s) })
         }
         .UploadDmmShare => {
             if s.profiles.modal is .ShareUnified { id, include_gameinfo, include_crosshair, .. } {
-                out.push(.UploadDmmShare { id: id.clone(), include_gameinfo, include_crosshair })
+                out.push(.UploadDmmShare { id: id.clone(), include_gameinfo, include_crosshair, selected_mods: glue_share_selected_mods(s) })
             }
         }
         .CopyExportCode => {
@@ -412,12 +439,16 @@ pub fn emit_effects_profiles(s: ShellState, pmsg: ProfilesMsg, mut out: Vec<Work
         }
         .ConfirmImportShare => {
             if s.profiles.modal is .ImportUnified { input, target_name, .. } && !input.trim().is_empty() {
+                let (apply_gi, apply_xh) = match s.profiles.import_preview {
+                    .Some(pv) => (pv.apply_gameinfo, pv.apply_crosshair)
+                    .None => (false, false)
+                }
                 out.push(.CommitProfileShareImport {
                     name: target_name.clone()
                     code_or_path: input.trim()
                     is_file: false
-                    apply_gameinfo: true
-                    apply_crosshair: true
+                    apply_gameinfo: apply_gi
+                    apply_crosshair: apply_xh
                 })
             }
         }
@@ -485,7 +516,9 @@ pub fn emit_effects_studios(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                 let edits: Vec<(str, str)> = []
                 for i in 0u64..s.config.convars.len() {
                     let r = s.config.convars[i]
-                    if r.pending_value != r.value {
+                    if r.pending_commented {
+                        edits.push((r.key.clone(), CONVAR_COMMENT_OUT_SENTINEL))
+                    } else if r.pending_value != r.value {
                         edits.push((r.key.clone(), r.pending_value.clone()))
                     }
                 }
@@ -547,7 +580,7 @@ pub fn emit_effects_settings_upd_act(s: ShellState, msg: ShellMsg, mut out: Vec<
             .RequestDeleteMods => out.push(.PeekDanger { for_configs: false })
             .RequestResetConfigs => out.push(.PeekDanger { for_configs: true })
             .ConfirmDeleteMods => out.push(.DeleteAllMods)
-            .ConfirmResetConfigs => out.push(.ResetAllConfigs { account_id: .None })
+            .ConfirmResetConfigs => out.push(.ResetAllConfigs { account_id: s.settings.resolved_steam_id })
             .Updater { msg: umsg } => emit_effects_updater(s.updater, umsg, mut out)
             _ => {}
         }

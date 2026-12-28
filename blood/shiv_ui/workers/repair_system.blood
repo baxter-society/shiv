@@ -149,6 +149,18 @@ pub fn worker_exec_delete_repair_backup(id: str, ctx: WorkerContext, emit: |move
 
 pub fn worker_exec_quarantine_broken(broken_paths: [str], ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let .Some(paths) = worker_require_paths(ctx, "Quarantine", emit) else { return }
+    if shiv_core.running_at(paths.root) {
+        emit(.ErrorToast { context: "Quarantine", detail: "Deadlock is running; close the game before moving files to quarantine." })
+        return
+    }
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            emit(.ErrorToast { context: "Quarantine lock", detail: e.message() })
+            return
+        }
+    }
+    defer { guard.release() }
     let qdir = std.path.join(paths.addons, shiv_core.QUARANTINE_DIR)
     let _ = try std.sys.Fs.make_dir_all(qdir)
     let targets: Vec<str> = []
@@ -163,8 +175,12 @@ pub fn worker_exec_quarantine_broken(broken_paths: [str], ctx: WorkerContext, em
         }
     }
     let moved: u64 = 0u64
+    let addons_prefix = if paths.addons.ends_with("/") { paths.addons.clone() } else { "${paths.addons}/" }
     for i in 0u64..targets.len() {
         let src = targets[i]
+        if !src.starts_with(addons_prefix) || src.contains("..") {
+            continue
+        }
         let dst = std.path.join(qdir, shiv_core.path_basename(src))
         if (try std.sys.Fs.rename(src, dst)).is_ok() {
             moved += 1u64

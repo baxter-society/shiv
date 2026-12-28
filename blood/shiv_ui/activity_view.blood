@@ -275,6 +275,67 @@ priv fn entry_version_line(e: ActivityLogEntry, lang: Locale) -> Option<str> {
     }
 }
 
+priv fn queue_is_active(status: QueueStatus) -> bool {
+    match status {
+        .Queued | .Running | .Extracting => true
+        _ => false
+    }
+}
+
+priv fn draw_queue_row(
+    item: QueueItem,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ActivityMsg>,
+    key: str,
+) {
+    let (chip_lbl, chip_tone) = queue_status_chip(item, lang)
+    let is_active = queue_is_active(item.status)
+    let prog_line = queue_progress_line(item, lang)
+    let show_sub = !prog_line.is_empty() && !(item.status is .Failed && !item.error_detail.is_empty())
+    let r_st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 10.0) })
+    let t_st = text_style(mut v, p.text, 13.0, ui.FACE_MEDIUM)
+    let s_st = text_style(mut v, p.text_muted, 11.5, ui.FACE_REGULAR)
+    let src_st = text_style(mut v, p.text_subtle, 11.0, ui.FACE_REGULAR)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween, style: r_st }) { mut v =>
+        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.row("tr", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("t", item.title, t_st)
+                status_chip(mut v, "st", chip_lbl, chip_tone, p)
+                if !item.source.is_empty() {
+                    v.text("src", item.source, src_st)
+                }
+            }
+            if show_sub {
+                v.text("s", prog_line, s_st)
+            }
+            if !item.error_detail.is_empty() {
+                let e_st = text_style(mut v, p.danger, 11.5, ui.FACE_REGULAR)
+                v.text("err", item.error_detail, e_st)
+            }
+            if is_active {
+                draw_progress_bar(mut v, "pb", item.progress, chip_tone, p)
+            }
+        }
+        v.row("btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            match item.status {
+                .Queued | .Running | .Extracting => {
+                    if !item.cancelling {
+                        ghost_button(mut v, "can", tr(lang, "common.cancel"), p, .Cancel { id: item.id })
+                    }
+                }
+                .Failed | .Cancelled => {
+                    neutral_button(mut v, "rty", tr(lang, "browse.retry"), p, .Retry { id: item.id })
+                    ghost_button(mut v, "dis", tr(lang, "common.dismiss"), p, .Dismiss { id: item.id })
+                }
+                .Done => {
+                    ghost_button(mut v, "dis", tr(lang, "common.dismiss"), p, .Dismiss { id: item.id })
+                }
+            }
+        }
+    }
+}
+
 /// Draw the Activity screen (live transfer queue + recent operation history).
 pub fn draw_activity(
     s: ActivityState,
@@ -283,7 +344,17 @@ pub fn draw_activity(
     mut v: ui.View<ActivityMsg>,
 ) {
     let pad_st = v.style(ui.Style { pad: ui.Insets.all(24.0) })
-    let active_hdr = tr_1(lang, "activity.active_transfers", "count", "${s.queue.len()}")
+    let active_items: Vec<QueueItem> = []
+    let terminal_items: Vec<QueueItem> = []
+    for i in 0u64..s.queue.len() {
+        if queue_is_active(s.queue[i].status) {
+            active_items.push(s.queue[i].clone())
+        } else {
+            terminal_items.push(s.queue[i].clone())
+        }
+    }
+    let active_hdr = tr_1(lang, "activity.active_transfers", "count", "${active_items.len()}")
+    let failed_hdr = "${tr(lang, "activity.kind.failed")} (${terminal_items.len()})"
     let history_hdr = tr_1(lang, "activity.history_header", "count", "${s.log.len()}")
     v.scroll("activity_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 20.0, style: pad_st }) { mut v =>
@@ -296,60 +367,33 @@ pub fn draw_activity(
                         ghost_button(mut v, "clr_log", tr(lang, "activity.clear_history"), p, .ClearLog)
                     }
                     let flt_lbl = if s.show_only_errors { tr(lang, "browse.cat.all") } else { tr(lang, "activity.kind.failed") }
-                    ghost_button(mut v, "flt", flt_lbl, p, .ToggleErrorsOnly)
+                    scr_btn(mut v, "flt", flt_lbl, p, if s.show_only_errors { .Selected } else { .Neutral }, false, .ToggleErrorsOnly)
                 }
             }
 
-            // Active transfers queue
-            if !s.queue.is_empty() {
+            // Active transfers queue (matches sidebar badge count)
+            if !active_items.is_empty() {
                 settings_section(mut v, "q_sec", active_hdr, p) { mut v =>
                     settings_card(mut v, "q_card", p) { mut v =>
-                        for i in 0u64..s.queue.len() {
+                        for i in 0u64..active_items.len() {
                             if i > 0u64 {
                                 settings_card_divider(mut v, "qd_$i", p)
                             }
-                            let item = s.queue[i]
-                            let (chip_lbl, chip_tone) = queue_status_chip(item, lang)
-                            let prog_line = queue_progress_line(item, lang)
-                            let r_st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 10.0) })
-                            let t_st = text_style(mut v, p.text, 13.0, ui.FACE_MEDIUM)
-                            let s_st = text_style(mut v, p.text_muted, 11.5, ui.FACE_REGULAR)
-                            let src_st = text_style(mut v, p.text_subtle, 11.0, ui.FACE_REGULAR)
-                            v.row("qi_$i", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween, style: r_st }) { mut v =>
-                                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                                    v.row("tr", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                        v.text("t", item.title, t_st)
-                                        status_chip(mut v, "st", chip_lbl, chip_tone, p)
-                                        if !item.source.is_empty() {
-                                            v.text("src", item.source, src_st)
-                                        }
-                                    }
-                                    if !prog_line.is_empty() {
-                                        v.text("s", prog_line, s_st)
-                                    }
-                                    if !item.error_detail.is_empty() {
-                                        let e_st = text_style(mut v, p.danger, 11.5, ui.FACE_REGULAR)
-                                        v.text("err", item.error_detail, e_st)
-                                    }
-                                    draw_progress_bar(mut v, "pb", item.progress, chip_tone, p)
-                                }
-                                v.row("btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                                    match item.status {
-                                        .Queued | .Running | .Extracting => {
-                                            if !item.cancelling {
-                                                ghost_button(mut v, "can", tr(lang, "common.cancel"), p, .Cancel { id: item.id })
-                                            }
-                                        }
-                                        .Failed | .Cancelled => {
-                                            primary_button(mut v, "rty", tr(lang, "browse.retry"), p, .Retry { id: item.id })
-                                            ghost_button(mut v, "dis", tr(lang, "common.dismiss"), p, .Dismiss { id: item.id })
-                                        }
-                                        .Done => {
-                                            ghost_button(mut v, "dis", tr(lang, "common.dismiss"), p, .Dismiss { id: item.id })
-                                        }
-                                    }
-                                }
+                            draw_queue_row(active_items[i], lang, p, mut v, "qi_$i")
+                        }
+                    }
+                }
+            }
+
+            // Terminal (failed / cancelled / finished) transfers separated cleanly
+            if !terminal_items.is_empty() {
+                settings_section(mut v, "qf_sec", failed_hdr, p) { mut v =>
+                    settings_card(mut v, "qf_card", p) { mut v =>
+                        for i in 0u64..terminal_items.len() {
+                            if i > 0u64 {
+                                settings_card_divider(mut v, "qfd_$i", p)
                             }
+                            draw_queue_row(terminal_items[i], lang, p, mut v, "qfi_$i")
                         }
                     }
                 }
