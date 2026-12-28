@@ -1,0 +1,170 @@
+/// Parity tests for Crosshair Studio: zero-alloc HSV↔RGB round-trips, hex parsing,
+/// default `.Z100` zoom, live pointer aim tracking, and non-destructive preset actions.
+namespace shiv_ui
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_color_helpers() -> bool {
+    let sample = shiv_core.Rgb { r: 201u8, g: 168u8, b: 76u8 }
+    let hsv = rgb_to_hsv(sample)
+    let back = hsv_to_rgb(hsv.h, hsv.s, hsv.v)
+    let parsed = parse_hex_rgb("#C9A84C")
+    let synced = hsv_sync_keep_hue(hsv, shiv_core.Rgb { r: 128u8, g: 128u8, b: 128u8 })
+    back == sample && parsed == .Some(sample) && synced.h == hsv.h
+}
+
+test "hsv_to_rgb and rgb_to_hsv round-trip losslessly with zero allocations" {
+    assert check_zero_alloc_color_helpers()
+
+    let steps: [u8; 9] = [0u8, 17u8, 51u8, 85u8, 128u8, 170u8, 204u8, 238u8, 255u8]
+    for ri in 0u64..steps.len() {
+        for gi in 0u64..steps.len() {
+            for bi in 0u64..steps.len() {
+                let rgb = shiv_core.Rgb { r: steps[ri], g: steps[gi], b: steps[bi] }
+                let hsv = rgb_to_hsv(rgb)
+                assert hsv.h >= 0.0 && hsv.h < 360.0
+                assert hsv.s >= 0.0 && hsv.s <= 1.0
+                assert hsv.v >= 0.0 && hsv.v <= 1.0
+                assert hsv_to_rgb(hsv.h, hsv.s, hsv.v) == rgb
+            }
+        }
+    }
+
+    // Named accent and edge hues including negative/overflow wrapping.
+    assert hsv_to_rgb(-60.0, 1.0, 1.0) == shiv_core.Rgb { r: 255u8, g: 0u8, b: 255u8 }
+    assert hsv_to_rgb(360.0, 1.0, 1.0) == shiv_core.Rgb { r: 255u8, g: 0u8, b: 0u8 }
+    let cyan = shiv_core.Rgb { r: 80u8, g: 245u8, b: 225u8 }
+    let cyan_hsv = rgb_to_hsv(cyan)
+    assert hsv_to_rgb(cyan_hsv.h, cyan_hsv.s, cyan_hsv.v) == cyan
+}
+
+test "parse_hex_rgb accepts 3/6 digit forms and rejects malformed inputs" {
+    assert parse_hex_rgb("#C9A84C") == .Some(shiv_core.Rgb { r: 201u8, g: 168u8, b: 76u8 })
+    assert parse_hex_rgb("  c9a84c \n") == .Some(shiv_core.Rgb { r: 201u8, g: 168u8, b: 76u8 })
+    assert parse_hex_rgb("#0f8") == .Some(shiv_core.Rgb { r: 0u8, g: 255u8, b: 136u8 })
+    assert parse_hex_rgb("fff") == .Some(shiv_core.Rgb { r: 255u8, g: 255u8, b: 255u8 })
+    assert parse_hex_rgb("") is .None
+    assert parse_hex_rgb("#12345") is .None
+    assert parse_hex_rgb("#zzzzzz") is .None
+    assert parse_hex_rgb("#1234567") is .None
+}
+
+test "crosshair defaults to Z100 zoom in both fresh state and sample seed" {
+    let fresh = crosshair_new()
+    assert fresh.zoom_step is .Z100
+    assert fresh.zoom == 1.0
+    assert fresh.aim is .Centered
+
+    let sample = crosshair_new()
+    seed_crosshair_sample(mut sample)
+    assert sample.zoom_step is .Z100
+    assert sample.zoom == 1.0
+    assert sample.aim is .Centered
+    assert sample.fg_hex_input == "#C9A84C"
+}
+
+test "crosshair aim tracking and HSV picker preserve hue and sync hex inputs" {
+    let s = crosshair_new()
+    let cmds = ui.Cmds.new<CrosshairMsg>()
+    assert s.aim is .Centered
+
+    update_crosshair(mut s, .SetAim { dx: 42.0, dy: -18.5 }, mut cmds)
+    if s.aim is .Pointer { dx, dy } {
+        assert dx == 42.0 && dy == -18.5
+    } else {
+        assert false
+    }
+
+    update_crosshair(mut s, .ClearAim, mut cmds)
+    assert s.aim is .Centered
+
+    update_crosshair(mut s, .SetHue { hue: 210.0 }, mut cmds)
+    update_crosshair(mut s, .SetSv { sat: 0.0, val: 0.25 }, mut cmds)
+    assert s.fg_hsv.h == 210.0
+    assert s.fg_hsv.s == 0.0
+
+    update_crosshair(mut s, .SetHexInput { text: "#50f5e1" }, mut cmds)
+    assert !s.hex_error
+    assert s.config.color == shiv_core.Rgb { r: 80u8, g: 245u8, b: 225u8 }
+
+    update_crosshair(mut s, .SetHexInput { text: "#bad" }, mut cmds)
+    assert !s.hex_error
+    update_crosshair(mut s, .SetHexInput { text: "#xyz" }, mut cmds)
+    assert s.hex_error
+
+    update_crosshair(mut s, .SetColorTarget { target: .Outline }, mut cmds)
+    update_crosshair(mut s, .SetHexInput { text: "#FF0033" }, mut cmds)
+    assert s.config.outline_color == shiv_core.Rgb { r: 255u8, g: 0u8, b: 51u8 }
+    assert s.outline_hex_input == "#FF0033"
+}
+
+test "DeleteCrosshairPreset and ClearActiveCrosshairPreset never reset active cfg" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        shiv_platform.PlatformSys
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-xh-parity-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let user_dir = tmp.path()
+        let preset_path = std.path.join(user_dir, "crosshair-presets.json")
+        let custom_cfg = shiv_core.CrosshairConfig {
+            color: shiv_core.Rgb { r: 255u8, g: 80u8, b: 120u8 }
+            outline_color: shiv_core.Rgb { r: 10u8, g: 20u8, b: 30u8 }
+            gap: 6.0
+            width: 3.0
+            height: 11.0
+            pip_opacity: 0.9
+            dot_size: 4.0
+            dot_opacity: 0.8
+        }
+        let store = shiv_core.CrosshairPresetStore {
+            presets: [
+                shiv_core.CrosshairPreset { id: "preset-a", name: "Custom A", config: custom_cfg },
+                shiv_core.CrosshairPreset { id: "preset-b", name: "Custom B", config: custom_cfg },
+            ]
+            active_preset_id: .Some("preset-a")
+        }
+        let _ = try shiv_core.crosshair_save_presets_to(preset_path, store)
+
+        let ctx = WorkerContext { user_dir: .Some(user_dir.clone()) }
+        let wstate = WorkerState.new()
+        defer { wstate.close() }
+
+        let (_, ev_clear) = run_cmd_collect(.ClearActiveCrosshairPreset, mut ctx, mut wstate)
+        for i in 0u64..ev_clear.len() {
+            assert !(ev_clear[i] is .CrosshairLoaded { .. })
+        }
+        let after_clear = shiv_core.crosshair_load_presets_from(preset_path)
+        assert after_clear.active_preset_id is .None
+        assert after_clear.presets.len() == 2u64
+
+        let (_, ev_del) = run_cmd_collect(.DeleteCrosshairPreset { id: "preset-a" }, mut ctx, mut wstate)
+        for i in 0u64..ev_del.len() {
+            assert !(ev_del[i] is .CrosshairLoaded { .. })
+        }
+        let after_del = shiv_core.crosshair_load_presets_from(preset_path)
+        assert after_del.presets.len() == 1u64
+        assert after_del.presets[0].id == "preset-b"
+    }
+}
+
+test "crosshair view renders HSV color tab and pointer aim offset headlessly" {
+    let p = palette_brass_noir_dark()
+    let s = crosshair_new()
+    seed_crosshair_sample(mut s)
+    let cmds = ui.Cmds.new<CrosshairMsg>()
+    update_crosshair(mut s, .SetControlTab { tab: .Color }, mut cmds)
+    update_crosshair(mut s, .SetAim { dx: 55.0, dy: -22.0 }, mut cmds)
+    let w = ui.Scene.open<CrosshairMsg>(256u64, 1440.0, 810.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| draw_crosshair(st, p, .En, mut v))
+    assert s.control_tab is .Color
+    assert s.aim is .Pointer { .. }
+}
