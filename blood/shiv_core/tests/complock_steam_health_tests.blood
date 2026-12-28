@@ -1,0 +1,255 @@
+/// Extended hermetic parity tests for CompLock unpack/reusable, Steam accounts,
+/// `localconfig.vdf` escaped quotes & section-path safety, `health_check`, and `reset`/`danger`.
+namespace shiv_core
+
+priv fn csh_vpk_bytes(data_len: u32) -> Vec<u8> {
+    let tree: Vec<u8> = []
+    tree.push_bytes(std.bytes.of_str("txt").view_of())
+    tree.push(0u8)
+    tree.push_bytes(std.bytes.of_str("dir").view_of())
+    tree.push(0u8)
+    tree.push_bytes(std.bytes.of_str("a").view_of())
+    tree.push(0u8)
+    for _ in 0u64..4u64 { tree.push(0u8) }
+    tree.push(0u8)
+    tree.push(0u8)
+    tree.push(0xffu8)
+    tree.push(0x7fu8)
+    for _ in 0u64..4u64 { tree.push(0u8) }
+    tree.push((data_len & 0xffu32).to_u8())
+    tree.push(((data_len >> 8u32) & 0xffu32).to_u8())
+    tree.push(((data_len >> 16u32) & 0xffu32).to_u8())
+    tree.push(((data_len >> 24u32) & 0xffu32).to_u8())
+    tree.push(0xffu8)
+    tree.push(0xffu8)
+    tree.push(0u8)
+    tree.push(0u8)
+    tree.push(0u8)
+
+    let out: Vec<u8> = []
+    let sig: u32 = 0x55aa_1234u32
+    out.push((sig & 0xffu32).to_u8())
+    out.push(((sig >> 8u32) & 0xffu32).to_u8())
+    out.push(((sig >> 16u32) & 0xffu32).to_u8())
+    out.push(((sig >> 24u32) & 0xffu32).to_u8())
+    out.push(2u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    let tlen = tree.len().to_u32()
+    out.push((tlen & 0xffu32).to_u8())
+    out.push(((tlen >> 8u32) & 0xffu32).to_u8())
+    out.push(((tlen >> 16u32) & 0xffu32).to_u8())
+    out.push(((tlen >> 24u32) & 0xffu32).to_u8())
+    out.push((data_len & 0xffu32).to_u8())
+    out.push(((data_len >> 8u32) & 0xffu32).to_u8())
+    out.push(((data_len >> 16u32) & 0xffu32).to_u8())
+    out.push(((data_len >> 24u32) & 0xffu32).to_u8())
+    for _ in 0u64..12u64 { out.push(0u8) }
+    out.push_bytes(tree.view_of())
+    for i in 0u32..data_len {
+        out.push((i % 251u32).to_u8())
+    }
+    out
+}
+
+test "complock locate/claim reusable respects ownership and slot occupancy" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-cl-reuse-")?
+        defer tmp.close_quiet()
+        let addons = std.path.join(tmp.path(), "addons")
+        ensure_dir(addons)?
+
+        let payload = csh_vpk_bytes(16u32)
+        let crc = std.hash.crc32(payload.view_of())
+        let sha = shiv_api.sha256_hex(payload.view_of())
+        write_atomic(std.path.join(addons, "pak09_dir.vpk"), payload.view_of())?
+        write_atomic(std.path.join(addons, "pak09_000.vpk"), std.bytes.of_str("chunk").view_of())?
+
+        let part = Part {
+            name: "pak01_dir.vpk"
+            size: payload.len()
+            crc
+            csize: payload.len()
+            sha256: .Some(sha)
+            urls: []
+        }
+        let guard = InstallGuard.acquire(addons)?
+        let res = try complock_claim_reusable(addons, part, guard.permit())
+        guard.release()
+        let claimed = res?
+        assert claimed is .Some(rp) && rp.moved_from == .Some("pak09_dir.vpk")
+        assert path_exists(std.path.join(addons, "pak01_dir.vpk"))
+        assert path_exists(std.path.join(addons, "pak01_000.vpk"))
+        assert !path_exists(std.path.join(addons, "pak09_dir.vpk"))
+
+        // Bad SHA-256 is rejected and does not match.
+        let bad_part = Part {
+            name: "pak02_dir.vpk"
+            size: payload.len()
+            crc
+            csize: payload.len()
+            sha256: .Some("not-a-sha")
+            urls: []
+        }
+        assert (complock_locate_reusable(addons, bad_part)?).is_none()
+
+        // Path traversal part name fails cleanly.
+        let evil_part = Part { name: "../evil.vpk", size: 1u64, crc: 0u32, csize: 1u64 }
+        assert (try complock_locate_reusable(addons, evil_part)).is_err()
+    }
+}
+
+test "complock validate inflate bounds, assemble, crc32, and sha256 helpers" {
+    assert (try complock_validate_inflate_bound(0u64)).is_err()
+    assert (try complock_validate_inflate_bound(COMPLOCK_MAX_PART_BYTES + 1u64)).is_err()
+    assert (try complock_validate_inflate_bound(4096u64)).is_ok()
+
+    let p1 = std.bytes.of_str("part-one-")
+    let p2 = std.bytes.of_str("part-two")
+    let full = complock_assemble([p1, p2])
+    let crc = complock_crc32(full.view_of())
+    assert complock_verify_decompressed(full.view_of(), crc, full.len())
+    assert !complock_verify_decompressed(full.view_of(), crc + 1u32, full.len())
+    assert !complock_verify_decompressed(full.view_of(), crc, full.len() + 1u64)
+}
+
+test "localconfig.vdf handles escaped quotes, missing LaunchOptions insert, and ignores wrong section" {
+    let vdf_escaped = "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"1422450\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"-novid +bind k \\\"say hi\\\"\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n"
+    assert read_launch_options_vdf(vdf_escaped) == .Some("-novid +bind k \"say hi\"")
+    let patched = patch_launch_options_vdf(vdf_escaped, "-high +exec \"autoexec\"")?
+    assert read_launch_options_vdf(patched) == .Some("-high +exec \"autoexec\"")
+
+    // Missing LaunchOptions key is inserted cleanly inside 1422450.
+    let vdf_empty_app = "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"1422450\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"cloudenabled\"\t\t\"1\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n"
+    assert read_launch_options_vdf(vdf_empty_app).is_none()
+    let inserted = patch_launch_options_vdf(vdf_empty_app, "-condebug")?
+    assert read_launch_options_vdf(inserted) == .Some("-condebug")
+
+    // Wrong section holding key "1422450" must be ignored.
+    let vdf_wrong = "\"UserLocalConfigStore\"\n{\n\t\"Other\"\n\t{\n\t\t\"1422450\"\n\t\t{\n\t\t\t\"LaunchOptions\"\t\t\"-wrong\"\n\t\t}\n\t}\n}\n"
+    assert read_launch_options_vdf(vdf_wrong).is_none()
+    assert (try patch_launch_options_vdf(vdf_wrong, "-novid")).is_err()
+
+    assert resolve_launch_options_write_with_condebug("", false, .Some("-novid"), true) == .Some("-novid -condebug")
+    assert resolve_launch_options_write_with_condebug("-novid -condebug", true, .Some("-novid -condebug"), true).is_none()
+}
+
+test "health_check detects zero-byte, truncated v2 data section, huge tree, duplicate pak, and gameinfo drift" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-health-parity-")?
+        defer tmp.close_quiet()
+        let gp = GamePaths.from_root(std.path.join(tmp.path(), "Deadlock"))
+        ensure_dir(gp.addons)?
+        let gi_ok = "\"GameInfo\"\n{\n\tgame \"Deadlock\"\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame\t\t\t\tcitadel/addons\n\t\t\tGame\t\t\t\tcitadel\n\t\t}\n\t}\n}\n"
+        write_atomic(gp.gameinfo, std.bytes.of_str(gi_ok).view_of())?
+
+        // Clean folder with valid v2 VPK and disabled copy is clean? No, duplicate pak!
+        write_atomic(std.path.join(gp.addons, "pak01_dir.vpk"), csh_vpk_bytes(10u32).view_of())?
+        write_atomic(std.path.join(gp.addons, "pak02_dir.vpk"), [])?
+        let trunc = csh_vpk_bytes(100u32)
+        let short_trunc = trunc.slice(0u64, trunc.len() - 10u64)
+        write_atomic(std.path.join(gp.addons, "pak03_dir.vpk"), short_trunc.view_of())?
+        write_atomic(std.path.join(gp.addons, "pak04_dir.vpk.part"), std.bytes.of_str("half").view_of())?
+        write_atomic(std.path.join(gp.addons, "pak05_dir.vpk"), csh_vpk_bytes(5u32).view_of())?
+        write_atomic(std.path.join(gp.addons, "pak05_dir.vpk.disabled"), csh_vpk_bytes(5u32).view_of())?
+        write_atomic(std.path.join(gp.addons, "pak06_dir.vpk"), std.bytes.of_str("not a vpk").view_of())?
+
+        let fs_findings = health_check(gp)
+        let has_zero = false
+        let has_trunc = false
+        let has_part = false
+        let has_dup = false
+        let has_unread = false
+        for i in 0u64..fs_findings.len() {
+            match fs_findings[i].kind {
+                .ZeroByte => has_zero = true
+                .TruncatedVpk => has_trunc = true
+                .PartialDownload => has_part = true
+                .DuplicatePak => has_dup = true
+                .UnreadableVpk => has_unread = true
+                _ => ()
+            }
+        }
+        assert has_zero && has_trunc && has_part && has_dup && has_unread
+
+        // Recorded gameinfo: Outdated, Reset, Edited.
+        let gp2 = GamePaths.from_root(std.path.join(tmp.path(), "Deadlock2"))
+        ensure_dir(gp2.addons)?
+        write_atomic(gp2.gameinfo, std.bytes.of_str(gi_ok).view_of())?
+        let expected = gi_ok.replace("Deadlock", "Other")
+        store_gameinfo_record(gp2.addons, gi_ok, expected)?
+        let out_f = health_check(gp2)
+        assert out_f.len() == 1u64 && out_f[0u64].kind == .GameinfoOutdated
+
+        let stock = "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame\tcitadel\n\t\t}\n\t}\n}\n"
+        write_atomic(gp2.gameinfo, std.bytes.of_str(stock).view_of())?
+        let rst_f = health_check(gp2)
+        let saw_rst = for i in 0u64..rst_f.len() {
+            if rst_f[i].kind == .GameinfoReset { break true }
+        } else {
+            false
+        }
+        assert saw_rst
+
+        write_atomic(gp2.gameinfo, std.bytes.of_str(gi_ok.replace("Deadlock", "Edited")).view_of())?
+        let ed_f = health_check(gp2)
+        assert ed_f.len() == 1u64 && ed_f[0u64].kind == .GameinfoEdited
+    }
+}
+
+test "reset delete_all_mods cleans unmanaged chunk files and restore rejects slot collision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-reset-parity-")?
+        defer tmp.close_quiet()
+        let gp = GamePaths.from_root(std.path.join(tmp.path(), "Deadlock"))
+        ensure_dir(gp.addons)?
+
+        // Unmanaged VPK + chunk are both deleted by delete_all_mods.
+        write_atomic(std.path.join(gp.addons, "pak07_dir.vpk"), csh_vpk_bytes(4u32).view_of())?
+        write_atomic(std.path.join(gp.addons, "pak07_000.vpk"), std.bytes.of_str("chunk").view_of())?
+        let guard = InstallGuard.acquire(gp.addons)?
+        let rep = try delete_all_mods(gp, false, guard.permit())
+        guard.release()
+        let r = rep?
+        assert r.removed == 1u64 && r.failures.is_empty()
+        assert !path_exists(std.path.join(gp.addons, "pak07_dir.vpk"))
+        assert !path_exists(std.path.join(gp.addons, "pak07_000.vpk"))
+
+        // restore_previous fails with SlotTaken if another mod now occupies the backed-up slot.
+        write_atomic(std.path.join(gp.addons, "pak01_dir.vpk"), csh_vpk_bytes(4u32).view_of())?
+        sidecar_write(gp.addons, Sidecar { mod_id: "m1", name: "M1", vpks: ["pak01_dir.vpk"] })?
+        let g2 = InstallGuard.acquire(gp.addons)?
+        let m_opt = try list_mods(gp.addons)
+        let b_res = match m_opt {
+            .Ok(ms) => try backup_mod_aside(gp.addons, ms[0u64], g2.permit())
+            .Err(e) => { g2.release(); fail e }
+        }
+        let _ = match b_res {
+            .Ok(b) => b
+            .Err(e) => { g2.release(); fail e }
+        }
+        let write_res = try write_atomic(std.path.join(gp.addons, "pak01_dir.vpk"), csh_vpk_bytes(5u32).view_of())
+        let sc_res = try sidecar_write(gp.addons, Sidecar { mod_id: "other", name: "Other", vpks: ["pak01_dir.vpk"] })
+        let restore_res = try restore_previous(gp, "m1", false, g2.permit())
+        g2.release()
+        let _ = write_res?
+        let _ = sc_res?
+        assert restore_res is .Err(.SlotTaken { .. })
+    }
+}
+
+test "steam_user tracker sites, loginusers ranking, and settings visibility" {
+    assert TrackerSite.DeadlockLabs.profile_url(0u32).is_none()
+    assert TrackerSite.Statlocker.profile_url(64826869u32) == .Some("https://statlocker.gg/profile/64826869")
+    assert TrackerSite.from_id("deadlock-api") == .Some(.DeadlockApi)
+    assert parse_steam_account_id("U:1:64826869") == .Some(64826869u32)
+    assert parse_steam_account_id("invalid").is_none()
+
+    let s = AppSettings.default()
+    s.startup_screen = .Profiles
+    s.hidden.profiles = true
+    assert s.effective_startup_screen() == .Browse
+    s.hidden.tracker_links = true
+    assert s.visible_trackers().is_empty()
+}

@@ -212,7 +212,29 @@ priv fn health_check_vpk_file(path: str, mut findings: Vec<Finding>) needs { std
             return ()
         }
     }
-    let min_size = vpk_parser.VpkParser.header_size(hdr.version) + hdr.tree_length.to_u64()
+    let min_size_base = vpk_parser.VpkParser.header_size(hdr.version)
+    let tree_len = hdr.tree_length.to_u64()
+    if tree_len > std.u64.MAX - min_size_base {
+        findings.push(Finding {
+            kind: .TruncatedVpk
+            file: .Some(path.clone())
+            detail: "File is shorter than its VPK header and directory tree"
+        })
+        return ()
+    }
+    let min_size = min_size_base + tree_len
+    if hdr.file_data_section_size is .Some(data_sz) {
+        let data_u64 = data_sz.to_u64()
+        if data_u64 > std.u64.MAX - min_size {
+            findings.push(Finding {
+                kind: .TruncatedVpk
+                file: .Some(path.clone())
+                detail: "File is shorter than its declared VPK data section"
+            })
+            return ()
+        }
+        min_size += data_u64
+    }
     if st.len < min_size {
         findings.push(Finding {
             kind: .TruncatedVpk
@@ -243,11 +265,41 @@ priv fn health_check_gameinfo(paths: GamePaths, mut findings: Vec<Finding>) need
             return ()
         }
     }
-    if !has_addons_mount_text(text) {
-        findings.push(Finding {
-            kind: .MissingSearchPath
-            file: .Some(paths.gameinfo.clone())
-            detail: "gameinfo.gi does not mount $ADDONS_SEARCH_PATH"
-        })
+    let mounted = mounted_shards_in_text(text)
+    let shards = existing_shards(paths.addons)
+    for i in 0u64..shards.len() {
+        let s = shards[i].shard
+        if !mounted.contains(s) {
+            let sp = shard_search_path(s) ?? ADDONS_SEARCH_PATH
+            findings.push(Finding {
+                kind: .MissingSearchPath
+                file: .Some(paths.gameinfo.clone())
+                detail: "gameinfo.gi does not mount $sp"
+            })
+        }
+    }
+    if load_gameinfo_record(paths.addons) is .Some(rec) {
+        if rec.expected is .Some(exp) {
+            let stamp = GameinfoStamp { size: rec.size, crc: rec.crc }
+            let status = classify_gameinfo(text, exp, .Some(stamp))
+            match status {
+                .Outdated => findings.push(Finding {
+                    kind: .GameinfoOutdated
+                    file: .Some(paths.gameinfo.clone())
+                    detail: "gameinfo.gi does not match the latest expected settings"
+                })
+                .Reset => findings.push(Finding {
+                    kind: .GameinfoReset
+                    file: .Some(paths.gameinfo.clone())
+                    detail: "gameinfo.gi appears to have been reset by an update"
+                })
+                .Edited => findings.push(Finding {
+                    kind: .GameinfoEdited
+                    file: .Some(paths.gameinfo.clone())
+                    detail: "gameinfo.gi was edited outside Shiv"
+                })
+                .Ok => ()
+            }
+        }
     }
 }

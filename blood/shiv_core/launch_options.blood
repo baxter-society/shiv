@@ -131,39 +131,55 @@ priv fn escape_vdf_string(s: str) -> str {
     s.replace("\\", "\\\\").replace("\"", "\\\"")
 }
 
+priv fn is_deadlock_apps_path(path: [str]) -> bool {
+    path.len() == 6u64
+        && eq_ascii_ci(path[0u64], "UserLocalConfigStore")
+        && eq_ascii_ci(path[1u64], "Software")
+        && eq_ascii_ci(path[2u64], "Valve")
+        && eq_ascii_ci(path[3u64], "Steam")
+        && eq_ascii_ci(path[4u64], "apps")
+        && path[5u64] == LAUNCH_DEADLOCK_APP_ID
+}
+
+priv fn extract_single_quoted_key(t: str) -> Option<str> {
+    let .Some((key, after)) = read_quoted_vdf_token(t) else { return .None }
+    if slice_str_safe(t, after, t.len()).trim().is_empty() {
+        .Some(key)
+    } else {
+        .None
+    }
+}
+
 /// Read Deadlock's `LaunchOptions` string from `localconfig.vdf` text.
 pub fn read_launch_options_vdf(text: str) -> Option<str> {
     let lines = text.lines()
-    let in_app = false
-    let app_depth: i64 = 0i64
-    let depth: i64 = 0i64
-    let saw_app_key = false
+    let stack: Vec<str> = []
+    let pending_key: Option<str> = .None
     for i in 0u64..lines.len() {
         let t = lines[i].trim()
         if t == "{" {
-            depth += 1i64
-            if saw_app_key {
-                in_app = true
-                app_depth = depth
-                saw_app_key = false
-            }
+            stack.push(pending_key ?? "")
+            pending_key = .None
             continue
         }
         if t == "}" {
-            if in_app && depth == app_depth {
-                in_app = false
-            }
-            if depth > 0i64 { depth -= 1i64 }
-            continue
-        }
-        if !in_app {
-            saw_app_key = t == "\"$LAUNCH_DEADLOCK_APP_ID\""
-        } else if depth == app_depth {
-            if (kv_extract_quoted_pair(t)) is .Some(pair) {
-                if eq_ascii_ci(pair.0, "LaunchOptions") {
-                    return .Some(pair.1.replace("\\\"", "\"").replace("\\\\", "\\"))
+            if !stack.is_empty() {
+                let _ = stack.pop() catch {
+                    std.NotFound { .. } => return .None
                 }
             }
+            pending_key = .None
+            continue
+        }
+        if is_deadlock_apps_path(stack.view_of()) {
+            if (kv_extract_quoted_pair(t)) is .Some(pair) {
+                if eq_ascii_ci(pair.0, "LaunchOptions") {
+                    return .Some(pair.1)
+                }
+            }
+            pending_key = extract_single_quoted_key(t)
+        } else {
+            pending_key = extract_single_quoted_key(t)
         }
     }
     .None
@@ -174,41 +190,34 @@ pub fn patch_launch_options_vdf(text: str, new_value: str) -> str fails { Launch
     let escaped = escape_vdf_string(new_value)
     let lines = text.lines()
     let out: Vec<str> = []
-    let in_app = false
-    let app_depth: i64 = 0i64
-    let depth: i64 = 0i64
-    let saw_app_key = false
+    let stack: Vec<str> = []
+    let pending_key: Option<str> = .None
     let patched = false
 
     for i in 0u64..lines.len() {
         let line = lines[i].clone()
         let t = line.trim()
         if t == "{" {
-            depth += 1i64
-            if saw_app_key {
-                in_app = true
-                app_depth = depth
-                saw_app_key = false
-            }
+            stack.push(pending_key ?? "")
+            pending_key = .None
             out.push(line)
             continue
         }
         if t == "}" {
-            if in_app && depth == app_depth {
-                if !patched {
-                    out.push("\t\t\t\t\t\t\"LaunchOptions\"\t\t\"$escaped\"")
-                    patched = true
-                }
-                in_app = false
+            if is_deadlock_apps_path(stack.view_of()) && !patched {
+                out.push("\t\t\t\t\t\t\"LaunchOptions\"\t\t\"$escaped\"")
+                patched = true
             }
-            if depth > 0i64 { depth -= 1i64 }
+            if !stack.is_empty() {
+                let _ = stack.pop() catch {
+                    std.NotFound { .. } => fail .Malformed { detail: "unexpected closing brace in localconfig.vdf" }
+                }
+            }
+            pending_key = .None
             out.push(line)
             continue
         }
-        if !in_app {
-            saw_app_key = t == "\"$LAUNCH_DEADLOCK_APP_ID\""
-            out.push(line)
-        } else if depth == app_depth {
+        if is_deadlock_apps_path(stack.view_of()) {
             if (kv_extract_quoted_pair(t)) is .Some(pair) {
                 if eq_ascii_ci(pair.0, "LaunchOptions") {
                     out.push("\t\t\t\t\t\t\"LaunchOptions\"\t\t\"$escaped\"")
@@ -216,8 +225,10 @@ pub fn patch_launch_options_vdf(text: str, new_value: str) -> str fails { Launch
                     continue
                 }
             }
+            pending_key = extract_single_quoted_key(t)
             out.push(line)
         } else {
+            pending_key = extract_single_quoted_key(t)
             out.push(line)
         }
     }

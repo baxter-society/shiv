@@ -1,0 +1,204 @@
+namespace vpk_parser
+
+// Extended behavioral parity and edge-case tests for vpk_parser.
+
+priv fn p_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+priv fn p_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+}
+
+priv fn p_push_cstr(mut out: Vec<u8>, s: str) {
+    out.push_bytes(std.bytes.of_str(s).view_of())
+    out.push(0)
+}
+
+priv fn p_opts(full: bool, merkle: bool, entries: bool) -> VpkParseOptions {
+    VpkParseOptions {
+        include_full_file_hash: full,
+        file_path: "test.vpk",
+        last_modified: .None,
+        include_merkle: merkle,
+        include_entries: entries,
+    }
+}
+
+priv fn build_multi_entry_vpk(archive_idx: u16, extra_junk: bool) -> Vec<u8> {
+    let payload: [u8] = b"0123456789"
+    let crc: u32 = std.hash.crc32(payload)
+    let tree: Vec<u8> = Vec.new<u8>()
+    p_push_cstr(mut tree, "txt")
+    p_push_cstr(mut tree, " ")
+    p_push_cstr(mut tree, "readme")
+    p_push_u32_le(mut tree, crc)
+    p_push_u16_le(mut tree, 0)
+    p_push_u16_le(mut tree, archive_idx)
+    p_push_u32_le(mut tree, 0)
+    p_push_u32_le(mut tree, payload.len.to_u32())
+    p_push_u16_le(mut tree, 0xffff)
+    tree.push(0)
+    tree.push(0)
+    if extra_junk {
+        p_push_cstr(mut tree, "db")
+        p_push_cstr(mut tree, "dir")
+        p_push_cstr(mut tree, "Thumbs")
+        p_push_u32_le(mut tree, 0)
+        p_push_u16_le(mut tree, 0)
+        p_push_u16_le(mut tree, IN_DIR_FILE)
+        p_push_u32_le(mut tree, 0)
+        p_push_u32_le(mut tree, 0)
+        p_push_u16_le(mut tree, 0xffff)
+        tree.push(0)
+        tree.push(0)
+    }
+    tree.push(0)
+
+    let out: Vec<u8> = Vec.new<u8>()
+    p_push_u32_le(mut out, VPK_SIGNATURE)
+    p_push_u32_le(mut out, 2)
+    p_push_u32_le(mut out, tree.len().to_u32())
+    p_push_u32_le(mut out, payload.len.to_u32())
+    p_push_u32_le(mut out, 0)
+    p_push_u32_le(mut out, 0)
+    p_push_u32_le(mut out, 0)
+    out.push_bytes(tree.view_of())
+    out.push_bytes(payload)
+    out
+}
+
+test "root space path normalizes to empty and junk files do not alter content_signature" {
+    let clean: Vec<u8> = build_multi_entry_vpk(IN_DIR_FILE, false)
+    let with_junk: Vec<u8> = build_multi_entry_vpk(IN_DIR_FILE, true)
+    let p_clean: VpkParsed = VpkParser.parse_bytes(clean.view_of(), p_opts(true, true, true))?
+    let p_junk: VpkParsed = VpkParser.parse_bytes(with_junk.view_of(), p_opts(true, true, true))?
+
+    assert p_clean.entries.len() == 1
+    assert p_clean.entries[0].path == ""
+    assert p_clean.entries[0].full_path == "readme.txt"
+    assert !p_clean.fingerprint.has_multiparts
+    assert p_clean.fingerprint.content_signature == p_junk.fingerprint.content_signature
+    assert p_clean.manifest_sha256 != p_junk.manifest_sha256
+}
+
+test "archive_index multipart detection matches rust semantics" {
+    let idx0: Vec<u8> = build_multi_entry_vpk(0, false)
+    let idx1: Vec<u8> = build_multi_entry_vpk(1, false)
+    let p0: VpkParsed = VpkParser.parse_bytes(idx0.view_of(), p_opts(false, false, true))?
+    let p1: VpkParsed = VpkParser.parse_bytes(idx1.view_of(), p_opts(false, false, true))?
+    assert !p0.fingerprint.has_multiparts
+    assert p1.fingerprint.has_multiparts
+    assert p0.dir_sha256 == .None
+    assert p0.fingerprint.merkle_root == .None
+    assert p0.fingerprint.merkle_leaves == .None
+}
+
+test "include_entries false omits entry list while keeping hashes and count" {
+    let raw: Vec<u8> = build_multi_entry_vpk(IN_DIR_FILE, false)
+    let with_e: VpkParsed = VpkParser.parse_bytes(raw.view_of(), p_opts(true, true, true))?
+    let without_e: VpkParsed = VpkParser.parse_bytes(raw.view_of(), p_opts(true, true, false))?
+    assert without_e.entries.is_empty()
+    assert without_e.fingerprint.file_count == 1
+    assert without_e.manifest_sha256 == with_e.manifest_sha256
+    assert without_e.fingerprint.content_signature == with_e.fingerprint.content_signature
+}
+
+test "unsupported version, invalid signature, missing terminator, and latin1 bytes" {
+    let bad_ver: Vec<u8> = Vec.new<u8>()
+    p_push_u32_le(mut bad_ver, VPK_SIGNATURE)
+    p_push_u32_le(mut bad_ver, 3)
+    p_push_u32_le(mut bad_ver, 0)
+    assert (try VpkParser.parse_bytes(bad_ver.view_of(), p_opts(false, false, true))) is .Err(.Validation { .. })
+
+    let bad_sig: Vec<u8> = Vec.new<u8>()
+    p_push_u32_le(mut bad_sig, 0xdead_beef)
+    p_push_u32_le(mut bad_sig, 1)
+    p_push_u32_le(mut bad_sig, 0)
+    assert (try VpkParser.parse_bytes(bad_sig.view_of(), p_opts(false, false, true))) is .Err(.InvalidSignature { .. })
+
+    let no_term: Vec<u8> = Vec.new<u8>()
+    p_push_u32_le(mut no_term, VPK_SIGNATURE)
+    p_push_u32_le(mut no_term, 1)
+    p_push_u32_le(mut no_term, 4)
+    no_term.push_bytes(b"txt\0")
+    assert (try VpkParser.parse_bytes(no_term.view_of(), p_opts(false, false, true))) is .Err(.Validation { .. })
+
+    let preload_overrun: Vec<u8> = Vec.new<u8>()
+    let tree: Vec<u8> = Vec.new<u8>()
+    p_push_cstr(mut tree, "txt")
+    p_push_cstr(mut tree, "dir")
+    p_push_cstr(mut tree, "a")
+    p_push_u32_le(mut tree, 0)
+    p_push_u16_le(mut tree, 99)
+    p_push_u16_le(mut tree, IN_DIR_FILE)
+    p_push_u32_le(mut tree, 0)
+    p_push_u32_le(mut tree, 0)
+    p_push_u16_le(mut tree, 0xffff)
+    tree.push(0)
+    tree.push(0)
+    tree.push(0)
+    p_push_u32_le(mut preload_overrun, VPK_SIGNATURE)
+    p_push_u32_le(mut preload_overrun, 1)
+    p_push_u32_le(mut preload_overrun, tree.len().to_u32())
+    preload_overrun.push_bytes(tree.view_of())
+    assert (try VpkParser.parse_bytes(preload_overrun.view_of(), p_opts(false, false, true))) is .Err(.CursorOverrun { .. })
+
+    // Invalid UTF-8 byte 0xe9 widens to Latin-1 U+00E9 ("é").
+    let ltree: Vec<u8> = Vec.new<u8>()
+    p_push_cstr(mut ltree, "txt")
+    p_push_cstr(mut ltree, "dir")
+    ltree.push(0x63)
+    ltree.push(0x61)
+    ltree.push(0x66)
+    ltree.push(0xe9)
+    ltree.push(0)
+    p_push_u32_le(mut ltree, 0)
+    p_push_u16_le(mut ltree, 0)
+    p_push_u16_le(mut ltree, IN_DIR_FILE)
+    p_push_u32_le(mut ltree, 0)
+    p_push_u32_le(mut ltree, 0)
+    p_push_u16_le(mut ltree, 0xffff)
+    ltree.push(0)
+    ltree.push(0)
+    ltree.push(0)
+    let latin1: Vec<u8> = Vec.new<u8>()
+    p_push_u32_le(mut latin1, VPK_SIGNATURE)
+    p_push_u32_le(mut latin1, 1)
+    p_push_u32_le(mut latin1, ltree.len().to_u32())
+    latin1.push_bytes(ltree.view_of())
+    let lp: VpkParsed = VpkParser.parse_bytes(latin1.view_of(), p_opts(false, false, true))?
+    assert lp.entries.len() == 1
+    assert lp.entries[0].filename == "café"
+}
+
+test "open file preload offsets and read_entry_from_open_file respect external chunks and cap" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vpk-open-entry")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let inline_path: str = td.join("inline_dir.vpk")?
+        let ext_path: str = td.join("ext_dir.vpk")?
+        std.sys.Fs.write(inline_path, build_multi_entry_vpk(IN_DIR_FILE, false))?
+        std.sys.Fs.write(ext_path, build_multi_entry_vpk(0, false))?
+
+        let fd_in: std.os.Fd = std.sys.Fs.open(inline_path, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd_in) }
+        let (hdr_in, ents_in) = VpkParser.parse_header_and_preload_offsets_from_open_file(fd_in)?
+        let (e_in, off_in) = ents_in[0]
+        let ok_data: Option<Vec<u8>> = VpkParser.read_entry_from_open_file(fd_in, hdr_in, e_in, off_in, .Some(10))?
+        assert ok_data is .Some(d) && d.view_of() == b"0123456789"
+        let capped: Option<Vec<u8>> = VpkParser.read_entry_from_open_file(fd_in, hdr_in, e_in, off_in, .Some(5))?
+        assert capped == .None
+
+        let fd_ext: std.os.Fd = std.sys.Fs.open(ext_path, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd_ext) }
+        let (hdr_ext, ents_ext) = VpkParser.parse_header_and_preload_offsets_from_open_file(fd_ext)?
+        let (e_ext, off_ext) = ents_ext[0]
+        let ext_none: Option<Vec<u8>> = VpkParser.read_entry_from_open_file(fd_ext, hdr_ext, e_ext, off_ext, .None)?
+        assert ext_none == .None
+    }
+}
