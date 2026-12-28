@@ -3,8 +3,8 @@ set positional-arguments := true
 
 pkgs := "kv_parser vpk_parser source2 shiv_platform shiv_api shiv_core shiv_repair shiv_app shiv_ui shiv_tool"
 
-# Run full Blood CI checks (run inside `nix develop`)
-ci: check lint test guards
+# Run full Blood CI checks (run inside `devenv shell` or `nix develop`)
+ci: check lint test guards bandage
 
 # Type-check all first-party Blood packages
 check:
@@ -18,8 +18,13 @@ lint:
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    if [ "$(uname -s)" = "Linux" ]; then
+        export BLOOD_HOST_CC="${BLOOD_HOST_CC:-clang}"
+        export BLOOD_CC="${BLOOD_CC:-$PWD/blood/scripts/ui-cc.sh}"
+    fi
     if [ "$#" -eq 0 ]; then
-        blood test {{pkgs}}
+        mapfile -t test_files < <(find blood/kv_parser blood/vpk_parser blood/source2 blood/shiv_platform blood/shiv_api blood/shiv_core blood/shiv_repair blood/shiv_app blood/shiv_ui blood/shiv_tool -name "*test*.blood" | sort)
+        blood test "${test_files[@]}"
     else
         blood test "$@"
     fi
@@ -29,6 +34,15 @@ guards *args:
     mkdir -p target
     blood build shiv_tool.main -o target/shiv-tool
     ./target/shiv-tool guards . {{args}}
+
+# Enforce zero dead code, duplication, and complexity (>25) via bandage
+bandage:
+    bandage --fail-on warn blood --top 0
+    bandage complexity --fail-on warn blood --top 0
+
+# Activate tracked Git hooks (.githooks/pre-commit and .githooks/pre-push)
+install-hooks:
+    git config core.hooksPath .githooks
 
 # Build the release desktop/CLI binary
 build out="target/shiv":

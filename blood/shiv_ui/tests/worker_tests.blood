@@ -479,11 +479,16 @@ test "execute_worker_cmd disk roundtrips in TempDir" {
         let (_, e_gi_rst) = run_cmd_collect(.RestoreGameInfo, mut ctx, mut state)
         assert !e_gi_rst.is_empty()
 
-        // 4. LaunchGame check (replaces deleted SetVanillaMode)
+        // 4. LaunchGame vanilla toggle runs in isolated TempDir without spawning Steam
+        let paths = shiv_core.GamePaths.from_root(root)
         let (_, e_van_on) = run_cmd_collect(.LaunchDeadlock { vanilla: true }, mut ctx, mut state)
         assert !e_van_on.is_empty()
+        assert shiv_core.vanilla_is_active(paths)
+        assert has_notice_substr(e_van_on.view_of(), "isolated")
         let (_, e_van_off) = run_cmd_collect(.LaunchDeadlock { vanilla: false }, mut ctx, mut state)
         assert !e_van_off.is_empty()
+        assert !shiv_core.vanilla_is_active(paths)
+        assert has_notice_substr(e_van_off.view_of(), "isolated")
 
         // 5. Crosshair apply & preset save
         let xh = shiv_core.crosshair_default_config()
@@ -496,7 +501,6 @@ test "execute_worker_cmd disk roundtrips in TempDir" {
         // 6. Profiles lifecycle: create, switch, export code
         let (_, e_pc) = run_cmd_collect(.CreateProfile { name: "Ranked" }, mut ctx, mut state)
         assert !e_pc.is_empty()
-        let paths = shiv_core.GamePaths.from_root(root)
         let ps_res = try shiv_core.profiles_load(paths)
         let .Ok(ps) = ps_res else {
             assert false
@@ -723,5 +727,67 @@ test "zero-stub worker handlers: PeekDanger, PersistRepairOptOut, SaveAppSetting
         let dv = dl_cmds.view_of()
         assert has_tag(dv, "install_catalog_mod")
         assert has_tag(dv, "review_registry")
+    }
+}
+
+priv fn has_notice_substr(evs: [WorkerEvent], needle: str) -> bool {
+    for i in 0u64..evs.len() {
+        if evs[i] is .Notice { message } && message.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "isolated WorkerContext skips all host launchers, pickers, clipboard, and restarts" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-iso-open-")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "Deadlock")
+        std.sys.Fs.make_dir_all(root)?
+        make_temp_game_fixture(root)?
+        let user_dir = std.path.join(tmp.path(), "user")
+        std.sys.Fs.make_dir_all(user_dir)?
+        let ctx = WorkerContext {
+            game_root: .Some(root.clone())
+            user_dir: .Some(user_dir.clone())
+            isolated: true
+            api_url: "http://127.0.0.1:1"
+            allow_http: true
+        }
+        let state = WorkerState.new()
+        defer { state.close() }
+        let cmds: Vec<WorkerCmd> = [
+            .OpenUrl { url: "https://example.com" }
+            .OpenAddonsFolder
+            .OpenProfileFolder { id: "default" }
+            .RevealPath { path: root.clone() }
+            .PickGameFolder
+            .PickLocalModFile
+            .PickModProfileFile
+            .PickInterchangeBundle
+            .RestartUpdatedApp
+            .ReadClipboard
+            .WriteClipboard { text: "nope" }
+            .PasteCrosshairCode
+            .ExportProfileFile { id: "default", include_gameinfo: false, include_crosshair: false }
+        ]
+        for cmd in move cmds {
+            let (_, evs) = run_cmd_collect(move cmd, mut ctx, mut state)
+            assert has_notice_substr(evs.view_of(), "isolated")
+        }
     }
 }
