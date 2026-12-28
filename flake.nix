@@ -56,6 +56,7 @@
         "blood/shiv_ui/tests/i18n_tests.blood"
         "blood/shiv_ui/tests/media_runtime_tests.blood"
         "blood/shiv_ui/tests/parity_invariants_tests.blood"
+        "blood/shiv_ui/tests/screen_audit_tests.blood"
         "blood/shiv_ui/tests/screens_tests.blood"
         "blood/shiv_ui/tests/shell_tests.blood"
         "blood/shiv_ui/tests/ui_headless_tests.blood"
