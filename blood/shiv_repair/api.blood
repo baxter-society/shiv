@@ -489,14 +489,50 @@ pub fn overlay_state(ctx: RepairContext) -> OverlayState needs { std.sys.Fs } {
     if !has_package(ctx) { return .Absent }
     let .Some(receipt) = read_receipt(ctx) else { return .Stale }
     if receipt.revision != REPAIR_REVISION { return .Stale }
+    if path_exists(ctx.gameinfo_path) {
+        let gi_text = std.sys.Fs.read_text(ctx.gameinfo_path) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => return .Stale
+        }
+        let mounted = (try mounts_overlay(gi_text)).ok() ?? false
+        if !mounted { return .Stale }
+    }
     let sig_res = try state_signature(ctx)
     let .Ok(sig) = sig_res else { return .Stale }
     if receipt.signature == sig.hash { .Current } else { .Stale }
 }
 
-// ============================================================================
-// Scan, Overlap detection, Analyze, Combined Review
-// ============================================================================
+priv fn is_non_conflicting_vpk_metadata(path: str) -> bool {
+    let start: u64 = 0u64
+    while start < path.len() && (path.byte(start) == 47u8 || path.byte(start) == 92u8) {
+        start += 1u64
+    }
+    let trimmed = path[start..path.len()].clone()
+    if trimmed.is_empty() { return true }
+    let norm = trimmed.replace("\\", "/")
+    let segs = norm.split("/")
+    for seg in segs {
+        if eq_ascii_ci(seg, "__macosx") { return true }
+    }
+    let fname = if segs.is_empty() { norm.clone() } else { segs[segs.len() - 1u64].clone() }
+    let low_name = ascii_lower(fname)
+    if low_name == ".ds_store" || low_name == "thumbs.db" || low_name == "desktop.ini" {
+        return true
+    }
+    if segs.len() == 1u64 {
+        return low_name == "addoninfo.txt"
+            || low_name == "modinfo.json"
+            || low_name == "manifest.json"
+            || low_name == "readme"
+            || low_name == "readme.txt"
+            || low_name == "readme.md"
+            || low_name == "license"
+            || low_name == "license.txt"
+            || low_name == "license.md"
+            || low_name == "changelog.txt"
+            || low_name == "changelog.md"
+    }
+    false
+}
 
 /// Detect files provided by multiple enabled mod VPKs (`winner` has lowest pak slot).
 pub fn scan_file_overlaps(ctx: RepairContext) -> Vec<FileOverlap> needs { std.sys.Fs } fails { RepairError } {
@@ -508,8 +544,13 @@ pub fn scan_file_overlaps(ctx: RepairContext) -> Vec<FileOverlap> needs { std.sy
         for vpk in m.vpks {
             let .Ok(entries) = (try vpk_parser.VpkParser.parse_directory_from_file(vpk)) else { continue }
             for e in entries {
+                if is_non_conflicting_vpk_metadata(e.full_path) { continue }
                 let norm = normalize_rel_path(e.full_path)
                 let list = providers.get_cloned(norm) ?? []
+                let already = for item in list {
+                    if item.mod_id == m.mod_id { break true }
+                } else { false }
+                if already { continue }
                 list.push(ShadowedMod { mod_id: m.mod_id.clone(), name: m.name.clone(), pak })
                 providers.insert(norm, list)
             }
@@ -808,6 +849,21 @@ pub fn apply_with_permit(
             fixed.push(m.mod_id.clone())
         }
     }
+    if fixed.is_empty() && !has_package(ctx) {
+        let skipped: Vec<str> = []
+        for id in mod_ids { skipped.push(id.clone()) }
+        on_progress(RepairPlanProgress { stage: .Finalizing, completed: 3u64, total: 3u64 })
+        return FixReport {
+            status: .Applied,
+            fixed: [],
+            skipped,
+            overlay: .None,
+            gameinfo_changed: false,
+            backup: .None,
+            packed_files: 0u64,
+            notes: [],
+        }
+    }
     on_progress(RepairPlanProgress { stage: .MergingData, completed: 1u64, total: 3u64 })
     let plan = build_overlay_plan(ctx.citadel_dir(), inputs.view_of(), enabled_set, history, resolutions.view_of())?
 
@@ -926,13 +982,20 @@ pub fn apply_with_permit(
     }
 }
 
-/// Undo the most recent repair apply using the newest v2 backup set.
+/// Undo the most recent repair apply using the newest v2 backup set,
+/// marking the consumed backup as `restored-*` so consecutive calls step back one apply at a time.
 pub fn restore_last(ctx: RepairContext) -> RestoreReport needs { std.sys.Fs } fails { RepairError } {
     let .Some(latest) = latest_backup_set(ctx.backup_dir)? else {
         fail .BackupRestoreFailed("No repair backup found to restore")
     }
     let outcome = restore_backup_set(latest)?
-    RestoreReport { backup: latest, restored: outcome.restored, removed: outcome.removed }
+    let fname = path_file_name(latest) ?? "backup"
+    let consumed = std.path.join(ctx.backup_dir, "restored-$fname")
+    let final_path = match (try std.sys.Fs.rename(latest, consumed)) {
+        .Ok(_) => consumed
+        .Err(_) => latest
+    }
+    RestoreReport { backup: final_path, restored: outcome.restored, removed: outcome.removed }
 }
 
 /// Restore a specific named backup set under `ctx.backup_dir`.
@@ -944,36 +1007,74 @@ pub fn restore_backup_by_name_with(ctx: RepairContext, name: str) -> RestoreRepo
 }
 
 /// Remove the repair overlay package and unmount it from `gameinfo.gi`.
+/// Refuses symlinked overlay directories, non-regular overlay files, and unremovable conditional mounts.
 pub fn remove_package(ctx: RepairContext) -> RemoveReport needs { std.sys.Fs, std.sys.Clock } fails { RepairError } {
     let ov_dir = ctx.overlay_dir()
     let ov_vpk = overlay_vpk_path(ctx)
     let rec_path = receipt_path(ctx)
-    let gi_parent = std.path.parent(ctx.gameinfo_path) catch { NotFound => ctx.citadel_dir() }
-    let gi_name = path_file_name(ctx.gameinfo_path) ?? "gameinfo.gi"
-    let targets: Vec<BackupTarget> = [
-        BackupTarget { dir: ov_dir.clone(), file: OVERLAY_VPK_NAME },
-        BackupTarget { dir: ov_dir.clone(), file: RECEIPT_NAME },
-        BackupTarget { dir: gi_parent, file: gi_name },
-    ]
-    let backup = create_backup_set(ctx.backup_dir, targets.view_of(), [])?
-    let removed_overlay = false
-    if path_exists(ov_vpk) {
-        std.sys.Fs.remove(ov_vpk) catch { e => fail .Io("Failed to remove $ov_vpk: $e") }
-        removed_overlay = true
+    let obs_path = std.path.join(ov_dir, HISTORY_NAME)
+    let owned_files: Vec<str> = []
+    match (try std.sys.Fs.lstat(ov_dir)) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                fail .InvalidInput("$ov_dir is not a real directory (a link or a file); remove it by hand")
+            }
+            for name in [OVERLAY_VPK_NAME, RECEIPT_NAME, HISTORY_NAME] {
+                let fpath = std.path.join(ov_dir, name)
+                match (try std.sys.Fs.lstat(fpath)) {
+                    .Ok(fst) => {
+                        if !(fst.kind is .File) {
+                            fail .InvalidInput("$fpath is not a regular file; remove it by hand")
+                        }
+                        owned_files.push(name.clone())
+                    }
+                    .Err(_) => ()
+                }
+            }
+        }
+        .Err(_) => ()
     }
-    if path_exists(rec_path) {
-        let _ = try std.sys.Fs.remove(rec_path)
-    }
-    let gameinfo_changed = false
-    if path_exists(ctx.gameinfo_path) {
+    let next_gi: Option<str> = if path_exists(ctx.gameinfo_path) {
         let gi_text = std.sys.Fs.read_text(ctx.gameinfo_path) catch {
             std.sys.IoError { .. } => fail .Gameinfo("Could not read ${ctx.gameinfo_path}")
             std.Malformed { .. } => fail .Gameinfo("gameinfo.gi is not valid UTF-8: ${ctx.gameinfo_path}")
         }
-        if without_overlay(gi_text)? is .Some(updated) {
-            write_atomic_text(ctx.gameinfo_path, updated)?
-            gameinfo_changed = true
+        without_overlay(gi_text)?
+    } else {
+        .None
+    }
+    if owned_files.is_empty() && next_gi.is_none() {
+        fail .InvalidInput("There is no repair package to remove")
+    }
+    let gi_parent = std.path.parent(ctx.gameinfo_path) catch { NotFound => ctx.citadel_dir() }
+    let gi_name = path_file_name(ctx.gameinfo_path) ?? "gameinfo.gi"
+    let targets: Vec<BackupTarget> = []
+    for name in owned_files {
+        targets.push(BackupTarget { dir: ov_dir.clone(), file: name.clone() })
+    }
+    if next_gi.is_some() {
+        targets.push(BackupTarget { dir: gi_parent, file: gi_name })
+    }
+    let backup = create_backup_set(ctx.backup_dir, targets.view_of(), [])?
+    let removed_overlay = false
+    if vec_contains_str(owned_files.view_of(), OVERLAY_VPK_NAME) {
+        std.sys.Fs.remove(ov_vpk) catch { e => fail .Io("Failed to remove $ov_vpk: $e") }
+        removed_overlay = true
+    }
+    if vec_contains_str(owned_files.view_of(), RECEIPT_NAME) {
+        let _ = try std.sys.Fs.remove(rec_path)
+    }
+    if vec_contains_str(owned_files.view_of(), HISTORY_NAME) {
+        let _ = try std.sys.Fs.remove(obs_path)
+    }
+    let gameinfo_changed = false
+    if next_gi is .Some(updated) {
+        let wr_res = try write_atomic_text(ctx.gameinfo_path, updated)
+        if wr_res is .Err(err) {
+            let _ = try restore_backup_set_except(backup, [])
+            fail err
         }
+        gameinfo_changed = true
     }
     RemoveReport { removed_overlay, gameinfo_changed, backup: .Some(backup) }
 }

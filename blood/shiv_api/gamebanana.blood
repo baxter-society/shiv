@@ -210,30 +210,33 @@ pub fn GameBananaClient.new(base_url: str, allow_http: bool = false) -> GameBana
     GameBananaClient { base: trim_trailing_slash(base_url), allow_http }
 }
 
-/// Parse `_aFiles` array from a GameBanana `ProfilePage` JSON document.
+priv fn validate_gb_id(id: str) -> str fails { ApiError } {
+    let trimmed: str = id.trim()
+    if trimmed.is_empty() {
+        fail .Parse { detail: "GameBanana id must be ASCII digits: $id" }
+    }
+    for i in 0u64..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail .Parse { detail: "GameBanana id must be ASCII digits: $id" }
+        }
+    }
+    trimmed
+}
+
+/// Parse `_aFiles` array from a GameBanana `ProfilePage` JSON document,
+/// skipping archived files and sorting newest-first.
 pub fn parse_gb_files_bytes(bytes: [u8]) -> Vec<ModFile> fails { ApiError } {
     let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
         _ => fail .Parse { detail: "invalid GameBanana profile JSON" },
     }
-    parse_gb_files_value(root)
-}
-
-priv fn parse_gb_files_value(root: view std.json.Value) -> Vec<ModFile> {
-    let out: Vec<ModFile> = []
-    let .Some(arr) = root.get_view("_aFiles") else { return out }
-    if !arr.is_array() { return out }
-    for i in 0u64..arr.len() {
-        let .Some(f) = arr.at_view(i) else { continue }
-        let name: str = f.get_view("_sFile").and_then { move v => v.as_str() } ?? ""
-        if name.is_empty() { continue }
-        let size: u64 = f.get_view("_nFilesize").and_then { move v => v.as_u64() } ?? 0u64
-        let added: Option<i64> = f.get_view("_tsDateAdded").and_then { move v => v.as_i64() }
-        let downloads: u64 = f.get_view("_nDownloadCount").and_then { move v => v.as_u64() } ?? 0u64
-        let dl_url: Option<str> = sanitize_https_url(f.get_view("_sDownloadUrl").and_then { move v => v.as_str() })
-        let md5: Option<str> = f.get_view("_sMd5Checksum").and_then { move v => v.as_str() }
-        out.push(ModFile { name, size, added, downloads, download_url: dl_url, md5 })
+    let files: Vec<ModFile> = parse_gb_profile_files_non_archived(root)
+    files.sort_by { a, b =>
+        let ta: i64 = a.added ?? -1i64
+        let tb: i64 = b.added ?? -1i64
+        if ta > tb { .Less } else if ta < tb { .Greater } else { .Equal }
     }
-    out
+    files
 }
 
 /// Convert GameBanana `ModFile` list into `DownloadFile` entries where download URLs exist.
@@ -263,6 +266,9 @@ pub fn parse_gb_changelog_bytes(bytes: [u8]) -> Page<ChangelogEntry> fails { Api
     if root.get_view("_aRecords") is .Some(arr) && arr.is_array() {
         for i in 0u64..arr.len() {
             let .Some(rec) = arr.at_view(i) else { continue }
+            let trashed: bool = rec.get_view("_bIsTrashed").and_then { move v => v.as_bool() } ?? false
+            let is_priv: bool = rec.get_view("_bIsPrivate").and_then { move v => v.as_bool() } ?? false
+            if trashed || is_priv { continue }
             let title: str = rec.get_view("_sName").and_then { move v => v.as_str() } ?? ""
             let version: Option<str> = rec.get_view("_sVersion").and_then { move v => v.as_str() }
             let added: Option<i64> = rec.get_view("_tsDateAdded").and_then { move v => v.as_i64() }
@@ -290,10 +296,11 @@ pub fn parse_gb_comments_bytes(bytes: [u8]) -> Comments fails { ApiError } {
         _ => fail .Parse { detail: "invalid GameBanana comments JSON" },
     }
     let err_code_opt: Option<str> = root.get_view("_sErrorCode").and_then { move v => v.as_str() }
-    if err_code_opt is .Some(code) {
+    if err_code_opt is .Some(code) && !code.trim().is_empty() {
         if code == "POSTS_DISABLED" || code == "FORBIDDEN" {
             return .Hidden
         }
+        fail .Parse { detail: "GameBanana comments error: $code" }
     }
     let total: u64 = root.get_view("_aMetadata").and_then { move m => m.get_view("_nRecordCount") }.and_then { move v => v.as_u64() } ?? 0u64
     let complete: bool = root.get_view("_aMetadata").and_then { move m => m.get_view("_bIsComplete") }.and_then { move v => v.as_bool() } ?? true
@@ -301,6 +308,8 @@ pub fn parse_gb_comments_bytes(bytes: [u8]) -> Comments fails { ApiError } {
     if root.get_view("_aRecords") is .Some(arr) && arr.is_array() {
         for i in 0u64..arr.len() {
             let .Some(rec) = arr.at_view(i) else { continue }
+            let trashed: bool = rec.get_view("_bIsTrashed").and_then { move v => v.as_bool() } ?? false
+            if trashed { continue }
             let author: str = rec.get_view("_aPoster").and_then { move p => p.get_view("_sName") }.and_then { move v => v.as_str() } ?? "Anonymous"
             let added: Option<i64> = rec.get_view("_tsDateAdded").and_then { move v => v.as_i64() }
             let replies: u64 = rec.get_view("_nReplyCount").and_then { move v => v.as_u64() } ?? 0u64
@@ -319,9 +328,17 @@ pub fn parse_gb_collection_bytes(id: str, bytes: [u8]) -> GameBananaCollection f
     }
     let name: str = root.get_view("_sName").and_then { move v => v.as_str() } ?? "Collection #$id"
     let items: Vec<CollectionItem> = []
-    if root.get_view("_aCollectionItems") is .Some(arr) && arr.is_array() {
+    let arr_opt: Option<view std.json.Value> = match root.get_view("_aCollectionItems") {
+        .Some(a) if a.is_array() => .Some(a),
+        _ => root.get_view("_aSubmissions"),
+    }
+    if arr_opt is .Some(arr) && arr.is_array() {
         for i in 0u64..arr.len() {
-            let .Some(rec) = arr.at_view(i) else { continue }
+            let .Some(outer) = arr.at_view(i) else { continue }
+            let rec: view std.json.Value = match outer.get_view("_aItem") {
+                .Some(inner) if inner.is_object() => inner,
+                _ => outer,
+            }
             let item_id_num: Option<u64> = rec.get_view("_idRow").and_then { move v => v.as_u64() }
             let item_id: str = match item_id_num {
                 .Some(n) => "$n",
@@ -414,7 +431,8 @@ pub fn GameBananaClient.files(
     kind: SubmissionKind,
     id: str,
 ) -> Vec<ModFile> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
-    let url: str = "${client.base}/${kind.api_model()}/${encode_segment(id)}/ProfilePage?_csvProperties=_aFiles"
+    let valid_id: str = validate_gb_id(id)?
+    let url: str = "${client.base}/${kind.api_model()}/$valid_id/ProfilePage?_csvProperties=_aFiles"
     let reply: HttpReply = http_get_bounded(url, [], .None, GB_BODY_LIMIT, client.allow_http)?
     parse_gb_files_bytes(reply.body.view_of())?
 }
@@ -426,8 +444,9 @@ pub fn GameBananaClient.changelog(
     id: str,
     page: u64 = 1u64,
 ) -> Page<ChangelogEntry> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let valid_id: str = validate_gb_id(id)?
     let p: u64 = if page == 0u64 { 1u64 } else { page }
-    let url: str = "${client.base}/${kind.api_model()}/${encode_segment(id)}/Updates?_nPage=$p&_nPerpage=$GB_PER_PAGE"
+    let url: str = "${client.base}/${kind.api_model()}/$valid_id/Updates?_nPage=$p&_nPerpage=$GB_PER_PAGE"
     let reply: HttpReply = http_get_bounded(url, [], .None, GB_BODY_LIMIT, client.allow_http)?
     parse_gb_changelog_bytes(reply.body.view_of())?
 }
@@ -439,8 +458,9 @@ pub fn GameBananaClient.comments(
     id: str,
     page: u64 = 1u64,
 ) -> Comments needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+    let valid_id: str = validate_gb_id(id)?
     let p: u64 = if page == 0u64 { 1u64 } else { page }
-    let url: str = "${client.base}/${kind.api_model()}/${encode_segment(id)}/Posts?_nPage=$p&_nPerpage=$GB_PER_PAGE"
+    let url: str = "${client.base}/${kind.api_model()}/$valid_id/Posts?_nPage=$p&_nPerpage=$GB_PER_PAGE"
     let reply: HttpReply = http_get_bounded(url, [], .None, GB_BODY_LIMIT, client.allow_http)?
     parse_gb_comments_bytes(reply.body.view_of())?
 }
@@ -450,9 +470,10 @@ pub fn GameBananaClient.collection(
     client: GameBananaClient,
     id: str,
 ) -> GameBananaCollection needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
-    let url: str = "${client.base}/Collection/${encode_segment(id)}/ProfilePage"
+    let valid_id: str = validate_gb_id(id)?
+    let url: str = "${client.base}/Collection/$valid_id/ProfilePage"
     let reply: HttpReply = http_get_bounded(url, [], .None, GB_BODY_LIMIT, client.allow_http)?
-    parse_gb_collection_bytes(id, reply.body.view_of())?
+    parse_gb_collection_bytes(valid_id, reply.body.view_of())?
 }
 
 /// Resolve direct download URLs from a GameBanana submission's `ProfilePage`.
@@ -606,9 +627,10 @@ pub fn GameBananaClient.mod_summary_for(
     remote_id: str,
     kind: SubmissionKind,
 ) -> ModDto needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
-    let url: str = "${client.base}/${kind.api_model()}/${encode_segment(remote_id)}/ProfilePage"
+    let valid_id: str = validate_gb_id(remote_id)?
+    let url: str = "${client.base}/${kind.api_model()}/$valid_id/ProfilePage"
     let reply: HttpReply = http_get_bounded(url, [], .None, GB_BODY_LIMIT, client.allow_http)?
-    parse_gb_mod_summary_bytes(remote_id, kind, reply.body.view_of())?
+    parse_gb_mod_summary_bytes(valid_id, kind, reply.body.view_of())?
 }
 
 /// Hydrate description, download count, gallery images, and files from `ProfilePage` in one request.
@@ -617,7 +639,8 @@ pub fn GameBananaClient.profile_hydration(
     remote_id: str,
     kind: SubmissionKind,
 ) -> ProfileHydration needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
-    let url: str = "${client.base}/${kind.api_model()}/${encode_segment(remote_id)}/ProfilePage"
+    let valid_id: str = validate_gb_id(remote_id)?
+    let url: str = "${client.base}/${kind.api_model()}/$valid_id/ProfilePage"
     let reply: HttpReply = http_get_bounded(url, [], .None, GB_BODY_LIMIT, client.allow_http)?
     parse_gb_profile_hydration_bytes(reply.body.view_of())?
 }

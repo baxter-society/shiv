@@ -381,7 +381,12 @@ static int32_t open_subdir_at_nofollow(int root_fd, const char *rel, bool create
         int next = openat(cur, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         close(cur);
         if (next < 0) {
-            return (errno == ELOOP) ? SHIV_ERR_FORBIDDEN_TYPE : SHIV_ERR_IO;
+            if (errno == ELOOP) return SHIV_ERR_FORBIDDEN_TYPE;
+            struct stat lst;
+            if (errno == ENOTDIR && fstatat(cur, seg, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode)) {
+                return SHIV_ERR_FORBIDDEN_TYPE;
+            }
+            return SHIV_ERR_IO;
         }
         cur = next;
         p = slash ? slash + 1u : p + slen;
@@ -630,16 +635,24 @@ int32_t shiv_plat_archive_extract_all_file(
     char *cdst = shiv_plat_i_cstr(dst_dir, dst_len, SHIV_MAX_PATH_BYTES);
     if (!cpath || !cdst) { free(cpath); free(cdst); return SHIV_ERR_INVALID_ARG; }
 
+    struct stat dst_st;
+    if (lstat(cdst, &dst_st) == 0 && (S_ISLNK(dst_st.st_mode) || !S_ISDIR(dst_st.st_mode))) {
+        free(cpath); free(cdst);
+        return SHIV_ERR_FORBIDDEN_TYPE;
+    }
     int32_t rc = ensure_dir_basic(cdst);
     if (rc != SHIV_OK) { free(cpath); free(cdst); return rc; }
 
     int root_fd = open(cdst, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    free(cdst);
     if (root_fd < 0) {
-        rc = (errno == ELOOP) ? SHIV_ERR_FORBIDDEN_TYPE : SHIV_ERR_IO;
+        int err = errno;
+        struct stat lst;
+        bool is_link = (err == ELOOP) || (err == ENOTDIR && lstat(cdst, &lst) == 0 && S_ISLNK(lst.st_mode));
+        free(cdst);
         free(cpath);
-        return rc;
+        return is_link ? SHIV_ERR_FORBIDDEN_TYPE : SHIV_ERR_IO;
     }
+    free(cdst);
 
     int afd = open_archive_regular_fd(cpath, &rc);
     free(cpath);

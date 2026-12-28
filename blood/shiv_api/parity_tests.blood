@@ -1,0 +1,355 @@
+/// Rust-parity tests for `shiv_api` covering query edge cases, GameBanana v11 rules,
+/// native `dmm-source` trust boundaries, GitHub semver/origins, and HTTP/crypto bounds.
+namespace shiv_api
+
+priv fn make_mod(
+    id: str,
+    name: str,
+    author: Option<str>,
+    author_id: Option<str>,
+    desc: Option<str>,
+    cat: Option<str>,
+    hero: Option<str>,
+    likes: u64,
+    downloads: u64,
+    added: Option<str>,
+    updated: Option<str>,
+    files_updated: Option<str>,
+) -> ModDto {
+    ModDto {
+        remote_id: id.clone(),
+        id: id.clone(),
+        name: name.clone(),
+        description: desc.clone(),
+        category: cat.clone(),
+        author: author.clone(),
+        mod_author_id: author_id.clone(),
+        hero: hero.clone(),
+        likes,
+        download_count: downloads,
+        downloadable: true,
+        remote_added_at: added.clone(),
+        remote_updated_at: updated.clone(),
+        files_updated_at: files_updated.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. CatalogIndex filtering, sorting, paging, and year overflow safety
+// ---------------------------------------------------------------------------
+
+test "CatalogIndex filters by author, heroes, category, search, and sorts all 5 keys" {
+    let mods: Vec<ModDto> = [
+        make_mod("1", "Alpha Blade", .Some("Alice"), .Some("u1"), .Some("neon sword"), .Some("Skins"), .Some("Shiv"), 10u64, 500u64, .Some("2026-01-01T00:00:00Z"), .None, .Some("2026-03-01T00:00:00Z")),
+        make_mod("2", "zeta hud", .Some("Bob"), .Some("u2"), .Some("clean interface"), .Some("HUD"), .Some("Haze"), 90u64, 100u64, .Some("2026-02-01T00:00:00Z"), .Some("2026-02-15T00:00:00Z"), .None),
+        make_mod("3", "Beta Voice", .Some("Carol"), .Some("u3"), .Some("custom audio"), .Some("Sounds"), .Some("Abrams"), 40u64, 900u64, .None, .None, .None),
+        make_mod("4", "Gamma Far Future", .Some("Alice"), .Some("u1"), .Some("year 9999 safe"), .Some("Skins"), .Some("shiv"), 5u64, 50u64, .Some("9999-12-31T23:59:59Z"), .Some("9999-12-31T23:59:59Z"), .None),
+    ]
+
+    let idx = CatalogIndex.build(mods.view_of())
+    assert idx.query_indices(ModQuery { author_id: .Some("u1"), sort: .Name }) == [0u32, 3u32]
+    assert idx.query_indices(ModQuery { author_id: .Some("missing") }).is_empty()
+    assert idx.query_indices(ModQuery { heroes: ["SHIV", "abrams"], sort: .MostDownloaded }) == [2u32, 0u32, 3u32]
+    assert idx.query_indices(ModQuery { heroes: ["unknown"] }).is_empty()
+    assert idx.query_indices(ModQuery { category: .Some("skins"), sort: .MostLiked }) == [0u32, 3u32]
+    assert idx.query_indices(ModQuery { search: .Some("NEON SWORD") }) == [0u32]
+    assert idx.query_indices(ModQuery { search: .Some("carol") }) == [2u32]
+    assert idx.query_indices(ModQuery { search: .Some("ZETA") }) == [1u32]
+
+    // Updated falls back to files_updated_at and missing sorts last.
+    let by_upd = idx.query_indices(ModQuery { sort: .Updated })
+    assert by_upd[0] == 3u32
+    assert by_upd[1] == 0u32
+    assert by_upd[2] == 1u32
+    assert by_upd[3] == 2u32
+
+    assert idx.query_indices(ModQuery { sort: .MostDownloaded }) == [2u32, 0u32, 1u32, 3u32]
+    assert idx.query_indices(ModQuery { sort: .MostLiked }) == [1u32, 2u32, 0u32, 3u32]
+    assert idx.query_indices(ModQuery { sort: .Name }) == [0u32, 2u32, 3u32, 1u32]
+    assert idx.query_indices(ModQuery { sort: .Newest }) == [3u32, 1u32, 0u32, 2u32]
+
+    // Paging bounds: page_size 0 treated as 1; out-of-range returns empty items with valid total.
+    let p0 = apply_query(mods.view_of(), ModQuery { sort: .Name, page: 0u64, page_size: 0u64 })
+    assert p0.total == 4u64
+    assert p0.page_count == 4u64
+    assert p0.items.len() == 1u64
+    assert p0.items[0].id == "1"
+
+    let past = apply_query(mods.view_of(), ModQuery { page: 9u64, page_size: 2u64 })
+    assert past.total == 4u64
+    assert past.page_count == 2u64
+    assert past.items.is_empty()
+
+    let empty_page = apply_query([], ModQuery {})
+    assert empty_page.total == 0u64
+    assert empty_page.page_count == 1u64
+    assert empty_page.items.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 2. GameBanana parsing, archiving, sorting, comments, changelog, ID validation
+// ---------------------------------------------------------------------------
+
+test "GameBanana files skip archived and sort newest first" {
+    let json = """
+    {"_aFiles":[
+        {"_sFile":"old.zip","_nFilesize":100,"_tsDateAdded":1000,"_sDownloadUrl":"https://gamebanana.com/dl/1"},
+        {"_sFile":"archived.zip","_nFilesize":200,"_tsDateAdded":9000,"_bIsArchived":true,"_sDownloadUrl":"https://gamebanana.com/dl/2"},
+        {"_sFile":"new.zip","_nFilesize":300,"_tsDateAdded":5000,"_sDownloadUrl":"https://gamebanana.com/dl/3"}
+    ]}
+    """
+    let files = parse_gb_files_bytes(std.bytes.of_str(json).view_of())?
+    assert files.len() == 2u64
+    assert files[0].name == "new.zip"
+    assert files[1].name == "old.zip"
+}
+
+test "GameBanana comments skip trashed, hide disabled, and reject non-hidden error codes" {
+    let ok_json = """
+    {"_aMetadata":{"_nRecordCount":2,"_bIsComplete":true},"_aRecords":[
+        {"_aPoster":{"_sName":"Keep"},"_tsDateAdded":10,"_sText":"hi"},
+        {"_aPoster":{"_sName":"Trash"},"_bIsTrashed":true,"_sText":"bye"}
+    ]}
+    """
+    let parsed = parse_gb_comments_bytes(std.bytes.of_str(ok_json).view_of())?
+    match parsed {
+        .Page { page } => {
+            assert page.items.len() == 1u64
+            assert page.items[0].author == "Keep"
+        },
+        .Hidden => assert false,
+    }
+
+    let hidden = parse_gb_comments_bytes(std.bytes.of_str("{\"_sErrorCode\":\"FORBIDDEN\"}").view_of())?
+    assert hidden is .Hidden
+
+    let err_res = try {
+        parse_gb_comments_bytes(std.bytes.of_str("{\"_sErrorCode\":\"RATE_LIMITED\"}").view_of())?
+    }
+    assert err_res is .Err(.Parse { .. })
+}
+
+test "GameBanana changelog skips trashed/private and reads change lists" {
+    let json = """
+    {"_aMetadata":{"_nRecordCount":3,"_bIsComplete":true},"_aRecords":[
+        {"_sName":"v2","_sVersion":"2.0","_aChangeLog":[{"cat":"Bugfix","text":"Fixed crash"}]},
+        {"_sName":"old-trashed","_bIsTrashed":true},
+        {"_sName":"draft","_bIsPrivate":true}
+    ]}
+    """
+    let page = parse_gb_changelog_bytes(std.bytes.of_str(json).view_of())?
+    assert page.items.len() == 1u64
+    assert page.items[0].version == .Some("2.0")
+    assert page.items[0].changes.len() == 1u64
+    assert page.items[0].changes[0].category == "Bugfix"
+}
+
+test "GameBanana collection supports _aSubmissions and nested _aItem, and feed rejects errors" {
+    let col_json = """
+    {"_sName":"Pack","_aSubmissions":[
+        {"_aItem":{"_idRow":77,"_sName":"Nested","_sModelName":"Sound","_sProfileUrl":"https://gamebanana.com/sounds/77"}}
+    ]}
+    """
+    let col = parse_gb_collection_bytes("9", std.bytes.of_str(col_json).view_of())?
+    assert col.items.len() == 1u64
+    assert col.items[0].id == "77"
+    assert col.items[0].model_name == "Sound"
+
+    let bad_feed = try {
+        parse_gb_feed_page_bytes(std.bytes.of_str("{\"_sErrorMessage\":\"boom\"}").view_of(), false)?
+    }
+    assert bad_feed is .Err(.Parse { .. })
+
+    let summary_json = """
+    {"_sName":"Hidden Mod","_sInitialVisibility":"hide","_aFiles":[{"_sFile":"a.zip","_sDownloadUrl":"https://gamebanana.com/dl/1"}]}
+    """
+    let dto = parse_gb_mod_summary_bytes("42", .Wip, std.bytes.of_str(summary_json).view_of())?
+    assert dto.is_nsfw
+    assert dto.is_wip
+    assert dto.id == "gb-wip-42"
+
+    provide { std.sys.Host } {
+        let client = GameBananaClient.new("http://127.0.0.1:9", true)
+        assert (try client.files(.Mod, "abc")) is .Err(.Parse { .. })
+        assert (try client.changelog(.Mod, "12/34")) is .Err(.Parse { .. })
+        assert (try client.comments(.Mod, "")) is .Err(.Parse { .. })
+        assert (try client.collection("1;drop")) is .Err(.Parse { .. })
+    }
+}
+
+test "parse_one_click_uri accepts all 6 schemes and rejects unsafe inputs" {
+    assert parse_one_click_uri("deadlock-mod-manager:https://gamebanana.com/dl/1,Mod,42") is .Some(_)
+    assert parse_one_click_uri("deadlock-modmanager://https://gamebanana.com/dl/1,Mod,42") is .Some(_)
+    assert parse_one_click_uri("dlmm:https://gamebanana.com/dl/1,Sound,42") is .Some(_)
+    assert parse_one_click_uri("grimoire:https://gamebanana.com/dl/1,Wip,42") is .Some(_)
+    assert parse_one_click_uri("gb1click:https://gamebanana.com/dl/1,Mod,42") is .Some(_)
+    assert parse_one_click_uri("shiv://https://gamebanana.com/dl/1,Mod,42,7") is .Some(_)
+    assert parse_one_click_uri("dlmm:https://gamebanana.com/dl/1,Mod,notdigits") is .None
+    assert parse_one_click_uri("dlmm:https://gamebanana.com/dl/1,Mod,42 extra") is .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. Native dmm-source descriptor, catalog, hashes, and URL security invariants
+// ---------------------------------------------------------------------------
+
+test "native descriptor rejects wrong format, protocol, gameId, and empty origins" {
+    let url = "https://mods.example/dmm-source.json"
+    let cases: Vec<str> = [
+        "{\"format\":\"other\",\"protocolVersion\":\"1.0\",\"sourceId\":\"s\",\"name\":\"S\",\"gameId\":\"deadlock\",\"catalog\":{\"kind\":\"static\",\"indexUrl\":\"./c.json\"},\"networkOrigins\":{\"api\":[\"https://mods.example\"],\"downloads\":[\"https://mods.example\"]}}",
+        "{\"format\":\"dmm-source\",\"protocolVersion\":\"2.0\",\"sourceId\":\"s\",\"name\":\"S\",\"gameId\":\"deadlock\",\"catalog\":{\"kind\":\"static\",\"indexUrl\":\"./c.json\"},\"networkOrigins\":{\"api\":[\"https://mods.example\"],\"downloads\":[\"https://mods.example\"]}}",
+        "{\"format\":\"dmm-source\",\"protocolVersion\":\"1.0\",\"sourceId\":\"s\",\"name\":\"S\",\"gameId\":\"cs2\",\"catalog\":{\"kind\":\"static\",\"indexUrl\":\"./c.json\"},\"networkOrigins\":{\"api\":[\"https://mods.example\"],\"downloads\":[\"https://mods.example\"]}}",
+        "{\"format\":\"dmm-source\",\"protocolVersion\":\"1.0\",\"sourceId\":\"s\",\"name\":\"S\",\"gameId\":\"deadlock\",\"catalog\":{\"kind\":\"static\",\"indexUrl\":\"./c.json\"},\"networkOrigins\":{\"api\":[\"https://mods.example\"],\"downloads\":[]}}",
+        "{\"format\":\"dmm-source\",\"protocolVersion\":\"1.0\",\"sourceId\":\"s\",\"name\":\"S\",\"gameId\":\"deadlock\",\"catalog\":{\"kind\":\"static\",\"indexUrl\":\"./c.json\"},\"networkOrigins\":{\"api\":[\"http://evil.example\"],\"downloads\":[\"https://mods.example\"]}}",
+    ]
+    for c in cases {
+        let r = try { parse_source_descriptor_bytes(url, std.bytes.of_str(c).view_of())? }
+        assert r.is_err()
+    }
+}
+
+test "native catalog supports nested download/hashes, rejects release+releaseUrl and unsafe artifacts" {
+    let desc_json = """
+    {
+        "format": "dmm-source",
+        "protocolVersion": "1.0",
+        "sourceId": "inline-src",
+        "name": "Inline",
+        "gameId": "deadlock",
+        "catalog": {
+            "kind": "static",
+            "indexUrl": "https://mods.example/catalog.json",
+            "releaseHistoryUrlTemplate": "https://mods.example/mods/{id}/releases.json"
+        },
+        "networkOrigins": {
+            "api": ["https://mods.example"],
+            "downloads": ["https://dl.example"],
+            "media": ["https://media.example"]
+        }
+    }
+    """
+    let src = parse_source_descriptor_bytes("https://mods.example/dmm-source.json", std.bytes.of_str(desc_json).view_of())?
+    let page_json = """
+    {
+        "snapshotId": "s1",
+        "items": [
+            {
+                "id": "good-mod",
+                "title": "Good",
+                "availability": "available",
+                "descriptionFormat": "markdown",
+                "release": {
+                    "id": "r1",
+                    "contentRevision": "rev1",
+                    "artifacts": [{
+                        "id": "a1",
+                        "filename": "good.vpk",
+                        "download": {"url": "https://dl.example/good.vpk"},
+                        "hashes": {"md5": "D41D8CD98F00B204E9800998ECF8427E"}
+                    }]
+                }
+            },
+            {
+                "id": "both-mod",
+                "title": "Both",
+                "availability": "available",
+                "releaseUrl": "https://mods.example/r.json",
+                "release": {"id": "r2", "contentRevision": "rev2", "artifacts": []}
+            },
+            {
+                "id": "evil-origin",
+                "title": "Evil Origin",
+                "availability": "available",
+                "release": {
+                    "id": "r3",
+                    "contentRevision": "rev3",
+                    "artifacts": [{"id": "a3", "filename": "x.vpk", "download": {"url": "https://evil.example/x.vpk"}}]
+                }
+            },
+            {
+                "id": "evil-name",
+                "title": "Evil Name",
+                "availability": "available",
+                "release": {
+                    "id": "r4",
+                    "contentRevision": "rev4",
+                    "artifacts": [{"id": "a4", "filename": "../../escape.vpk", "download": {"url": "https://dl.example/x.vpk"}}]
+                }
+            }
+        ]
+    }
+    """
+    let (items, _) = parse_native_catalog_page(src, "https://mods.example/catalog.json", std.bytes.of_str(page_json).view_of())?
+    assert items.len() == 4u64
+    assert items[0].installable()
+    assert items[0].description_format == .Some("markdown")
+    assert items[0].release_history_url == .Some("https://mods.example/mods/good-mod/releases.json")
+    assert items[0].release.is_some()
+    let .Some(rel0) = items[0].release else { assert false; return }
+    assert rel0.artifacts[0].md5 == .Some("d41d8cd98f00b204e9800998ecf8427e")
+
+    assert !items[1].installable()
+    assert (items[1].problem ?? "").contains("both release and releaseUrl")
+    assert !items[2].installable()
+    assert (items[2].problem ?? "").contains("download origins")
+    assert !items[3].installable()
+    assert (items[3].problem ?? "").contains("unsafe file name")
+}
+
+test "is_trusted_share_download_url, resolve_url, origin_of, and is_safe_basename bounds" {
+    assert is_trusted_share_download_url("https://files.gamebanana.com/mods/skin.zip")
+    assert is_trusted_share_download_url("https://gamebanana.com/dl/123456")
+    assert is_trusted_share_download_url("https://cdn.deadlockmods.app/mods/abc.zip")
+    assert !is_trusted_share_download_url("http://files.gamebanana.com/mods/skin.zip")
+    assert !is_trusted_share_download_url("http://127.0.0.1:8080/mod.zip")
+    assert !is_trusted_share_download_url("https://gamebanana.com@evil.com/mod.zip")
+    assert !is_trusted_share_download_url("https://evil-gamebanana.com/mod.zip")
+    assert !is_trusted_share_download_url("https://evil.example/mod.zip")
+    assert !is_trusted_share_download_url("https://files.gamebanana.com/mod.zip\n")
+
+    let base = "https://mods.example.org/dmm/mods/example.json"
+    assert resolve_url(base, "../files/example.vpk") == "https://mods.example.org/dmm/files/example.vpk"
+    assert resolve_url(base, "/.well-known/other.json") == "https://mods.example.org/.well-known/other.json"
+    assert resolve_url("https://host/a/b/c.json", "d/e.json?v=1#top") == "https://host/a/b/d/e.json?v=1#top"
+    assert resolve_url(base, "./sub/./x.json") == "https://mods.example.org/dmm/mods/sub/x.json"
+
+    assert origin_of("https://[::1]:8443/x") == .Some("https://[::1]:8443")
+    assert origin_of("https://example.com:99999/x") == .None
+    assert origin_of("https://example.com:0/x") == .None
+
+    assert !is_safe_basename(" leading.vpk")
+    assert !is_safe_basename("trailing.vpk.")
+    assert !is_safe_basename("bad*name.vpk")
+    assert !is_safe_basename("bad?name.vpk")
+    assert !is_safe_basename("bad|name.vpk")
+    assert sanitize_header_token("abc\r\nX-Injected: 1") == .None
+    assert sanitize_header_token("  \"etag-1\"  ") == .Some("\"etag-1\"")
+}
+
+// ---------------------------------------------------------------------------
+// 4. GitHub releases semver, negative parsing, and redirect hop boundary
+// ---------------------------------------------------------------------------
+
+test "github release parsing handles missing body, rejects malformed, and compares semver" {
+    let minimal = parse_release_json("{\"tag_name\":\"v1.0.0\",\"assets\":[{\"name\":\"Shiv-1.0.0-x86_64.AppImage\",\"browser_download_url\":\"https://github.com/baxter-society/shiv/releases/download/v1.0.0/Shiv.AppImage\"}]}")?
+    assert minimal.notes == ""
+    assert minimal.select_asset_for_target("linux", "amd64").is_some()
+
+    assert (try parse_release_json("{\"assets\":[]}")) is .Err(.Parse { .. })
+    assert (try parse_release_json("{\"tag_name\":\"v1.0.0\"}")) is .Err(.Parse { .. })
+
+    assert tag_is_newer("v0.10.0", "0.9.0")
+    assert !tag_is_newer("v0.9.0", "0.10.0")
+    assert !tag_is_newer("v1.0.0-rc1", "0.9.0")
+    assert tag_is_at_least("1.2.3", "v1.2.3")
+    assert !tag_is_at_least("1.2.2", "v1.2.3")
+
+    // Exact redirect hop boundary: hop 4 succeeds, hop 5 fails (cap = 5).
+    assert (try validate_redirect_hop("https://a.test/1", "/2", 4u64, .None)) == .Ok("https://a.test/2")
+    assert (try validate_redirect_hop("https://a.test/1", "/2", 5u64, .None)) is .Err(.Network { .. })
+}
+
+test "crosshair decode rejects malformed local codes and ed25519 rejects bad base64/hex" {
+    assert (try decode_crosshair_local("not-a-code")) is .Err(.Parse { .. })
+    assert (try verify_ed25519_base64("!!!", std.bytes.of_str("m").view_of(), "!!!")) is .Err(_)
+    assert (try verify_ed25519_hex("zz", std.bytes.of_str("m").view_of(), "zz")) is .Err(_)
+}
