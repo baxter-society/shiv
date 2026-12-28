@@ -40,10 +40,12 @@ pub enum MediaCmd {
     Shutdown
 }
 
-/// True when `url` belongs to CompLock / `deadlockconfig.com` previews.
+/// True when `url` belongs to CompLock (`deadlockconfig.com` or GitHub Pages mirror) previews.
 pub fn is_complock_preview_url(url: str) -> bool {
     let low = shiv_core.ascii_lower(url)
-    low.contains("deadlockconfig.com") || low.starts_with("complock://")
+    low.contains("deadlockconfig.com")
+        || low.contains("baxter-society.github.io/complock")
+        || low.starts_with("complock://")
 }
 
 /// Mutable cache state owned exclusively by `media_worker`.
@@ -62,7 +64,8 @@ pub fn MediaState.new() -> MediaState {
     }
 }
 
-/// Download image bytes, retrying the full GameBanana screenshot URL when a `530-90_` variant 404s.
+/// Download image bytes, preferring the GitHub Pages mirror for CompLock `/docs/img/` assets
+/// and retrying the full GameBanana screenshot URL when a `530-90_` variant 404s.
 pub fn fetch_image_bytes_with_fallback(
     url: str,
     api_url: str,
@@ -70,6 +73,13 @@ pub fn fetch_image_bytes_with_fallback(
     max_bytes: u64,
 ) -> Result<(str, Vec<u8>), shiv_api.ApiError> needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let client = shiv_api.Client.new(api_url, allow_http)
+    if shiv_core.complock_mirror_media_url(url) is .Some(mirror_url) {
+        if worker_is_safe_http_url(mirror_url, allow_http) {
+            if (try client.download_bytes(mirror_url, max_bytes)) is .Ok(bytes) {
+                return .Ok((url.clone(), bytes))
+            }
+        }
+    }
     match (try client.download_bytes(url, max_bytes)) {
         .Ok(bytes) => .Ok((url.clone(), bytes))
         .Err(.Http { status: 404u16, url: failed_url }) => {
@@ -111,18 +121,21 @@ pub fn execute_media_cmd(
             match fetch_image_bytes_with_fallback(url, ctx.api_url, ctx.allow_http, shiv_app.THUMB_MAX_DOWNLOAD_BYTES) {
                 .Ok((_, raw)) => match state.thumbs.store_encoded(url, raw.view_of(), nsfw, now_ns) {
                     .Some(img) => emit(.ThumbDecoded { url, rgba: img.rgba, w: img.width, h: img.height, obscured: nsfw })
-                    .None => emit(.ErrorToast { context: "Thumbnail", detail: "failed to decode image bytes" })
+                    .None => {
+                        state.thumbs.record_failure(url, now_ns)
+                        emit(.ActivityAdded { level: .Warn, message: "Thumbnail decode failed: $url" })
+                    }
                 }
                 .Err(err) => {
                     state.thumbs.record_failure(url, now_ns)
-                    emit(.ErrorToast { context: "Thumbnail", detail: worker_format_api_error(err) })
+                    emit(.ActivityAdded { level: .Warn, message: "Thumbnail fetch failed ($url): ${worker_format_api_error(err)}" })
                 }
             }
             true
         }
         .FetchPreviewImage { url, max_w, max_h, fill } => {
             if !worker_is_safe_http_url(url, ctx.allow_http) {
-                emit(.ErrorToast { context: "Preview image", detail: "refused unsafe image URL" })
+                emit(.ActivityAdded { level: .Warn, message: "Refused unsafe preview URL: $url" })
                 return true
             }
             let now_ns = std.sys.Clock.now()
@@ -137,12 +150,12 @@ pub fn execute_media_cmd(
                     .Some(img) => emit(.PreviewImageDecoded { url, rgba: img.rgba, w: img.width, h: img.height })
                     .None => {
                         state.failed_previews.insert(url.clone(), now_ns)
-                        emit(.ErrorToast { context: "Preview image", detail: "failed to decode image bytes" })
+                        emit(.ActivityAdded { level: .Warn, message: "Preview decode failed: $url" })
                     }
                 }
                 .Err(err) => {
                     state.failed_previews.insert(url.clone(), now_ns)
-                    emit(.ErrorToast { context: "Preview image", detail: worker_format_api_error(err) })
+                    emit(.ActivityAdded { level: .Warn, message: "Preview fetch failed ($url): ${worker_format_api_error(err)}" })
                 }
             }
             true

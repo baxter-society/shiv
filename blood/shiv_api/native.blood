@@ -74,6 +74,7 @@ pub struct NativeListing {
     pub updated_at: Option<str> = .None,
     pub release: Option<NativeRelease> = .None,
     pub release_history_url: Option<str> = .None,
+    pub detail_url: Option<str> = .None,
     pub problem: Option<str> = .None,
 }
 
@@ -337,6 +338,110 @@ priv fn parse_release_value(
     }
 }
 
+priv fn parse_native_listing_value(
+    source: SourceDescriptor,
+    page_url: str,
+    item: view std.json.Value,
+) -> NativeListing fails { ApiError } {
+    let .Some(id) = item.get_view("id").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "catalog item has no id" }
+    }
+    if id.trim().is_empty() {
+        fail .Parse { detail: "catalog item has empty id" }
+    }
+    let avail: str = item.get_view("availability").and_then { move v => v.as_str() } ?? "unavailable"
+    let available: bool = avail == "available"
+    let removed: bool = avail == "removed"
+    let title: str = item.get_view("title").and_then { move v => v.as_str() } ?? id.clone()
+    let nsfw: Option<bool> = item.get_view("isNsfw").and_then { move v => v.as_bool() }
+    let desc: Option<str> = item.get_view("description").and_then { move v => v.as_str() }
+    let desc_fmt: Option<str> = item.get_view("descriptionFormat").and_then { move v => v.as_str() }
+    let homepage: Option<str> = item.get_view("homepageUrl").and_then { move v => v.as_str() }
+    let author: Option<str> = item.get_view("author").and_then { move v => v.as_str() }
+    let hero: Option<str> = item.get_view("hero").and_then { move v => v.as_str() }
+    let content_type: Option<str> = item.get_view("contentType").and_then { move v => v.as_str() }
+    let updated_at: Option<str> = item.get_view("updatedAt").and_then { move v => v.as_str() }
+    let tags: Vec<str> = []
+    if item.get_view("tags") is .Some(tarr) && tarr.is_array() {
+        for j in 0u64..tarr.len() {
+            let tag_opt: Option<str> = tarr.at_view(j).and_then { move v => v.as_str() }
+            if tag_opt is .Some(t) { tags.push(t) }
+        }
+    }
+    let images: Vec<str> = []
+    if item.get_view("images") is .Some(iarr) && iarr.is_array() {
+        for j in 0u64..iarr.len() {
+            if j >= 4u64 { break }
+            let href_opt: Option<str> = iarr.at_view(j).and_then { move v => v.as_str() }
+            if href_opt is .Some(href) {
+                let img_url: str = resolve_url(page_url, href)
+                if origin_allowed(img_url, source.media_origins.view_of()) {
+                    images.push(img_url)
+                }
+            }
+        }
+    }
+    let problem: Option<str> = .None
+    let has_rel_url: bool = item.get_view("releaseUrl").and_then { move v => v.as_str() }.is_some()
+    let release: Option<NativeRelease> = match item.get_view("release") {
+        .Some(rv) => {
+            if has_rel_url {
+                problem = .Some("listing $id declares both release and releaseUrl")
+                .None
+            } else {
+                match (try { parse_release_value(rv, page_url, source)? }) {
+                    .Ok(r) => .Some(r),
+                    .Err(e) => {
+                        problem = .Some(e.describe())
+                        .None
+                    },
+                }
+            }
+        },
+        .None => .None,
+    }
+    let raw_hist: Option<str> = item.get_view("releaseHistoryUrl").and_then { move v => v.as_str() }
+    let release_history_url: Option<str> = match raw_hist {
+        .Some(hu) if !hu.trim().is_empty() => {
+            let resolved: str = resolve_url(page_url, hu.trim())
+            if origin_allowed(resolved, source.api_origins.view_of()) { .Some(resolved) } else { .None }
+        },
+        _ => match source.release_history_url_template {
+            .Some(tmpl) if !tmpl.trim().is_empty() => {
+                let expanded: str = tmpl.replace("{id}", encode_segment(id))
+                let resolved: str = resolve_url(source.descriptor_url, expanded)
+                if origin_allowed(resolved, source.api_origins.view_of()) { .Some(resolved) } else { .None }
+            },
+            _ => .None,
+        },
+    }
+    let raw_detail: Option<str> = item.get_view("detailUrl").and_then { move v => v.as_str() }
+    let detail_url: Option<str> = match raw_detail {
+        .Some(du) if !du.trim().is_empty() => .Some(resolve_url(page_url, du.trim())),
+        _ => .None,
+    }
+    NativeListing {
+        id,
+        title,
+        available,
+        removed,
+        nsfw,
+        description: desc,
+        description_format: desc_fmt,
+        homepage_url: homepage,
+        author,
+        hero,
+        content_type,
+        tags,
+        images,
+        updated_at,
+        release,
+        release_history_url,
+        detail_url,
+        problem,
+    }
+}
+
 /// Parse one native static/API catalog page JSON into `(listings, next_url_or_cursor)`.
 pub fn parse_native_catalog_page(
     source: SourceDescriptor,
@@ -356,100 +461,11 @@ pub fn parse_native_catalog_page(
     let seen_ids: Set<str> = Set.new<str>()
     for i in 0u64..items_arr.len() {
         let .Some(item) = items_arr.at_view(i) else { continue }
-        let .Some(id) = item.get_view("id").and_then { move v => v.as_str() } else {
-            fail .Parse { detail: "catalog item has no id" }
+        let listing = parse_native_listing_value(source, page_url, item)?
+        if !seen_ids.insert(listing.id.clone()) {
+            fail .Parse { detail: "catalog lists ${listing.id} twice" }
         }
-        if id.trim().is_empty() {
-            fail .Parse { detail: "catalog item has empty id" }
-        }
-        if !seen_ids.insert(id.clone()) {
-            fail .Parse { detail: "catalog lists $id twice" }
-        }
-        let avail: str = item.get_view("availability").and_then { move v => v.as_str() } ?? "unavailable"
-        let available: bool = avail == "available"
-        let removed: bool = avail == "removed"
-        let title: str = item.get_view("title").and_then { move v => v.as_str() } ?? id.clone()
-        let nsfw: Option<bool> = item.get_view("isNsfw").and_then { move v => v.as_bool() }
-        let desc: Option<str> = item.get_view("description").and_then { move v => v.as_str() }
-        let desc_fmt: Option<str> = item.get_view("descriptionFormat").and_then { move v => v.as_str() }
-        let homepage: Option<str> = item.get_view("homepageUrl").and_then { move v => v.as_str() }
-        let author: Option<str> = item.get_view("author").and_then { move v => v.as_str() }
-        let hero: Option<str> = item.get_view("hero").and_then { move v => v.as_str() }
-        let content_type: Option<str> = item.get_view("contentType").and_then { move v => v.as_str() }
-        let updated_at: Option<str> = item.get_view("updatedAt").and_then { move v => v.as_str() }
-        let tags: Vec<str> = []
-        if item.get_view("tags") is .Some(tarr) && tarr.is_array() {
-            for j in 0u64..tarr.len() {
-                let tag_opt: Option<str> = tarr.at_view(j).and_then { move v => v.as_str() }
-                if tag_opt is .Some(t) { tags.push(t) }
-            }
-        }
-        let images: Vec<str> = []
-        if item.get_view("images") is .Some(iarr) && iarr.is_array() {
-            for j in 0u64..iarr.len() {
-                if j >= 4u64 { break }
-                let href_opt: Option<str> = iarr.at_view(j).and_then { move v => v.as_str() }
-                if href_opt is .Some(href) {
-                    let img_url: str = resolve_url(page_url, href)
-                    if origin_allowed(img_url, source.media_origins.view_of()) {
-                        images.push(img_url)
-                    }
-                }
-            }
-        }
-        let problem: Option<str> = .None
-        let has_rel_url: bool = item.get_view("releaseUrl").and_then { move v => v.as_str() }.is_some()
-        let release: Option<NativeRelease> = match item.get_view("release") {
-            .Some(rv) => {
-                if has_rel_url {
-                    problem = .Some("listing $id declares both release and releaseUrl")
-                    .None
-                } else {
-                    match (try { parse_release_value(rv, page_url, source)? }) {
-                        .Ok(r) => .Some(r),
-                        .Err(e) => {
-                            problem = .Some(e.describe())
-                            .None
-                        },
-                    }
-                }
-            },
-            .None => .None,
-        }
-        let raw_hist: Option<str> = item.get_view("releaseHistoryUrl").and_then { move v => v.as_str() }
-        let release_history_url: Option<str> = match raw_hist {
-            .Some(hu) if !hu.trim().is_empty() => {
-                let resolved: str = resolve_url(page_url, hu.trim())
-                if origin_allowed(resolved, source.api_origins.view_of()) { .Some(resolved) } else { .None }
-            },
-            _ => match source.release_history_url_template {
-                .Some(tmpl) if !tmpl.trim().is_empty() => {
-                    let expanded: str = tmpl.replace("{id}", encode_segment(id))
-                    let resolved: str = resolve_url(source.descriptor_url, expanded)
-                    if origin_allowed(resolved, source.api_origins.view_of()) { .Some(resolved) } else { .None }
-                },
-                _ => .None,
-            },
-        }
-        listings.push(NativeListing {
-            id,
-            title,
-            available,
-            removed,
-            nsfw,
-            description: desc,
-            description_format: desc_fmt,
-            homepage_url: homepage,
-            author,
-            hero,
-            content_type,
-            tags,
-            images,
-            updated_at,
-            release,
-            release_history_url,
-            problem,
-        })
+        listings.push(listing)
     }
     let next_raw: Option<str> = root.get_view("nextUrl").and_then { move v => v.as_str() }
     let next_url: Option<str> = match next_raw {
@@ -536,7 +552,46 @@ pub fn NativeSourceClient.fetch_catalog(
             if !seen_ids.insert(item.id.clone()) {
                 fail .Parse { detail: "catalog lists ${item.id} twice" }
             }
-            listings.push(item)
+            if item.detail_url is .Some(du) {
+                if !origin_allowed(du, source.api_origins.view_of()) {
+                    item.problem = .Some("detail URL outside API origins: $du")
+                    listings.push(item)
+                } else {
+                    match (try http_get_bounded(du, [], .Some(source.api_origins.clone()), NATIVE_JSON_LIMIT, client.allow_http)) {
+                        .Ok(dreply) => {
+                            let droot_res = try std.json.Value.parse_bytes(dreply.body.view_of())
+                            match droot_res {
+                                .Ok(droot) => {
+                                    match (try parse_native_listing_value(source, du, droot)) {
+                                        .Ok(detail) => {
+                                            if detail.id == item.id {
+                                                listings.push(detail)
+                                            } else {
+                                                item.problem = .Some("detail id '${detail.id}' does not match '${item.id}'")
+                                                listings.push(item)
+                                            }
+                                        }
+                                        .Err(e) => {
+                                            item.problem = .Some(e.describe())
+                                            listings.push(item)
+                                        }
+                                    }
+                                }
+                                .Err(_) => {
+                                    item.problem = .Some("invalid detail JSON")
+                                    listings.push(item)
+                                }
+                            }
+                        }
+                        .Err(e) => {
+                            item.problem = .Some(e.describe())
+                            listings.push(item)
+                        }
+                    }
+                }
+            } else {
+                listings.push(item)
+            }
         }
         next = next_opt
         continue()

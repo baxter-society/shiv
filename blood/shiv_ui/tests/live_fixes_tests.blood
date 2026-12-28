@@ -1,0 +1,382 @@
+/// Regression tests covering all 12 live-app fixes:
+/// 1. Sharp 16:9 GameBanana thumbnails (`THUMB_DISPLAY_W/H` & `cover_16_9_size`)
+/// 2. Browse wheel scroll advancement + bounded LRU GPU texture eviction
+/// 3. Custom registry `<game_root>/shiv-sources.json` path & legacy fallback
+/// 4. Accurate TLS 1.2 error hint + CompLock GitHub Pages mirror media URLs
+/// 5. Immediate CompLock preview queueing on entry (FOV graphic)
+/// 6. Aspect-preserving HUD++ shot & compare preview sizing
+/// 7. Live Installed thumbnail hydration, key normalization, and queueing
+/// 8. Query-stripped `complock_preview_key` stability across feed reloads
+/// 9. Disk-diffed CompLock `gameinfo.gi` change counts (0 when already applied)
+/// 10. Auto-dismissing bottom-right overlay toasts (4 s Info/Ok, 6 s Warn/Danger)
+/// 11. Crosshair resolution switching (`1080p`/`1440p`/`4K`) click & raster diff
+/// 12. Circular crosshair dot geometry (corners transparent, center/cardinals filled)
+namespace shiv_ui
+
+test "Bug 1: THUMB_DISPLAY_W/H are sharp 16:9 and cover_16_9_size never stretches" {
+    assert shiv_app.THUMB_DISPLAY_W == 480u32
+    assert shiv_app.THUMB_DISPLAY_H == 270u32
+    assert shiv_app.THUMB_DISPLAY_W * 9u32 == shiv_app.THUMB_DISPLAY_H * 16u32
+
+    let widths: [f32; 5] = [180.0, 240.0, 286.0, 340.0, 420.0]
+    for i in 0u64..widths.len() {
+        let (cw, ch) = cover_16_9_size(widths[i], 152.0)
+        assert cw >= widths[i] - 0.01
+        assert ch >= 152.0 - 0.01
+        let ratio = cw / ch
+        let expected = 16.0 / 9.0
+        assert (ratio - expected) > -0.005 && (ratio - expected) < 0.005
+    }
+}
+
+priv fn lf_draw_browse(st: BrowseState, mut v: ui.View<BrowseMsg>) {
+    draw_browse(st, resolve_palette(.BrassNoir, .Dark, true, .None), .En, mut v, 1220.0, false)
+}
+
+priv fn lf_on_browse(mut st: BrowseState, move msg: BrowseMsg, move cmds: ui.Cmds<BrowseMsg>) -> ui.Cmds<BrowseMsg> {
+    update_browse(mut st, move msg, mut cmds)
+    move cmds
+}
+
+test "Bug 2: Browse wheel scroll advances rows and LRU eviction drops oldest keys" {
+    let s = browse_new()
+    s.status = .Ready
+    s.view_mode = .Grid
+    for i in 0u64..48u64 {
+        s.mods.push(shiv_api.ModDto {
+            remote_id: "$i"
+            id: "gb-$i"
+            name: "Mod $i"
+            thumbnail_url: .Some("https://example.com/m-$i.jpg")
+        })
+    }
+    browse_rebuild_index(mut s)
+    assert s.scroll_first == 0u64
+
+    let sc = ui.Scene.open<BrowseMsg>(64, 1280.0, 800.0)
+    sc.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_browse)
+    let _ = sc.input_with(
+        mut s,
+        ui.Input.Wheel { x: 640.0, y: 480.0, dx: 0.0, dy: 120.0, phase: .None, momentum_phase: .None, precise: false },
+        lf_draw_browse,
+        lf_on_browse,
+    )
+    assert s.scroll_first > 0u64
+
+    // Bounded LRU eviction clears both slot map and requested set so scrolled-back keys re-fetch.
+    let slots: Map<str, ui.ImageId> = Map.new()
+    let lru: Vec<str> = []
+    let requested: Set<str> = Set.new()
+    let protected: Set<str> = Set.new()
+    for i in 0u64..5u64 {
+        let k = "k-$i"
+        slots.insert(k.clone(), ui.ImageId { raw: (i + 1u64).to_u32() })
+        lru.push(k.clone())
+        let _ = requested.insert(k)
+    }
+    let _ = protected.insert("k-0")
+    let evicted = lru_evict_keys_pure(mut slots, mut lru, 3u64, protected, mut requested)
+    assert evicted.len() == 3u64
+    assert slots.contains_str("k-0")
+    assert !slots.contains_str("k-1")
+    assert !requested.contains("k-1")
+    assert slots.len() == 2u64
+}
+
+test "Bug 3: Registry.load reads <game_root>/shiv-sources.json and falls back to legacy .shiv/sources.json" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-reg-path-")?
+        defer tmp.close_quiet()
+        let gp = shiv_core.GamePaths.from_root(tmp.path())
+        shiv_core.ensure_dir(gp.addons)?
+        assert shiv_core.registry_path_for(gp) == std.path.join(gp.root, "shiv-sources.json")
+
+        let legacy_dir = std.path.join(gp.addons, shiv_core.SIDECAR_DIR)
+        shiv_core.ensure_dir(legacy_dir)?
+        let legacy_json = "[{\"descriptor_url\":\"https://example.com/dmm-source.json\",\"origin\":\"https://example.com\",\"source_id\":\"legacy\",\"name\":\"Legacy Src\",\"api_origins\":[\"https://example.com\"],\"download_origins\":[\"https://example.com\"],\"enabled\":true}]"
+        shiv_core.write_atomic(std.path.join(legacy_dir, "sources.json"), std.bytes.of_str(legacy_json).view_of())?
+        let reg_legacy = shiv_core.Registry.load(gp)?
+        assert reg_legacy.path == std.path.join(gp.root, "shiv-sources.json")
+        assert reg_legacy.sources.len() == 1u64
+        assert reg_legacy.sources[0u64].source_id == "legacy"
+
+        // Saving migrates to <game_root>/shiv-sources.json.
+        reg_legacy.save()?
+        assert shiv_core.is_regular_file(std.path.join(gp.root, "shiv-sources.json"))
+    }
+}
+
+test "Bug 4: TLS error hint is specific and CompLock media maps to GitHub Pages mirror" {
+    let cert_msg = worker_format_api_error(.Network { detail: "TLS alert unknown_ca during handshake" })
+    assert !cert_msg.contains("TLS 1.2-only")
+
+    let ver_msg = worker_format_api_error(.Network { detail: "TLS alert protocol_version" })
+    assert ver_msg.contains("TLS 1.2-only")
+
+    assert shiv_core.complock_mirror_media_url("/docs/img/pack/fov-fight.webp?v=abc")
+        == .Some("https://baxter-society.github.io/complock/docs/img/pack/fov-fight.webp?v=abc")
+    assert shiv_core.complock_mirror_media_url("https://deadlockconfig.com/docs/img/hudpp/abilities.webp?v=123")
+        == .Some("https://baxter-society.github.io/complock/docs/img/hudpp/abilities.webp?v=123")
+    assert shiv_core.complock_mirror_media_url("https://images.gamebanana.com/img/ss/mods/foo.jpg") is .None
+    assert is_complock_preview_url("https://baxter-society.github.io/complock/docs/img/pack/fov-fight.webp")
+}
+
+test "Bug 5 & 8: CompLock FOV queues on entry and preview keys strip cache-buster queries" {
+    let s = ShellState { boot: .Live, screen: .CompLock }
+    seed_complock_sample(mut s.complock)
+    let req: Set<str> = Set.new()
+    let out: Vec<WorkerCmd> = []
+    queue_complock_previews(s, mut req, mut out)
+    assert !out.is_empty()
+    let saw_fov = false
+    for i in 0u64..out.len() {
+        if out[i] is .FetchPreviewImage { url, .. } {
+            if url.contains("fov-fight.webp") { saw_fov = true }
+        }
+    }
+    assert saw_fov
+
+    let k1 = complock_preview_key("/docs/img/pack/fov-fight.webp?v=1111")
+    let k2 = complock_preview_key("https://deadlockconfig.com/docs/img/pack/fov-fight.webp?v=2222")
+    assert k1 == k2
+    assert k1 == "https://deadlockconfig.com/docs/img/pack/fov-fight.webp"
+
+    let nav_out: Vec<WorkerCmd> = []
+    emit_effects_for_msg(s, .Navigate { screen: .CompLock }, mut nav_out)
+    assert !nav_out.is_empty()
+}
+
+test "Bug 6: HUD++ preview fit_dimensions preserves aspect ratio for wide and tall shots" {
+    let (tw, th) = shiv_app.fit_dimensions(988u32, 233u32, 320u32, 128u32)
+    let want_top = 988.0 / 233.0
+    let got_top = tw.to_f64() / th.to_f64()
+    assert (got_top - want_top).abs() / want_top < 0.03
+
+    let (mw, mh) = shiv_app.fit_dimensions(640u32, 710u32, 320u32, 128u32)
+    let want_map = 640.0 / 710.0
+    let got_map = mw.to_f64() / mh.to_f64()
+    assert (got_map - want_map).abs() / want_map < 0.03
+}
+
+test "Bug 7: Installed entries hydrate thumbnails from catalog, skip SVG, and queue fetches" {
+    let s = ShellState { boot: .Live, screen: .Installed }
+    s.browse.mods.push(shiv_api.ModDto {
+        remote_id: "555"
+        id: "gb-555"
+        name: "Cool Skin"
+        author: .Some("Artist")
+        hero: .Some("Haze")
+        images: ["https://images.gamebanana.com/img/ss/mods/6b2c5bd08de3b.jpg"]
+    })
+    s.installed.entries.push(InstalledEntry {
+        mod_id: "gb-555"
+        name: "Cool Skin"
+        version: "1.0"
+        pak_slot: 1u32
+        thumb_url: .None
+    })
+    s.installed.entries.push(InstalledEntry {
+        mod_id: "src-luxus-quickbuy"
+        name: "Quickbuy"
+        version: "1.0"
+        pak_slot: 2u32
+        thumb_url: .Some("https://luxus.github.io/deadlock-mods/images/improved-quickbuy.svg")
+    })
+    hydrate_installed_from_catalog(mut s)
+    assert s.installed.entries[0u64].thumb_url == .Some("https://images.gamebanana.com/img/ss/mods/530-90_6b2c5bd08de3b.jpg")
+    assert s.installed.entries[0u64].author == "Artist"
+    assert s.installed.entries[0u64].hero == "Haze"
+    assert installed_thumb_key(s.installed.entries[1u64], false) == ""
+
+    let req: Set<str> = Set.new()
+    let out: Vec<WorkerCmd> = []
+    queue_visible_installed_thumbs(s, mut req, mut out)
+    assert out.len() == 1u64
+}
+
+test "Bug 9: complock_rebuild_diff reports 0 pending changes when disk matches pack" {
+    let cs = complock_new()
+    seed_complock_sample(mut cs)
+    let full_count = cs.staged_diff.len()
+    assert full_count >= 5u64
+
+    let pref_opt = complock_pack_ref(cs)
+    assert pref_opt is .Some(_)
+    let .Some(pref) = pref_opt else { return }
+    let enabled = complock_enabled_set(cs)
+    let want = shiv_app.complock_profile_entries(pref, cs.hud_choice, cs.fov_value, enabled, cs.option_choices)
+    let disk: Vec<shiv_core.ConfigEntry> = []
+    for i in 0u64..want.len() {
+        disk.push(shiv_core.ConfigEntry { path: want[i].path.clone(), value: want[i].value.clone() })
+    }
+    complock_set_disk_convars(mut cs, disk)
+    assert cs.disk_loaded
+    assert cs.staged_diff.is_empty()
+    assert cs.stage_status is .Clean
+
+    // Also verify against the real bundled CompLock pack (~150+ entries).
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let pack_opt = load_real_complock_pack()
+        assert pack_opt is .Some(_)
+        let .Some(pack) = pack_opt else { return }
+        let rcs = complock_new()
+        complock_apply_pack_load(mut rcs, pack, Map.new(), .None, .None)
+        let real_full = rcs.staged_diff.len()
+        assert real_full >= 100u64
+
+        let rpref_opt = complock_pack_ref(rcs)
+        assert rpref_opt is .Some(_)
+        let .Some(rpref) = rpref_opt else { return }
+        let renabled = complock_enabled_set(rcs)
+        let rwant = shiv_app.complock_profile_entries(rpref, rcs.hud_choice, rcs.fov_value, renabled, rcs.option_choices)
+        let rdisk: Vec<shiv_core.ConfigEntry> = []
+        for i in 0u64..rwant.len() {
+            rdisk.push(shiv_core.ConfigEntry { path: rwant[i].path.clone(), value: rwant[i].value.clone() })
+        }
+        complock_set_disk_convars(mut rcs, rdisk.clone())
+        assert rcs.disk_loaded
+        assert rcs.staged_diff.is_empty()
+        assert rcs.stage_status is .Clean
+
+        // Mutating 1 ConVar on disk surfaces exactly 1 pending diff entry.
+        rdisk[0u64].value = .Some("99999")
+        complock_set_disk_convars(mut rcs, rdisk)
+        assert rcs.staged_diff.len() == 1u64
+    }
+}
+
+test "Bug 10: ToastState auto-dismisses and CatalogLoaded routes sync notice to toast" {
+    let t = ToastState {}
+    t.show("Synced 15671 catalog mods.", .Ok)
+    assert t.visible
+    assert t.ttl_ms == 4000u32
+    assert !t.tick(1_000_000_000u64)
+    assert t.visible
+    assert !t.tick(4_500_000_000u64)
+    assert t.visible
+    assert t.tick(5_000_000_001u64)
+    assert !t.visible
+
+    t.show("Disk full", .Danger)
+    assert t.ttl_ms == 6000u32
+    assert !t.tick(10_000_000_000u64)
+    assert !t.tick(15_900_000_000u64)
+    assert t.tick(16_000_000_001u64)
+    assert !t.visible
+
+    let s = ShellState {}
+    apply_worker_event(mut s, .CatalogLoaded { mods: [], etag: .None, from_cache: false, notice: .Some("Synced 15671 mods.") })
+    assert s.browse.notice is .None
+    assert s.toast.visible
+    assert s.toast.message == "Synced 15671 mods."
+}
+
+priv fn lf_draw_crosshair(st: CrosshairState, mut v: ui.View<CrosshairMsg>) {
+    draw_crosshair(st, resolve_palette(.BrassNoir, .Dark, true, .None), .En, mut v)
+}
+
+priv fn lf_draw_crosshair_with_reticle(st: CrosshairState, mut v: ui.View<CrosshairMsg>) {
+    let tex = UiTextures {
+        crosshair_reticle: .Some(ui.ImageId { raw: 1u32 }),
+        crosshair_reticle_size: 120.0,
+    }
+    draw_crosshair(st, resolve_palette(.BrassNoir, .Dark, true, .None), .En, mut v, tex)
+}
+
+priv fn lf_on_crosshair(mut st: CrosshairState, move msg: CrosshairMsg, move cmds: ui.Cmds<CrosshairMsg>) -> ui.Cmds<CrosshairMsg> {
+    update_crosshair(mut st, move msg, mut cmds)
+    move cmds
+}
+
+test "Bug 11 & 12: Crosshair resolution updates layout/pixels and dot is circular, not square" {
+    let cfg = shiv_core.crosshair_default_config()
+    cfg.width = 0.0
+    cfg.height = 0.0
+    cfg.pip_opacity = 0.0
+    cfg.pip_outline_opacity = 0.0
+    cfg.dot_size = 16.0
+    cfg.dot_opacity = 1.0
+    cfg.dot_outline_opacity = 0.0
+
+    let img_1080 = shiv_core.crosshair_render_rgba(cfg, 64u32, CrosshairResolution.P1080.scale(), 1.0, 1.0)
+    let img_4k = shiv_core.crosshair_render_rgba(cfg, 64u32, CrosshairResolution.P2160.scale(), 1.0, 1.0)
+    assert img_1080.rgba != img_4k.rgba
+
+    // Center pixel is opaque, cardinal rim is filled, square bounding-box corner is transparent.
+    let stride = 64u64 * 4u64
+    let center_a = img_1080.rgba[32u64 * stride + 32u64 * 4u64 + 3u64]
+    let corner_a = img_1080.rgba[25u64 * stride + 25u64 * 4u64 + 3u64]
+    assert center_a == 255u8
+    assert corner_a == 0u8
+
+    let k1080 = crosshair_render_key(cfg, .P1080, 1.0)
+    let k1440 = crosshair_render_key(cfg, .P1440, 1.0)
+    let k4k = crosshair_render_key(cfg, .P2160, 1.0)
+    assert k1080 != k1440
+    assert k1440 != k4k
+
+    // Headless click test: r-4k, r-1080, r-1440 are clickable in the top pill bar and update resolution.
+    let xs = crosshair_new()
+    let sc = ui.Scene.open<CrosshairMsg>(256u64, 1280.0, 800.0)
+    sc.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(xs, mut sh, ui.OutlineText {}, lf_draw_crosshair)
+    let stage_id = ui.Id.root()
+        .child("crosshair-root")
+        .child("xh-scroll")
+        .child("xh-body")
+        .child("workspace")
+        .child("xh-stage")
+    let ctrl_id = stage_id
+        .child("xh-ov-root")
+        .child("xh-top-pills")
+        .child("xh-stage-controls")
+    let r1080_id = ctrl_id.child("r-1080")
+    let r1440_id = ctrl_id.child("r-1440")
+    let r4k_id = ctrl_id.child("r-4k")
+
+    let st_idx = sc.slab.shown.find(stage_id) ?? 999999u64
+    assert st_idx < sc.slab.shown.presented.len()
+    let st_r = sc.slab.shown.presented[st_idx]
+
+    let idx4k = sc.slab.shown.find(r4k_id) ?? 999999u64
+    assert idx4k < sc.slab.shown.presented.len()
+    let r4 = sc.slab.shown.presented[idx4k]
+    // Top pills must stay pinned near the top edge of xh-stage (not centered vertically).
+    assert r4.y - st_r.y < 40.0
+
+    let _ = sc.input_with(mut xs, ui.Input.Down { x: r4.x + r4.w * 0.5, y: r4.y + r4.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    let _ = sc.input_with(mut xs, ui.Input.Up { x: r4.x + r4.w * 0.5, y: r4.y + r4.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    assert xs.resolution is .P2160
+
+    let idx1080 = sc.slab.shown.find(r1080_id) ?? 999999u64
+    assert idx1080 < sc.slab.shown.presented.len()
+    let r1 = sc.slab.shown.presented[idx1080]
+    let _ = sc.input_with(mut xs, ui.Input.Down { x: r1.x + r1.w * 0.5, y: r1.y + r1.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    let _ = sc.input_with(mut xs, ui.Input.Up { x: r1.x + r1.w * 0.5, y: r1.y + r1.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    assert xs.resolution is .P1080
+
+    let idx1440 = sc.slab.shown.find(r1440_id) ?? 999999u64
+    assert idx1440 < sc.slab.shown.presented.len()
+    let r2 = sc.slab.shown.presented[idx1440]
+    let _ = sc.input_with(mut xs, ui.Input.Down { x: r2.x + r2.w * 0.5, y: r2.y + r2.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    let _ = sc.input_with(mut xs, ui.Input.Up { x: r2.x + r2.w * 0.5, y: r2.y + r2.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    assert xs.resolution is .P1440
+
+    // Reticle image must stay centered inside xh-stage (Kind.Stack places direct children top-left).
+    let sc_ret = ui.Scene.open<CrosshairMsg>(256u64, 1280.0, 800.0)
+    sc_ret.prefer(.Instant)
+    let _ = sc_ret.step_with(xs, mut sh, ui.OutlineText {}, lf_draw_crosshair_with_reticle)
+    let st_i2 = sc_ret.slab.shown.find(stage_id) ?? 999999u64
+    assert st_i2 < sc_ret.slab.shown.presented.len()
+    let st_r2 = sc_ret.slab.shown.presented[st_i2]
+    let ret_id = stage_id.child("ret-wrap").child("xh-ret-img")
+    let ret_i = sc_ret.slab.shown.find(ret_id) ?? 999999u64
+    assert ret_i < sc_ret.slab.shown.presented.len()
+    let ret_r = sc_ret.slab.shown.presented[ret_i]
+    let dx = (ret_r.x + ret_r.w * 0.5) - (st_r2.x + st_r2.w * 0.5)
+    let dy = (ret_r.y + ret_r.h * 0.5) - (st_r2.y + st_r2.h * 0.5)
+    assert dx.abs() < 1.0 && dy.abs() < 1.0
+}

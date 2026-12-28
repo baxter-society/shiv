@@ -325,22 +325,55 @@ pub fn exec_self_update(apply: bool, ctx: WorkerContext, emit: |move WorkerEvent
     }
 }
 
-pub fn merge_custom_registries(ctx: WorkerContext, mut mods: Vec<shiv_api.ModDto>) -> u64 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+/// Merge listings from enabled custom `dmm-source` registries into `mods`, deduplicating by `id`.
+/// Emits warning activity entries instead of silently dropping failing registries.
+pub fn merge_custom_registries(
+    ctx: WorkerContext,
+    mut mods: Vec<shiv_api.ModDto>,
+    emit: |move WorkerEvent| -> (),
+) -> u64 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let .Ok(paths) = worker_resolve_paths(ctx) else { return 0u64 }
-    let .Ok(reg) = (try shiv_core.Registry.load(paths)) else { return 0u64 }
+    let reg = match (try shiv_core.Registry.load(paths)) {
+        .Ok(r) => r
+        .Err(e) => {
+            emit(.ActivityAdded { level: .Warn, message: "Custom registries load failed: ${e.message()}" })
+            return 0u64
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0u64..mods.len() {
+        let _ = seen.insert(mods[i].id.clone())
+    }
     let added = 0u64
     let nsc = shiv_api.NativeSourceClient.new(ctx.allow_http)
     for i in 0u64..reg.sources.len() {
         let src = reg.sources[i]
         if !src.enabled { continue }
-        let .Ok(desc) = (try nsc.fetch_descriptor(src.descriptor_url)) else { continue }
-        if (try desc.verify_origins()).is_err() { continue }
-        let .Ok(listings) = (try nsc.fetch_catalog(desc)) else { continue }
+        let desc = match (try nsc.fetch_descriptor(src.descriptor_url)) {
+            .Ok(d) => d
+            .Err(e) => {
+                emit(.ActivityAdded { level: .Warn, message: "Registry '${src.name}' descriptor failed: ${worker_format_api_error(e)}" })
+                continue
+            }
+        }
+        if (try desc.verify_origins()) is .Err(e) {
+            emit(.ActivityAdded { level: .Warn, message: "Registry '${src.name}' origin check failed: ${e.describe()}" })
+            continue
+        }
+        let listings = match (try nsc.fetch_catalog(desc)) {
+            .Ok(ls) => ls
+            .Err(e) => {
+                emit(.ActivityAdded { level: .Warn, message: "Registry '${src.name}' catalog failed: ${worker_format_api_error(e)}" })
+                continue
+            }
+        }
         for j in 0u64..listings.len() {
             let l = listings[j]
+            let mid = src.mod_id_of(l.id)
+            if !seen.insert(mid.clone()) { continue }
             mods.push(shiv_api.ModDto {
                 remote_id: l.id.clone()
-                id: src.mod_id_of(l.id)
+                id: mid
                 name: l.title.clone()
                 description: l.description.clone()
                 remote_url: l.homepage_url.clone()

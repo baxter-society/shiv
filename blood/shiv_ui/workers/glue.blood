@@ -533,7 +533,10 @@ pub fn emit_effects_studios(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                 let convars = complock_option_convars(s.complock, id, next_enable)
                 out.push(.ToggleCompLockOption { opt_id: id.clone(), enable: next_enable, convars })
             }
-            .ApplyStaged => out.push(.ApplyCompLock)
+            .ApplyStaged => {
+                let tokens = complock_stage_tokens(s.complock)
+                out.push(.ApplyCompLock { fov: s.complock.fov_value.clone(), options: tokens })
+            }
             .UpdatePack => out.push(.UpdateCompLockPack)
             .RestoreBackup => out.push(.RestoreCompLockBackup)
             .InstallOptionPak { opt_id } => {
@@ -557,7 +560,8 @@ pub fn emit_effects_studios(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                 let urls = complock_collect_preview_urls(s.complock)
                 for i in 0u64..urls.len() {
                     let u = urls[i]
-                    if !s.complock.preview_slots.contains_str(u) {
+                    let key = complock_preview_key(u)
+                    if !key.is_empty() && !s.complock.preview_slots.contains_str(key) {
                         out.push(.FetchPreviewImage { url: u.clone(), max_w: 1280u32, max_h: 720u32, fill: false })
                     }
                 }
@@ -685,11 +689,12 @@ pub fn queue_visible_browse_thumbs_window(
 ) {
     if !(s.screen is .Browse) || s.boot is .Sample { return }
     let cols = if s.browse.view_mode is .Grid { browse_grid_columns(s.stage_w) } else { 1u64 }
+    let win_rows = if s.browse.view_mode is .Grid { BROWSE_GRID_WINDOW_ROWS } else { BROWSE_LIST_WINDOW }
     let start = std.num.min<u64>(s.browse.scroll_first * cols, s.browse.filtered.len())
-    let limit = std.num.min<u64>(start + cols * 8u64, s.browse.filtered.len())
+    let limit = std.num.min<u64>(start + cols * win_rows, s.browse.filtered.len())
     let queued: u64 = 0u64
     for i in start..limit {
-        if queued >= 4u64 { break }
+        if queued >= 8u64 { break }
         let idx = s.browse.filtered[i]
         if idx >= s.browse.mods.len() { continue }
         let dto = s.browse.mods[idx]
@@ -705,6 +710,55 @@ pub fn queue_visible_browse_thumbs_window(
                 out.push(.FetchThumbnail { url: key, nsfw: dto.is_nsfw })
                 queued += 1u64
             }
+        }
+    }
+}
+
+/// Queue missing raster thumbnails for Installed entries while viewing the Installed screen.
+pub fn queue_visible_installed_thumbs(
+    s: ShellState,
+    mut requested: Set<str>,
+    mut out: Vec<WorkerCmd>,
+) {
+    if !(s.screen is .Installed) || s.boot is .Sample { return }
+    let queued: u64 = 0u64
+    for i in 0u64..s.installed.entries.len() {
+        if queued >= 8u64 { break }
+        let e = s.installed.entries[i]
+        let key = installed_thumb_key(e, false)
+        if !key.is_empty() {
+            let have_slot = if e.nsfw {
+                s.browse.obscured_thumb_slots.contains_str(key)
+            } else {
+                s.browse.thumb_slots.contains_str(key)
+            }
+            if !have_slot && !requested.contains(key) {
+                let _ = requested.insert(key.clone())
+                out.push(.FetchThumbnail { url: key, nsfw: e.nsfw })
+                queued += 1u64
+            }
+        }
+    }
+}
+
+/// Queue uncached CompLock preview images (`fov.src`, `hud.shots`, `opt.before`/`after`/`pics`)
+/// whenever the CompLock screen is active, deduplicated by query-stripped `complock_preview_key`.
+pub fn queue_complock_previews(
+    s: ShellState,
+    mut requested: Set<str>,
+    mut out: Vec<WorkerCmd>,
+) {
+    if !(s.screen is .CompLock) || s.boot is .Sample { return }
+    let urls = complock_collect_preview_urls(s.complock)
+    let queued: u64 = 0u64
+    for i in 0u64..urls.len() {
+        if queued >= 6u64 { break }
+        let u = urls[i]
+        let key = complock_preview_key(u)
+        if !key.is_empty() && !s.complock.preview_slots.contains_str(key) && !requested.contains(key) {
+            let _ = requested.insert(key)
+            out.push(.FetchPreviewImage { url: u.clone(), max_w: 1280u32, max_h: 720u32, fill: false })
+            queued += 1u64
         }
     }
 }

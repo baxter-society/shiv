@@ -76,6 +76,15 @@ pub fn emit_effects_for_msg(s: ShellState, msg: ShellMsg, mut out: Vec<WorkerCmd
                 out.push(.LoadProfiles)
             } else if screen is .Repair && s.repair.phase is .Idle {
                 out.push(.ScanRepair)
+            } else if screen is .CompLock && !(s.boot is .Sample) {
+                let urls = complock_collect_preview_urls(s.complock)
+                for i in 0u64..urls.len() {
+                    let u = urls[i]
+                    let key = complock_preview_key(u)
+                    if !key.is_empty() && !s.complock.preview_slots.contains_str(key) {
+                        out.push(.FetchPreviewImage { url: u.clone(), max_w: 1280u32, max_h: 720u32, fill: false })
+                    }
+                }
             }
         }
         .LaunchGame => out.push(.LaunchDeadlock { vanilla: s.config.vanilla_active })
@@ -191,6 +200,62 @@ priv fn parse_vault_disk_bytes(label: str) -> u64 {
     (whole_opt ?? 0u64) * mult
 }
 
+/// Backfill missing `InstalledEntry.thumb_url`, `author`, and `hero` from the loaded Browse catalog.
+pub fn hydrate_installed_from_catalog(mut s: ShellState) {
+    if s.installed.entries.is_empty() || s.browse.mods.is_empty() { return }
+    let by_id: Map<str, u64> = Map.new()
+    let by_remote: Map<str, u64> = Map.new()
+    for i in 0u64..s.browse.mods.len() {
+        let m = s.browse.mods[i]
+        by_id.insert(m.id.clone(), i)
+        if !m.remote_id.is_empty() {
+            by_remote.insert(m.remote_id.clone(), i)
+        }
+    }
+    let changed = false
+    for i in 0u64..s.installed.entries.len() {
+        let mod_id = s.installed.entries[i].mod_id.clone()
+        let need_thumb = match s.installed.entries[i].thumb_url {
+            .Some(u) => u.trim().is_empty()
+            .None => true
+        }
+        let need_author = s.installed.entries[i].author.is_empty()
+        let need_hero = s.installed.entries[i].hero.is_empty()
+        if !need_thumb && !need_author && !need_hero { continue }
+        let matched: Option<u64> = match by_id.lookup(mod_id) {
+            .Some(idx) => .Some(idx)
+            .None => {
+                let (_, rid) = worker_parse_gb_id(mod_id)
+                by_remote.lookup(rid)
+            }
+        }
+        let .Some(midx) = matched else { continue }
+        let thumb_opt: Option<str> = if need_thumb { shiv_app.thumb_url(s.browse.mods[midx]) } else { .None }
+        let author_opt: Option<str> = if need_author {
+            match s.browse.mods[midx].author {
+                .Some(a) if !a.trim().is_empty() => .Some(a.clone())
+                _ => .None
+            }
+        } else { .None }
+        let hero_opt: Option<str> = if need_hero { browse_effective_hero(s.browse.mods[midx]) } else { .None }
+        if thumb_opt is .Some(tu) {
+            s.installed.entries[i].thumb_url = .Some(tu)
+            changed = true
+        }
+        if author_opt is .Some(a) {
+            s.installed.entries[i].author = a
+            changed = true
+        }
+        if hero_opt is .Some(h) {
+            s.installed.entries[i].hero = h
+            changed = true
+        }
+    }
+    if changed {
+        s.installed.load_order_rev += 1u64
+    }
+}
+
 /// Apply one `WorkerEvent` to `ShellState` without blocking I/O.
 pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
     match move ev {
@@ -205,10 +270,12 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
         .CatalogLoaded { mods, etag: _, from_cache: _, notice } => {
             s.browse.mods = mods
             s.browse.status = .Ready
+            s.browse.notice = .None
             if notice is .Some(n) {
-                s.browse.notice = .Some(n)
+                s.toast.show(n, .Ok)
             }
             browse_rebuild_index(mut s.browse)
+            hydrate_installed_from_catalog(mut s)
         }
         .GameDetected { root, running, vanilla, uri_registered, steam_label } => {
             s.settings.game_path = root
@@ -226,8 +293,9 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             }
             s.installed.entries = entries
             s.installed.load_order_rev += 1u64
+            hydrate_installed_from_catalog(mut s)
             if notice is .Some(n) {
-                s.installed.notice = .Some(n)
+                s.toast.show(n, .Info)
             }
         }
         .ProfilesLoaded { profiles, active_id, notice } => {
@@ -277,13 +345,17 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             s.complock.installed_version = .Some(version)
             s.complock.latest_version = latest
             s.complock.can_restore = can_restore
-            s.complock.staged_diff = diff
-            s.complock.stage_status = if s.complock.staged_diff.is_empty() { .Clean } else { .Staged }
+            if !s.complock.disk_loaded {
+                s.complock.staged_diff = diff
+                s.complock.stage_status = if s.complock.staged_diff.is_empty() { .Clean } else { .Staged }
+            } else {
+                complock_rebuild_diff(mut s.complock)
+            }
             if notice is .Some(n) {
-                s.complock.notice = .Some(n)
+                s.toast.show(n, .Info)
             }
         }
-        .ConfigLoaded { gameinfo_path, autoexec, launch_options, vanilla, convars } => {
+        .ConfigLoaded { gameinfo_path, autoexec, launch_options, vanilla, convars, disk_entries } => {
             s.config.gameinfo_path = gameinfo_path
             s.config.autoexec_text = autoexec
             s.config.autoexec_dirty = false
@@ -291,6 +363,9 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             s.config.launch_saved = launch_options.clone()
             s.config.vanilla_active = vanilla
             s.settings.launch_options = launch_options
+            if !disk_entries.is_empty() {
+                complock_set_disk_convars(mut s.complock, disk_entries)
+            }
             for i in 0u64..convars.len() {
                 let (k, val) = convars[i]
                 for j in 0u64..s.config.convars.len() {
@@ -472,7 +547,7 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
                 CompLockPackFlags { can_restore, outdated },
             )
             if notice is .Some(n) {
-                s.complock.notice = .Some(n)
+                s.toast.show(n, .Info)
             }
         }
         .BuilderBridgeReady { kind: _, port, url } => {
@@ -747,8 +822,10 @@ pub fn run_live_window(
     let ipc_listener: Option<shiv_platform.UnixListener> = (try shiv_platform.UnixListener.bind(ipc_sock)).ok()
     let requested_thumbs: Set<str> = Set.new()
     let requested_heroes: Set<str> = Set.new()
+    let requested_complock_previews: Set<str> = Set.new()
     let last_poll_ns: u64 = std.sys.Clock.now()
     let damage_anim = DamageAnimPlayer.new()
+    let last_xh_hash: u64 = 0u64
 
     let core_env = snapshot_worker_env()
     let media_env = snapshot_worker_env()
@@ -829,19 +906,23 @@ pub fn run_live_window(
         // Release inactive GPU textures on screen/modal exit.
         let detail_open = app.shell.browse.detail.is_some()
         if last_detail_open && !detail_open {
-            release_image_map(mut sh, mut app.shell.browse.gallery_slots)
+            release_browse_gallery(mut sh, mut app.shell.browse)
         }
         last_detail_open = detail_open
         if last_screen != app.shell.screen {
             if last_screen is .CompLock && !(app.shell.screen is .CompLock) {
-                release_image_map(mut sh, mut app.shell.complock.preview_slots)
+                release_complock_previews(mut sh, mut app.shell.complock)
+                requested_complock_previews = Set.new()
             }
             last_screen = app.shell.screen
         }
 
-        // Enqueue visible Browse thumbnails (row-adjusted in Grid mode) and periodic game-running poll (every 2s).
+        // Enqueue visible Browse/Installed thumbnails, CompLock previews, and periodic game-running poll.
         queue_visible_browse_thumbs_window(app.shell, mut requested_thumbs, mut app.pending.items)
+        queue_visible_installed_thumbs(app.shell, mut requested_thumbs, mut app.pending.items)
+        queue_complock_previews(app.shell, mut requested_complock_previews, mut app.pending.items)
         let now_ns = std.sys.Clock.now()
+        let toast_dismissed = app.shell.toast.tick(now_ns)
         if now_ns >= last_poll_ns && (now_ns - last_poll_ns) >= 2_000_000_000u64 {
             last_poll_ns = now_ns
             app.pending.items.push(.PollGameRunning)
@@ -892,14 +973,24 @@ pub fn run_live_window(
             }
         }
         if !pending_thumbs.is_empty() {
-            flush_pending_thumbs(mut sh, mut app.shell, move pending_thumbs)
+            flush_pending_thumbs(mut sh, mut app.shell, move pending_thumbs, mut requested_thumbs)
+        }
+
+        // Keep live Panorama-exact crosshair reticle texture synced when on Crosshair screen.
+        let xh_changed = false
+        if app.shell.screen is .Crosshair {
+            let xh_h = crosshair_render_key(app.shell.crosshair.config, app.shell.crosshair.resolution, app.shell.crosshair.zoom)
+            if xh_h != last_xh_hash {
+                last_xh_hash = xh_h
+                xh_changed = sync_crosshair_reticle_texture(mut sh, mut app.shell)
+            }
         }
 
         // Only decode & animate bundled CompLock damage WebPs while visible and Deadlock is not running.
         let want_damage_anim = (app.shell.screen is .CompLock) && app.shell.complock.section.shows_base() && !app.shell.game_running
         damage_anim.set_active(want_damage_anim, now_ns)
         let anim_changed = damage_anim.step_uploads(now_ns, mut sh, mut app.shell)
-        if got_any_ev || anim_changed {
+        if got_any_ev || anim_changed || toast_dismissed || xh_changed {
             scene.invalidate()
         }
 
@@ -912,6 +1003,10 @@ pub fn run_live_window(
         } else {
             250u64
         }
+        if app.shell.toast.visible {
+            let rem = std.num.max<u64>(50u64, app.shell.toast.remaining_ms(now_ns))
+            wait_ms = std.num.min<u64>(wait_ms, rem)
+        }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
         if !sh.poll_inputs_with(wait_ms, mut into, mut scene, mut app, text_sys, draw_live_shell, on_live_shell) {
             running = false
@@ -921,8 +1016,12 @@ pub fn run_live_window(
         }
     }
     damage_anim.set_active(false, 0u64)
-    release_image_map(mut sh, mut app.shell.browse.gallery_slots)
-    release_image_map(mut sh, mut app.shell.complock.preview_slots)
+    release_browse_gallery(mut sh, mut app.shell.browse)
+    release_complock_previews(mut sh, mut app.shell.complock)
+    if app.shell.textures.crosshair_reticle is .Some(rid) {
+        sh.release_image(rid)
+        app.shell.textures.crosshair_reticle = .None
+    }
     rt.close()
     match move ipc_listener {
         .Some(l) => l.close()
