@@ -478,3 +478,72 @@ test "catalog_cache slim decode drops heavy fields and detail loader restores fu
         assert canonical_gamebanana_url("42", .Wip) == "https://gamebanana.com/wips/42"
     }
 }
+
+priv fn make_solid_jpeg(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
+    let count: u64 = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(count * 4u64)
+    for _ in 0u64..count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255u8)
+    }
+    image.jpeg_encode(image.Image { w, h, pixels }, 92u32)?
+}
+
+priv fn assert_pixel_near(img: RgbaImage, x: u32, y: u32, r: u8, g: u8, b: u8, tol: i32) {
+    let off: u64 = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    let dr: i32 = img.rgba[off].to_i32() - r.to_i32()
+    let dg: i32 = img.rgba[off + 1u64].to_i32() - g.to_i32()
+    let db: i32 = img.rgba[off + 2u64].to_i32() - b.to_i32()
+    let da: i32 = img.rgba[off + 3u64].to_i32() - 255i32
+    assert (if dr < 0i32 { -dr } else { dr }) <= tol
+    assert (if dg < 0i32 { -dg } else { dg }) <= tol
+    assert (if db < 0i32 { -db } else { db }) <= tol
+    assert (if da < 0i32 { -da } else { da }) == 0i32
+}
+
+test "choose_jpeg_scale selects smallest valid IDCT eighth-scale" {
+    assert choose_jpeg_scale(640u32, 360u32, 0u32, 90u32) == 8u32
+    assert choose_jpeg_scale(640u32, 360u32, 160u32, 0u32) == 8u32
+    assert choose_jpeg_scale(640u32, 360u32, 80u32, 45u32) == 1u32
+    assert choose_jpeg_scale(640u32, 360u32, 160u32, 90u32) == 2u32
+    assert choose_jpeg_scale(640u32, 360u32, 161u32, 90u32) == 4u32
+    assert choose_jpeg_scale(640u32, 360u32, 320u32, 180u32) == 4u32
+    assert choose_jpeg_scale(640u32, 360u32, 321u32, 180u32) == 8u32
+    // Rounding up: ceil(101 * 1 / 8) == 13
+    assert choose_jpeg_scale(101u32, 101u32, 13u32, 13u32) == 1u32
+    assert choose_jpeg_scale(101u32, 101u32, 14u32, 13u32) == 2u32
+}
+
+test "decode_thumbnail uses scaled JPEG decode for Fill, Fit, and unscaled small Fill" {
+    let jpeg_large: Vec<u8> = make_solid_jpeg(640u32, 360u32, 200u8, 60u8, 40u8)?
+
+    // Scale 2 Fill (640x360 -> 160x90)
+    let .Some(filled) = decode_thumbnail(jpeg_large.view_of(), .Fill { w: 160u32, h: 90u32 }) else { assert false }
+    assert filled.width == 160u32
+    assert filled.height == 90u32
+    assert filled.rgba.len() == 160u64 * 90u64 * 4u64
+    assert_pixel_near(filled, 0u32, 0u32, 200u8, 60u8, 40u8, 8i32)
+    assert_pixel_near(filled, 80u32, 45u32, 200u8, 60u8, 40u8, 8i32)
+
+    // Scale 2 Fit (640x360 -> 160x90)
+    let .Some(fitted) = decode_thumbnail(jpeg_large.view_of(), .Fit { w: 160u32, h: 90u32 }) else { assert false }
+    assert fitted.width == 160u32
+    assert fitted.height == 90u32
+    assert fitted.rgba.len() == 160u64 * 90u64 * 4u64
+    assert_pixel_near(fitted, 159u32, 89u32, 200u8, 60u8, 40u8, 8i32)
+
+    // Scale 8 small Fill (160x90 -> 160x90)
+    let jpeg_small: Vec<u8> = make_solid_jpeg(160u32, 90u32, 40u8, 170u8, 210u8)?
+    let .Some(small_img) = decode_thumbnail(jpeg_small.view_of(), .Fill { w: 160u32, h: 90u32 }) else { assert false }
+    assert small_img.width == 160u32
+    assert small_img.height == 90u32
+    assert_pixel_near(small_img, 80u32, 45u32, 40u8, 170u8, 210u8, 8i32)
+
+    // Fit larger than source does not upscale
+    let .Some(no_up) = decode_thumbnail(jpeg_small.view_of(), .Fit { w: 480u32, h: 270u32 }) else { assert false }
+    assert no_up.width == 160u32
+    assert no_up.height == 90u32
+    assert_pixel_near(no_up, 0u32, 0u32, 40u8, 170u8, 210u8, 8i32)
+}

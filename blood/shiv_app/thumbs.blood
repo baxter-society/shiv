@@ -243,10 +243,60 @@ pub fn obscured(img: RgbaImage) -> Option<RgbaImage> {
     obscure_rgba(img.width, img.height, img.rgba.view_of(), THUMB_OBSCURE_W, THUMB_OBSCURE_H, THUMB_OBSCURED_W, THUMB_OBSCURED_H)
 }
 
+/// Pick the smallest JPEG IDCT scale in `{1, 2, 4, 8}` eighths covering `(target_w, target_h)`.
+priv fn choose_jpeg_scale(src_w: u32, src_h: u32, target_w: u32, target_h: u32) -> u32 {
+    if target_w == 0u32 || target_h == 0u32 { return 8u32 }
+    let sw: u64 = src_w.to_u64()
+    let sh: u64 = src_h.to_u64()
+    let tw: u64 = target_w.to_u64()
+    let th: u64 = target_h.to_u64()
+    if (sw + 7u64) / 8u64 >= tw && (sh + 7u64) / 8u64 >= th { return 1u32 }
+    if (sw * 2u64 + 7u64) / 8u64 >= tw && (sh * 2u64 + 7u64) / 8u64 >= th { return 2u32 }
+    if (sw * 4u64 + 7u64) / 8u64 >= tw && (sh * 4u64 + 7u64) / 8u64 >= th { return 4u32 }
+    8u32
+}
+
+priv fn required_decode_dims(src_w: u32, src_h: u32, shape: ThumbShape) -> (u32, u32) {
+    match shape {
+        .Fill { w, h } => if w > 0u32 && h > 0u32 { (w, h) } else { (0u32, 0u32) },
+        .Fit { w, h } => {
+            if w > 0u32 && h > 0u32 && (src_w > w || src_h > h) {
+                fit_dimensions(src_w, src_h, w, h)
+            } else {
+                (0u32, 0u32)
+            }
+        },
+    }
+}
+
+priv fn decode_full_image(bytes: [u8], caps: image.Caps) -> Option<image.Image> {
+    .Some(image.decode(bytes, caps) catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None,
+    })
+}
+
+priv fn decode_image_for_shape(bytes: [u8], hdr: image.Header, shape: ThumbShape, caps: image.Caps) -> Option<image.Image> {
+    if hdr.format is .Jpeg {
+        let (req_w, req_h) = required_decode_dims(hdr.w, hdr.h, shape)
+        let scale: u32 = choose_jpeg_scale(hdr.w, hdr.h, req_w, req_h)
+        if scale < 8u32 {
+            return .Some(image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale, conversion: .Pillow }) catch {
+                image.Error.Unsupported => return decode_full_image(bytes, caps),
+                image.Error.Malformed | image.Error.PixelLimit { .. } => return .None,
+            })
+        }
+    }
+    decode_full_image(bytes, caps)
+}
+
 /// Decode encoded image bytes (PNG/JPEG/WebP/GIF/BMP) via `pkg/image` and resize to `shape`.
 pub fn decode_thumbnail(bytes: [u8], shape: ThumbShape) -> Option<RgbaImage> {
     let caps: image.Caps = image.Caps.default()
-    let decoded: image.Image = image.decode(bytes, caps) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    let .Some(hdr) = image.probe(bytes, caps) else { return .None }
+    if hdr.w == 0u32 || hdr.h == 0u32 || hdr.w > THUMB_MAX_DIMENSION || hdr.h > THUMB_MAX_DIMENSION {
+        return .None
+    }
+    let .Some(decoded) = decode_image_for_shape(bytes, hdr, shape, caps) else { return .None }
     let src_w: u32 = decoded.w
     let src_h: u32 = decoded.h
     if src_w == 0u32 || src_h == 0u32 || src_w > THUMB_MAX_DIMENSION || src_h > THUMB_MAX_DIMENSION {

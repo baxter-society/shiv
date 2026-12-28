@@ -812,14 +812,6 @@ int32_t shiv_plat_tune_allocator(void) {
 #endif
 }
 
-int32_t shiv_plat_malloc_trim_zero(void) {
-#if defined(__linux__) && defined(__GLIBC__)
-    return malloc_trim(0) ? 1 : 0;
-#else
-    return 0;
-#endif
-}
-
 #if defined(__linux__)
 extern void blood_linux_suspend_active_gpu(void) __attribute__((weak));
 extern int32_t blood_linux_arm_gpu_suspend_snapshot(void) __attribute__((weak));
