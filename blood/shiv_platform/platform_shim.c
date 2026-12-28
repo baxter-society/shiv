@@ -5,9 +5,101 @@
 #include "platform_shim.h"
 
 #if defined(__linux__)
-#include <archive.h>
-#include <archive_entry.h>
+#include <dlfcn.h>
 #include <zlib.h>
+
+// Lazy-loaded libarchive ABI constants and minimal opaque forward declarations
+// so libarchive.so.13 and its 7 transitive libs stay out of DT_NEEDED at startup.
+struct archive;
+struct archive_entry;
+
+#define SHIV_ARCHIVE_EOF    1
+#define SHIV_ARCHIVE_OK     0
+#define SHIV_ARCHIVE_WARN  (-20)
+#define SHIV_AE_IFREG      ((mode_t)0100000)
+#define SHIV_AE_IFDIR      ((mode_t)0040000)
+
+typedef struct {
+    void *handle;
+    bool  loaded;
+    struct archive *(*read_new)(void);
+    int (*read_support_format_zip)(struct archive *);
+    int (*read_support_format_7zip)(struct archive *);
+    int (*read_support_format_rar)(struct archive *);
+    int (*read_support_format_rar5)(struct archive *);
+    int (*read_support_format_tar)(struct archive *);
+    int (*read_support_filter_gzip)(struct archive *);
+    int (*read_support_filter_bzip2)(struct archive *);
+    int (*read_support_filter_xz)(struct archive *);
+    int (*read_support_filter_zstd)(struct archive *);
+    int (*read_support_filter_none)(struct archive *);
+    int (*read_next_header)(struct archive *, struct archive_entry **);
+    int (*read_data_skip)(struct archive *);
+    ssize_t (*read_data)(struct archive *, void *, size_t);
+    int (*read_open_fd)(struct archive *, int, size_t);
+    int (*read_open_memory)(struct archive *, const void *, size_t);
+    int (*read_free)(struct archive *);
+    const char *(*entry_hardlink)(struct archive_entry *);
+    const char *(*entry_symlink)(struct archive_entry *);
+    mode_t (*entry_filetype)(struct archive_entry *);
+    const char *(*entry_pathname_utf8)(struct archive_entry *);
+    const char *(*entry_pathname)(struct archive_entry *);
+    int (*entry_size_is_set)(struct archive_entry *);
+    int64_t (*entry_size)(struct archive_entry *);
+} ShivLibArchive;
+
+static pthread_once_t g_archive_once = PTHREAD_ONCE_INIT;
+static ShivLibArchive g_la = { 0 };
+
+static bool la_bind(void *h, void **slot, const char *name) {
+    void *sym = dlsym(h, name);
+    if (!sym) return false;
+    *slot = sym;
+    return true;
+}
+
+static void la_init_once(void) {
+    void *h = dlopen("libarchive.so.13", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libarchive.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return;
+    bool ok = true;
+    ok = ok && la_bind(h, (void **)&g_la.read_new, "archive_read_new");
+    ok = ok && la_bind(h, (void **)&g_la.read_support_format_zip, "archive_read_support_format_zip");
+    ok = ok && la_bind(h, (void **)&g_la.read_support_format_7zip, "archive_read_support_format_7zip");
+    ok = ok && la_bind(h, (void **)&g_la.read_support_format_rar, "archive_read_support_format_rar");
+    ok = ok && la_bind(h, (void **)&g_la.read_support_format_rar5, "archive_read_support_format_rar5");
+    ok = ok && la_bind(h, (void **)&g_la.read_support_format_tar, "archive_read_support_format_tar");
+    ok = ok && la_bind(h, (void **)&g_la.read_support_filter_gzip, "archive_read_support_filter_gzip");
+    ok = ok && la_bind(h, (void **)&g_la.read_support_filter_bzip2, "archive_read_support_filter_bzip2");
+    ok = ok && la_bind(h, (void **)&g_la.read_support_filter_xz, "archive_read_support_filter_xz");
+    ok = ok && la_bind(h, (void **)&g_la.read_support_filter_zstd, "archive_read_support_filter_zstd");
+    ok = ok && la_bind(h, (void **)&g_la.read_support_filter_none, "archive_read_support_filter_none");
+    ok = ok && la_bind(h, (void **)&g_la.read_next_header, "archive_read_next_header");
+    ok = ok && la_bind(h, (void **)&g_la.read_data_skip, "archive_read_data_skip");
+    ok = ok && la_bind(h, (void **)&g_la.read_data, "archive_read_data");
+    ok = ok && la_bind(h, (void **)&g_la.read_open_fd, "archive_read_open_fd");
+    ok = ok && la_bind(h, (void **)&g_la.read_open_memory, "archive_read_open_memory");
+    ok = ok && la_bind(h, (void **)&g_la.read_free, "archive_read_free");
+    ok = ok && la_bind(h, (void **)&g_la.entry_hardlink, "archive_entry_hardlink");
+    ok = ok && la_bind(h, (void **)&g_la.entry_symlink, "archive_entry_symlink");
+    ok = ok && la_bind(h, (void **)&g_la.entry_filetype, "archive_entry_filetype");
+    ok = ok && la_bind(h, (void **)&g_la.entry_pathname_utf8, "archive_entry_pathname_utf8");
+    ok = ok && la_bind(h, (void **)&g_la.entry_pathname, "archive_entry_pathname");
+    ok = ok && la_bind(h, (void **)&g_la.entry_size_is_set, "archive_entry_size_is_set");
+    ok = ok && la_bind(h, (void **)&g_la.entry_size, "archive_entry_size");
+    if (!ok) {
+        (void)dlclose(h);
+        memset(&g_la, 0, sizeof(g_la));
+        return;
+    }
+    g_la.handle = h;
+    g_la.loaded = true;
+}
+
+static const ShivLibArchive *la_get(void) {
+    pthread_once(&g_archive_once, la_init_once);
+    return g_la.loaded ? &g_la : NULL;
+}
 #endif
 
 // ============================================================================
@@ -268,19 +360,19 @@ static int32_t sanitize_archive_path(const char *raw, char *clean, size_t clean_
     return out_len == 0u ? SHIV_ERR_PATH_TRAVERSAL : SHIV_OK;
 }
 
-static struct archive *open_archive_common(void) {
-    struct archive *a = archive_read_new();
+static struct archive *open_archive_common(const ShivLibArchive *la) {
+    struct archive *a = la->read_new();
     if (!a) return NULL;
-    archive_read_support_format_zip(a);
-    archive_read_support_format_7zip(a);
-    archive_read_support_format_rar(a);
-    archive_read_support_format_rar5(a);
-    archive_read_support_format_tar(a);
-    archive_read_support_filter_gzip(a);
-    archive_read_support_filter_bzip2(a);
-    archive_read_support_filter_xz(a);
-    archive_read_support_filter_zstd(a);
-    archive_read_support_filter_none(a);
+    la->read_support_format_zip(a);
+    la->read_support_format_7zip(a);
+    la->read_support_format_rar(a);
+    la->read_support_format_rar5(a);
+    la->read_support_format_tar(a);
+    la->read_support_filter_gzip(a);
+    la->read_support_filter_bzip2(a);
+    la->read_support_filter_xz(a);
+    la->read_support_filter_zstd(a);
+    la->read_support_filter_none(a);
     return a;
 }
 
@@ -302,22 +394,22 @@ static int open_archive_regular_fd(const char *cpath, int32_t *err_out) {
     return fd;
 }
 
-static int32_t check_entry_safe(struct archive_entry *entry, char *clean, size_t clean_cap, bool *is_dir_out) {
-    if (archive_entry_hardlink(entry) != NULL || archive_entry_symlink(entry) != NULL) {
+static int32_t check_entry_safe(const ShivLibArchive *la, struct archive_entry *entry, char *clean, size_t clean_cap, bool *is_dir_out) {
+    if (la->entry_hardlink(entry) != NULL || la->entry_symlink(entry) != NULL) {
         return SHIV_ERR_FORBIDDEN_TYPE;
     }
-    mode_t ftype = archive_entry_filetype(entry);
-    if (ftype == AE_IFDIR) {
+    mode_t ftype = la->entry_filetype(entry);
+    if (ftype == SHIV_AE_IFDIR) {
         if (is_dir_out) *is_dir_out = true;
-    } else if (ftype == AE_IFREG) {
+    } else if (ftype == SHIV_AE_IFREG) {
         if (is_dir_out) *is_dir_out = false;
     } else {
         return SHIV_ERR_FORBIDDEN_TYPE;
     }
-    const char *raw_path = archive_entry_pathname_utf8(entry);
-    if (!raw_path) raw_path = archive_entry_pathname(entry);
+    const char *raw_path = la->entry_pathname_utf8(entry);
+    if (!raw_path) raw_path = la->entry_pathname(entry);
     if (!raw_path) return SHIV_ERR_PATH_TRAVERSAL;
-    if (ftype == AE_IFDIR && (strcmp(raw_path, ".") == 0 || strcmp(raw_path, "./") == 0)) {
+    if (ftype == SHIV_AE_IFDIR && (strcmp(raw_path, ".") == 0 || strcmp(raw_path, "./") == 0)) {
         clean[0] = '.';
         clean[1] = '\0';
         return SHIV_OK;
@@ -385,15 +477,18 @@ static int32_t open_subdir_at_nofollow(int root_fd, const char *rel, bool create
             return SHIV_ERR_IO;
         }
         int next = openat(cur, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        close(cur);
         if (next < 0) {
-            if (errno == ELOOP) return SHIV_ERR_FORBIDDEN_TYPE;
-            struct stat lst;
-            if (errno == ENOTDIR && fstatat(cur, seg, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode)) {
+            int err = errno;
+            if (err == ELOOP) {
+                close(cur);
                 return SHIV_ERR_FORBIDDEN_TYPE;
             }
-            return SHIV_ERR_IO;
+            struct stat lst;
+            bool is_link = (err == ENOTDIR && fstatat(cur, seg, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode));
+            close(cur);
+            return is_link ? SHIV_ERR_FORBIDDEN_TYPE : SHIV_ERR_IO;
         }
+        close(cur);
         cur = next;
         p = slash ? slash + 1u : p + slen;
     }
@@ -402,6 +497,7 @@ static int32_t open_subdir_at_nofollow(int root_fd, const char *rel, bool create
 }
 
 static int32_t archive_list_impl(
+    const ShivLibArchive *la,
     struct archive *a,
     uint64_t max_entries,
     uint64_t max_total_bytes,
@@ -421,24 +517,24 @@ static int32_t archive_list_impl(
     struct archive_entry *entry = NULL;
 
     for (;;) {
-        int r = archive_read_next_header(a, &entry);
-        if (r == ARCHIVE_EOF) break;
-        if (r != ARCHIVE_OK && r != ARCHIVE_WARN) { rc = SHIV_ERR_ARCHIVE; break; }
+        int r = la->read_next_header(a, &entry);
+        if (r == SHIV_ARCHIVE_EOF) break;
+        if (r != SHIV_ARCHIVE_OK && r != SHIV_ARCHIVE_WARN) { rc = SHIV_ERR_ARCHIVE; break; }
         entries++;
         if (entries > max_entries) { rc = SHIV_ERR_TOO_MANY; break; }
 
         char clean[SHIV_MAX_PATH_BYTES];
         bool is_dir = false;
-        rc = check_entry_safe(entry, clean, sizeof(clean), &is_dir);
+        rc = check_entry_safe(la, entry, clean, sizeof(clean), &is_dir);
         if (rc != SHIV_OK) break;
         if (is_dir && strcmp(clean, ".") == 0) {
-            archive_read_data_skip(a);
+            la->read_data_skip(a);
             continue;
         }
 
         uint64_t sz = 0u;
-        if (!is_dir && archive_entry_size_is_set(entry)) {
-            int64_t esz = archive_entry_size(entry);
+        if (!is_dir && la->entry_size_is_set(entry)) {
+            int64_t esz = la->entry_size(entry);
             if (esz < 0) { rc = SHIV_ERR_ARCHIVE; break; }
             sz = (uint64_t)esz;
             if (sz > max_total_bytes || total_declared > max_total_bytes - sz) {
@@ -456,7 +552,7 @@ static int32_t archive_list_impl(
             rc = SHIV_ERR_IO;
             break;
         }
-        archive_read_data_skip(a);
+        la->read_data_skip(a);
     }
 
     if (rc != SHIV_OK) {
@@ -467,6 +563,7 @@ static int32_t archive_list_impl(
 }
 
 static int32_t archive_extract_entry_impl(
+    const ShivLibArchive *la,
     struct archive *a,
     const char *target_clean,
     uint64_t max_entries,
@@ -483,24 +580,24 @@ static int32_t archive_extract_entry_impl(
     uint64_t entries = 0u;
     struct archive_entry *entry = NULL;
     for (;;) {
-        int r = archive_read_next_header(a, &entry);
-        if (r == ARCHIVE_EOF) return SHIV_ERR_NOT_FOUND;
-        if (r != ARCHIVE_OK && r != ARCHIVE_WARN) return SHIV_ERR_ARCHIVE;
+        int r = la->read_next_header(a, &entry);
+        if (r == SHIV_ARCHIVE_EOF) return SHIV_ERR_NOT_FOUND;
+        if (r != SHIV_ARCHIVE_OK && r != SHIV_ARCHIVE_WARN) return SHIV_ERR_ARCHIVE;
         entries++;
         if (entries > max_entries) return SHIV_ERR_TOO_MANY;
 
         char clean[SHIV_MAX_PATH_BYTES];
         bool is_dir = false;
-        int32_t rc = check_entry_safe(entry, clean, sizeof(clean), &is_dir);
+        int32_t rc = check_entry_safe(la, entry, clean, sizeof(clean), &is_dir);
         if (rc != SHIV_OK) return rc;
 
         if (is_dir || strcmp(clean, target_clean) != 0) {
-            archive_read_data_skip(a);
+            la->read_data_skip(a);
             continue;
         }
 
-        if (archive_entry_size_is_set(entry)) {
-            int64_t esz = archive_entry_size(entry);
+        if (la->entry_size_is_set(entry)) {
+            int64_t esz = la->entry_size(entry);
             if (esz < 0) return SHIV_ERR_ARCHIVE;
             if ((uint64_t)esz > max_total_bytes) return SHIV_ERR_TOO_LARGE;
         }
@@ -509,7 +606,7 @@ static int32_t archive_extract_entry_impl(
         uint8_t chunk[SHIV_COPY_BUF_BYTES];
         uint64_t read_total = 0u;
         for (;;) {
-            ssize_t n = archive_read_data(a, chunk, sizeof(chunk));
+            ssize_t n = la->read_data(a, chunk, sizeof(chunk));
             if (n == 0) break;
             if (n < 0) { shiv_plat_i_bb_free(&out); return SHIV_ERR_ARCHIVE; }
             uint64_t un = (uint64_t)n;
@@ -533,20 +630,22 @@ int32_t shiv_plat_archive_list_file(
     uint64_t *out_tok, uint64_t *out_len
 ) {
     if (max_entries == 0u || max_total_bytes == 0u) return SHIV_ERR_INVALID_ARG;
+    const ShivLibArchive *la = la_get();
+    if (!la) return SHIV_ERR_UNSUPPORTED;
     char *cpath = shiv_plat_i_cstr(path, path_len, SHIV_MAX_PATH_BYTES);
     if (!cpath) return SHIV_ERR_INVALID_ARG;
     int32_t rc = SHIV_OK;
     int afd = open_archive_regular_fd(cpath, &rc);
     free(cpath);
     if (afd < 0) return rc;
-    struct archive *a = open_archive_common();
+    struct archive *a = open_archive_common(la);
     if (!a) { close(afd); return SHIV_ERR_IO; }
-    if (archive_read_open_fd(a, afd, SHIV_COPY_BUF_BYTES) != ARCHIVE_OK) {
+    if (la->read_open_fd(a, afd, SHIV_COPY_BUF_BYTES) != SHIV_ARCHIVE_OK) {
         rc = SHIV_ERR_ARCHIVE;
     } else {
-        rc = archive_list_impl(a, max_entries, max_total_bytes, out_tok, out_len);
+        rc = archive_list_impl(la, a, max_entries, max_total_bytes, out_tok, out_len);
     }
-    archive_read_free(a);
+    la->read_free(a);
     close(afd);
     return rc;
 }
@@ -560,15 +659,17 @@ int32_t shiv_plat_archive_list_mem(
         max_entries == 0u || max_total_bytes == 0u) {
         return SHIV_ERR_INVALID_ARG;
     }
-    struct archive *a = open_archive_common();
+    const ShivLibArchive *la = la_get();
+    if (!la) return SHIV_ERR_UNSUPPORTED;
+    struct archive *a = open_archive_common(la);
     if (!a) return SHIV_ERR_IO;
     int32_t rc = SHIV_OK;
-    if (archive_read_open_memory(a, data, (size_t)data_len) != ARCHIVE_OK) {
+    if (la->read_open_memory(a, data, (size_t)data_len) != SHIV_ARCHIVE_OK) {
         rc = SHIV_ERR_ARCHIVE;
     } else {
-        rc = archive_list_impl(a, max_entries, max_total_bytes, out_tok, out_len);
+        rc = archive_list_impl(la, a, max_entries, max_total_bytes, out_tok, out_len);
     }
-    archive_read_free(a);
+    la->read_free(a);
     return rc;
 }
 
@@ -579,6 +680,8 @@ int32_t shiv_plat_archive_extract_entry_file(
     uint64_t *out_tok, uint64_t *out_len
 ) {
     if (max_entries == 0u || max_total_bytes == 0u) return SHIV_ERR_INVALID_ARG;
+    const ShivLibArchive *la = la_get();
+    if (!la) return SHIV_ERR_UNSUPPORTED;
     char *cpath = shiv_plat_i_cstr(path, path_len, SHIV_MAX_PATH_BYTES);
     char *craw = shiv_plat_i_cstr(entry_path, entry_len, SHIV_MAX_PATH_BYTES);
     if (!cpath || !craw) { free(cpath); free(craw); return SHIV_ERR_INVALID_ARG; }
@@ -591,14 +694,14 @@ int32_t shiv_plat_archive_extract_entry_file(
     free(cpath);
     if (afd < 0) return rc;
 
-    struct archive *a = open_archive_common();
+    struct archive *a = open_archive_common(la);
     if (!a) { close(afd); return SHIV_ERR_IO; }
-    if (archive_read_open_fd(a, afd, SHIV_COPY_BUF_BYTES) != ARCHIVE_OK) {
+    if (la->read_open_fd(a, afd, SHIV_COPY_BUF_BYTES) != SHIV_ARCHIVE_OK) {
         rc = SHIV_ERR_ARCHIVE;
     } else {
-        rc = archive_extract_entry_impl(a, target_clean, max_entries, max_total_bytes, out_tok, out_len);
+        rc = archive_extract_entry_impl(la, a, target_clean, max_entries, max_total_bytes, out_tok, out_len);
     }
-    archive_read_free(a);
+    la->read_free(a);
     close(afd);
     return rc;
 }
@@ -613,6 +716,8 @@ int32_t shiv_plat_archive_extract_entry_mem(
         max_entries == 0u || max_total_bytes == 0u) {
         return SHIV_ERR_INVALID_ARG;
     }
+    const ShivLibArchive *la = la_get();
+    if (!la) return SHIV_ERR_UNSUPPORTED;
     char *craw = shiv_plat_i_cstr(entry_path, entry_len, SHIV_MAX_PATH_BYTES);
     if (!craw) return SHIV_ERR_INVALID_ARG;
     char target_clean[SHIV_MAX_PATH_BYTES];
@@ -620,14 +725,14 @@ int32_t shiv_plat_archive_extract_entry_mem(
     free(craw);
     if (rc != SHIV_OK) return rc;
 
-    struct archive *a = open_archive_common();
+    struct archive *a = open_archive_common(la);
     if (!a) return SHIV_ERR_IO;
-    if (archive_read_open_memory(a, data, (size_t)data_len) != ARCHIVE_OK) {
+    if (la->read_open_memory(a, data, (size_t)data_len) != SHIV_ARCHIVE_OK) {
         rc = SHIV_ERR_ARCHIVE;
     } else {
-        rc = archive_extract_entry_impl(a, target_clean, max_entries, max_total_bytes, out_tok, out_len);
+        rc = archive_extract_entry_impl(la, a, target_clean, max_entries, max_total_bytes, out_tok, out_len);
     }
-    archive_read_free(a);
+    la->read_free(a);
     return rc;
 }
 
@@ -637,6 +742,8 @@ int32_t shiv_plat_archive_extract_all_file(
     uint64_t max_entries, uint64_t max_total_bytes
 ) {
     if (max_entries == 0u || max_total_bytes == 0u) return SHIV_ERR_INVALID_ARG;
+    const ShivLibArchive *la = la_get();
+    if (!la) return SHIV_ERR_UNSUPPORTED;
     char *cpath = shiv_plat_i_cstr(path, path_len, SHIV_MAX_PATH_BYTES);
     char *cdst = shiv_plat_i_cstr(dst_dir, dst_len, SHIV_MAX_PATH_BYTES);
     if (!cpath || !cdst) { free(cpath); free(cdst); return SHIV_ERR_INVALID_ARG; }
@@ -664,10 +771,10 @@ int32_t shiv_plat_archive_extract_all_file(
     free(cpath);
     if (afd < 0) { close(root_fd); return rc; }
 
-    struct archive *a = open_archive_common();
+    struct archive *a = open_archive_common(la);
     if (!a) { close(afd); close(root_fd); return SHIV_ERR_IO; }
-    if (archive_read_open_fd(a, afd, SHIV_COPY_BUF_BYTES) != ARCHIVE_OK) {
-        archive_read_free(a);
+    if (la->read_open_fd(a, afd, SHIV_COPY_BUF_BYTES) != SHIV_ARCHIVE_OK) {
+        la->read_free(a);
         close(afd);
         close(root_fd);
         return SHIV_ERR_ARCHIVE;
@@ -679,18 +786,18 @@ int32_t shiv_plat_archive_extract_all_file(
     uint8_t chunk[SHIV_COPY_BUF_BYTES];
 
     for (;;) {
-        int r = archive_read_next_header(a, &entry);
-        if (r == ARCHIVE_EOF) break;
-        if (r != ARCHIVE_OK && r != ARCHIVE_WARN) { rc = SHIV_ERR_ARCHIVE; break; }
+        int r = la->read_next_header(a, &entry);
+        if (r == SHIV_ARCHIVE_EOF) break;
+        if (r != SHIV_ARCHIVE_OK && r != SHIV_ARCHIVE_WARN) { rc = SHIV_ERR_ARCHIVE; break; }
         entries++;
         if (entries > max_entries) { rc = SHIV_ERR_TOO_MANY; break; }
 
         char clean[SHIV_MAX_PATH_BYTES];
         bool is_dir = false;
-        rc = check_entry_safe(entry, clean, sizeof(clean), &is_dir);
+        rc = check_entry_safe(la, entry, clean, sizeof(clean), &is_dir);
         if (rc != SHIV_OK) break;
         if (is_dir && strcmp(clean, ".") == 0) {
-            archive_read_data_skip(a);
+            la->read_data_skip(a);
             continue;
         }
 
@@ -699,12 +806,12 @@ int32_t shiv_plat_archive_extract_all_file(
             rc = open_subdir_at_nofollow(root_fd, clean, true, &dfd);
             if (rc != SHIV_OK) break;
             close(dfd);
-            archive_read_data_skip(a);
+            la->read_data_skip(a);
             continue;
         }
 
-        if (archive_entry_size_is_set(entry)) {
-            int64_t esz = archive_entry_size(entry);
+        if (la->entry_size_is_set(entry)) {
+            int64_t esz = la->entry_size(entry);
             if (esz < 0) { rc = SHIV_ERR_ARCHIVE; break; }
             if ((uint64_t)esz > max_total_bytes || total_written > max_total_bytes - (uint64_t)esz) {
                 rc = SHIV_ERR_TOO_LARGE;
@@ -733,7 +840,7 @@ int32_t shiv_plat_archive_extract_all_file(
         }
 
         for (;;) {
-            ssize_t n = archive_read_data(a, chunk, sizeof(chunk));
+            ssize_t n = la->read_data(a, chunk, sizeof(chunk));
             if (n == 0) break;
             if (n < 0) { rc = SHIV_ERR_ARCHIVE; break; }
             uint64_t un = (uint64_t)n;
@@ -753,7 +860,7 @@ int32_t shiv_plat_archive_extract_all_file(
         close(pfd);
     }
 
-    archive_read_free(a);
+    la->read_free(a);
     close(afd);
     close(root_fd);
     return rc;

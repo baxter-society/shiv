@@ -28,25 +28,92 @@ pub fn worker_submission_kind(tag: u8) -> shiv_api.SubmissionKind {
     }
 }
 
-/// Index compact catalog lookup metadata by `dto.id` (without duplicating descriptions or galleries).
+priv fn lookup_entry_from_dto(m: shiv_api.ModDto) -> CatalogLookupEntry {
+    CatalogLookupEntry {
+        name: m.name.clone()
+        remote_id: m.remote_id.clone()
+        kind_tag: worker_kind_tag(m)
+        version: match m.files_updated_at { .Some(v) => .Some(v.clone()), .None => m.remote_updated_at.clone() }
+        thumb_url: shiv_app.thumb_url(m)
+        hero: m.hero.clone()
+        category: m.category.clone()
+        is_nsfw: m.is_nsfw
+    }
+}
+
+/// Index compact `(id -> row_idx, remote_id, kind_tag)` references without duplicating SHVC strings.
+/// Non-SHVC catalogs (search fallback, tests) store compact entries in `catalog_fallback`.
 pub fn worker_index_catalog(mut state: WorkerState, mods: [shiv_api.ModDto]) {
-    let idx: Map<str, CatalogLookupEntry> = Map.new()
+    let idx: Map<str, CatalogIndexRef> = Map.new()
+    let fb: Vec<CatalogLookupEntry> = Vec.with_capacity<CatalogLookupEntry>(mods.len())
     for i in 0u64..mods.len() {
         let m = mods[i]
         if !m.id.is_empty() {
-            idx.insert(m.id.clone(), CatalogLookupEntry {
-                name: m.name.clone()
+            idx.insert(m.id.clone(), CatalogIndexRef {
+                row_idx: fb.len().to_u32()
                 remote_id: m.remote_id.clone()
                 kind_tag: worker_kind_tag(m)
-                version: match m.files_updated_at { .Some(v) => .Some(v.clone()), .None => m.remote_updated_at.clone() }
-                thumb_url: shiv_app.thumb_url(m)
-                hero: m.hero.clone()
-                category: m.category.clone()
+                is_nsfw: m.is_nsfw
+            })
+            fb.push(lookup_entry_from_dto(m))
+        }
+    }
+    state.catalog_by_id = idx
+    state.catalog_shvc_dir = .None
+    state.catalog_shvc_count = 0u64
+    state.catalog_fallback = fb
+}
+
+/// Index a catalog backed by `catalog-cache.shvc` in `cdir`: base `0..shvc_count` rows retain only
+/// `(row_idx, remote_id, kind_tag)` with zero cloned names/versions/thumbs/heroes/categories.
+pub fn worker_index_catalog_shvc(
+    mut state: WorkerState,
+    cdir: str,
+    mods: [shiv_api.ModDto],
+    shvc_count: u64,
+) {
+    let idx: Map<str, CatalogIndexRef> = Map.new()
+    let extra_cap: u64 = if mods.len() > shvc_count { mods.len() - shvc_count } else { 0u64 }
+    let fb: Vec<CatalogLookupEntry> = Vec.with_capacity<CatalogLookupEntry>(extra_cap)
+    for i in 0u64..mods.len() {
+        let m = mods[i]
+        if !m.id.is_empty() {
+            let row_u64: u64 = if i < shvc_count { i } else {
+                let fpos = shvc_count + fb.len()
+                fb.push(lookup_entry_from_dto(m))
+                fpos
+            }
+            idx.insert(m.id.clone(), CatalogIndexRef {
+                row_idx: row_u64.to_u32()
+                remote_id: m.remote_id.clone()
+                kind_tag: worker_kind_tag(m)
                 is_nsfw: m.is_nsfw
             })
         }
     }
     state.catalog_by_id = idx
+    state.catalog_shvc_dir = .Some(cdir.clone())
+    state.catalog_shvc_count = shvc_count
+    state.catalog_fallback = fb
+}
+
+/// Load a single `CatalogLookupEntry` on demand from SHVC (or non-SHVC fallback list).
+pub fn worker_lookup_catalog_entry(state: WorkerState, mod_id: str) -> Option<CatalogLookupEntry> needs { std.sys.Fs } {
+    let .Some(r) = state.catalog_by_id.lookup(mod_id) else { return .None }
+    let ridx: u64 = r.row_idx.to_u64()
+    if ridx < state.catalog_shvc_count {
+        if state.catalog_shvc_dir is .Some(cdir) {
+            if shiv_app.catalog_cache_load_mod_detail_at(cdir, ridx) is .Some(dto) {
+                return .Some(lookup_entry_from_dto(dto))
+            }
+        }
+        return .None
+    }
+    let fidx: u64 = ridx - state.catalog_shvc_count
+    if fidx < state.catalog_fallback.len() {
+        return .Some(state.catalog_fallback[fidx].clone())
+    }
+    .None
 }
 
 /// Resolve `(SubmissionKind, remote_id)` preferring explicit hints and indexed catalog entries over ULID `mod_id`.
@@ -124,7 +191,7 @@ pub fn worker_exec_resolve_mod_downloads(
         worker_exec_install_catalog_mod(move mod_id, f.url.clone(), f.name.clone(), ctx, mut state, emit, remote_id_hint, kind_tag)
         return
     }
-    let mod_name = match state.catalog_by_id.lookup(mod_id) {
+    let mod_name = match worker_lookup_catalog_entry(state, mod_id) {
         .Some(dto) if !dto.name.trim().is_empty() => dto.name.clone()
         _ => mod_id.clone()
     }
@@ -166,10 +233,14 @@ pub fn worker_exec_boot_load(
 
     let cat_count = 0u64
     if worker_effective_cache_dir(ctx) is .Some(cdir) {
-        if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
+        if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
             cat_count = cached.mods.len()
             state.catalog_etag = cached.etag.clone()
-            worker_index_catalog(mut state, cached.mods.view_of())
+            if cached.from_binary {
+                worker_index_catalog_shvc(mut state, cdir, cached.mods.view_of(), cat_count)
+            } else {
+                worker_index_catalog(mut state, cached.mods.view_of())
+            }
             emit(.CatalogLoaded { mods: cached.mods, etag: cached.etag, from_cache: true, notice: .Some("Loaded $cat_count cached mod(s).") })
         }
     }
@@ -243,24 +314,44 @@ pub fn worker_exec_refresh_catalog(
     match (try client.list_mods_conditional(etag)) {
         .Ok(.Some(resp)) => {
             state.catalog_etag = resp.etag.clone()
-            if worker_effective_cache_dir(ctx) is .Some(cdir) {
+            let saved_shvc = false
+            let cache_dir_opt = worker_effective_cache_dir(ctx)
+            if cache_dir_opt is .Some(cdir) {
+                saved_shvc = true
                 shiv_app.catalog_cache_save_to(cdir, resp.etag, resp.mods.view_of()) catch {
-                    std.sys.IoError { kind, .. } => emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: ${kind.message()}" })
+                    std.sys.IoError { kind, .. } => {
+                        saved_shvc = false
+                        emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: ${kind.message()}" })
+                    }
                     shiv_app.CacheError.TooShort | shiv_app.CacheError.BadMagic | shiv_app.CacheError.BadVersion
                     | shiv_app.CacheError.BadHeaderChecksum | shiv_app.CacheError.BadPayloadChecksum | shiv_app.CacheError.Truncated
-                    | shiv_app.CacheError.InvalidUtf8 | shiv_app.CacheError.OutOfBounds | shiv_app.CacheError.TooLarge
-                        => emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: invalid cache format" })
+                    | shiv_app.CacheError.InvalidUtf8 | shiv_app.CacheError.OutOfBounds | shiv_app.CacheError.TooLarge => {
+                        saved_shvc = false
+                        emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: invalid cache format" })
+                    }
                     shiv_platform.Error.InvalidArg | shiv_platform.Error.Io | shiv_platform.Error.Archive
                     | shiv_platform.Error.PathTraversal | shiv_platform.Error.ForbiddenType | shiv_platform.Error.TooManyEntries
                     | shiv_platform.Error.TooLarge | shiv_platform.Error.NotFound | shiv_platform.Error.Unsupported
                     | shiv_platform.Error.InvalidUrl | shiv_platform.Error.Failed | shiv_platform.Error.Timeout
-                    | shiv_platform.Error.MalformedUtf8
-                        => emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: platform I/O error" })
+                    | shiv_platform.Error.MalformedUtf8 => {
+                        saved_shvc = false
+                        emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: platform I/O error" })
+                    }
                 }
             }
-            let all_mods = resp.mods
+            let base_count = resp.mods.len()
+            let all_mods: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(base_count)
+            for i in 0u64..base_count {
+                all_mods.push(shiv_app.slim_mod_dto(resp.mods[i]))
+            }
             let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
-            worker_index_catalog(mut state, all_mods.view_of())
+            if saved_shvc {
+                if cache_dir_opt is .Some(cdir) {
+                    worker_index_catalog_shvc(mut state, cdir, all_mods.view_of(), base_count)
+                }
+            } else {
+                worker_index_catalog(mut state, all_mods.view_of())
+            }
             let count = all_mods.len()
             let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
             emit(.CatalogLoaded { mods: all_mods, etag: resp.etag, from_cache: false, notice: .Some("Synced ${count_noun(count, "catalog mod", "catalog mods")}$suffix.") })
@@ -281,10 +372,15 @@ pub fn worker_exec_refresh_catalog(
             let merged_any = false
             if has_enabled_reg {
                 if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                    if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
+                    if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
+                        let base_count = cached.mods.len()
                         let all_mods = cached.mods
                         let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
-                        worker_index_catalog(mut state, all_mods.view_of())
+                        if cached.from_binary {
+                            worker_index_catalog_shvc(mut state, cdir, all_mods.view_of(), base_count)
+                        } else {
+                            worker_index_catalog(mut state, all_mods.view_of())
+                        }
                         if extra > 0u64 {
                             merged_any = true
                             let count = all_mods.len()
@@ -300,20 +396,30 @@ pub fn worker_exec_refresh_catalog(
         }
         .Err(err) => {
             if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
+                if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
+                    let base_count = cached.mods.len()
                     let all_mods = cached.mods
                     let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
-                    worker_index_catalog(mut state, all_mods.view_of())
+                    if cached.from_binary {
+                        worker_index_catalog_shvc(mut state, cdir, all_mods.view_of(), base_count)
+                    } else {
+                        worker_index_catalog(mut state, all_mods.view_of())
+                    }
                     let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
                     emit(.CatalogLoaded { mods: all_mods, etag: cached.etag, from_cache: true, notice: .Some("Offline: showing cached catalog$suffix.") })
+                    let _ = shiv_platform.malloc_trim_zero()
                     return
                 }
             }
             // Fallback to GameBanana direct feed if primary API fails and no cache exists.
             if !ctx.allow_http {
                 if (try shiv_api.GameBananaClient.default().list_deadlock_mods(2u32)) is .Ok(gb_mods) && !gb_mods.is_empty() {
-                    worker_index_catalog(mut state, gb_mods.view_of())
-                    emit(.CatalogLoaded { mods: gb_mods, etag: .None, from_cache: false, notice: .Some("Primary API unreachable; showing GameBanana feed.") })
+                    let slim_gb: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(gb_mods.len())
+                    for i in 0u64..gb_mods.len() {
+                        slim_gb.push(shiv_app.slim_mod_dto(gb_mods[i]))
+                    }
+                    worker_index_catalog(mut state, slim_gb.view_of())
+                    emit(.CatalogLoaded { mods: slim_gb, etag: .None, from_cache: false, notice: .Some("Primary API unreachable; showing GameBanana feed.") })
                     return
                 }
             }
@@ -392,7 +498,7 @@ pub fn worker_exec_install_catalog_mod(
         }
     }
     defer { guard.release() }
-    let meta = match state.catalog_by_id.lookup(mod_id) {
+    let meta = match worker_lookup_catalog_entry(state, mod_id) {
         .Some(entry) => shiv_core.InstallMeta {
             mod_id: mod_id.clone()
             name: if !entry.name.trim().is_empty() { entry.name.clone() } else { safe_name }
@@ -641,7 +747,7 @@ pub fn worker_exec_add_registry(url: str, ctx: WorkerContext, emit: |move Worker
             emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: true })
             emit(.Notice { message: "Added registry '${desc.name}'." })
             if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
+                if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
                     let all_mods = cached.mods
                     let dummy_dl: Map<str, Vec<shiv_api.DownloadFile>> = Map.new()
                     let extra = merge_custom_registries(ctx, mut all_mods, mut dummy_dl, emit)
@@ -679,7 +785,7 @@ pub fn worker_exec_toggle_registry(id: str, enabled: bool, ctx: WorkerContext, e
             emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: true })
             emit(.Notice { message: if enabled { "Enabled registry '$id'." } else { "Disabled registry '$id'." } })
             if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
+                if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
                     let all_mods = cached.mods
                     let dummy_dl: Map<str, Vec<shiv_api.DownloadFile>> = Map.new()
                     let _ = merge_custom_registries(ctx, mut all_mods, mut dummy_dl, emit)
@@ -716,7 +822,7 @@ pub fn worker_exec_remove_registry(id: str, ctx: WorkerContext, emit: |move Work
             emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: true })
             emit(.Notice { message: "Removed registry '$id'." })
             if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                if shiv_app.catalog_cache_load_from(cdir) is .Some(cached) {
+                if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
                     let all_mods = cached.mods
                     let dummy_dl: Map<str, Vec<shiv_api.DownloadFile>> = Map.new()
                     let _ = merge_custom_registries(ctx, mut all_mods, mut dummy_dl, emit)

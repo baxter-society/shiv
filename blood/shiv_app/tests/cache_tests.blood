@@ -141,3 +141,70 @@ test "catalog_cache 14000-mod binary SHVC encode, save, and load latency" {
         std.sys.Stdio.eprintln("SHVC 14k encode_bytes=${encoded.len()} decode_us=$decode_us best_disk_load_us=$best_disk_us")
     }
 }
+
+test "catalog_cache slim decode drops heavy fields and detail loader restores full ModDto" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("shiv-cc-slim-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+
+        let m0: shiv_api.ModDto = make_sample_mod(101u64)
+        m0.description = .Some("<p>Full <b>HTML</b> description with extra detail</p>")
+        m0.images = [
+            "https://images.gamebanana.com/img/ss/mods/first_101.jpg",
+            "https://images.gamebanana.com/img/ss/mods/second_101.jpg",
+            "https://images.gamebanana.com/img/ss/mods/third_101.jpg",
+        ]
+        m0.thumbnail_url = .None
+        m0.remote_added_at = .Some("2026-10-16T21:00:07.000Z")
+        m0.remote_updated_at = .Some("2026-11-01T12:34:56.000Z")
+        m0.files_updated_at = .Some("2026-11-02T01:02:03.000Z")
+
+        let m1: shiv_api.ModDto = make_sample_mod(202u64)
+        m1.remote_url = .Some("https://example.org/custom/202")
+        m1.is_audio = false
+        m1.is_wip = false
+
+        let mods: Vec<shiv_api.ModDto> = [m0, m1]
+        catalog_cache_save_fs(dir.path(), .Some("\"slim-v1\""), mods.view_of())?
+
+        let .Some(slim) = catalog_cache_load_slim_fs(dir.path()) else { assert false }
+        assert slim.from_binary
+        assert slim.etag == .Some("\"slim-v1\"")
+        assert slim.mods.len() == 2u64
+
+        let s0: shiv_api.ModDto = slim.mods[0u64]
+        assert s0.description == .None
+        assert s0.images.is_empty()
+        assert s0.thumbnail_url == .Some("https://images.gamebanana.com/img/ss/mods/530-90_first_101.jpg")
+        assert s0.remote_url == .None
+        assert s0.mod_author_id == .None
+        assert s0.metadata.is_none()
+        assert s0.remote_added_at == .Some("2026-10-16T21:00:07Z")
+        assert s0.remote_updated_at == .Some("2026-11-01T12:34:56Z")
+        assert s0.files_updated_at == .Some("2026-11-02T01:02:03Z")
+
+        // Non-canonical remote_url must be preserved verbatim.
+        let s1: shiv_api.ModDto = slim.mods[1u64]
+        assert s1.remote_url == .Some("https://example.org/custom/202")
+
+        // Random-access detail lookup restores full HTML description, gallery, donations, and timestamps.
+        let .Some(d0_idx) = catalog_cache_load_mod_detail_at(dir.path(), 0u64) else { assert false }
+        assert d0_idx.id == "gb-101"
+        assert d0_idx.description == .Some("<p>Full <b>HTML</b> description with extra detail</p>")
+        assert d0_idx.images.len() == 3u64
+        assert d0_idx.images[2u64] == "https://images.gamebanana.com/img/ss/mods/third_101.jpg"
+        assert d0_idx.remote_url == .Some("https://gamebanana.com/mods/101")
+        assert d0_idx.mod_author_id == .Some("auth-101")
+        assert d0_idx.metadata.is_some()
+        assert d0_idx.remote_added_at == .Some("2026-10-16T21:00:07.000Z")
+
+        let .Some(d1_id) = catalog_cache_load_mod_detail(dir.path(), "gb-202") else { assert false }
+        assert d1_id.id == "gb-202"
+        assert d1_id.remote_url == .Some("https://example.org/custom/202")
+        assert catalog_cache_load_mod_detail_at(dir.path(), 99u64).is_none()
+        assert catalog_cache_load_mod_detail(dir.path(), "missing-id").is_none()
+        assert canonical_gamebanana_url("42", .Mod) == "https://gamebanana.com/mods/42"
+        assert canonical_gamebanana_url("42", .Sound) == "https://gamebanana.com/sounds/42"
+        assert canonical_gamebanana_url("42", .Wip) == "https://gamebanana.com/wips/42"
+    }
+}

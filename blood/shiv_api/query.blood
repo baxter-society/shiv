@@ -15,6 +15,8 @@ priv const FLAG_WIP: u16 = 4u16
 priv const FLAG_NSFW: u16 = 8u16
 priv const FLAG_NONASCII_HOT: u16 = 16u16
 priv const FLAG_NONASCII_DESC: u16 = 32u16
+/// Cap indexed description snippet bytes per mod so full HTML descriptions never bloat `search_slab`.
+priv const DESC_INDEX_MAX_BYTES: u64 = 96u64
 
 /// Sort order for catalog queries.
 @derive(std.Eq, std.Show, Copy)
@@ -140,6 +142,101 @@ priv fn push_lower_bytes(mut slab: Vec<u8>, s: str) -> bool {
             slab.push(b)
         } else {
             slab.push(ascii_lower(b))
+        }
+    }
+    has_nonascii
+}
+
+/// Measure stripped description byte length capped at `max_bytes` (zero heap allocations).
+priv fn desc_snippet_len(s: str, max_bytes: u64) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    let written: u64 = 0u64
+    let in_tag: bool = false
+    let pending_space: bool = false
+    while i < n && written < max_bytes {
+        let b: u8 = s.byte(i)
+        if in_tag {
+            if b == 62u8 { in_tag = false }
+            i += 1u64
+            continue
+        }
+        if b == 60u8 {
+            in_tag = true
+            if written > 0u64 { pending_space = true }
+            i += 1u64
+            continue
+        }
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if written > 0u64 { pending_space = true }
+            i += 1u64
+            continue
+        }
+        if pending_space {
+            if written + 1u64 >= max_bytes { break }
+            written += 1u64
+            pending_space = false
+        }
+        if b >= 128u8 {
+            let dec = std.text.decode_char(s, i)
+            let clen: u64 = if dec.len == 0u64 { 1u64 } else { dec.len }
+            if written + clen > max_bytes { break }
+            written += clen
+            i += clen
+        } else {
+            written += 1u64
+            i += 1u64
+        }
+    }
+    written
+}
+
+/// Append a lowercased, ASCII-HTML-stripped, UTF-8-safe snippet capped at `max_bytes`.
+priv fn push_lower_desc_snippet(mut slab: Vec<u8>, s: str, max_bytes: u64) -> bool {
+    let has_nonascii: bool = false
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    let written: u64 = 0u64
+    let in_tag: bool = false
+    let pending_space: bool = false
+    while i < n && written < max_bytes {
+        let b: u8 = s.byte(i)
+        if in_tag {
+            if b == 62u8 { in_tag = false }
+            i += 1u64
+            continue
+        }
+        if b == 60u8 {
+            in_tag = true
+            if written > 0u64 { pending_space = true }
+            i += 1u64
+            continue
+        }
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if written > 0u64 { pending_space = true }
+            i += 1u64
+            continue
+        }
+        if pending_space {
+            if written + 1u64 >= max_bytes { break }
+            slab.push(32u8)
+            written += 1u64
+            pending_space = false
+        }
+        if b >= 128u8 {
+            let dec = std.text.decode_char(s, i)
+            let clen: u64 = if dec.len == 0u64 { 1u64 } else { dec.len }
+            if written + clen > max_bytes { break }
+            has_nonascii = true
+            for j in 0u64..clen {
+                slab.push(s.byte(i + j))
+            }
+            written += clen
+            i += clen
+        } else {
+            slab.push(ascii_lower(b))
+            written += 1u64
+            i += 1u64
         }
     }
     has_nonascii
@@ -288,11 +385,30 @@ priv fn cmp_name_slab(slab: [u8], off_a: u64, len_a: u64, off_b: u64, len_b: u64
 }
 
 /// Build a compact SoA `CatalogIndex` from a slice of `ModDto` entries.
+/// Slabs are pre-sized to exact byte totals so `Vec` doubling wastes zero anon pages,
+/// and indexed descriptions are capped to a stripped UTF-8-safe snippet (`<= 96` B).
 pub fn CatalogIndex.build(mods: [ModDto]) -> CatalogIndex {
     let count: u64 = mods.len()
+    let display_cap: u64 = 0u64
+    let search_cap: u64 = 0u64
+    for i in 0u64..count {
+        let m: ModDto = mods[i]
+        display_cap += m.name.len()
+        search_cap += m.name.len() + 1u64
+        if m.author is .Some(a) {
+            search_cap += a.len()
+        }
+        search_cap += 1u64
+        if m.description is .Some(d) {
+            if !d.is_empty() {
+                search_cap += desc_snippet_len(d, DESC_INDEX_MAX_BYTES)
+            }
+        }
+    }
+
     let rows: Vec<ModRow> = Vec.with_capacity<ModRow>(count)
-    let display_slab: Vec<u8> = Vec.with_capacity<u8>(count * 32u64)
-    let search_slab: Vec<u8> = Vec.with_capacity<u8>(count * 96u64)
+    let display_slab: Vec<u8> = Vec.with_capacity<u8>(display_cap)
+    let search_slab: Vec<u8> = Vec.with_capacity<u8>(search_cap)
     let mask_lo: Vec<u64> = Vec.with_capacity<u64>(count)
     let mask_hi: Vec<u64> = Vec.with_capacity<u64>(count)
     let categories: Vec<str> = []
@@ -326,9 +442,13 @@ pub fn CatalogIndex.build(mods: [ModDto]) -> CatalogIndex {
         match m.description {
             .Some(d) => {
                 if !d.is_empty() {
-                    desc_off = sat_u32(search_slab.len())
-                    na_desc = push_lower_bytes(mut search_slab, d)
-                    desc_len = sat_u32(search_slab.len() - desc_off.to_u64())
+                    let start: u64 = search_slab.len()
+                    na_desc = push_lower_desc_snippet(mut search_slab, d, DESC_INDEX_MAX_BYTES)
+                    let wrote: u64 = search_slab.len() - start
+                    if wrote > 0u64 {
+                        desc_off = sat_u32(start)
+                        desc_len = sat_u32(wrote)
+                    }
                 }
             },
             .None => (),

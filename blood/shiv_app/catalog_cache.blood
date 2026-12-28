@@ -529,3 +529,509 @@ pub fn catalog_cache_load_fs(dir: str) -> Option<CachedCatalog> needs { std.sys.
     let etag: Option<str> = read_etag_fs(std.path.join(dir, CATALOG_ETAG_FILE))
     load_from_raw_bytes(.None, raw_json, etag)
 }
+
+priv const SHVC_SCAN_CHUNK_RECORDS: u64 = 256u64
+
+@derive(Copy)
+priv struct ShvcHeader {
+    mod_count: u64,
+    img_count: u64,
+    don_count: u64,
+    strings_len: u64,
+    imgs_base: u64,
+    dons_base: u64,
+    slab_base: u64,
+}
+
+/// Canonical GameBanana profile URL for `(remote_id, kind)`.
+pub fn canonical_gamebanana_url(remote_id: str, kind: shiv_api.SubmissionKind) -> str {
+    let seg: str = match kind {
+        .Wip => "wips",
+        .Sound => "sounds",
+        .Mod => "mods",
+    }
+    "https://gamebanana.com/$seg/$remote_id"
+}
+
+priv fn is_canonical_gb_url(raw: str, remote_id: str, is_audio: bool, is_wip: bool) -> bool {
+    if remote_id.is_empty() { return false }
+    let kind: str = if is_wip { "wips" } else if is_audio { "sounds" } else { "mods" }
+    let prefix: str = "https://gamebanana.com/$kind/"
+    let expected_len: u64 = prefix.len() + remote_id.len()
+    if raw.len() != expected_len { return false }
+    if !raw.starts_with(prefix) { return false }
+    raw[prefix.len()..raw.len()] == remote_id
+}
+
+priv fn is_canonical_gb_url_slice(slab: str, off: u32, len: u32, remote_id: str, is_audio: bool, is_wip: bool) -> bool {
+    if off == SHVC_NONE_OFF || remote_id.is_empty() { return false }
+    let start: u64 = off.to_u64()
+    let end: u64 = start + len.to_u64()
+    if end > slab.len() || !slab.is_char_boundary(start) || !slab.is_char_boundary(end) {
+        return false
+    }
+    let kind: str = if is_wip { "wips" } else if is_audio { "sounds" } else { "mods" }
+    let prefix: str = "https://gamebanana.com/$kind/"
+    if len.to_u64() != prefix.len() + remote_id.len() { return false }
+    let slice: str = slab[start..end]
+    if !slice.starts_with(prefix) { return false }
+    slice[prefix.len()..slice.len()] == remote_id
+}
+
+/// Compact `"YYYY-MM-DDTHH:MM:SS.xxxZ"` (24 B heap) to `"YYYY-MM-DDTHH:MM:SSZ"` (20 B inline, 0 heap).
+priv fn compact_iso_inline(s: str) -> str {
+    if s.len() == 24u64 && s.byte(10u64) == 84u8 && s.byte(19u64) == 46u8 && s.byte(23u64) == 90u8 {
+        let out: str = s[0u64..19u64].clone()
+        out.push("Z")
+        return out
+    }
+    s.clone()
+}
+
+priv fn slice_slab_iso_opt(slab: str, off: u32, len: u32) -> Option<str> fails { CacheError } {
+    if off == SHVC_NONE_OFF { return .None }
+    let start: u64 = off.to_u64()
+    let end: u64 = start + len.to_u64()
+    if end > slab.len() || !slab.is_char_boundary(start) || !slab.is_char_boundary(end) {
+        fail .OutOfBounds
+    }
+    let slen: u64 = len.to_u64()
+    if slen == 24u64 && slab.byte(start + 10u64) == 84u8 && slab.byte(start + 19u64) == 46u8 && slab.byte(start + 23u64) == 90u8 {
+        let out: str = slab[start..start + 19u64].clone()
+        out.push("Z")
+        return .Some(out)
+    }
+    .Some(slab[start..end].clone())
+}
+
+/// Strip heavy detail-only fields (`description`, `images[1..]`, `metadata`, `mod_author_id`,
+/// canonical `remote_url`, and fractional ISO seconds) for low-RAM browse retention.
+pub fn slim_mod_dto(m: shiv_api.ModDto) -> shiv_api.ModDto {
+    let thumb: Option<str> = thumb_url(m)
+    let r_url: Option<str> = match m.remote_url {
+        .Some(u) => if is_canonical_gb_url(u, m.remote_id, m.is_audio, m.is_wip) { .None } else { .Some(u.clone()) },
+        .None => .None,
+    }
+    let added: Option<str> = match m.remote_added_at { .Some(s) => .Some(compact_iso_inline(s)), .None => .None }
+    let updated: Option<str> = match m.remote_updated_at { .Some(s) => .Some(compact_iso_inline(s)), .None => .None }
+    let files_upd: Option<str> = match m.files_updated_at { .Some(s) => .Some(compact_iso_inline(s)), .None => .None }
+    shiv_api.ModDto {
+        remote_id: m.remote_id.clone(),
+        id: m.id.clone(),
+        name: m.name.clone(),
+        description: .None,
+        remote_url: r_url,
+        category: m.category.clone(),
+        author: m.author.clone(),
+        likes: m.likes,
+        download_count: m.download_count,
+        downloadable: m.downloadable,
+        images: [],
+        thumbnail_url: thumb,
+        hero: m.hero.clone(),
+        is_audio: m.is_audio,
+        is_wip: m.is_wip,
+        is_nsfw: m.is_nsfw,
+        remote_added_at: added,
+        remote_updated_at: updated,
+        files_updated_at: files_upd,
+        mod_author_id: .None,
+        metadata: .None,
+    }
+}
+
+priv fn validate_shvc_header(bytes: [u8], file_size: u64) -> ShvcHeader fails { CacheError } {
+    if bytes.len() < SHVC_HEADER_BYTES { fail .TooShort }
+    if file_size < SHVC_HEADER_BYTES { fail .TooShort }
+    if file_size > CATALOG_MAX_BYTES { fail .TooLarge }
+    if bytes[0u64] != 83u8 || bytes[1u64] != 72u8 || bytes[2u64] != 86u8 || bytes[3u64] != 67u8 {
+        fail .BadMagic
+    }
+    let version: u32 = read_u32_le(bytes, 4u64)
+    if version != CATALOG_CACHE_VERSION { fail .BadVersion }
+
+    let expected_hcrc: u32 = read_u32_le(bytes, 28u64)
+    let actual_hcrc: u32 = std.hash.crc32(bytes[0u64..28u64])
+    if actual_hcrc != expected_hcrc { fail .BadHeaderChecksum }
+
+    let mod_count: u64 = read_u32_le(bytes, 8u64).to_u64()
+    let img_count: u64 = read_u32_le(bytes, 12u64).to_u64()
+    let don_count: u64 = read_u32_le(bytes, 16u64).to_u64()
+    let strings_len: u64 = read_u32_le(bytes, 20u64).to_u64()
+    if mod_count > SHVC_MAX_MODS { fail .TooLarge }
+
+    let records_len: u64 = mod_count * SHVC_MOD_RECORD_BYTES
+    let imgs_len: u64 = img_count * SHVC_STR_REF_BYTES
+    let dons_len: u64 = don_count * SHVC_DONATION_REF_BYTES
+    let total_expected: u64 = SHVC_HEADER_BYTES + records_len + imgs_len + dons_len + strings_len
+    if file_size != total_expected { fail .Truncated }
+
+    let imgs_base: u64 = SHVC_HEADER_BYTES + records_len
+    let dons_base: u64 = imgs_base + imgs_len
+    let slab_base: u64 = dons_base + dons_len
+    ShvcHeader { mod_count, img_count, don_count, strings_len, imgs_base, dons_base, slab_base }
+}
+
+/// Decode `"SHVC"` v1 directly into slim browse rows, skipping allocations for `description`,
+/// `images[1..]`, `donation_links`, `mod_author_id`, canonical `remote_url`, and `.000Z` suffixes.
+pub fn decode_binary_catalog_slim(bytes: [u8]) -> Vec<shiv_api.ModDto> fails { CacheError } {
+    let hdr: ShvcHeader = validate_shvc_header(bytes, bytes.len())?
+    let expected_pcrc: u32 = read_u32_le(bytes, 24u64)
+    let actual_pcrc: u32 = std.hash.crc32(bytes[SHVC_HEADER_BYTES..bytes.len()])
+    if actual_pcrc != expected_pcrc { fail .BadPayloadChecksum }
+
+    let slab: str = std.text.from_utf8_slice(bytes[hdr.slab_base..bytes.len()]) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    let mods: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(hdr.mod_count)
+
+    for i in 0u64..hdr.mod_count {
+        let off: u64 = SHVC_HEADER_BYTES + i * SHVC_MOD_RECORD_BYTES
+        let likes: u64 = read_u64_le(bytes, off)
+        let download_count: u64 = read_u64_le(bytes, off + 8u64)
+        let flags: u32 = read_u32_le(bytes, off + 16u64)
+        let img_start: u64 = read_u32_le(bytes, off + 20u64).to_u64()
+        let img_n: u64 = read_u32_le(bytes, off + 24u64).to_u64()
+        let don_start: u64 = read_u32_le(bytes, off + 28u64).to_u64()
+        let don_n: u64 = read_u32_le(bytes, off + 32u64).to_u64()
+        if img_start + img_n > hdr.img_count || don_start + don_n > hdr.don_count {
+            fail .OutOfBounds
+        }
+
+        let is_audio: bool = (flags & 2u32) != 0u32
+        let is_wip: bool = (flags & 4u32) != 0u32
+        let sb: u64 = off + 36u64
+        let remote_id: str = slice_slab_req(slab, read_u32_le(bytes, sb), read_u32_le(bytes, sb + 4u64))?
+        let id: str = slice_slab_req(slab, read_u32_le(bytes, sb + 8u64), read_u32_le(bytes, sb + 12u64))?
+        let name: str = slice_slab_req(slab, read_u32_le(bytes, sb + 16u64), read_u32_le(bytes, sb + 20u64))?
+
+        let ru_off: u32 = read_u32_le(bytes, sb + 32u64)
+        let ru_len: u32 = read_u32_le(bytes, sb + 36u64)
+        let remote_url: Option<str> = if ru_off == SHVC_NONE_OFF || is_canonical_gb_url_slice(slab, ru_off, ru_len, remote_id, is_audio, is_wip) {
+            .None
+        } else {
+            slice_slab_opt(slab, ru_off, ru_len)?
+        }
+
+        let category: Option<str> = slice_slab_opt(slab, read_u32_le(bytes, sb + 40u64), read_u32_le(bytes, sb + 44u64))?
+        let author: Option<str> = slice_slab_opt(slab, read_u32_le(bytes, sb + 48u64), read_u32_le(bytes, sb + 52u64))?
+
+        let raw_thumb: Option<str> = slice_slab_opt(slab, read_u32_le(bytes, sb + 56u64), read_u32_le(bytes, sb + 60u64))?
+        let thumb: Option<str> = match raw_thumb {
+            .Some(t) => if is_raster_image_url(t) { .Some(small_variant(t)) } else { .None },
+            .None => .None,
+        }
+        if thumb.is_none() {
+            for j in 0u64..img_n {
+                let ioff: u64 = hdr.imgs_base + (img_start + j) * SHVC_STR_REF_BYTES
+                let u_off: u32 = read_u32_le(bytes, ioff)
+                let u_len: u32 = read_u32_le(bytes, ioff + 4u64)
+                if u_len == 0u32 || u_off == SHVC_NONE_OFF { continue }
+                let s: str = slice_slab_req(slab, u_off, u_len)?
+                if is_raster_image_url(s) {
+                    thumb = .Some(small_variant(s))
+                    break
+                }
+            }
+        }
+
+        let hero: Option<str> = slice_slab_opt(slab, read_u32_le(bytes, sb + 64u64), read_u32_le(bytes, sb + 68u64))?
+        let remote_added_at: Option<str> = slice_slab_iso_opt(slab, read_u32_le(bytes, sb + 72u64), read_u32_le(bytes, sb + 76u64))?
+        let remote_updated_at: Option<str> = slice_slab_iso_opt(slab, read_u32_le(bytes, sb + 80u64), read_u32_le(bytes, sb + 84u64))?
+        let files_updated_at: Option<str> = slice_slab_iso_opt(slab, read_u32_le(bytes, sb + 88u64), read_u32_le(bytes, sb + 92u64))?
+
+        mods.push(shiv_api.ModDto {
+            remote_id,
+            id,
+            name,
+            description: .None,
+            remote_url,
+            category,
+            author,
+            likes,
+            download_count,
+            downloadable: (flags & 1u32) != 0u32,
+            images: [],
+            thumbnail_url: thumb,
+            hero,
+            is_audio,
+            is_wip,
+            is_nsfw: (flags & 8u32) != 0u32,
+            remote_added_at,
+            remote_updated_at,
+            files_updated_at,
+            mod_author_id: .None,
+            metadata: .None,
+        })
+    }
+    mods
+}
+
+/// Load a slim cached catalog from `dir` (binary `"SHVC"` preferred, JSON fallback slimmed on load).
+pub fn catalog_cache_load_slim_from(dir: str) -> Option<CachedCatalog> needs { shiv_platform.PlatformSys, std.sys.Fs } {
+    let bin_path: str = std.path.join(dir, CATALOG_BIN_FILE)
+    if read_regular_bounded(bin_path, CATALOG_MAX_BYTES) is .Some(raw_bin) {
+        let res: Result<Vec<shiv_api.ModDto>, CacheError> = try {
+            decode_binary_catalog_slim(raw_bin.view_of())?
+        }
+        if res is .Ok(mods) {
+            if !mods.is_empty() {
+                return .Some(CachedCatalog {
+                    etag: read_etag_from(dir),
+                    mods,
+                    from_binary: true,
+                })
+            }
+        }
+    }
+    let json_path: str = std.path.join(dir, CATALOG_JSON_FILE)
+    if read_regular_bounded(json_path, CATALOG_MAX_BYTES) is .Some(raw_json) {
+        let res: Result<Vec<shiv_api.ModDto>, shiv_api.ApiError> = try {
+            shiv_api.parse_catalog_bytes(raw_json.view_of())?
+        }
+        if res is .Ok(mods) {
+            if !mods.is_empty() {
+                let slimmed: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(mods.len())
+                for i in 0u64..mods.len() {
+                    slimmed.push(slim_mod_dto(mods[i]))
+                }
+                return .Some(CachedCatalog {
+                    etag: read_etag_from(dir),
+                    mods: slimmed,
+                    from_binary: false,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Pure-`std.sys.Fs` slim loader (`"SHVC"` binary preferred, JSON fallback slimmed on load).
+pub fn catalog_cache_load_slim_fs(dir: str) -> Option<CachedCatalog> needs { std.sys.Fs } {
+    let bin_path: str = std.path.join(dir, CATALOG_BIN_FILE)
+    if (std.sys.Fs.exists(bin_path) catch { std.sys.IoError { .. } => false }) {
+        let raw_bin: Vec<u8> = std.sys.Fs.read(bin_path) catch { std.sys.IoError { .. } => [] }
+        if !raw_bin.is_empty() && raw_bin.len() <= CATALOG_MAX_BYTES {
+            let res: Result<Vec<shiv_api.ModDto>, CacheError> = try {
+                decode_binary_catalog_slim(raw_bin.view_of())?
+            }
+            if res is .Ok(mods) {
+                if !mods.is_empty() {
+                    return .Some(CachedCatalog {
+                        etag: read_etag_fs(std.path.join(dir, CATALOG_ETAG_FILE)),
+                        mods,
+                        from_binary: true,
+                    })
+                }
+            }
+        }
+    }
+    let json_path: str = std.path.join(dir, CATALOG_JSON_FILE)
+    if (std.sys.Fs.exists(json_path) catch { std.sys.IoError { .. } => false }) {
+        let raw_json: Vec<u8> = std.sys.Fs.read(json_path) catch { std.sys.IoError { .. } => [] }
+        if !raw_json.is_empty() && raw_json.len() <= CATALOG_MAX_BYTES {
+            let res: Result<Vec<shiv_api.ModDto>, shiv_api.ApiError> = try {
+                shiv_api.parse_catalog_bytes(raw_json.view_of())?
+            }
+            if res is .Ok(mods) {
+                if !mods.is_empty() {
+                    let slimmed: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(mods.len())
+                    for i in 0u64..mods.len() {
+                        slimmed.push(slim_mod_dto(mods[i]))
+                    }
+                    return .Some(CachedCatalog {
+                        etag: read_etag_fs(std.path.join(dir, CATALOG_ETAG_FILE)),
+                        mods: slimmed,
+                        from_binary: false,
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_shvc_str_req(fd: std.os.Fd, hdr: ShvcHeader, off: u32, len: u32) -> str needs { std.sys.Fs } fails { CacheError, std.sys.IoError } {
+    if off == SHVC_NONE_OFF { fail .OutOfBounds }
+    let start: u64 = off.to_u64()
+    let slen: u64 = len.to_u64()
+    if start > hdr.strings_len || slen > hdr.strings_len - start { fail .OutOfBounds }
+    if slen == 0u64 { return "" }
+    let raw: Vec<u8> = std.sys.Fs.read_exact_at(fd, hdr.slab_base + start, slen)?
+    std.text.from_utf8(raw) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+priv fn read_shvc_str_opt(fd: std.os.Fd, hdr: ShvcHeader, off: u32, len: u32) -> Option<str> needs { std.sys.Fs } fails { CacheError, std.sys.IoError } {
+    if off == SHVC_NONE_OFF { return .None }
+    .Some(read_shvc_str_req(fd, hdr, off, len)?)
+}
+
+priv fn decode_shvc_record_at_fd(fd: std.os.Fd, hdr: ShvcHeader, row_idx: u64) -> shiv_api.ModDto needs { std.sys.Fs } fails { CacheError, std.sys.IoError } {
+    if row_idx >= hdr.mod_count { fail .OutOfBounds }
+    let rec: Vec<u8> = std.sys.Fs.read_exact_at(fd, SHVC_HEADER_BYTES + row_idx * SHVC_MOD_RECORD_BYTES, SHVC_MOD_RECORD_BYTES)?
+    let rb: [u8] = rec.view_of()
+
+    let likes: u64 = read_u64_le(rb, 0u64)
+    let download_count: u64 = read_u64_le(rb, 8u64)
+    let flags: u32 = read_u32_le(rb, 16u64)
+    let img_start: u64 = read_u32_le(rb, 20u64).to_u64()
+    let img_n: u64 = read_u32_le(rb, 24u64).to_u64()
+    let don_start: u64 = read_u32_le(rb, 28u64).to_u64()
+    let don_n: u64 = read_u32_le(rb, 32u64).to_u64()
+    if img_start + img_n > hdr.img_count || don_start + don_n > hdr.don_count {
+        fail .OutOfBounds
+    }
+
+    let images: Vec<str> = Vec.with_capacity<str>(img_n)
+    if img_n > 0u64 {
+        let ibuf: Vec<u8> = std.sys.Fs.read_exact_at(fd, hdr.imgs_base + img_start * SHVC_STR_REF_BYTES, img_n * SHVC_STR_REF_BYTES)?
+        let iv: [u8] = ibuf.view_of()
+        for j in 0u64..img_n {
+            let ioff: u64 = j * SHVC_STR_REF_BYTES
+            images.push(read_shvc_str_req(fd, hdr, read_u32_le(iv, ioff), read_u32_le(iv, ioff + 4u64))?)
+        }
+    }
+
+    let metadata: Option<shiv_api.ModMetadata> = if (flags & 16u32) != 0u32 {
+        let links: Vec<shiv_api.DonationLink> = Vec.with_capacity<shiv_api.DonationLink>(don_n)
+        if don_n > 0u64 {
+            let dbuf: Vec<u8> = std.sys.Fs.read_exact_at(fd, hdr.dons_base + don_start * SHVC_DONATION_REF_BYTES, don_n * SHVC_DONATION_REF_BYTES)?
+            let dv: [u8] = dbuf.view_of()
+            for j in 0u64..don_n {
+                let doff: u64 = j * SHVC_DONATION_REF_BYTES
+                let u: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(dv, doff), read_u32_le(dv, doff + 4u64))?
+                let p: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(dv, doff + 8u64), read_u32_le(dv, doff + 12u64))?
+                links.push(shiv_api.DonationLink { url: u, platform: p })
+            }
+        }
+        .Some(shiv_api.ModMetadata { donation_links: links })
+    } else {
+        .None
+    }
+
+    let sb: u64 = 36u64
+    let remote_id: str = read_shvc_str_req(fd, hdr, read_u32_le(rb, sb), read_u32_le(rb, sb + 4u64))?
+    let id: str = read_shvc_str_req(fd, hdr, read_u32_le(rb, sb + 8u64), read_u32_le(rb, sb + 12u64))?
+    let name: str = read_shvc_str_req(fd, hdr, read_u32_le(rb, sb + 16u64), read_u32_le(rb, sb + 20u64))?
+    let description: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(rb, sb + 24u64), read_u32_le(rb, sb + 28u64))?
+    let remote_url: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(rb, sb + 32u64), read_u32_le(rb, sb + 36u64))?
+    let category: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(rb, sb + 40u64), read_u32_le(rb, sb + 44u64))?
+    let author: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(rb, sb + 48u64), read_u32_le(rb, sb + 52u64))?
+    let thumbnail_url: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(rb, sb + 56u64), read_u32_le(rb, sb + 60u64))?
+    let hero: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(rb, sb + 64u64), read_u32_le(rb, sb + 68u64))?
+    let remote_added_at: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(rb, sb + 72u64), read_u32_le(rb, sb + 76u64))?
+    let remote_updated_at: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(rb, sb + 80u64), read_u32_le(rb, sb + 84u64))?
+    let files_updated_at: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(rb, sb + 88u64), read_u32_le(rb, sb + 92u64))?
+    let mod_author_id: Option<str> = read_shvc_str_opt(fd, hdr, read_u32_le(rb, sb + 96u64), read_u32_le(rb, sb + 100u64))?
+
+    shiv_api.ModDto {
+        remote_id,
+        id,
+        name,
+        description,
+        remote_url,
+        category,
+        author,
+        likes,
+        download_count,
+        downloadable: (flags & 1u32) != 0u32,
+        images,
+        thumbnail_url,
+        hero,
+        is_audio: (flags & 2u32) != 0u32,
+        is_wip: (flags & 4u32) != 0u32,
+        is_nsfw: (flags & 8u32) != 0u32,
+        remote_added_at,
+        remote_updated_at,
+        files_updated_at,
+        mod_author_id,
+        metadata,
+    }
+}
+
+priv fn open_shvc_nofollow(dir: str) -> Option<(std.os.Fd, ShvcHeader)> needs { std.sys.Fs } {
+    let bin_path: str = std.path.join(dir, CATALOG_BIN_FILE)
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(bin_path)? }
+    let .Ok(st) = st_res else { return .None }
+    if !(st.kind is .File) || st.len < SHVC_HEADER_BYTES || st.len > CATALOG_MAX_BYTES {
+        return .None
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(bin_path, .ReadNonBlockNoFollow)? }
+    let .Ok(fd) = fd_res else { return .None }
+    let hdr_bytes_res: Result<Vec<u8>, std.sys.IoError> = try {
+        std.sys.Fs.read_exact_at(fd, 0u64, SHVC_HEADER_BYTES)?
+    }
+    let .Ok(hdr_bytes) = hdr_bytes_res else {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let hdr_res: Result<ShvcHeader, CacheError> = try {
+        validate_shvc_header(hdr_bytes.view_of(), st.len)?
+    }
+    let .Ok(hdr) = hdr_res else {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some((move fd, hdr))
+}
+
+/// Random-access load of a single full `ModDto` (description, all images, donations, timestamps)
+/// by `row_idx` from `catalog-cache.shvc` without reading the full slab.
+pub fn catalog_cache_load_mod_detail_at(dir: str, row_idx: u64) -> Option<shiv_api.ModDto> needs { std.sys.Fs } {
+    let .Some((fd, hdr)) = open_shvc_nofollow(dir) else { return .None }
+    let res: Option<shiv_api.ModDto> = try {
+        decode_shvc_record_at_fd(fd, hdr, row_idx)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+priv fn find_shvc_row_by_id_fd(fd: std.os.Fd, hdr: ShvcHeader, mod_id: str) -> Option<u64> needs { std.sys.Fs } {
+    let want_len: u64 = mod_id.len()
+    let want_bytes: Vec<u8> = std.bytes.of_str(mod_id)
+    let row: u64 = 0u64
+    while row < hdr.mod_count {
+        let take: u64 = std.num.min<u64>(SHVC_SCAN_CHUNK_RECORDS, hdr.mod_count - row)
+        let chunk_res: Result<Vec<u8>, std.sys.IoError> = try {
+            std.sys.Fs.read_exact_at(fd, SHVC_HEADER_BYTES + row * SHVC_MOD_RECORD_BYTES, take * SHVC_MOD_RECORD_BYTES)?
+        }
+        let .Ok(chunk) = chunk_res else { return .None }
+        let cv: [u8] = chunk.view_of()
+        for k in 0u64..take {
+            let rec_off: u64 = k * SHVC_MOD_RECORD_BYTES + 36u64 + 8u64
+            let id_off: u32 = read_u32_le(cv, rec_off)
+            let id_len: u32 = read_u32_le(cv, rec_off + 4u64)
+            if id_len.to_u64() != want_len || id_off == SHVC_NONE_OFF { continue }
+            let start: u64 = id_off.to_u64()
+            if start > hdr.strings_len || want_len > hdr.strings_len - start { continue }
+            let got_res: Result<Vec<u8>, std.sys.IoError> = try {
+                std.sys.Fs.read_exact_at(fd, hdr.slab_base + start, want_len)?
+            }
+            if got_res is .Ok(got) {
+                let eq: bool = for bi in 0u64..want_len {
+                    if got[bi] != want_bytes[bi] { break false }
+                } else { true }
+                if eq { return .Some(row + k) }
+            }
+        }
+        row += take
+    }
+    .None
+}
+
+/// On-demand full `ModDto` lookup by `mod_id` from `catalog-cache.shvc` (scans fixed 140-byte
+/// records in 35 KB chunks, comparing slab bytes only on `id` length match).
+pub fn catalog_cache_load_mod_detail(dir: str, mod_id: str) -> Option<shiv_api.ModDto> needs { std.sys.Fs } {
+    if mod_id.is_empty() { return .None }
+    let .Some((fd, hdr)) = open_shvc_nofollow(dir) else { return .None }
+    let row_opt: Option<u64> = find_shvc_row_by_id_fd(fd, hdr, mod_id)
+    let out: Option<shiv_api.ModDto> = match row_opt {
+        .Some(ri) => {
+            let res: Option<shiv_api.ModDto> = try {
+                decode_shvc_record_at_fd(fd, hdr, ri)?
+            }
+            res
+        },
+        .None => .None,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    out
+}
