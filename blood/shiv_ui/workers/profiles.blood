@@ -30,24 +30,83 @@ priv fn lookup_remote_ref(mod_id: str) -> Option<shiv_core.RemoteRef> {
     .None
 }
 
-/// Collect `ProfileCard`s using `shiv_core.profile_inspect` for exact mod and enabled counts.
+priv fn selected_mod_set(selected: Option<Vec<str>>) -> Option<Set<str>> {
+    let .Some(ids) = selected else { return .None }
+    let s: Set<str> = Set.new()
+    for i in 0u64..ids.len() {
+        let _ = s.insert(ids[i].clone())
+    }
+    .Some(s)
+}
+
+priv fn vault_has_submission(vault_ids: Set<str>, submission_id: u64) -> bool {
+    if submission_id == 0u64 { return false }
+    let raw = "$submission_id"
+    vault_ids.contains("gb-$raw") || vault_ids.contains(raw)
+}
+
+/// Collect `ProfileCard`s using `shiv_core.profile_inspect` for full mod list, sizes, and metadata.
 pub fn worker_collect_profile_cards(paths: shiv_core.GamePaths) -> Result<(Vec<ProfileCard>, str), str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } {
     let ps = try { shiv_core.profiles_load(paths)? } catch { e => return .Err(e.message()) }
     let disk_lbl = shiv_app.fmt_bytes(shiv_core.vault_disk_bytes(paths))
     let cards: Vec<ProfileCard> = []
     for i in 0u64..ps.profiles.len() {
         let pr = ps.profiles[i]
-        let (mod_count, enabled_count) = match (try shiv_core.profile_inspect(paths, pr.id)) {
-            .Ok(sum) => (sum.total_mods.to_u32(), sum.enabled_mods.to_u32())
-            .Err(_) => (shiv_core.profile_mod_count(paths, pr.id).to_u32(), 0u32)
+        let is_active = pr.id == ps.active
+        let mod_count: u32 = 0u32
+        let enabled_count: u32 = 0u32
+        let total_bytes: u64 = 0u64
+        let gameinfo_preset: Option<str> = .None
+        let mods: Vec<ProfileModItem> = []
+        match (try shiv_core.profile_inspect(paths, pr.id)) {
+            .Ok(sum) => {
+                mod_count = sum.total_mods.to_u32()
+                enabled_count = sum.enabled_mods.to_u32()
+                total_bytes = sum.total_bytes
+                gameinfo_preset = match sum.gameinfo {
+                    .Some(gi) => match gi.preset {
+                        .Stock => .None
+                        .CompLock => .Some("CompLock")
+                        .Pretty => .Some("Pretty")
+                        .Balanced => .Some("Balanced")
+                        .Sweaty => .Some("Sweaty")
+                        .Potato => .Some("Potato")
+                        .Custom => .Some("")
+                    }
+                    .None => .None
+                }
+                for mi in 0u64..sum.mods.len() {
+                    let me = sum.mods[mi]
+                    mods.push(ProfileModItem {
+                        mod_id: me.mod_id.clone()
+                        name: me.name.clone()
+                        version: me.version.clone() ?? ""
+                        enabled: me.enabled
+                        pak_numbers: me.pak_numbers.clone()
+                        size_bytes: me.size_bytes
+                        source_name: me.source_name.clone() ?? ""
+                        is_audio: me.is_audio
+                    })
+                }
+            }
+            .Err(_) => {
+                mod_count = shiv_core.profile_mod_count(paths, pr.id).to_u32()
+            }
         }
         cards.push(ProfileCard {
             id: pr.id.clone()
             name: pr.name.clone()
-            active: pr.id == ps.active
+            active: is_active
             mod_count
             enabled_count
-            vault_disk_label: if pr.id == ps.active { disk_lbl.clone() } else { "Vault" }
+            vault_disk_label: if is_active { disk_lbl.clone() } else { "Vault" }
+            description: pr.description.clone() ?? ""
+            created_date: pr.created_at.clone() ?? ""
+            last_used_date: pr.last_used.clone() ?? ""
+            is_default: pr.id == shiv_core.DEFAULT_PROFILE_ID
+            total_bytes
+            gameinfo_preset
+            mods
         })
     }
     .Ok((cards, ps.active))
@@ -90,11 +149,13 @@ priv fn worker_exec_export_profile_code(
     id: str,
     include_gameinfo: bool,
     include_crosshair: bool,
+    selected_mods: Option<Vec<str>>,
     ctx: WorkerContext,
     emit: |move WorkerEvent| -> (),
 ) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let .Some(paths) = worker_require_paths(ctx, "Export code", emit) else { return }
-    let exp = match (try shiv_core.export_portable(paths, id, lookup_portable_origin, include_gameinfo, include_crosshair)) {
+    let sel_set = selected_mod_set(selected_mods)
+    let exp = match (try shiv_core.export_portable_selected(paths, id, lookup_portable_origin, sel_set, include_gameinfo, include_crosshair)) {
         .Ok(x) => x
         .Err(e) => {
             emit(.ErrorToast { context: "Export code", detail: e.message() })
@@ -118,6 +179,7 @@ priv fn worker_exec_export_profile_file(
     id: str,
     include_gameinfo: bool,
     include_crosshair: bool,
+    selected_mods: Option<Vec<str>>,
     ctx: WorkerContext,
     emit: |move WorkerEvent| -> (),
 ) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
@@ -132,7 +194,8 @@ priv fn worker_exec_export_profile_file(
             std.path.join(default_dir, default_name)
         }
     }
-    let exp = match (try shiv_core.export_portable(paths, id, lookup_portable_origin, include_gameinfo, include_crosshair)) {
+    let sel_set = selected_mod_set(selected_mods)
+    let exp = match (try shiv_core.export_portable_selected(paths, id, lookup_portable_origin, sel_set, include_gameinfo, include_crosshair)) {
         .Ok(x) => x
         .Err(e) => {
             emit(.ErrorToast { context: "Export file", detail: e.message() })
@@ -149,11 +212,13 @@ priv fn worker_exec_upload_dmm_share(
     id: str,
     include_gameinfo: bool,
     include_crosshair: bool,
+    selected_mods: Option<Vec<str>>,
     ctx: WorkerContext,
     emit: |move WorkerEvent| -> (),
 ) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let .Some(paths) = worker_require_paths(ctx, "DMM share", emit) else { return }
-    let exp = match (try shiv_core.export_portable(paths, id, lookup_portable_origin, include_gameinfo, include_crosshair)) {
+    let sel_set = selected_mod_set(selected_mods)
+    let exp = match (try shiv_core.export_portable_selected(paths, id, lookup_portable_origin, sel_set, include_gameinfo, include_crosshair)) {
         .Ok(x) => x
         .Err(e) => {
             emit(.ErrorToast { context: "DMM share", detail: e.message() })
@@ -264,7 +329,13 @@ pub fn worker_exec_resolve_profile_share(input: str, ctx: WorkerContext, emit: |
             let vault_ids: Set<str> = Set.new()
             if worker_resolve_paths(ctx) is .Ok(paths) {
                 if (try shiv_core.sidecar_list_all(paths.addons)) is .Ok(scs) {
-                    for sc in scs { let _ = vault_ids.insert(sc.mod_id.clone()) }
+                    for sc in scs {
+                        let _ = vault_ids.insert(sc.mod_id.clone())
+                        let (_, norm_rid) = worker_parse_gb_id(sc.mod_id)
+                        if shiv_core.is_all_ascii_digits(norm_rid) {
+                            let _ = vault_ids.insert(norm_rid)
+                        }
+                    }
                 }
             }
             let resolved: u64 = 0u64
@@ -273,8 +344,7 @@ pub fn worker_exec_resolve_profile_share(input: str, ctx: WorkerContext, emit: |
             for i in 0u64..doc.mods.len() {
                 match doc.mods[i].mod_ref {
                     .GameBanana { submission_id, .. } => {
-                        let gid = "gb-$submission_id"
-                        if vault_ids.contains(gid) || vault_ids.contains("$submission_id") {
+                        if vault_has_submission(vault_ids, submission_id) {
                             in_vault += 1u64
                             resolved += 1u64
                         } else if submission_id > 0u64 {
