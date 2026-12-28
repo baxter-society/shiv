@@ -28,6 +28,8 @@ pub linear struct WorkerState {
     pub cancelled_queue_ids: Set<u64>
     pub queue_titles: Map<u64, str>
     pub retry_targets: Map<u64, QueueRetryTarget>
+    pub catalog_by_id: Map<str, shiv_api.ModDto>
+    pub native_downloads: Map<str, Vec<shiv_api.DownloadFile>>
 }
 
 /// Create a fresh idle `WorkerState` (zero active threads, zero open sockets).
@@ -49,6 +51,8 @@ pub fn WorkerState.new() -> WorkerState {
         cancelled_queue_ids: Set.new()
         queue_titles: Map.new()
         retry_targets: Map.new()
+        catalog_by_id: Map.new()
+        native_downloads: Map.new()
     }
 }
 
@@ -190,14 +194,27 @@ pub fn execute_worker_cmd(
 
         // Browse, detail & registries
         .SearchFallbackGameBanana { query } => match (try shiv_api.GameBananaClient.default().search(query, 1u64, .Mod)) {
-            .Ok(page) => emit(.CatalogLoaded { mods: page.items, etag: .None, from_cache: false, notice: .Some("Found ${page.items.len()} GameBanana result(s).") })
+            .Ok(page) => {
+                worker_index_catalog(mut state, page.items.view_of())
+                emit(.CatalogLoaded { mods: page.items, etag: .None, from_cache: false, notice: .Some("Found ${page.items.len()} GameBanana result(s).") })
+            }
             .Err(err) => emit(.ErrorToast { context: "GameBanana search", detail: worker_format_api_error(err) })
         }
-        .FetchModDetails { mod_id } | .ResolveModDownloads { mod_id } | .FetchDetailFiles { mod_id } => {
-            worker_exec_fetch_detail_files(mod_id, ctx, emit)
+        .ResolveModDownloads { mod_id, remote_id, kind_tag } => {
+            worker_exec_resolve_mod_downloads(mod_id, remote_id, kind_tag, ctx, mut state, emit)
         }
-        .FetchDetailChangelog { mod_id, page } => worker_exec_fetch_detail_changelog(mod_id, page, emit)
-        .FetchDetailComments { mod_id, page } => worker_exec_fetch_detail_comments(mod_id, page, emit)
+        .FetchModDetails { mod_id } => {
+            worker_exec_fetch_detail_files(mod_id, "", 0u8, ctx, mut state, emit)
+        }
+        .FetchDetailFiles { mod_id, remote_id, kind_tag } => {
+            worker_exec_fetch_detail_files(mod_id, remote_id, kind_tag, ctx, mut state, emit)
+        }
+        .FetchDetailChangelog { mod_id, page, remote_id, kind_tag } => {
+            worker_exec_fetch_detail_changelog(mod_id, page, remote_id, kind_tag, state, emit)
+        }
+        .FetchDetailComments { mod_id, page, remote_id, kind_tag } => {
+            worker_exec_fetch_detail_comments(mod_id, page, remote_id, kind_tag, state, emit)
+        }
         .InspectModPaks { mod_id } => worker_exec_inspect_mod_paks(mod_id, ctx, emit)
         .FetchHeroIcons => worker_exec_fetch_hero_icons(emit)
         .FetchThumbnail { url, nsfw } => {
@@ -219,14 +236,14 @@ pub fn execute_worker_cmd(
             }
         }
         .FetchPreviewImage { url, max_w, max_h, fill } => {
-            let mstate = MediaState { thumbs: shiv_app.ThumbCache.new(0u64), failed_previews: Map.new(), failed_heroes: Map.new() }
+            let mstate = MediaState.new()
             let _ = execute_media_cmd(.FetchPreviewImage { url, max_w, max_h, fill }, ctx, mut mstate, emit)
         }
         .FetchHeroIcon { hero, url } => {
-            let mstate = MediaState { thumbs: shiv_app.ThumbCache.new(0u64), failed_previews: Map.new(), failed_heroes: Map.new() }
+            let mstate = MediaState.new()
             let _ = execute_media_cmd(.FetchHeroIcon { hero, url }, ctx, mut mstate, emit)
         }
-        .InstallCatalogMod { mod_id, url, file_name } => worker_exec_install_catalog_mod(move mod_id, url, file_name, ctx, mut state, emit)
+        .InstallCatalogMod { mod_id, url, file_name, remote_id, kind_tag } => worker_exec_install_catalog_mod(move mod_id, url, file_name, ctx, mut state, emit, remote_id, kind_tag)
         .InstallSelectedFiles { mod_id, files, replace_existing } => worker_exec_install_selected_files(mod_id, files.view_of(), replace_existing, ctx, mut state, emit)
         .LoadRegistries => worker_exec_load_registries(ctx, emit)
         .ReviewRegistry { url } => worker_exec_review_registry(url, ctx, emit)
@@ -243,7 +260,7 @@ pub fn execute_worker_cmd(
         .BulkSetModEnabled { mod_ids, enabled } => worker_exec_bulk_set_mod_enabled(mod_ids.view_of(), enabled, ctx, emit)
         .UninstallMod { mod_id } => worker_exec_uninstall_mod(mod_id, ctx, emit)
         .BulkUninstallMods { mod_ids } => worker_exec_bulk_uninstall_mods(mod_ids.view_of(), ctx, emit)
-        .UpdateOneMod { mod_id } => worker_exec_update_one_mod(mod_id, ctx, mut state, emit)
+        .UpdateOneMod { mod_id, remote_id, kind_tag } => worker_exec_update_one_mod(mod_id, ctx, mut state, emit, remote_id, kind_tag)
         .OpenAddonsFolder => {
             let .Some(paths) = worker_require_paths(ctx, "Addons folder", emit) else { return true }
             match (try shiv_core.open_folder(paths.addons)) {

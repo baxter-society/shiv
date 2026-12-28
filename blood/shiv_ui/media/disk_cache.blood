@@ -1,0 +1,126 @@
+/// Persistent content-addressed on-disk thumbnail & preview cache under `<cache_dir>/thumbs/`.
+/// Stores validated raw image bytes (PNG/JPEG/WebP/GIF) keyed by SHA-256 of the source URL
+/// so known mods render instantaneously across restarts without hitting GameBanana again.
+namespace shiv_ui
+
+pub const MEDIA_DISK_CACHE_MAX_BYTES: u64 = 134_217_728u64 // 128 MiB
+pub const MEDIA_DISK_CACHE_MAX_FILES: u64 = 3000u64
+priv const MEDIA_DISK_CACHE_MAX_ENTRY_BYTES: u64 = 10_485_760u64 // 10 MiB
+
+/// Verify image magic bytes before accepting or returning cached payloads (PNG/JPEG/WebP/GIF).
+pub fn media_has_valid_image_magic(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n >= 8u64
+        && bytes[0u64] == 0x89u8
+        && bytes[1u64] == 0x50u8
+        && bytes[2u64] == 0x4Eu8
+        && bytes[3u64] == 0x47u8
+    {
+        return true
+    }
+    if n >= 3u64
+        && bytes[0u64] == 0xFFu8
+        && bytes[1u64] == 0xD8u8
+        && bytes[2u64] == 0xFFu8
+    {
+        return true
+    }
+    if n >= 12u64
+        && bytes[0u64] == 0x52u8 // 'R'
+        && bytes[1u64] == 0x49u8 // 'I'
+        && bytes[2u64] == 0x46u8 // 'F'
+        && bytes[3u64] == 0x46u8 // 'F'
+        && bytes[8u64] == 0x57u8 // 'W'
+        && bytes[9u64] == 0x45u8 // 'E'
+        && bytes[10u64] == 0x42u8 // 'B'
+        && bytes[11u64] == 0x50u8 // 'P'
+    {
+        return true
+    }
+    if n >= 6u64
+        && bytes[0u64] == 0x47u8 // 'G'
+        && bytes[1u64] == 0x49u8 // 'I'
+        && bytes[2u64] == 0x46u8 // 'F'
+        && bytes[3u64] == 0x38u8 // '8'
+    {
+        return true
+    }
+    false
+}
+
+/// Deterministic sharded disk path `<cache_dir>/thumbs/<sha[0..2]>/<sha>.img`.
+pub fn media_disk_cache_path(cache_dir: str, url: str) -> str {
+    let sha = shiv_api.sha256_hex(std.bytes.of_str(url).view_of())
+    let shard = if sha.len() >= 2u64 { sha[0u64..2u64].clone() } else { "00" }
+    let thumbs_dir = std.path.join(cache_dir, "thumbs")
+    std.path.join(std.path.join(thumbs_dir, shard), "$sha.img")
+}
+
+/// Read validated raw image bytes from the on-disk thumbnail cache (`None` on miss/corrupt).
+pub fn media_disk_cache_read(cache_dir: str, url: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if cache_dir.trim().is_empty() || url.trim().is_empty() { return .None }
+    let path = media_disk_cache_path(cache_dir, url)
+    if !shiv_core.is_regular_file(path) { return .None }
+    let .Ok(bytes) = (try shiv_core.read_regular_bytes_limited(path, MEDIA_DISK_CACHE_MAX_ENTRY_BYTES)) else {
+        return .None
+    }
+    if !media_has_valid_image_magic(bytes.view_of()) {
+        return .None
+    }
+    .Some(bytes)
+}
+
+/// Atomically persist validated raw image bytes into `<cache_dir>/thumbs/<shard>/<sha>.img`.
+pub fn media_disk_cache_write(cache_dir: str, url: str, bytes: [u8]) -> bool needs { std.sys.Fs, shiv_platform.PlatformSys } {
+    if cache_dir.trim().is_empty() || url.trim().is_empty() { return false }
+    if bytes.len() == 0u64 || bytes.len() > MEDIA_DISK_CACHE_MAX_ENTRY_BYTES { return false }
+    if !media_has_valid_image_magic(bytes) { return false }
+    let path = media_disk_cache_path(cache_dir, url)
+    let .Some(parent) = shiv_core.path_parent(path) else { return false }
+    if (try shiv_platform.ensure_dir(parent)) is .Err(_) {
+        return false
+    }
+    (try shiv_platform.write_atomic(path, bytes)).is_ok()
+}
+
+priv struct CacheFileMeta {
+    path: str
+    size: u64
+    modified_ns: u64
+}
+
+/// Evict oldest cached image files until both total size and file count sit at or below
+/// 80% of `(max_bytes, max_files)`.
+pub fn media_disk_cache_prune(cache_dir: str, max_bytes: u64, max_files: u64) needs { std.sys.Fs } {
+    if cache_dir.trim().is_empty() { return }
+    let thumbs_dir = std.path.join(cache_dir, "thumbs")
+    let .Ok(shards) = (try std.sys.Fs.list(thumbs_dir)) else { return }
+    let items: Vec<CacheFileMeta> = []
+    let total_bytes: u64 = 0u64
+    for i in 0u64..shards.len() {
+        let shard_path = std.path.join(thumbs_dir, shards[i].name)
+        let .Ok(entries) = (try std.sys.Fs.list(shard_path)) else { continue }
+        for j in 0u64..entries.len() {
+            let name = entries[j].name
+            if !name.ends_with(".img") { continue }
+            let fpath = std.path.join(shard_path, name)
+            let .Ok(st) = (try std.sys.Fs.stat(fpath)) else { continue }
+            let m_ns = if st.modified.ns > 0i64 { st.modified.ns.to_u64() } else { 0u64 }
+            total_bytes += st.len
+            items.push(CacheFileMeta { path: fpath, size: st.len, modified_ns: m_ns })
+        }
+    }
+    if total_bytes <= max_bytes && items.len() <= max_files { return }
+    let target_bytes = (max_bytes * 4u64) / 5u64
+    let target_files = (max_files * 4u64) / 5u64
+    items.sort_by { a, b => a.modified_ns.cmp(b.modified_ns) }
+    let rem_bytes = total_bytes
+    let rem_files = items.len()
+    for i in 0u64..items.len() {
+        if rem_bytes <= target_bytes && rem_files <= target_files { break }
+        if (try std.sys.Fs.remove(items[i].path)) is .Ok(()) {
+            if rem_bytes >= items[i].size { rem_bytes -= items[i].size } else { rem_bytes = 0u64 }
+            if rem_files > 0u64 { rem_files -= 1u64 }
+        }
+    }
+}

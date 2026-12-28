@@ -256,6 +256,51 @@ pub fn hydrate_installed_from_catalog(mut s: ShellState) {
     }
 }
 
+/// Backfill missing `InstalledEntry` thumbnails and audio flags from the loaded CompLock pack.
+pub fn hydrate_installed_from_complock(mut s: ShellState) {
+    let .Some(pack) = s.complock.pack else { return }
+    let changed = false
+    for i in 0u64..s.installed.entries.len() {
+        let is_cl = s.installed.entries[i].is_complock
+        if !is_cl { continue }
+        let mid = s.installed.entries[i].mod_id.clone()
+        let nm = s.installed.entries[i].name.clone()
+        let need_thumb = s.installed.entries[i].thumb_url.is_none()
+        let (thumb_opt, _) = complock_installed_meta_for(pack, mid, nm)
+        if need_thumb && thumb_opt is .Some(tu) {
+            s.installed.entries[i].thumb_url = .Some(tu)
+            changed = true
+        }
+        if !s.installed.entries[i].position_locked {
+            // Keep explicit user unlocks; only enforce default lock on entries without sidecar override (handled at load).
+        }
+    }
+    if changed {
+        s.installed.load_order_rev += 1u64
+    }
+}
+
+/// Apply any queued keyboard scroll request to the active `v.scroll` pane under the content stage center.
+pub fn apply_pending_pane_scroll(
+    mut scene: ui.Scene<ShellMsg>,
+    mut s: ShellState,
+    now_ns: u64,
+) -> bool {
+    let .Some((delta_px, jump_top, jump_end)) = s.pending_pane_scroll else { return false }
+    s.pending_pane_scroll = .None
+    let cx = if s.settings.nav_layout is .Sidebar {
+        let sb_w = if shell_effective_collapsed(s) { SIDEBAR_WIDTH_COLLAPSED } else { SIDEBAR_WIDTH_EXPANDED }
+        sb_w + (s.stage_w - sb_w) * 0.5
+    } else {
+        s.stage_w * 0.5
+    }
+    let cy = s.stage_h * 0.55
+    let .Some(sr) = scene.scroll_range(cx, cy) else { return false }
+    if sr.most <= 0.0 { return false }
+    let dy = if jump_top { -sr.most } else if jump_end { sr.most } else { delta_px }
+    scene.eph.scroll_by(ui.Id { bits: sr.key }, dy, sr.most, now_ns)
+}
+
 /// Apply one `WorkerEvent` to `ShellState` without blocking I/O.
 pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
     match move ev {
@@ -286,6 +331,12 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             sync_game_running_flags(mut s, running)
         }
         .InstalledLoaded { entries, notice } => {
+            let prev_thumbs: Map<str, str> = Map.new()
+            for i in 0u64..s.installed.entries.len() {
+                if s.installed.entries[i].thumb_url is .Some(u) && !u.trim().is_empty() {
+                    prev_thumbs.insert(s.installed.entries[i].mod_id.clone(), u.clone())
+                }
+            }
             s.browse.installed_ids = Set.new()
             s.browse.active_installs = Set.new()
             for i in 0u64..entries.len() {
@@ -294,6 +345,14 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
             s.installed.entries = entries
             s.installed.load_order_rev += 1u64
             hydrate_installed_from_catalog(mut s)
+            hydrate_installed_from_complock(mut s)
+            for i in 0u64..s.installed.entries.len() {
+                if s.installed.entries[i].thumb_url.is_none() {
+                    if prev_thumbs.lookup(s.installed.entries[i].mod_id) is .Some(prev_u) {
+                        s.installed.entries[i].thumb_url = .Some(prev_u.clone())
+                    }
+                }
+            }
             if notice is .Some(n) {
                 s.toast.show(n, .Info)
             }
@@ -546,6 +605,7 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
                 hs_opt,
                 CompLockPackFlags { can_restore, outdated },
             )
+            hydrate_installed_from_complock(mut s)
             if notice is .Some(n) {
                 s.toast.show(n, .Info)
             }
@@ -602,6 +662,15 @@ pub fn apply_worker_event(mut s: ShellState, move ev: WorkerEvent) {
                 next.files_status = .Ready
                 s.browse.detail = .Some(next)
             }
+        }
+        .DownloadPickerReady { mod_id, mod_name, files } => {
+            s.browse.download_picker = .Some(download_picker_open(
+                mod_id.clone(),
+                mod_name,
+                files,
+                Set.new(),
+                s.browse.installed_ids.contains(mod_id),
+            ))
         }
         .DetailChangelogLoaded { mod_id, entries } => {
             if s.browse.detail is .Some(d) && d.mod_dto.id == mod_id {
@@ -800,7 +869,8 @@ pub fn run_live_window(
     let p = initial.palette()
     let sh = ui.Window.open(vw, vh, "Shiv", tokens_theme_for(p), .Standard)
     if !sh.is_open() { return 2u8 }
-    defer { sh.close() }
+    let sh_closed = false
+    defer { if !sh_closed { sh.close() } }
     let scene = ui.Scene.open<ShellMsg>(512, vw, vh)
     let text_sys = ui.OutlineText {}
     let app = LiveApp { shell: initial, pending: EffectQueue.new() }
@@ -823,6 +893,7 @@ pub fn run_live_window(
     let requested_thumbs: Set<str> = Set.new()
     let requested_heroes: Set<str> = Set.new()
     let requested_complock_previews: Set<str> = Set.new()
+    let last_desired_thumbs: Vec<(str, bool)> = []
     let last_poll_ns: u64 = std.sys.Clock.now()
     let damage_anim = DamageAnimPlayer.new()
     let last_xh_hash: u64 = 0u64
@@ -917,11 +988,15 @@ pub fn run_live_window(
             last_screen = app.shell.screen
         }
 
-        // Enqueue visible Browse/Installed thumbnails, CompLock previews, and periodic game-running poll.
-        queue_visible_browse_thumbs_window(app.shell, mut requested_thumbs, mut app.pending.items)
-        queue_visible_installed_thumbs(app.shell, mut requested_thumbs, mut app.pending.items)
+        // Sync live viewport-ordered missing thumbnails to the 4-thread media pool (drops scrolled-past rows instantly).
+        let desired_thumbs = collect_visible_thumb_requests(app.shell)
+        if desired_thumbs != last_desired_thumbs {
+            last_desired_thumbs = desired_thumbs.clone()
+            rt.set_visible_thumbs(desired_thumbs)
+        }
         queue_complock_previews(app.shell, mut requested_complock_previews, mut app.pending.items)
         let now_ns = std.sys.Clock.now()
+        let pane_scrolled = apply_pending_pane_scroll(mut scene, mut app.shell, now_ns)
         let toast_dismissed = app.shell.toast.tick(now_ns)
         if now_ns >= last_poll_ns && (now_ns - last_poll_ns) >= 2_000_000_000u64 {
             last_poll_ns = now_ns
@@ -990,7 +1065,7 @@ pub fn run_live_window(
         let want_damage_anim = (app.shell.screen is .CompLock) && app.shell.complock.section.shows_base() && !app.shell.game_running
         damage_anim.set_active(want_damage_anim, now_ns)
         let anim_changed = damage_anim.step_uploads(now_ns, mut sh, mut app.shell)
-        if got_any_ev || anim_changed || toast_dismissed || xh_changed {
+        if got_any_ev || anim_changed || toast_dismissed || xh_changed || pane_scrolled {
             scene.invalidate()
         }
 
@@ -1015,6 +1090,8 @@ pub fn run_live_window(
             running = false
         }
     }
+    // Stop workers immediately and close the OS window BEFORE joining background threads so closing feels instant.
+    rt.request_stop()
     damage_anim.set_active(false, 0u64)
     release_browse_gallery(mut sh, mut app.shell.browse)
     release_complock_previews(mut sh, mut app.shell.complock)
@@ -1022,10 +1099,12 @@ pub fn run_live_window(
         sh.release_image(rid)
         app.shell.textures.crosshair_reticle = .None
     }
-    rt.close()
     match move ipc_listener {
         .Some(l) => l.close()
         .None => {}
     }
+    sh.close()
+    sh_closed = true
+    rt.close()
     0u8
 }

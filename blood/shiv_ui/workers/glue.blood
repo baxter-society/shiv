@@ -46,9 +46,13 @@ pub fn emit_effects_browse(s: ShellState, bmsg: BrowseMsg, mut out: Vec<WorkerCm
             }
         }
         .OpenDetail { mod_id } => {
-            out.push(.FetchDetailFiles { mod_id: mod_id.clone() })
-            out.push(.FetchDetailChangelog { mod_id: mod_id.clone(), page: 1u32 })
-            out.push(.FetchDetailComments { mod_id: mod_id.clone(), page: 1u32 })
+            let (rid, ktag) = match browse_find_mod(s.browse, mod_id) {
+                .Some(dto) => (dto.remote_id.clone(), worker_kind_tag(dto))
+                .None => ("", 0u8)
+            }
+            out.push(.FetchDetailFiles { mod_id: mod_id.clone(), remote_id: rid.clone(), kind_tag: ktag })
+            out.push(.FetchDetailChangelog { mod_id: mod_id.clone(), page: 1u32, remote_id: rid.clone(), kind_tag: ktag })
+            out.push(.FetchDetailComments { mod_id: mod_id.clone(), page: 1u32, remote_id: rid, kind_tag: ktag })
             if browse_find_mod(s.browse, mod_id) is .Some(dto) {
                 let key = browse_thumb_key(dto)
                 if !key.is_empty() {
@@ -69,10 +73,12 @@ pub fn emit_effects_browse(s: ShellState, bmsg: BrowseMsg, mut out: Vec<WorkerCm
         .SetDetailTab { tab } => {
             if s.browse.detail is .Some(d) {
                 let mid = d.mod_dto.id.clone()
+                let rid = d.mod_dto.remote_id.clone()
+                let ktag = worker_kind_tag(d.mod_dto)
                 match tab {
-                    .Files => if d.files_status is .Idle { out.push(.FetchDetailFiles { mod_id: mid }) }
-                    .Changelog => if d.changes_status is .Idle { out.push(.FetchDetailChangelog { mod_id: mid, page: d.changes_page }) }
-                    .Comments => if d.comments_status is .Idle { out.push(.FetchDetailComments { mod_id: mid, page: d.comments_page }) }
+                    .Files => if d.files_status is .Idle { out.push(.FetchDetailFiles { mod_id: mid, remote_id: rid, kind_tag: ktag }) }
+                    .Changelog => if d.changes_status is .Idle { out.push(.FetchDetailChangelog { mod_id: mid, page: d.changes_page, remote_id: rid, kind_tag: ktag }) }
+                    .Comments => if d.comments_status is .Idle { out.push(.FetchDetailComments { mod_id: mid, page: d.comments_page, remote_id: rid, kind_tag: ktag }) }
                     .PakContents => if d.pak_status is .Idle { out.push(.InspectModPaks { mod_id: mid }) }
                     _ => {}
                 }
@@ -80,12 +86,12 @@ pub fn emit_effects_browse(s: ShellState, bmsg: BrowseMsg, mut out: Vec<WorkerCm
         }
         .DetailLoadMoreChanges => {
             if s.browse.detail is .Some(d) {
-                out.push(.FetchDetailChangelog { mod_id: d.mod_dto.id.clone(), page: d.changes_page + 1u32 })
+                out.push(.FetchDetailChangelog { mod_id: d.mod_dto.id.clone(), page: d.changes_page + 1u32, remote_id: d.mod_dto.remote_id.clone(), kind_tag: worker_kind_tag(d.mod_dto) })
             }
         }
         .DetailLoadMoreComments => {
             if s.browse.detail is .Some(d) {
-                out.push(.FetchDetailComments { mod_id: d.mod_dto.id.clone(), page: d.comments_page + 1u32 })
+                out.push(.FetchDetailComments { mod_id: d.mod_dto.id.clone(), page: d.comments_page + 1u32, remote_id: d.mod_dto.remote_id.clone(), kind_tag: worker_kind_tag(d.mod_dto) })
             }
         }
         .DetailOpenOnline { url } => {
@@ -95,9 +101,9 @@ pub fn emit_effects_browse(s: ShellState, bmsg: BrowseMsg, mut out: Vec<WorkerCm
             if !url.trim().is_empty() { out.push(.WriteClipboard { text: url.clone() }) }
         }
         .InstallOrUpdateMod { mod_id } => {
-            // Always resolve real archive downloads in worker (never download HTML remote_url!).
+            // Always resolve real archive downloads via remote_id / native registry / GameBanana.
             if browse_find_mod(s.browse, mod_id) is .Some(dto) {
-                out.push(.InstallCatalogMod { mod_id: dto.id.clone(), url: "", file_name: "" })
+                out.push(.ResolveModDownloads { mod_id: dto.id.clone(), remote_id: dto.remote_id.clone(), kind_tag: worker_kind_tag(dto) })
             } else {
                 out.push(.ResolveModDownloads { mod_id: mod_id.clone() })
             }
@@ -162,30 +168,8 @@ pub fn emit_effects_browse(s: ShellState, bmsg: BrowseMsg, mut out: Vec<WorkerCm
         .ToggleGameBananaSource => {
             out.push(.SetGameBananaEnabled { enabled: !s.browse.gamebanana_enabled })
         }
-        .ScrollWindow { first, end } => {
-            if s.boot is .Sample { return }
-            let cols = if s.browse.view_mode is .Grid { browse_grid_columns(s.stage_w) } else { 1u64 }
-            let lo = std.num.min<u64>(first * cols, s.browse.filtered.len())
-            let hi = std.num.min<u64>(end * cols, s.browse.filtered.len())
-            let queued: u64 = 0u64
-            for i in lo..hi {
-                if queued >= 6u64 { break }
-                let idx = s.browse.filtered[i]
-                if idx >= s.browse.mods.len() { continue }
-                let dto = s.browse.mods[idx]
-                let key = browse_thumb_key(dto)
-                if !key.is_empty() {
-                    let have_slot = if dto.is_nsfw {
-                        s.browse.obscured_thumb_slots.contains_str(key)
-                    } else {
-                        s.browse.thumb_slots.contains_str(key)
-                    }
-                    if !have_slot {
-                        out.push(.FetchThumbnail { url: key, nsfw: dto.is_nsfw })
-                        queued += 1u64
-                    }
-                }
-            }
+        .ScrollWindow { first: _, end: _ } => {
+            // Live viewport thumbnail prioritization is pushed directly via `WorkerRuntime.set_visible_thumbs`.
         }
         _ => {}
     }
@@ -680,21 +664,43 @@ priv fn emit_effects_updater(u: UpdaterState, umsg: UpdaterMsg, mut out: Vec<Wor
     }
 }
 
+/// Collect viewport-ordered missing thumbnail `(url, nsfw)` requests for the live 4-thread media pool.
+/// Covers the visible Browse window (+1 lookahead row) or all Installed cards.
+pub fn collect_visible_thumb_requests(s: ShellState) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    if s.boot is .Sample { return out }
+    let cmds: Vec<WorkerCmd> = []
+    let seen: Set<str> = Set.new()
+    if s.screen is .Browse {
+        queue_visible_browse_thumbs_window(s, mut seen, mut cmds, 64u64, 1u64)
+    } else if s.screen is .Installed {
+        queue_visible_installed_thumbs(s, mut seen, mut cmds, 128u64)
+    }
+    for cmd in move cmds {
+        if cmd is .FetchThumbnail { url, nsfw } {
+            out.push((url, nsfw))
+        }
+    }
+    out
+}
+
 /// Queue visible-window Browse thumbnails starting from `s.browse.scroll_first`.
 /// In `.Grid` mode, `s.browse.scroll_first` is a row index and is multiplied by `browse_grid_columns(s.stage_w)`.
 pub fn queue_visible_browse_thumbs_window(
     s: ShellState,
     mut requested: Set<str>,
     mut out: Vec<WorkerCmd>,
+    max_items: u64 = 8u64,
+    lookahead_rows: u64 = 0u64,
 ) {
     if !(s.screen is .Browse) || s.boot is .Sample { return }
     let cols = if s.browse.view_mode is .Grid { browse_grid_columns(s.stage_w) } else { 1u64 }
-    let win_rows = if s.browse.view_mode is .Grid { BROWSE_GRID_WINDOW_ROWS } else { BROWSE_LIST_WINDOW }
+    let win_rows = (if s.browse.view_mode is .Grid { BROWSE_GRID_WINDOW_ROWS } else { BROWSE_LIST_WINDOW }) + lookahead_rows
     let start = std.num.min<u64>(s.browse.scroll_first * cols, s.browse.filtered.len())
     let limit = std.num.min<u64>(start + cols * win_rows, s.browse.filtered.len())
     let queued: u64 = 0u64
     for i in start..limit {
-        if queued >= 8u64 { break }
+        if queued >= max_items { break }
         let idx = s.browse.filtered[i]
         if idx >= s.browse.mods.len() { continue }
         let dto = s.browse.mods[idx]
@@ -719,11 +725,12 @@ pub fn queue_visible_installed_thumbs(
     s: ShellState,
     mut requested: Set<str>,
     mut out: Vec<WorkerCmd>,
+    max_items: u64 = 8u64,
 ) {
     if !(s.screen is .Installed) || s.boot is .Sample { return }
     let queued: u64 = 0u64
     for i in 0u64..s.installed.entries.len() {
-        if queued >= 8u64 { break }
+        if queued >= max_items { break }
         let e = s.installed.entries[i]
         let key = installed_thumb_key(e, false)
         if !key.is_empty() {

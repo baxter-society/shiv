@@ -1,10 +1,14 @@
-/// Dedicated OS background worker runtime (`core_worker` + `media_worker`).
+/// Dedicated OS background worker runtime (`core_worker` + 4-thread viewport-aware `media_pool`).
 /// Snapshots environment variables into `std.sys.EnvMap` for `std.sys.Env.Fixed` so
 /// spawned threads pass Blood's `shareable` service checks with zero UI blocking.
 namespace shiv_ui
 
 priv const MEDIA_BG_POLL_TIMEOUT_NS: u64 = 100_000_000u64
+priv const MEDIA_IDLE_WAIT_NS: u64 = 150_000_000u64
 priv const MEDIA_PREVIEW_MAX_BYTES: u64 = 10u64 * 1024u64 * 1024u64
+priv const MEDIA_RAM_CACHE_BYTES: u64 = 32_000_000u64
+priv const MEDIA_PRIORITY_CAP: u64 = 96u64
+priv const MEDIA_PRUNE_EVERY_WRITES: u64 = 64u64
 
 /// Environment variables snapshotted onto background worker threads via `std.sys.Env.Fixed`.
 pub fn snapshot_worker_env() -> std.sys.EnvMap needs { std.sys.Env } {
@@ -32,7 +36,7 @@ pub fn snapshot_worker_env() -> std.sys.EnvMap needs { std.sys.Env } {
     move m
 }
 
-/// Commands handled exclusively by the dedicated `media_worker` OS thread.
+/// Commands handled exclusively by the dedicated `media_pool` OS threads.
 pub enum MediaCmd {
     FetchThumbnail { url: str, nsfw: bool }
     FetchPreviewImage { url: str, max_w: u32, max_h: u32, fill: bool }
@@ -48,7 +52,7 @@ pub fn is_complock_preview_url(url: str) -> bool {
         || low.starts_with("complock://")
 }
 
-/// Mutable cache state owned exclusively by `media_worker`.
+/// Mutable cache state owned exclusively by `media_pool` or single-threaded `execute_media_cmd`.
 pub struct MediaState {
     pub thumbs: shiv_app.ThumbCache
     pub failed_previews: Map<str, u64>
@@ -62,6 +66,10 @@ pub fn MediaState.new() -> MediaState {
         failed_previews: Map.new()
         failed_heroes: Map.new()
     }
+}
+
+priv fn thumb_cache_key(url: str, nsfw: bool) -> str {
+    if nsfw { "nsfw:$url" } else { url.clone() }
 }
 
 /// Download image bytes, preferring the GitHub Pages mirror for CompLock `/docs/img/` assets
@@ -117,17 +125,22 @@ pub fn execute_media_cmd(
                 return true
             }
             let now_ns = std.sys.Clock.now()
-            if state.thumbs.has_failed(url, now_ns) { return true }
+            let ckey = thumb_cache_key(url, nsfw)
+            if state.thumbs.has_failed(ckey, now_ns) { return true }
+            if state.thumbs.get(ckey) is .Some(hit) {
+                emit(.ThumbDecoded { url, rgba: hit.rgba, w: hit.width, h: hit.height, obscured: nsfw })
+                return true
+            }
             match fetch_image_bytes_with_fallback(url, ctx.api_url, ctx.allow_http, shiv_app.THUMB_MAX_DOWNLOAD_BYTES) {
-                .Ok((_, raw)) => match state.thumbs.store_encoded(url, raw.view_of(), nsfw, now_ns) {
+                .Ok((_, raw)) => match state.thumbs.store_encoded(ckey, raw.view_of(), nsfw, now_ns) {
                     .Some(img) => emit(.ThumbDecoded { url, rgba: img.rgba, w: img.width, h: img.height, obscured: nsfw })
                     .None => {
-                        state.thumbs.record_failure(url, now_ns)
+                        state.thumbs.record_failure(ckey, now_ns)
                         emit(.ActivityAdded { level: .Warn, message: "Thumbnail decode failed: $url" })
                     }
                 }
                 .Err(err) => {
-                    state.thumbs.record_failure(url, now_ns)
+                    state.thumbs.record_failure(ckey, now_ns)
                     emit(.ActivityAdded { level: .Warn, message: "Thumbnail fetch failed ($url): ${worker_format_api_error(err)}" })
                 }
             }
@@ -180,11 +193,39 @@ pub fn execute_media_cmd(
 
 priv struct WorkerWakeState {
     inflight: std.sync.Atomic<u64>
+    media_pending: std.sync.Atomic<u64>
     ready: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<bool>
+}
+
+priv struct MediaQueueState {
+    visible_thumbs: Vec<(str, bool)>
+    priority_cmds: Vec<MediaCmd>
+    inflight: Set<str>
+    ram_thumbs: shiv_app.ThumbCache
+    failed_previews: Map<str, u64>
+    failed_heroes: Map<str, u64>
+    writes_since_prune: u64
+}
+
+priv fn MediaQueueState.new() -> MediaQueueState {
+    MediaQueueState {
+        visible_thumbs: []
+        priority_cmds: []
+        inflight: Set.new()
+        ram_thumbs: shiv_app.ThumbCache.new(MEDIA_RAM_CACHE_BYTES)
+        failed_previews: Map.new()
+        failed_heroes: Map.new()
+        writes_since_prune: 0u64
+    }
 }
 
 priv fn mark_worker_ready(wake: std.sync.Shared<WorkerWakeState>) {
     wake.with { w => let _ = w.ready.fetch_add(1u64, .Release) }
+}
+
+priv fn is_stopping(wake: std.sync.Shared<WorkerWakeState>) -> bool {
+    wake.with { w => w.stop.load(.Acquire) }
 }
 
 priv linear struct CoreThreadArg {
@@ -196,7 +237,8 @@ priv linear struct CoreThreadArg {
 }
 
 priv linear struct MediaThreadArg {
-    cmd_ch: std.sync.Channel<MediaCmd>
+    queue: std.sync.Shared<std.sync.Mutex<MediaQueueState>>
+    wake_ch: std.sync.Channel<u8>
     ev_tx: std.sync.Sink<WorkerEvent>
     env_map: std.sys.EnvMap
     ctx: WorkerContext
@@ -211,7 +253,7 @@ priv fn core_worker_entry(move arg: CoreThreadArg)
         let state = WorkerState.new()
         let cur_ctx = ctx.clone()
         let alive = true
-        while alive {
+        while alive && !is_stopping(wake) {
             let bg_active = state.builder_bridge.is_some() || state.rpc_runner.is_some()
             let got_cmd = false
             let cmd_opt: Option<WorkerCmd> = if bg_active {
@@ -238,16 +280,22 @@ priv fn core_worker_entry(move arg: CoreThreadArg)
                     }
                 }
             }
-            if cmd_opt is .Some(cmd) {
+            if is_stopping(wake) {
+                alive = false
+            } else if cmd_opt is .Some(cmd) {
                 let keep = execute_worker_cmd(move cmd, mut cur_ctx, mut state) { move ev =>
                     let _ = ev_tx.try_send(move ev)
                     mark_worker_ready(wake)
                 }
                 if !keep { alive = false }
             }
-            if alive {
+            if alive && !is_stopping(wake) {
                 let followups = std.mem.replace(mut state.boot_followups, [])
                 for fcmd in move followups {
+                    if is_stopping(wake) {
+                        alive = false
+                        break
+                    }
                     let keep = execute_worker_cmd(move fcmd, mut cur_ctx, mut state) { move ev =>
                         let _ = ev_tx.try_send(move ev)
                         mark_worker_ready(wake)
@@ -261,7 +309,7 @@ priv fn core_worker_entry(move arg: CoreThreadArg)
             if got_cmd {
                 wake.with { w => let _ = w.inflight.fetch_sub(1u64, .AcqRel) }
             }
-            if alive && (state.builder_bridge.is_some() || state.rpc_runner.is_some()) {
+            if alive && !is_stopping(wake) && (state.builder_bridge.is_some() || state.rpc_runner.is_some()) {
                 poll_worker_background(cur_ctx, mut state) { move ev =>
                     let _ = ev_tx.try_send(move ev)
                     mark_worker_ready(wake)
@@ -275,39 +323,404 @@ priv fn core_worker_entry(move arg: CoreThreadArg)
     std.sync.Shared.release(move wake)
 }
 
-priv fn media_worker_entry(move arg: MediaThreadArg)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
-{
-    let MediaThreadArg { cmd_ch, ev_tx, env_map, ctx, wake } = move arg
-    provide { std.sys.Env.Fixed(move env_map) } {
-        let state = MediaState.new()
-        loop {
-            let cmd_res: Result<MediaCmd, std.sync.ChannelClosed> = try { cmd_ch.recv()? }
-            let .Ok(cmd) = cmd_res else { break }
-            let keep = execute_media_cmd(move cmd, ctx, mut state) { move ev =>
-                let _ = ev_tx.try_send(move ev)
-                mark_worker_ready(wake)
+priv enum MediaWorkItem {
+    None
+    RamHit { url: str, nsfw: bool, img: shiv_app.RgbaImage }
+    Cmd { key: str, cmd: MediaCmd }
+}
+
+priv fn take_next_media_item(
+    queue: std.sync.Shared<std.sync.Mutex<MediaQueueState>>,
+    now_ns: u64,
+    wake: std.sync.Shared<WorkerWakeState>,
+) -> MediaWorkItem {
+    let picked = MediaWorkItem.None
+    let pending: u64 = 0u64
+    std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+        // 1. Drain instant RAM cache hits from the current viewport first.
+        let i: u64 = 0u64
+        while i < q.visible_thumbs.len() {
+            let (url_v, nsfw) = q.visible_thumbs[i]
+            let url = url_v.clone()
+            let ckey = thumb_cache_key(url, nsfw)
+            if q.ram_thumbs.get(ckey) is .Some(img) {
+                let next_vis: Vec<(str, bool)> = []
+                for j in 0u64..q.visible_thumbs.len() {
+                    if j != i { next_vis.push(q.visible_thumbs[j].clone()) }
+                }
+                q.visible_thumbs = next_vis
+                picked = .RamHit { url, nsfw, img }
+                pending = q.visible_thumbs.len() + q.priority_cmds.len()
+                return
             }
-            wake.with { w => let _ = w.inflight.fetch_sub(1u64, .AcqRel) }
-            if !keep { break }
+            i += 1u64
+        }
+        // 2. Pick the highest-priority viewport thumbnail not already in flight or on failure cooldown.
+        let ti: u64 = 0u64
+        while ti < q.visible_thumbs.len() {
+            let (url_v, nsfw) = q.visible_thumbs[ti]
+            let url = url_v.clone()
+            let ckey = thumb_cache_key(url, nsfw)
+            if q.inflight.contains(ckey) {
+                ti += 1u64
+                continue
+            }
+            if q.ram_thumbs.has_failed(ckey, now_ns) {
+                let next_vis: Vec<(str, bool)> = []
+                for j in 0u64..q.visible_thumbs.len() {
+                    if j != ti { next_vis.push(q.visible_thumbs[j].clone()) }
+                }
+                q.visible_thumbs = next_vis
+                continue
+            }
+            let next_vis: Vec<(str, bool)> = []
+            for j in 0u64..q.visible_thumbs.len() {
+                if j != ti { next_vis.push(q.visible_thumbs[j].clone()) }
+            }
+            q.visible_thumbs = next_vis
+            let _ = q.inflight.insert(ckey.clone())
+            picked = .Cmd { key: ckey, cmd: .FetchThumbnail { url, nsfw } }
+            pending = q.visible_thumbs.len() + q.priority_cmds.len()
+            return
+        }
+        // 3. Otherwise pop from priority preview / hero icon queue.
+        let pi: u64 = 0u64
+        while pi < q.priority_cmds.len() {
+            let cmd = q.priority_cmds[pi].clone()
+            let key = match cmd {
+                .FetchThumbnail { url, nsfw } => thumb_cache_key(url, nsfw)
+                .FetchPreviewImage { url, .. } => "prev:$url"
+                .FetchHeroIcon { url, .. } => "hero:$url"
+                .Shutdown => ""
+            }
+            if !key.is_empty() && q.inflight.contains(key) {
+                pi += 1u64
+                continue
+            }
+            let next_p: Vec<MediaCmd> = []
+            for j in 0u64..q.priority_cmds.len() {
+                if j != pi { next_p.push(q.priority_cmds[j].clone()) }
+            }
+            q.priority_cmds = next_p
+            if !key.is_empty() {
+                let _ = q.inflight.insert(key.clone())
+                picked = .Cmd { key, cmd }
+                pending = q.visible_thumbs.len() + q.priority_cmds.len()
+                return
+            }
+        }
+        pending = q.visible_thumbs.len() + q.priority_cmds.len()
+    })
+    wake.with { w => w.media_pending.store(pending, .Release) }
+    move picked
+}
+
+priv fn media_worker_entry(move arg: MediaThreadArg)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys }
+{
+    let MediaThreadArg { queue, wake_ch, ev_tx, env_map, ctx, wake } = move arg
+    provide { std.sys.Env.Fixed(move env_map) } {
+        let cache_dir_opt = worker_effective_cache_dir(ctx)
+        while !is_stopping(wake) {
+            let now_ns = std.sys.Clock.now()
+            let item = take_next_media_item(queue, now_ns, wake)
+            match move item {
+                .None => {
+                    match wake_ch.recv_timeout(MEDIA_IDLE_WAIT_NS) {
+                        .Ok(_) | .Err(.Timeout) => {}
+                        .Err(.Closed) => break
+                    }
+                }
+                .RamHit { url, nsfw, img } => {
+                    if !is_stopping(wake) {
+                        let _ = ev_tx.try_send(.ThumbDecoded { url, rgba: img.rgba, w: img.width, h: img.height, obscured: nsfw })
+                        mark_worker_ready(wake)
+                    }
+                }
+                .Cmd { key, cmd } => {
+                    let wrote_disk = false
+                    match move cmd {
+                        .Shutdown => {
+                            std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                let _ = q.inflight.remove(key)
+                            })
+                            break
+                        }
+                        .FetchThumbnail { url, nsfw } => {
+                            if !worker_is_safe_http_url(url, ctx.allow_http) {
+                                let _ = ev_tx.try_send(.ErrorToast { context: "Thumbnail", detail: "refused unsafe thumbnail URL" })
+                                mark_worker_ready(wake)
+                                std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                    let _ = q.inflight.remove(key)
+                                })
+                                continue
+                            }
+                            let raw_opt: Option<Vec<u8>> = match cache_dir_opt {
+                                .Some(cdir) => media_disk_cache_read(cdir, url)
+                                .None => .None
+                            }
+                            let fetched_res: Result<Vec<u8>, shiv_api.ApiError> = match raw_opt {
+                                .Some(disk_bytes) => .Ok(disk_bytes)
+                                .None => {
+                                    if is_stopping(wake) {
+                                        std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                            let _ = q.inflight.remove(key)
+                                        })
+                                        break
+                                    }
+                                    match fetch_image_bytes_with_fallback(url, ctx.api_url, ctx.allow_http, shiv_app.THUMB_MAX_DOWNLOAD_BYTES) {
+                                        .Ok((_, bytes)) => {
+                                            if cache_dir_opt is .Some(cdir) {
+                                                wrote_disk = media_disk_cache_write(cdir, url, bytes.view_of())
+                                            }
+                                            .Ok(bytes)
+                                        }
+                                        .Err(err) => .Err(err)
+                                    }
+                                }
+                            }
+                            let done_ns = std.sys.Clock.now()
+                            match fetched_res {
+                                .Ok(raw) => {
+                                    let decoded_opt = shiv_app.decode_thumbnail(raw.view_of(), .Fill { w: shiv_app.THUMB_DISPLAY_W, h: shiv_app.THUMB_DISPLAY_H })
+                                    let resident_opt: Option<shiv_app.RgbaImage> = match decoded_opt {
+                                        .Some(dec) => if nsfw { shiv_app.obscured(dec) } else { .Some(dec) }
+                                        .None => .None
+                                    }
+                                    let emit_img: Option<shiv_app.RgbaImage> = .None
+                                    std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                        let _ = q.inflight.remove(key)
+                                        if resident_opt is .Some(img) {
+                                            q.ram_thumbs.insert(key.clone(), img.clone())
+                                            emit_img = .Some(img)
+                                        } else {
+                                            q.ram_thumbs.record_failure(key, done_ns)
+                                        }
+                                        if wrote_disk { q.writes_since_prune += 1u64 }
+                                    })
+                                    if !is_stopping(wake) {
+                                        if emit_img is .Some(img) {
+                                            let _ = ev_tx.try_send(.ThumbDecoded { url, rgba: img.rgba, w: img.width, h: img.height, obscured: nsfw })
+                                            mark_worker_ready(wake)
+                                        } else {
+                                            let _ = ev_tx.try_send(.ActivityAdded { level: .Warn, message: "Thumbnail decode failed: $url" })
+                                            mark_worker_ready(wake)
+                                        }
+                                    }
+                                }
+                                .Err(err) => {
+                                    std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                        let _ = q.inflight.remove(key)
+                                        q.ram_thumbs.record_failure(key, done_ns)
+                                    })
+                                    if !is_stopping(wake) {
+                                        let _ = ev_tx.try_send(.ActivityAdded { level: .Warn, message: "Thumbnail fetch failed ($url): ${worker_format_api_error(err)}" })
+                                        mark_worker_ready(wake)
+                                    }
+                                }
+                            }
+                        }
+                        .FetchPreviewImage { url, max_w, max_h, fill } => {
+                            let skip = false
+                            std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                if media_failed_recently(q.failed_previews, url, now_ns) { skip = true }
+                            })
+                            if skip || !worker_is_safe_http_url(url, ctx.allow_http) {
+                                std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                    let _ = q.inflight.remove(key)
+                                })
+                                continue
+                            }
+                            let raw_opt: Option<Vec<u8>> = match cache_dir_opt {
+                                .Some(cdir) => media_disk_cache_read(cdir, url)
+                                .None => .None
+                            }
+                            let fetched_res: Result<Vec<u8>, shiv_api.ApiError> = match raw_opt {
+                                .Some(disk_bytes) => .Ok(disk_bytes)
+                                .None => match fetch_image_bytes_with_fallback(url, ctx.api_url, ctx.allow_http, MEDIA_PREVIEW_MAX_BYTES) {
+                                    .Ok((_, bytes)) => {
+                                        if cache_dir_opt is .Some(cdir) {
+                                            wrote_disk = media_disk_cache_write(cdir, url, bytes.view_of())
+                                        }
+                                        .Ok(bytes)
+                                    }
+                                    .Err(err) => .Err(err)
+                                }
+                            }
+                            let shape: shiv_app.ThumbShape = if fill { .Fill { w: max_w, h: max_h } } else { .Fit { w: max_w, h: max_h } }
+                            let done_ns = std.sys.Clock.now()
+                            match fetched_res {
+                                .Ok(raw) => match shiv_app.decode_thumbnail(raw.view_of(), shape) {
+                                    .Some(img) => {
+                                        std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                            let _ = q.inflight.remove(key)
+                                            if wrote_disk { q.writes_since_prune += 1u64 }
+                                        })
+                                        if !is_stopping(wake) {
+                                            let _ = ev_tx.try_send(.PreviewImageDecoded { url, rgba: img.rgba, w: img.width, h: img.height })
+                                            mark_worker_ready(wake)
+                                        }
+                                    }
+                                    .None => {
+                                        std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                            let _ = q.inflight.remove(key)
+                                            q.failed_previews.insert(url.clone(), done_ns)
+                                        })
+                                        if !is_stopping(wake) {
+                                            let _ = ev_tx.try_send(.ActivityAdded { level: .Warn, message: "Preview decode failed: $url" })
+                                            mark_worker_ready(wake)
+                                        }
+                                    }
+                                }
+                                .Err(err) => {
+                                    std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                        let _ = q.inflight.remove(key)
+                                        q.failed_previews.insert(url.clone(), done_ns)
+                                    })
+                                    if !is_stopping(wake) {
+                                        let _ = ev_tx.try_send(.ActivityAdded { level: .Warn, message: "Preview fetch failed ($url): ${worker_format_api_error(err)}" })
+                                        mark_worker_ready(wake)
+                                    }
+                                }
+                            }
+                        }
+                        .FetchHeroIcon { hero, url } => {
+                            let skip = false
+                            std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                if media_failed_recently(q.failed_heroes, url, now_ns) { skip = true }
+                            })
+                            if skip || !worker_is_safe_http_url(url, ctx.allow_http) {
+                                std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                    let _ = q.inflight.remove(key)
+                                })
+                                continue
+                            }
+                            let raw_opt: Option<Vec<u8>> = match cache_dir_opt {
+                                .Some(cdir) => media_disk_cache_read(cdir, url)
+                                .None => .None
+                            }
+                            let fetched_res: Result<Vec<u8>, shiv_api.ApiError> = match raw_opt {
+                                .Some(disk_bytes) => .Ok(disk_bytes)
+                                .None => match fetch_image_bytes_with_fallback(url, ctx.api_url, ctx.allow_http, shiv_app.THUMB_MAX_DOWNLOAD_BYTES) {
+                                    .Ok((_, bytes)) => {
+                                        if cache_dir_opt is .Some(cdir) {
+                                            wrote_disk = media_disk_cache_write(cdir, url, bytes.view_of())
+                                        }
+                                        .Ok(bytes)
+                                    }
+                                    .Err(err) => .Err(err)
+                                }
+                            }
+                            let done_ns = std.sys.Clock.now()
+                            match fetched_res {
+                                .Ok(raw) => match shiv_app.decode_thumbnail(raw.view_of(), .Fit { w: 48u32, h: 48u32 }) {
+                                    .Some(img) => {
+                                        std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                            let _ = q.inflight.remove(key)
+                                            if wrote_disk { q.writes_since_prune += 1u64 }
+                                        })
+                                        if !is_stopping(wake) {
+                                            let _ = ev_tx.try_send(.HeroIconDecoded { hero, rgba: img.rgba, w: img.width, h: img.height })
+                                            mark_worker_ready(wake)
+                                        }
+                                    }
+                                    .None => {
+                                        std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                            let _ = q.inflight.remove(key)
+                                            q.failed_heroes.insert(url.clone(), done_ns)
+                                        })
+                                    }
+                                }
+                                .Err(_) => {
+                                    std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                                        let _ = q.inflight.remove(key)
+                                        q.failed_heroes.insert(url.clone(), done_ns)
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    if wrote_disk {
+                        let should_prune = false
+                        std.sync.Shared.with_mutex<MediaQueueState, ()>(queue, |mut q: MediaQueueState| {
+                            if q.writes_since_prune >= MEDIA_PRUNE_EVERY_WRITES {
+                                q.writes_since_prune = 0u64
+                                should_prune = true
+                            }
+                        })
+                        if should_prune && cache_dir_opt is .Some(cdir) && !is_stopping(wake) {
+                            media_disk_cache_prune(cdir, MEDIA_DISK_CACHE_MAX_BYTES, MEDIA_DISK_CACHE_MAX_FILES)
+                        }
+                    }
+                }
+            }
         }
     }
-    std.sync.Channel.release(move cmd_ch)
+    std.sync.Shared.release_mutex(move queue)
+    std.sync.Channel.release(move wake_ch)
     std.sync.Sink.release(move ev_tx)
     std.sync.Shared.release(move wake)
 }
 
-/// Owned handle to the two dedicated OS background worker threads (`core_worker` + `media_worker`).
+/// Owned handle to `core_worker` plus the 4-thread viewport-aware `media_pool`.
 pub linear struct WorkerRuntime {
     core_tx: std.sync.Sink<WorkerCmd>
-    media_tx: std.sync.Sink<MediaCmd>
+    wake_tx0: std.sync.Sink<u8>
+    wake_tx1: std.sync.Sink<u8>
+    wake_tx2: std.sync.Sink<u8>
+    wake_tx3: std.sync.Sink<u8>
+    media_queue: std.sync.Shared<std.sync.Mutex<MediaQueueState>>
     ev_ch: std.sync.Channel<WorkerEvent>
     wake: std.sync.Shared<WorkerWakeState>
     core_thread: std.sys.Thread<()>
-    media_thread: std.sys.Thread<()>
+    media_t0: std.sys.Thread<()>
+    media_t1: std.sys.Thread<()>
+    media_t2: std.sys.Thread<()>
+    media_t3: std.sys.Thread<()>
 }
 
-/// Spawn `core_worker` and `media_worker` OS threads with snapshotted `std.sys.Env.Fixed`.
+priv fn wake_media_pool(rt: WorkerRuntime, byte: u8) {
+    let _ = rt.wake_tx0.try_send(byte)
+    let _ = rt.wake_tx1.try_send(byte)
+    let _ = rt.wake_tx2.try_send(byte)
+    let _ = rt.wake_tx3.try_send(byte)
+}
+
+priv fn spawn_one_media_thread(
+    idx: u64,
+    move queue: std.sync.Shared<std.sync.Mutex<MediaQueueState>>,
+    move wake_ch: std.sync.Channel<u8>,
+    move ev_tx: std.sync.Sink<WorkerEvent>,
+    move env_map: std.sys.EnvMap,
+    ctx: WorkerContext,
+    move wake: std.sync.Shared<WorkerWakeState>,
+) -> Result<std.sys.Thread<()>, str>
+    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys }
+{
+    let arg = MediaThreadArg {
+        queue: move queue
+        wake_ch: move wake_ch
+        ev_tx: move ev_tx
+        env_map: move env_map
+        ctx: ctx.clone()
+        wake: move wake
+    }
+    let opts = std.sys.Thread.Options { name: .Some("shiv-media-$idx") }
+    match std.sys.Thread.spawn(move arg, opts, { move a => media_worker_entry(move a) }) {
+        .Ok(th) => .Ok(move th)
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: lost, error } = move err
+            let MediaThreadArg { queue: q, wake_ch: wc, ev_tx: et, wake: w, .. } = move lost
+            std.sync.Shared.release_mutex(move q)
+            std.sync.Channel.release(move wc)
+            std.sync.Sink.release(move et)
+            std.sync.Shared.release(move w)
+            .Err("failed to spawn media worker $idx: $error")
+        }
+    }
+}
+
+/// Spawn `core_worker` and 4 `media_pool` OS threads with snapshotted `std.sys.Env.Fixed`.
 pub fn spawn_worker_runtime(
     ctx: WorkerContext,
     move core_env: std.sys.EnvMap,
@@ -317,14 +730,22 @@ pub fn spawn_worker_runtime(
 {
     let core_ch = std.sync.Channel.new<WorkerCmd>(128u64)
     let core_tx = core_ch.sink()
-    let media_ch = std.sync.Channel.new<MediaCmd>(128u64)
-    let media_tx = media_ch.sink()
+    let wake_ch0 = std.sync.Channel.new<u8>(8u64)
+    let wake_tx0 = wake_ch0.sink()
+    let wake_ch1 = std.sync.Channel.new<u8>(8u64)
+    let wake_tx1 = wake_ch1.sink()
+    let wake_ch2 = std.sync.Channel.new<u8>(8u64)
+    let wake_tx2 = wake_ch2.sink()
+    let wake_ch3 = std.sync.Channel.new<u8>(8u64)
+    let wake_tx3 = wake_ch3.sink()
     let ev_ch = std.sync.Channel.new<WorkerEvent>(512u64)
     let core_ev_tx = ev_ch.sink()
-    let media_ev_tx = ev_ch.sink()
+    let media_queue = std.sync.Shared.new_mutex<MediaQueueState>(MediaQueueState.new())
     let wake = std.sync.Shared.new(WorkerWakeState {
         inflight: std.sync.Atomic.new(0u64)
+        media_pending: std.sync.Atomic.new(0u64)
         ready: std.sync.Atomic.new(0u64)
+        stop: std.sync.Atomic.new(false)
     })
 
     let core_arg = CoreThreadArg {
@@ -344,70 +765,220 @@ pub fn spawn_worker_runtime(
             std.sync.Sink.release(move cet)
             std.sync.Shared.release(move cw)
             std.sync.Sink.release(move core_tx)
-            std.sync.Channel.release(move media_ch)
-            std.sync.Sink.release(move media_tx)
-            std.sync.Sink.release(move media_ev_tx)
+            std.sync.Channel.release(move wake_ch0)
+            std.sync.Sink.release(move wake_tx0)
+            std.sync.Channel.release(move wake_ch1)
+            std.sync.Sink.release(move wake_tx1)
+            std.sync.Channel.release(move wake_ch2)
+            std.sync.Sink.release(move wake_tx2)
+            std.sync.Channel.release(move wake_ch3)
+            std.sync.Sink.release(move wake_tx3)
+            std.sync.Shared.release_mutex(move media_queue)
             std.sync.Channel.release(move ev_ch)
             std.sync.Shared.release(move wake)
             return .Err("failed to spawn core worker: $error")
         }
     }
 
-    let media_arg = MediaThreadArg {
-        cmd_ch: move media_ch
-        ev_tx: move media_ev_tx
-        env_map: move media_env
-        ctx: ctx.clone()
-        wake: wake.share()
+    let t0_q = media_queue.share()
+    let t0_tx = ev_ch.sink()
+    let t0_w = wake.share()
+    let t0_res = spawn_one_media_thread(0u64, move t0_q, move wake_ch0, move t0_tx, media_env.clone(), ctx.clone(), move t0_w)
+    let .Ok(t0) = move t0_res else {
+        wake.with { w => w.stop.store(true, .Release) }
+        let _ = core_tx.try_send(.Shutdown)
+        std.sync.Sink.close(core_tx)
+        std.sync.Sink.close(wake_tx0)
+        std.sync.Sink.release(move core_tx)
+        std.sync.Sink.release(move wake_tx0)
+        std.sync.Channel.release(move wake_ch1)
+        std.sync.Sink.release(move wake_tx1)
+        std.sync.Channel.release(move wake_ch2)
+        std.sync.Sink.release(move wake_tx2)
+        std.sync.Channel.release(move wake_ch3)
+        std.sync.Sink.release(move wake_tx3)
+        std.sys.Thread.join(move core_thread)
+        std.sync.Shared.release_mutex(move media_queue)
+        std.sync.Channel.release(move ev_ch)
+        std.sync.Shared.release(move wake)
+        return .Err("failed to spawn media worker 0")
     }
-    let media_opts = std.sys.Thread.Options { name: .Some("shiv-media") }
-    let media_thread = match std.sys.Thread.spawn(move media_arg, media_opts, { move a => media_worker_entry(move a) }) {
-        .Ok(th) => move th
-        .Err(err) => {
-            let std.sys.Thread.SpawnError { arg: lost, error } = move err
-            let MediaThreadArg { cmd_ch: mch, ev_tx: met, wake: mw, .. } = move lost
-            std.sync.Channel.release(move mch)
-            std.sync.Sink.release(move met)
-            std.sync.Shared.release(move mw)
-            std.sync.Sink.release(move media_tx)
-            let _ = core_tx.try_send(.Shutdown)
-            std.sync.Sink.close(core_tx)
-            std.sync.Sink.release(move core_tx)
-            std.sys.Thread.join(move core_thread)
-            std.sync.Channel.release(move ev_ch)
-            std.sync.Shared.release(move wake)
-            return .Err("failed to spawn media worker: $error")
-        }
+    let t1_q = media_queue.share()
+    let t1_tx = ev_ch.sink()
+    let t1_w = wake.share()
+    let t1_res = spawn_one_media_thread(1u64, move t1_q, move wake_ch1, move t1_tx, media_env.clone(), ctx.clone(), move t1_w)
+    let .Ok(t1) = move t1_res else {
+        wake.with { w => w.stop.store(true, .Release) }
+        let _ = core_tx.try_send(.Shutdown)
+        std.sync.Sink.close(core_tx)
+        std.sync.Sink.close(wake_tx0)
+        std.sync.Sink.close(wake_tx1)
+        std.sync.Sink.release(move core_tx)
+        std.sync.Sink.release(move wake_tx0)
+        std.sync.Sink.release(move wake_tx1)
+        std.sync.Channel.release(move wake_ch2)
+        std.sync.Sink.release(move wake_tx2)
+        std.sync.Channel.release(move wake_ch3)
+        std.sync.Sink.release(move wake_tx3)
+        std.sys.Thread.join(move core_thread)
+        std.sys.Thread.join(move t0)
+        std.sync.Shared.release_mutex(move media_queue)
+        std.sync.Channel.release(move ev_ch)
+        std.sync.Shared.release(move wake)
+        return .Err("failed to spawn media worker 1")
+    }
+    let t2_q = media_queue.share()
+    let t2_tx = ev_ch.sink()
+    let t2_w = wake.share()
+    let t2_res = spawn_one_media_thread(2u64, move t2_q, move wake_ch2, move t2_tx, media_env.clone(), ctx.clone(), move t2_w)
+    let .Ok(t2) = move t2_res else {
+        wake.with { w => w.stop.store(true, .Release) }
+        let _ = core_tx.try_send(.Shutdown)
+        std.sync.Sink.close(core_tx)
+        std.sync.Sink.close(wake_tx0)
+        std.sync.Sink.close(wake_tx1)
+        std.sync.Sink.close(wake_tx2)
+        std.sync.Sink.release(move core_tx)
+        std.sync.Sink.release(move wake_tx0)
+        std.sync.Sink.release(move wake_tx1)
+        std.sync.Sink.release(move wake_tx2)
+        std.sync.Channel.release(move wake_ch3)
+        std.sync.Sink.release(move wake_tx3)
+        std.sys.Thread.join(move core_thread)
+        std.sys.Thread.join(move t0)
+        std.sys.Thread.join(move t1)
+        std.sync.Shared.release_mutex(move media_queue)
+        std.sync.Channel.release(move ev_ch)
+        std.sync.Shared.release(move wake)
+        return .Err("failed to spawn media worker 2")
+    }
+    let t3_q = media_queue.share()
+    let t3_tx = ev_ch.sink()
+    let t3_w = wake.share()
+    let t3_res = spawn_one_media_thread(3u64, move t3_q, move wake_ch3, move t3_tx, move media_env, ctx, move t3_w)
+    let .Ok(t3) = move t3_res else {
+        wake.with { w => w.stop.store(true, .Release) }
+        let _ = core_tx.try_send(.Shutdown)
+        std.sync.Sink.close(core_tx)
+        std.sync.Sink.close(wake_tx0)
+        std.sync.Sink.close(wake_tx1)
+        std.sync.Sink.close(wake_tx2)
+        std.sync.Sink.close(wake_tx3)
+        std.sync.Sink.release(move core_tx)
+        std.sync.Sink.release(move wake_tx0)
+        std.sync.Sink.release(move wake_tx1)
+        std.sync.Sink.release(move wake_tx2)
+        std.sync.Sink.release(move wake_tx3)
+        std.sys.Thread.join(move core_thread)
+        std.sys.Thread.join(move t0)
+        std.sys.Thread.join(move t1)
+        std.sys.Thread.join(move t2)
+        std.sync.Shared.release_mutex(move media_queue)
+        std.sync.Channel.release(move ev_ch)
+        std.sync.Shared.release(move wake)
+        return .Err("failed to spawn media worker 3")
     }
 
     .Ok(WorkerRuntime {
         core_tx: move core_tx
-        media_tx: move media_tx
+        wake_tx0: move wake_tx0
+        wake_tx1: move wake_tx1
+        wake_tx2: move wake_tx2
+        wake_tx3: move wake_tx3
+        media_queue: move media_queue
         ev_ch: move ev_ch
         wake: move wake
         core_thread: move core_thread
-        media_thread: move media_thread
+        media_t0: move t0
+        media_t1: move t1
+        media_t2: move t2
+        media_t3: move t3
     })
 }
 
-/// Dispatch a `WorkerCmd`, routing media fetch commands to `media_worker` and all others to `core_worker`.
-pub fn WorkerRuntime.dispatch(rt: WorkerRuntime, move cmd: WorkerCmd) -> bool {
-    rt.wake.with { w => let _ = w.inflight.fetch_add(1u64, .Release) }
-    let ok = match move cmd {
-        .FetchThumbnail { url, nsfw } => rt.media_tx.try_send(.FetchThumbnail { url, nsfw }).is_ok()
-        .FetchPreviewImage { url, max_w, max_h, fill } => rt.media_tx.try_send(.FetchPreviewImage { url, max_w, max_h, fill }).is_ok()
-        .FetchHeroIcon { hero, url } => rt.media_tx.try_send(.FetchHeroIcon { hero, url }).is_ok()
-        other => rt.core_tx.try_send(move other).is_ok()
-    }
-    if !ok {
-        rt.wake.with { w => let _ = w.inflight.fetch_sub(1u64, .AcqRel) }
-    }
-    ok
+/// Replace the viewport-ordered list of missing thumbnails so fast scrolling drops stale URLs immediately.
+pub fn WorkerRuntime.set_visible_thumbs(rt: WorkerRuntime, desired: Vec<(str, bool)>) {
+    let n = desired.len()
+    let pending = n
+    std.sync.Shared.with_mutex<MediaQueueState, ()>(rt.media_queue, |mut q: MediaQueueState| {
+        q.visible_thumbs = desired.clone()
+        pending = n + q.priority_cmds.len()
+    })
+    rt.wake.with { w => w.media_pending.store(pending, .Release) }
+    wake_media_pool(rt, 1u8)
 }
 
-/// True when at least one background command is queued or running on either worker thread.
+/// Dispatch a `WorkerCmd`, routing media fetch commands to `media_pool` and all others to `core_worker`.
+pub fn WorkerRuntime.dispatch(rt: WorkerRuntime, move cmd: WorkerCmd) -> bool {
+    match move cmd {
+        .FetchThumbnail { url, nsfw } => {
+            let pending: u64 = 0u64
+            std.sync.Shared.with_mutex<MediaQueueState, ()>(rt.media_queue, |mut q: MediaQueueState| {
+                if q.priority_cmds.len() < MEDIA_PRIORITY_CAP {
+                    q.priority_cmds.push(.FetchThumbnail { url, nsfw })
+                }
+                pending = q.visible_thumbs.len() + q.priority_cmds.len()
+            })
+            rt.wake.with { w => w.media_pending.store(pending, .Release) }
+            wake_media_pool(rt, 1u8)
+            true
+        }
+        .FetchPreviewImage { url, max_w, max_h, fill } => {
+            let pending: u64 = 0u64
+            std.sync.Shared.with_mutex<MediaQueueState, ()>(rt.media_queue, |mut q: MediaQueueState| {
+                if q.priority_cmds.len() < MEDIA_PRIORITY_CAP {
+                    q.priority_cmds.push(.FetchPreviewImage { url, max_w, max_h, fill })
+                }
+                pending = q.visible_thumbs.len() + q.priority_cmds.len()
+            })
+            rt.wake.with { w => w.media_pending.store(pending, .Release) }
+            wake_media_pool(rt, 1u8)
+            true
+        }
+        .FetchHeroIcon { hero, url } => {
+            let pending: u64 = 0u64
+            std.sync.Shared.with_mutex<MediaQueueState, ()>(rt.media_queue, |mut q: MediaQueueState| {
+                if q.priority_cmds.len() < MEDIA_PRIORITY_CAP {
+                    q.priority_cmds.push(.FetchHeroIcon { hero, url })
+                }
+                pending = q.visible_thumbs.len() + q.priority_cmds.len()
+            })
+            rt.wake.with { w => w.media_pending.store(pending, .Release) }
+            wake_media_pool(rt, 1u8)
+            true
+        }
+        other => {
+            rt.wake.with { w => let _ = w.inflight.fetch_add(1u64, .Release) }
+            let ok = rt.core_tx.try_send(move other).is_ok()
+            if !ok {
+                rt.wake.with { w => let _ = w.inflight.fetch_sub(1u64, .AcqRel) }
+            }
+            ok
+        }
+    }
+}
+
+/// True when `stop` has been requested (for tests & graceful shutdown).
+pub fn WorkerRuntime.is_stopping(rt: WorkerRuntime) -> bool {
+    rt.wake.with { w => w.stop.load(.Acquire) }
+}
+
+/// Signal all worker threads to exit immediately and clear any pending media backlog.
+pub fn WorkerRuntime.request_stop(rt: WorkerRuntime) {
+    if rt.is_stopping() { return }
+    rt.wake.with { w => w.stop.store(true, .Release) }
+    std.sync.Shared.with_mutex<MediaQueueState, ()>(rt.media_queue, |mut q: MediaQueueState| {
+        q.visible_thumbs = []
+        q.priority_cmds = []
+    })
+    rt.wake.with { w => w.media_pending.store(0u64, .Release) }
+    let _ = rt.core_tx.try_send(.Shutdown)
+    wake_media_pool(rt, 0u8)
+}
+
+/// True when at least one background command is queued or running on either core or media pool.
 pub fn WorkerRuntime.has_inflight(rt: WorkerRuntime) -> bool {
-    rt.wake.with { w => w.inflight.load(.Acquire) > 0u64 }
+    rt.wake.with { w => w.inflight.load(.Acquire) > 0u64 || w.media_pending.load(.Acquire) > 0u64 }
 }
 
 /// Non-blocking receive of the next completed `WorkerEvent`.
@@ -415,17 +986,26 @@ pub fn WorkerRuntime.try_recv_event(rt: WorkerRuntime) -> Option<WorkerEvent> {
     rt.ev_ch.try_recv().ok()
 }
 
-/// Shut down and join both background worker threads cleanly.
+/// Shut down and join `core_worker` and all 4 `media_pool` threads cleanly.
 pub fn WorkerRuntime.close(move rt: WorkerRuntime) {
-    let WorkerRuntime { core_tx, media_tx, ev_ch, wake, core_thread, media_thread } = move rt
-    let _ = core_tx.try_send(.Shutdown)
-    let _ = media_tx.try_send(.Shutdown)
+    rt.request_stop()
+    let WorkerRuntime { core_tx, wake_tx0, wake_tx1, wake_tx2, wake_tx3, media_queue, ev_ch, wake, core_thread, media_t0, media_t1, media_t2, media_t3 } = move rt
     std.sync.Sink.close(core_tx)
-    std.sync.Sink.close(media_tx)
+    std.sync.Sink.close(wake_tx0)
+    std.sync.Sink.close(wake_tx1)
+    std.sync.Sink.close(wake_tx2)
+    std.sync.Sink.close(wake_tx3)
     std.sync.Sink.release(move core_tx)
-    std.sync.Sink.release(move media_tx)
+    std.sync.Sink.release(move wake_tx0)
+    std.sync.Sink.release(move wake_tx1)
+    std.sync.Sink.release(move wake_tx2)
+    std.sync.Sink.release(move wake_tx3)
     std.sys.Thread.join(move core_thread)
-    std.sys.Thread.join(move media_thread)
+    std.sys.Thread.join(move media_t0)
+    std.sys.Thread.join(move media_t1)
+    std.sys.Thread.join(move media_t2)
+    std.sys.Thread.join(move media_t3)
+    std.sync.Shared.release_mutex(move media_queue)
     std.sync.Channel.release(move ev_ch)
     std.sync.Shared.release(move wake)
 }

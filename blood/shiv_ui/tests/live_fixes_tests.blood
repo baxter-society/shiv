@@ -491,3 +491,350 @@ test "Hermetic safety: isolated WorkerContext never touches decoy HOME Steam or 
         assert std.sys.Fs.read_text(desktop_path)? == desktop_sentinel
     }
 }
+
+priv fn lf_draw_shell(st: ShellState, mut v: ui.View<ShellMsg>) {
+    draw_shell(st, mut v)
+}
+
+priv fn lf_on_shell(mut st: ShellState, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -> ui.Cmds<ShellMsg> {
+    update_shell(mut st, move msg)
+    move cmds
+}
+
+priv fn lf_png_bytes(tag: u8) -> Vec<u8> {
+    [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, tag, 0x01u8]
+}
+
+test "Bug A: media disk cache round-trip, corrupt rejection, prune, and viewport ordering" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs, std.sys.Clock.Live, shiv_platform.PlatformSys } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-media-cache-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let cdir = tmp.path()
+
+        let url = "https://images.gamebanana.com/img/ss/mods/test-a.png"
+        let png = lf_png_bytes(0x42u8)
+        assert media_has_valid_image_magic(png.view_of())
+        assert media_disk_cache_write(cdir, url, png.view_of())
+        let hit = media_disk_cache_read(cdir, url)
+        assert hit is .Some(bytes) && bytes.len() == png.len() && bytes[8u64] == 0x42u8
+
+        // Corrupt bytes must be rejected on both write and read.
+        let bad: Vec<u8> = [0x48u8, 0x54u8, 0x4Du8, 0x4Cu8, 0x20u8, 0x62u8, 0x61u8, 0x64u8]
+        assert !media_has_valid_image_magic(bad.view_of())
+        assert !media_disk_cache_write(cdir, "https://example.com/bad.png", bad.view_of())
+        let corrupt_url = "https://example.com/corrupt.png"
+        let corrupt_path = media_disk_cache_path(cdir, corrupt_url)
+        let .Some(parent) = shiv_core.path_parent(corrupt_path) else { assert false }
+        let _ = try shiv_platform.ensure_dir(parent)
+        std.sys.Fs.write(corrupt_path, bad)?
+        assert media_disk_cache_read(cdir, corrupt_url).is_none()
+
+        // Prune trims older entries down to <= 80% of (max_bytes, max_files).
+        let pdir = std.path.join(cdir, "prune")
+        std.sys.Fs.make_dir_all(pdir)?
+        for i in 0u64..5u64 {
+            let pu = "https://example.com/p-$i.png"
+            let pb = lf_png_bytes(i.to_u8())
+            assert media_disk_cache_write(pdir, pu, pb.view_of())
+        }
+        media_disk_cache_prune(pdir, 40u64, 3u64)
+        let kept: u64 = 0u64
+        for i in 0u64..5u64 {
+            if media_disk_cache_read(pdir, "https://example.com/p-$i.png").is_some() {
+                kept += 1u64
+            }
+        }
+        assert kept <= 2u64
+
+        // Viewport thumb collector tracks scroll_first and drops earlier scrolled-past rows.
+        let s = state_for_scene(.None, 1280.0, 800.0)
+        s.boot = .Live
+        s.screen = .Browse
+        s.browse.status = .Ready
+        s.browse.view_mode = .List
+        s.browse.mods = []
+        for i in 0u64..40u64 {
+            s.browse.mods.push(shiv_api.ModDto {
+                remote_id: "$i"
+                id: "gb-$i"
+                name: "Mod $i"
+                thumbnail_url: .Some("https://example.com/v-$i.png")
+            })
+        }
+        browse_rebuild_index(mut s.browse)
+        s.browse.scroll_first = 0u64
+        let top_req = collect_visible_thumb_requests(s)
+        assert !top_req.is_empty() && top_req[0].0 == "https://example.com/v-0.png"
+        s.browse.scroll_first = 20u64
+        let mid_req = collect_visible_thumb_requests(s)
+        assert !mid_req.is_empty() && mid_req[0].0 == "https://example.com/v-20.png"
+    }
+}
+
+test "Bug B: keyboard Down/Up/PageDown/PageUp/Home/End scroll Browse List, Grid, and Installed panes" {
+    // 1. Browse List mode via full draw_shell + v.key routing.
+    let s = state_for_scene(.None, 1280.0, 800.0)
+    s.boot = .Live
+    s.screen = .Browse
+    s.browse.status = .Ready
+    s.browse.view_mode = .List
+    s.browse.detail = .None
+    s.browse.mods = []
+    for i in 0u64..48u64 {
+        s.browse.mods.push(shiv_api.ModDto {
+            remote_id: "$i"
+            id: "gb-$i"
+            name: "Mod $i"
+            thumbnail_url: .Some("https://example.com/k-$i.png")
+        })
+    }
+    browse_rebuild_index(mut s.browse)
+
+    let sc = ui.Scene.open<ShellMsg>(256u64, 1280.0, 800.0)
+    sc.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Down, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first == 1u64
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Up, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first == 0u64
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .PageDown, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first > 1u64
+    let pd_pos = s.browse.scroll_first
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .PageUp, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first < pd_pos
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .End, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first > 0u64
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Home, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first == 0u64
+
+    // 2. Browse Grid mode.
+    s.browse.view_mode = .Grid
+    sc.invalidate()
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Down, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first == 1u64
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .PageDown, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first > 1u64
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .End, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first > 0u64
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Home, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first == 0u64
+
+    // 3. Installed pane routes Down/PageDown into pending_pane_scroll and scrolls the active v.scroll.
+    s.screen = .Installed
+    s.pending_pane_scroll = .None
+    sc.invalidate()
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Down, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.pending_pane_scroll is .Some((delta, false, false)) && delta > 0.0
+    let _ = apply_pending_pane_scroll(mut sc, mut s, 1_000_000u64)
+    assert s.pending_pane_scroll is .None
+}
+
+test "Bug C: download resolution prefers remote_id, native registry cache, and opens picker" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        shiv_platform.PlatformSys,
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-dl-res-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+
+        let state = WorkerState.new()
+        defer { state.close() }
+        let ulid = "mod_01majnhxwff6assgrfwz6dbhgy"
+        let dto = shiv_api.ModDto {
+            id: ulid.clone()
+            remote_id: "762317"
+            name: "Spectator HUD"
+            is_audio: false
+            is_wip: false
+        }
+        let sound_dto = shiv_api.ModDto { id: "s1", remote_id: "111", name: "Sound", is_audio: true }
+        let wip_dto = shiv_api.ModDto { id: "w1", remote_id: "222", name: "Wip", is_wip: true }
+        assert worker_kind_tag(dto) == 0u8
+        assert worker_kind_tag(sound_dto) == 1u8
+        assert worker_kind_tag(wip_dto) == 2u8
+        assert worker_submission_kind(0u8) is .Mod
+        assert worker_submission_kind(1u8) is .Sound
+        assert worker_submission_kind(2u8) is .Wip
+
+        let catalog: Vec<shiv_api.ModDto> = [dto]
+        worker_index_catalog(mut state, catalog.view_of())
+
+        let (k1, r1) = worker_resolve_target(ulid, "", 0u8, state)
+        assert (k1 is .Mod) && r1 == "762317"
+        let (k2, r2) = worker_resolve_target(ulid, "999888", 1u8, state)
+        assert (k2 is .Sound) && r2 == "999888"
+
+        // Native registry download cache must resolve without hitting the network.
+        let ctx = WorkerContext {
+            game_root: .None
+            settings_path: .Some(std.path.join(root, "settings.json"))
+            cache_dir: .Some(std.path.join(root, "cache"))
+            user_dir: .Some(root.clone())
+            isolated: true
+            api_url: "http://127.0.0.1:1"
+            allow_http: true
+        }
+        state.native_downloads.insert("reg:foo", [
+            shiv_api.DownloadFile { url: "https://example.com/a.zip", name: "a.zip", size: .Some(123u64), md5_checksum: .None }
+        ])
+        let res = worker_resolve_mod_downloads("reg:foo", "", 0u8, ctx, mut state)
+        assert res is .Ok(fs) && fs.len() == 1u64 && fs[0].name == "a.zip"
+
+        // DownloadPickerReady opens s.browse.download_picker with all files.
+        let s = state_for_scene(.None, 1280.0, 800.0)
+        apply_worker_event(mut s, .DownloadPickerReady {
+            mod_id: ulid
+            mod_name: "Spectator HUD"
+            files: [
+                shiv_api.DownloadFile { url: "https://example.com/1.7z", name: "1.7z", size: .Some(10u64), md5_checksum: .None },
+                shiv_api.DownloadFile { url: "https://example.com/2.7z", name: "2.7z", size: .Some(20u64), md5_checksum: .None },
+            ]
+        })
+        assert s.browse.download_picker is .Some(dp) && dp.files.len() == 2u64
+    }
+}
+
+test "Bug D: WorkerRuntime request_stop sets stopping flag and closes promptly" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Threads.Live,
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-stop-rt-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        let ctx = WorkerContext {
+            game_root: .None
+            settings_path: .Some(std.path.join(root, "settings.json"))
+            cache_dir: .Some(std.path.join(root, "cache"))
+            user_dir: .Some(root.clone())
+            isolated: true
+            api_url: "http://127.0.0.1:1"
+            allow_http: true
+        }
+        let core_env = std.sys.EnvMap.empty()
+        core_env = (try std.sys.EnvMap.set(move core_env, "HOME", root)).ok() ?? std.sys.EnvMap.empty()
+        let media_env = std.sys.EnvMap.empty()
+        media_env = (try std.sys.EnvMap.set(move media_env, "HOME", root)).ok() ?? std.sys.EnvMap.empty()
+
+        let rt_res = spawn_worker_runtime(ctx, move core_env, move media_env)
+        assert rt_res is .Ok(_)
+        let .Ok(rt) = move rt_res else { return }
+        assert !rt.is_stopping()
+        rt.set_visible_thumbs([("https://example.com/never-fetched.png", false)])
+        rt.request_stop()
+        assert rt.is_stopping()
+        rt.close()
+    }
+}
+
+test "Bug E: CompLock Installed thumbnails hydrate and position_locked defaults true" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-complock-meta-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        std.sim.EnvCtrl.set("HOME", root)
+        std.sim.EnvCtrl.set("XDG_CACHE_HOME", std.path.join(root, "cache"))
+
+        // 1. Verify bundled CompLock pack resolves thumbnails and audio flags.
+        let pk_opt = load_complock_pack_for_installed()
+        let .Some(pk) = pk_opt else {
+            assert false
+            return
+        }
+        let (hud_t, hud_a) = complock_installed_meta_for(pk, "complock-hud", "CompLock HUD++")
+        assert hud_t is .Some(hu) && !hu.is_empty() && !hud_a
+        let (part_t, part_a) = complock_installed_meta_for(pk, "complock-particles", "CompLock Particles")
+        assert part_t is .Some(pu) && !pu.is_empty() && !part_a
+        let (hp_t, hp_a) = complock_installed_meta_for(pk, "complock-hpbars", "CompLock HP Bars")
+        assert hp_t is .Some(hpu) && !hpu.is_empty() && !hp_a
+        let (hs_t, hs_a) = complock_installed_meta_for(pk, "complock-hitsound", "CompLock Hitsound")
+        assert hs_t.is_none() && hs_a
+
+        // 2. Verify worker_collect_installed_entries defaults CompLock sidecars without position_locked to true,
+        //    honors explicit position_locked: false, and leaves normal mods unlocked.
+        let addons = std.path.join(root, "addons")
+        let shiv_dir = std.path.join(addons, ".shiv")
+        std.sys.Fs.make_dir_all(shiv_dir)?
+        let vpk_stub: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8]
+        std.sys.Fs.write(std.path.join(addons, "pak01_dir.vpk"), vpk_stub.clone())?
+        std.sys.Fs.write(std.path.join(addons, "pak02_dir.vpk"), vpk_stub.clone())?
+        std.sys.Fs.write(std.path.join(addons, "pak03_dir.vpk"), vpk_stub)?
+        let _ = try shiv_core.sidecar_write(addons, shiv_core.Sidecar {
+            mod_id: "complock-hud"
+            name: "CompLock HUD++"
+            vpks: ["pak01_dir.vpk"]
+            category: .Some("CompLock")
+            source: .Some("complock")
+        })
+        let _ = try shiv_core.sidecar_write(addons, shiv_core.Sidecar {
+            mod_id: "complock-particles"
+            name: "CompLock Particles"
+            vpks: ["pak02_dir.vpk"]
+            category: .Some("CompLock")
+            source: .Some("complock")
+            position_locked: .Some(false)
+        })
+        let _ = try shiv_core.sidecar_write(addons, shiv_core.Sidecar {
+            mod_id: "gb-123"
+            name: "Normal Mod"
+            vpks: ["pak03_dir.vpk"]
+            category: .Some("Skins")
+            source: .Some("gamebanana")
+        })
+
+        let entries: Vec<InstalledEntry> = match worker_collect_installed_entries(addons) {
+            .Ok(es) => es
+            .Err(_) => {
+                assert false
+                []
+            }
+        }
+        assert entries.len() == 3u64
+        let saw_hud = false
+        let saw_part = false
+        let saw_norm = false
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if e.mod_id == "complock-hud" {
+                assert e.is_complock && e.position_locked
+                saw_hud = true
+            } else if e.mod_id == "complock-particles" {
+                assert e.is_complock && !e.position_locked
+                saw_part = true
+            } else if e.mod_id == "gb-123" {
+                assert !e.is_complock && !e.position_locked
+                saw_norm = true
+            }
+        }
+        assert saw_hud && saw_part && saw_norm
+    }
+}

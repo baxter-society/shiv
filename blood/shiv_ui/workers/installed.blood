@@ -34,6 +34,110 @@ priv fn installed_shard_of_path(path: str) -> u32 {
     }
 }
 
+priv fn strip_complock_prefix(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 8u64 && shiv_core.ascii_lower(t[0u64..8u64]) == "complock" {
+        t[8u64..t.len()].trim()
+    } else {
+        t.clone()
+    }
+}
+
+/// Resolve `(thumbnail_url, is_audio)` for an installed CompLock mod from `pack`
+/// (matching Rust `installed/complock_meta.rs`).
+pub fn complock_installed_meta_for(pack: shiv_core.PackLoad, mod_id: str, raw_name: str) -> (Option<str>, bool) {
+    let stripped = strip_complock_prefix(raw_name)
+    let suffix = if mod_id.starts_with("complock-") { mod_id[9u64..mod_id.len()].clone() } else { "" }
+
+    if suffix == "hitsound" || mod_id == shiv_core.COMPLOCK_LEGACY_HITSOUND_ID || shiv_core.ascii_lower(stripped) == "hitsound" {
+        return (.None, true)
+    }
+    if suffix == "hud" || shiv_core.ascii_lower(stripped) == "hud++" {
+        if pack.data.hud is .Some(hud) {
+            for i in 0u64..hud.shots.len() {
+                if shiv_core.complock_site_url(hud.shots[i].src) is .Some(u) {
+                    return (.Some(u), false)
+                }
+            }
+            for i in 0u64..hud.choices.len() {
+                if hud.choices[i].poster is .Some(p) {
+                    if shiv_core.complock_site_url(p) is .Some(u) {
+                        return (.Some(u), false)
+                    }
+                }
+            }
+        }
+        return (.None, false)
+    }
+    let matched: Option<shiv_core.PackOption> = .None
+    for i in 0u64..pack.data.options.len() {
+        let o = pack.data.options[i]
+        if (!suffix.is_empty() && o.id == suffix)
+            || (mod_id == shiv_core.COMPLOCK_LEGACY_HPBAR_ID && o.id == "hpbars")
+            || shiv_core.ascii_lower(o.title) == shiv_core.ascii_lower(raw_name)
+            || shiv_core.ascii_lower(strip_complock_prefix(o.title)) == shiv_core.ascii_lower(stripped)
+        {
+            matched = .Some(o.clone())
+            break
+        }
+    }
+    if matched is .Some(opt) {
+        let is_audio = (opt.group == .Some("audio")) || shiv_core.ascii_lower(opt.id).contains("sound")
+        let thumb: Option<str> = .None
+        if opt.after is .Some(a) {
+            thumb = shiv_core.complock_site_url(a)
+        }
+        if thumb.is_none() {
+            for i in 0u64..opt.pics.len() {
+                if shiv_core.complock_site_url(opt.pics[i].src) is .Some(u) {
+                    thumb = .Some(u)
+                    break
+                }
+            }
+        }
+        if thumb.is_none() {
+            if opt.before is .Some(b) {
+                thumb = shiv_core.complock_site_url(b)
+            }
+        }
+        if thumb.is_none() {
+            for i in 0u64..opt.choices.len() {
+                if opt.choices[i].poster is .Some(p) {
+                    if shiv_core.complock_site_url(p) is .Some(u) {
+                        thumb = .Some(u)
+                        break
+                    }
+                }
+            }
+        }
+        return (thumb, is_audio)
+    }
+    (.None, shiv_core.ascii_lower(stripped).contains("sound"))
+}
+
+priv fn load_complock_pack_for_installed() -> Option<shiv_core.PackLoad> needs { std.sys.Env, std.sys.Fs } {
+    if shiv_core.cache_dir() is .Some(cdir) {
+        if shiv_core.complock_load_cached_pack(cdir, shiv_core.COMPLOCK_UPSTREAM_PUBLIC_KEY_B64) is .Some((_, pk)) {
+            return .Some(pk)
+        }
+    }
+    let opts = (try shiv_core.complock_bundled_options()).ok() ?? ""
+    let gi = (try shiv_core.complock_bundled_gameinfo()).ok() ?? ""
+    if opts.is_empty() { return .None }
+    let .Some(parsed) = shiv_core.parse_complock_pack_data(opts) else { return .None }
+    .Some(shiv_core.PackLoad {
+        origin: .Baked
+        compat: .Adopted
+        game: "6860"
+        revision: .None
+        fetched: ""
+        source_sha256: "bundled"
+        gameinfo_text: gi
+        data: parsed
+        entries: []
+    })
+}
+
 /// Collect installed mod entries grouped by sidecar across all shards (`addons` + `addons2..=10`).
 pub fn worker_collect_installed_entries(addons: str) -> Result<Vec<InstalledEntry>, str> needs { std.sys.Fs } {
     let imods = try { shiv_core.list_mods_across_shards(addons)? } catch { e => return .Err(e.message()) }
@@ -81,7 +185,7 @@ pub fn worker_collect_installed_entries(addons: str) -> Result<Vec<InstalledEntr
         let partly_enabled = enabled_cnt > 0u64 && disabled_cnt > 0u64
         let managed = im.sidecar.is_some()
         let insp = shiv_core.complock_inspect_vpk(first_vpk.file, im.sidecar)
-        let (mod_id, name, version, latest_version, hero, category, locked, notes, conflict_count, thumb_url, nsfw, unverified, source_raw) = match im.sidecar {
+        let (mod_id, name, version, latest_version, hero, category, explicit_lock, notes, conflict_count, thumb_url, nsfw, unverified, source_raw) = match im.sidecar {
             .Some(sc) => {
                 let cc: u64 = match sc.hero {
                     .Some(h) => shiv_core.sidecar_conflicts(imods.view_of(), sc.mod_id, h, sc.category).len()
@@ -99,7 +203,7 @@ pub fn worker_collect_installed_entries(addons: str) -> Result<Vec<InstalledEntr
                     latest_opt,
                     sc.hero.clone() ?? "",
                     sc.category.clone() ?? "Mods",
-                    sc.position_locked ?? false,
+                    sc.position_locked,
                     sc.notes.clone() ?? "",
                     cc,
                     sc.thumbnail_url.clone(),
@@ -115,7 +219,7 @@ pub fn worker_collect_installed_entries(addons: str) -> Result<Vec<InstalledEntr
                 Option<str>.None,
                 "",
                 "Mods",
-                false,
+                Option<bool>.None,
                 "",
                 0u64,
                 Option<str>.None,
@@ -124,9 +228,13 @@ pub fn worker_collect_installed_entries(addons: str) -> Result<Vec<InstalledEntr
                 Option<str>.None,
             )
         }
+        let low_src = shiv_core.ascii_lower(source_raw ?? "")
         let is_complock = shiv_core.is_legacy_complock_id(mod_id)
             || mod_id.starts_with("complock-")
+            || low_src.contains("complock")
+            || shiv_core.ascii_lower(category) == "complock"
             || insp.identity.is_some()
+        let locked = explicit_lock ?? is_complock
         let source_label = installed_source_display(source_raw, managed, is_complock)
         let author = if is_complock { "CompLock" } else { "" }
         let backup_opt: Option<shiv_core.ResetBackup> = if managed { shiv_core.latest_backup(sdir, mod_id) } else { .None }
@@ -379,17 +487,14 @@ pub fn worker_exec_update_one_mod(
     ctx: WorkerContext,
     mut state: WorkerState,
     emit: |move WorkerEvent| -> (),
+    remote_id_hint: str = "",
+    kind_tag: u8 = 0u8,
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
-    let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
-    let (kind, rid) = worker_parse_gb_id(mod_id)
-    let files = match (try client.downloads(rid)) {
-        .Ok(fs) if !fs.is_empty() => fs
-        _ => match (try shiv_api.GameBananaClient.default().downloads(kind, rid)) {
-            .Ok(fs) => fs
-            .Err(err) => {
-                emit(.ErrorToast { context: "Update mod", detail: worker_format_api_error(err) })
-                return
-            }
+    let files = match worker_resolve_mod_downloads(mod_id, remote_id_hint, kind_tag, ctx, mut state) {
+        .Ok(fs) => fs
+        .Err(detail) => {
+            emit(.ErrorToast { context: "Update mod", detail })
+            return
         }
     }
     if files.is_empty() {
@@ -397,7 +502,7 @@ pub fn worker_exec_update_one_mod(
         return
     }
     let chosen = files[0]
-    worker_exec_install_catalog_mod(mod_id.clone(), chosen.url, chosen.name, ctx, mut state, emit)
+    worker_exec_install_catalog_mod(mod_id.clone(), chosen.url, chosen.name, ctx, mut state, emit, remote_id_hint, kind_tag)
 }
 
 pub fn worker_exec_apply_reorder(
