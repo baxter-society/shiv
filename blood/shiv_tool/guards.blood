@@ -1,6 +1,7 @@
 /// Pure-Blood repository guardrails for `shiv` (modeled on `bloodcheck/blood/vein_tool/guards.blood`).
 /// Checks package boundaries, empty `blood-lint.json` allowlist, `pak_slot` raw-listing privacy,
-/// UI event-loop purity, file/folder size caps, and private-string hygiene (zero external deps).
+/// UI event-loop purity, anti-slop regressions, file/folder size caps, and private-string hygiene
+/// (zero external deps).
 namespace shiv_tool
 
 priv const FILE_SIZE_LIMIT: u64 = 1500u64
@@ -194,31 +195,33 @@ priv fn strip_comments_and_strings(line: str) -> str {
     (try out.to_str()).ok() ?? ""
 }
 
+priv fn strip_line_comment_keep_strings(line: str) -> str {
+    let raw: [u8] = line
+    let end = raw.len()
+    let j: u64 = 0u64
+    let in_str = false
+    while j < raw.len() {
+        let ch = raw[j]
+        if ch == '\\' && in_str && j + 1u64 < raw.len() {
+            j += 2u64
+            continue
+        }
+        if ch == '"' {
+            in_str = !in_str
+        } else if !in_str && ch == '/' && j + 1u64 < raw.len() && raw[j + 1u64] == '/' {
+            end = j
+            break
+        }
+        j += 1u64
+    }
+    line[0u64..end].clone()
+}
+
 priv fn strip_line_comments(text: str) -> str {
     let lines = text.lines()
     let out = std.bytes.Bytes.with_capacity(text.len())
     for i in 0u64..lines.len() {
-        let line = lines[i]
-        let raw: [u8] = line
-        let end = raw.len()
-        let j: u64 = 0u64
-        let in_str = false
-        while j < raw.len() {
-            let ch = raw[j]
-            if ch == '\\' && in_str && j + 1u64 < raw.len() {
-                j += 2u64
-                continue
-            }
-            if ch == '"' {
-                in_str = !in_str
-            } else if !in_str && ch == '/' && j + 1u64 < raw.len() && raw[j + 1u64] == '/' {
-                end = j
-                break
-            }
-            j += 1u64
-        }
-        let clean: view str = line[0u64..end]
-        out.push_str(clean)
+        out.push_str(strip_line_comment_keep_strings(lines[i]))
         out.push_byte('\n')
     }
     (try out.to_str()).ok() ?? ""
@@ -580,6 +583,478 @@ pub fn check_blood_folder_shapes(root: str, mut report: GuardReport) needs { std
     }
 }
 
+priv struct FnSpan {
+    name: str
+    lines: Vec<(u64, str)>
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn skip_ws(raw: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < raw.len() && is_ws_byte(raw[i]) { i += 1u64 }
+    i
+}
+
+priv fn contains_word(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return false }
+    let raw: [u8] = hay
+    let cursor: u64 = 0u64
+    loop {
+        let pos = match (try hay.find_from(needle, cursor)) {
+            .Ok(p) => p
+            .Err(_) => return false
+        }
+        let prev_ok = pos == 0u64 || !is_word_byte(raw[pos - 1u64])
+        let end = pos + needle.len()
+        let next_ok = end >= raw.len() || !is_word_byte(raw[end])
+        if prev_ok && next_ok { return true }
+        cursor = pos + 1u64
+    }
+}
+
+priv fn parse_top_level_fn_name(line: str) -> Option<str> {
+    let offset: u64 = if line.starts_with("pub fn ") {
+        7u64
+    } else if line.starts_with("priv fn ") {
+        8u64
+    } else if line.starts_with("fn ") {
+        3u64
+    } else {
+        return .None
+    }
+    let raw: [u8] = line
+    let start = skip_ws(raw, offset)
+    let end = start
+    while end < raw.len() && (is_word_byte(raw[end]) || raw[end] == '.') {
+        end += 1u64
+    }
+    if end == start { return .None }
+    .Some(line[start..end].clone())
+}
+
+priv fn extract_fn_spans(text: str) -> Vec<FnSpan> {
+    let lines = text.lines()
+    let spans: Vec<FnSpan> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let name = match parse_top_level_fn_name(lines[i]) {
+            .Some(n) => n
+            .None => {
+                i += 1u64
+                continue
+            }
+        }
+        let body: Vec<(u64, str)> = []
+        let depth: i64 = 0i64
+        let seen_open = false
+        while i < lines.len() {
+            let line = lines[i]
+            body.push((i + 1u64, line.clone()))
+            let code = strip_comments_and_strings(line)
+            let raw: [u8] = code
+            for j in 0u64..raw.len() {
+                if raw[j] == '{' {
+                    depth += 1i64
+                    seen_open = true
+                } else if raw[j] == '}' {
+                    depth -= 1i64
+                }
+            }
+            i += 1u64
+            if seen_open && depth <= 0i64 { break }
+        }
+        spans.push(FnSpan { name, lines: move body })
+    }
+    spans
+}
+
+priv fn extract_match_arm_lines(text: str, variant: str) -> Vec<(u64, str)> {
+    let lines = text.lines()
+    let out: Vec<(u64, str)> = []
+    let needle = ".$variant"
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if !trimmed.starts_with(needle) {
+            i += 1u64
+            continue
+        }
+        let raw_t: [u8] = trimmed
+        let nlen = needle.len()
+        let next_b: u8 = if nlen < raw_t.len() { raw_t[nlen] } else { 0u8 }
+        if next_b != 0u8 && !is_ws_byte(next_b) && next_b != '=' && next_b != '{' {
+            i += 1u64
+            continue
+        }
+        let code_first = strip_comments_and_strings(lines[i])
+        let arrow_pos = match (try code_first.find("=>")) {
+            .Ok(p) => p
+            .Err(_) => {
+                i += 1u64
+                continue
+            }
+        }
+        out.push((i + 1u64, lines[i].clone()))
+        let rhs: view str = code_first[(arrow_pos + 2u64)..code_first.len()]
+        let rhs_raw: [u8] = rhs
+        let depth: i64 = 0i64
+        let seen_open = false
+        for j in 0u64..rhs_raw.len() {
+            if rhs_raw[j] == '{' {
+                depth += 1i64
+                seen_open = true
+            } else if rhs_raw[j] == '}' {
+                depth -= 1i64
+            }
+        }
+        i += 1u64
+        if !seen_open {
+            // Single-expression arm (or expression on the next line).
+            if rhs.trim().is_empty() && i < lines.len() {
+                out.push((i + 1u64, lines[i].clone()))
+                i += 1u64
+            }
+            continue
+        }
+        if depth <= 0i64 { continue }
+        while i < lines.len() {
+            out.push((i + 1u64, lines[i].clone()))
+            let code = strip_comments_and_strings(lines[i])
+            let raw: [u8] = code
+            for j in 0u64..raw.len() {
+                if raw[j] == '{' { depth += 1i64 } else if raw[j] == '}' { depth -= 1i64 }
+            }
+            i += 1u64
+            if depth <= 0i64 { break }
+        }
+    }
+    out
+}
+
+priv fn has_raw_thumb_url_fallback(code: str) -> bool {
+    let raw: [u8] = code
+    let cursor: u64 = 0u64
+    let needle = ".thumbnail_url"
+    loop {
+        let pos = match (try code.find_from(needle, cursor)) {
+            .Ok(p) => p
+            .Err(_) => return false
+        }
+        let after = pos + needle.len()
+        if after < raw.len() && is_word_byte(raw[after]) {
+            cursor = after
+            continue
+        }
+        let p = skip_ws(raw, after)
+        if p + 1u64 < raw.len() && raw[p] == '?' && raw[p + 1u64] == '?' {
+            let q = skip_ws(raw, p + 2u64)
+            if q + 1u64 < raw.len() && raw[q] == '"' && raw[q + 1u64] == '"' {
+                return true
+            }
+        }
+        cursor = after
+    }
+}
+
+/// Forbid raw `.thumbnail_url ?? ""` lookups in browse/detail/card views; use `browse_thumb_key`.
+pub fn check_no_raw_thumb_url(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let ui_dir = join_path(root, "blood/shiv_ui")
+    if !is_dir(ui_dir) { return [] }
+    let errors: Vec<str> = []
+    let entries = (try std.sys.Fs.list(ui_dir)).ok() ?? return []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let matched = entry.name.ends_with("_view.blood")
+            || entry.name == "mod_cards.blood"
+            || entry.name == "detail_tabs.blood"
+        if !matched { continue }
+        let path = join_path(ui_dir, entry.name)
+        let rel = std.path.relative(root, path)
+        let text = read_text_opt(path) ?? continue
+        let lines = text.lines()
+        for idx in 0u64..lines.len() {
+            let code = strip_line_comment_keep_strings(lines[idx])
+            if has_raw_thumb_url_fallback(code) {
+                let lineno = idx + 1u64
+                errors.push("$rel:$lineno: raw `.thumbnail_url ?? \"\"` forbidden; use `browse_thumb_key(dto)`")
+            }
+        }
+    }
+    errors
+}
+
+/// Forbid `crosshair_street` and `crosshair_sandbox` textures in CompLock modules.
+pub fn check_no_complock_crosshair_textures(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let ui_dir = join_path(root, "blood/shiv_ui")
+    if !is_dir(ui_dir) { return [] }
+    let files: Vec<str> = []
+    if (try std.sys.Fs.list(ui_dir)) is .Ok(entries) {
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        for entry in entries {
+            if entry.kind is .File && entry.name.starts_with("complock") && entry.name.ends_with(".blood") {
+                files.push(join_path(ui_dir, entry.name))
+            }
+        }
+    }
+    let complock_dir = join_path(ui_dir, "complock")
+    if is_dir(complock_dir) {
+        let blood_exts: [str; 1] = [".blood"]
+        collect_files_rec_exts(complock_dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+    }
+    let errors: Vec<str> = []
+    let needles: [str; 2] = ["crosshair_street", "crosshair_sandbox"]
+    for path in files {
+        let rel = std.path.relative(root, path)
+        let text = read_text_opt(path) ?? continue
+        let lines = text.lines()
+        for idx in 0u64..lines.len() {
+            let code = strip_comments_and_strings(lines[idx])
+            for n in 0u64..needles.len() {
+                if contains_word(code, needles[n]) {
+                    let lineno = idx + 1u64
+                    errors.push("$rel:$lineno: `${needles[n]}` forbidden in CompLock module")
+                }
+            }
+        }
+    }
+    errors
+}
+
+/// Forbid `"fov_scale"` anywhere in `blood/shiv_ui/` or `blood/shiv_core/`; use `r_aspectratio`.
+pub fn check_no_fov_scale(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: [str; 2] = ["blood/shiv_ui", "blood/shiv_core"]
+    let blood_exts: [str; 1] = [".blood"]
+    let errors: Vec<str> = []
+    for d in 0u64..dirs.len() {
+        let dir = join_path(root, dirs[d])
+        if !is_dir(dir) { continue }
+        let files: Vec<str> = []
+        collect_files_rec_exts(dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+        for path in files {
+            let rel = std.path.relative(root, path)
+            let text = read_text_opt(path) ?? continue
+            let lines = text.lines()
+            for idx in 0u64..lines.len() {
+                let code = strip_line_comment_keep_strings(lines[idx])
+                if code.contains("fov_scale") {
+                    let lineno = idx + 1u64
+                    errors.push("$rel:$lineno: `fov_scale` forbidden; use `r_aspectratio`")
+                }
+            }
+        }
+    }
+    errors
+}
+
+/// Forbid synchronous `execute_worker_cmd` calls inside `run_live_window` (`worker_apply.blood`).
+pub fn check_no_sync_worker_in_run_live_window(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let rel = "blood/shiv_ui/worker_apply.blood"
+    let text = match read_text_opt(join_path(root, rel)) {
+        .Some(t) => t
+        .None => return []
+    }
+    let errors: Vec<str> = []
+    let spans = extract_fn_spans(text)
+    for span in spans {
+        if span.name != "run_live_window" { continue }
+        for pair in span.lines {
+            let (lineno, line) = pair
+            let code = strip_comments_and_strings(line)
+            if contains_word(code, "execute_worker_cmd") {
+                errors.push("$rel:$lineno: synchronous `execute_worker_cmd` forbidden inside `run_live_window`")
+            }
+        }
+    }
+    errors
+}
+
+/// Forbid `crosshair_default_config()` inside preset delete/clear handlers.
+pub fn check_no_crosshair_default_on_delete(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let studios_rel = "blood/shiv_ui/workers/studios.blood"
+    if read_text_opt(join_path(root, studios_rel)) is .Some(text) {
+        let spans = extract_fn_spans(text)
+        for span in spans {
+            if span.name != "worker_exec_delete_crosshair_preset" { continue }
+            for pair in span.lines {
+                let (lineno, line) = pair
+                let code = strip_comments_and_strings(line)
+                if code.contains("crosshair_default_config(") {
+                    errors.push("$studios_rel:$lineno: `crosshair_default_config()` forbidden in `worker_exec_delete_crosshair_preset`")
+                }
+            }
+        }
+    }
+    let io_rel = "blood/shiv_ui/worker_io.blood"
+    if read_text_opt(join_path(root, io_rel)) is .Some(text) {
+        let arm_lines = extract_match_arm_lines(text, "ClearActiveCrosshairPreset")
+        for pair in arm_lines {
+            let (lineno, line) = pair
+            let code = strip_comments_and_strings(line)
+            if code.contains("crosshair_default_config(") {
+                errors.push("$io_rel:$lineno: `crosshair_default_config()` forbidden in `ClearActiveCrosshairPreset`")
+            }
+        }
+    }
+    errors
+}
+
+priv fn has_hardcoded_steam_running_false(code: str) -> bool {
+    let raw: [u8] = code
+    let cursor: u64 = 0u64
+    let needle = "steam_running"
+    loop {
+        let pos = match (try code.find_from(needle, cursor)) {
+            .Ok(p) => p
+            .Err(_) => return false
+        }
+        let prev_ok = pos == 0u64 || !is_word_byte(raw[pos - 1u64])
+        let after = pos + needle.len()
+        if prev_ok {
+            let p = skip_ws(raw, after)
+            if p < raw.len() && raw[p] == ':' {
+                let v = skip_ws(raw, p + 1u64)
+                let tail: view str = code[v..code.len()]
+                if tail.starts_with("false") {
+                    let end = v + 5u64
+                    if end >= raw.len() || !is_word_byte(raw[end]) {
+                        return true
+                    }
+                }
+            }
+        }
+        cursor = after
+    }
+}
+
+/// Forbid hardcoded `steam_running: false` in `blood/shiv_ui/workers/`.
+pub fn check_no_hardcoded_steam_running_false(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let workers_dir = join_path(root, "blood/shiv_ui/workers")
+    if !is_dir(workers_dir) { return [] }
+    let blood_exts: [str; 1] = [".blood"]
+    let files: Vec<str> = []
+    collect_files_rec_exts(workers_dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+    let errors: Vec<str> = []
+    for path in files {
+        let rel = std.path.relative(root, path)
+        let text = read_text_opt(path) ?? continue
+        let lines = text.lines()
+        for idx in 0u64..lines.len() {
+            let code = strip_comments_and_strings(lines[idx])
+            if has_hardcoded_steam_running_false(code) {
+                let lineno = idx + 1u64
+                errors.push("$rel:$lineno: hardcoded `steam_running: false` forbidden in worker module")
+            }
+        }
+    }
+    errors
+}
+
+priv fn scan_scr_btn_calls(rel: str, text: str, mut errors: Vec<str>) {
+    let clean = strip_line_comments(text)
+    let raw: [u8] = clean
+    let cursor: u64 = 0u64
+    let needle = "scr_btn("
+    loop {
+        let pos = match (try clean.find_from(needle, cursor)) {
+            .Ok(p) => p
+            .Err(_) => break
+        }
+        let prev_ok = pos == 0u64 || !is_word_byte(raw[pos - 1u64])
+        if !prev_ok {
+            cursor = pos + 1u64
+            continue
+        }
+        let j = pos + needle.len()
+        let depth: i64 = 1i64
+        let in_str = false
+        while j < raw.len() && depth > 0i64 {
+            let ch = raw[j]
+            if in_str {
+                if ch == '\\' && j + 1u64 < raw.len() {
+                    j += 2u64
+                    continue
+                }
+                if ch == '"' { in_str = false }
+            } else if ch == '"' {
+                in_str = true
+            } else if ch == '(' {
+                depth += 1i64
+            } else if ch == ')' {
+                depth -= 1i64
+            }
+            j += 1u64
+        }
+        let call: view str = clean[pos..j]
+        let has_pill_key = call.contains("\"tab-") || call.contains("\"f-")
+        if has_pill_key && contains_word(call, "Primary") {
+            let lineno: u64 = 1u64
+            for k in 0u64..pos {
+                if raw[k] == '\n' { lineno += 1u64 }
+            }
+            errors.push("$rel:$lineno: `.Primary` tone forbidden on tab/filter pill (`scr_btn` with `\"tab-\"`/`\"f-\"`)")
+        }
+        cursor = pos + needle.len()
+    }
+}
+
+/// Forbid `.Primary` button tone on tab/filter pills (`scr_btn` with `"tab-"`/`"f-"`) in `*_view.blood`.
+pub fn check_no_primary_on_tab_or_filter_pills(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let ui_dir = join_path(root, "blood/shiv_ui")
+    if !is_dir(ui_dir) { return [] }
+    let errors: Vec<str> = []
+    let entries = (try std.sys.Fs.list(ui_dir)).ok() ?? return []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with("_view.blood") { continue }
+        let path = join_path(ui_dir, entry.name)
+        let rel = std.path.relative(root, path)
+        let text = read_text_opt(path) ?? continue
+        scan_scr_btn_calls(rel, text, mut errors)
+    }
+    errors
+}
+
+/// Forbid raw `std.sys.Fs.rename(` in `blood/shiv_ui/workers/repair_system.blood`
+/// unless the same function uses `InstallGuard`.
+pub fn check_no_unguarded_repair_rename(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let rel = "blood/shiv_ui/workers/repair_system.blood"
+    let text = match read_text_opt(join_path(root, rel)) {
+        .Some(t) => t
+        .None => return []
+    }
+    let errors: Vec<str> = []
+    let spans = extract_fn_spans(text)
+    for span in spans {
+        let has_guard = for pair in span.lines {
+            let (_, line) = pair
+            let code = strip_comments_and_strings(line)
+            if contains_word(code, "InstallGuard") {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_guard { continue }
+        for pair in span.lines {
+            let (lineno, line) = pair
+            let code = strip_comments_and_strings(line)
+            if code.contains("std.sys.Fs.rename(") {
+                errors.push("$rel:$lineno: raw `std.sys.Fs.rename(` in `${span.name}` requires `InstallGuard`")
+            }
+        }
+    }
+    errors
+}
+
 /// Run every guardrail check against `root` and return separated `errors` and Phase 6 `debt`.
 pub fn run_all_checks(root: str) -> GuardReport needs { std.sys.Fs } {
     let report = GuardReport {}
@@ -587,6 +1062,14 @@ pub fn run_all_checks(root: str) -> GuardReport needs { std.sys.Fs } {
     Vec.append_move(mut report.errors, move check_blood_lint_config(root))
     Vec.append_move(mut report.errors, move check_pak_slot_privacy(root))
     Vec.append_move(mut report.errors, move check_view_event_loop_guards(root))
+    Vec.append_move(mut report.errors, move check_no_raw_thumb_url(root))
+    Vec.append_move(mut report.errors, move check_no_complock_crosshair_textures(root))
+    Vec.append_move(mut report.errors, move check_no_fov_scale(root))
+    Vec.append_move(mut report.errors, move check_no_sync_worker_in_run_live_window(root))
+    Vec.append_move(mut report.errors, move check_no_crosshair_default_on_delete(root))
+    Vec.append_move(mut report.errors, move check_no_hardcoded_steam_running_false(root))
+    Vec.append_move(mut report.errors, move check_no_primary_on_tab_or_filter_pills(root))
+    Vec.append_move(mut report.errors, move check_no_unguarded_repair_rename(root))
     Vec.append_move(mut report.errors, move check_private_strings(root))
     check_blood_file_sizes(root, mut report)
     check_blood_folder_shapes(root, mut report)
