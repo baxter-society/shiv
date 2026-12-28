@@ -1056,6 +1056,140 @@ pub fn check_no_unguarded_repair_rename(root: str) -> Vec<str> needs { std.sys.F
     errors
 }
 
+priv fn parse_worker_cmd_variants(text: str) -> Vec<str> {
+    let variants: Vec<str> = []
+    let lines = text.lines()
+    let in_enum = false
+    for i in 0u64..lines.len() {
+        let clean = strip_line_comment_keep_strings(lines[i])
+        let trimmed = clean.trim()
+        if !in_enum {
+            if trimmed.starts_with("pub enum WorkerCmd") && trimmed.contains("{") {
+                in_enum = true
+            }
+            continue
+        }
+        if trimmed == "}" { break }
+        if trimmed.is_empty() { continue }
+        let raw: [u8] = trimmed
+        let first = raw[0u64]
+        if !(first >= 'A' && first <= 'Z') { continue }
+        let end: u64 = 1u64
+        while end < raw.len() && is_word_byte(raw[end]) { end += 1u64 }
+        variants.push(trimmed[0u64..end].clone())
+    }
+    variants
+}
+
+priv fn has_variant_ref(text: str, variant: str) -> bool {
+    let needle = ".$variant"
+    let raw: [u8] = text
+    let cursor: u64 = 0u64
+    loop {
+        let pos = match (try text.find_from(needle, cursor)) {
+            .Ok(p) => p
+            .Err(_) => return false
+        }
+        let end = pos + needle.len()
+        let next_ok = end >= raw.len() || !is_word_byte(raw[end])
+        if next_ok { return true }
+        cursor = pos + 1u64
+    }
+}
+
+/// Guard 9: Parse every variant from `pub enum WorkerCmd` in `worker_types.blood` and fail closed
+/// if any variant is missing from `worker_matrix_tests.blood` or `worker_tests.blood`.
+pub fn check_worker_cmd_matrix_coverage(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let wt_rel = "blood/shiv_ui/worker_types.blood"
+    let wt_text = match read_text_opt(join_path(root, wt_rel)) {
+        .Some(t) => t
+        .None => return []
+    }
+    let variants = parse_worker_cmd_variants(wt_text)
+    if variants.is_empty() {
+        return ["$wt_rel: could not parse any variants from `pub enum WorkerCmd`"]
+    }
+    let errors: Vec<str> = []
+    let matrix_rel = "blood/shiv_ui/tests/worker_matrix_tests.blood"
+    let tests_rel = "blood/shiv_ui/tests/worker_tests.blood"
+    let matrix_opt = read_text_opt(join_path(root, matrix_rel))
+    let tests_opt = read_text_opt(join_path(root, tests_rel))
+    match matrix_opt {
+        .None => errors.push("$matrix_rel: missing required WorkerCmd matrix test file")
+        .Some(mt) => {
+            let clean = strip_line_comments(mt)
+            for i in 0u64..variants.len() {
+                if !has_variant_ref(clean, variants[i]) {
+                    errors.push("$matrix_rel: missing WorkerCmd variant `.${variants[i]}`")
+                }
+            }
+        }
+    }
+    match tests_opt {
+        .None => errors.push("$tests_rel: missing required worker test file")
+        .Some(tt) => {
+            let clean = strip_line_comments(tt)
+            for i in 0u64..variants.len() {
+                if !has_variant_ref(clean, variants[i]) {
+                    errors.push("$tests_rel: missing WorkerCmd variant `.${variants[i]}`")
+                }
+            }
+        }
+    }
+    errors
+}
+
+priv const STUB_QUEUE_NEEDLES: [str; 3] = [
+    "Retry requested",
+    "cannot be auto-retried",
+    "cannot be aborted mid-flight",
+]
+
+priv fn scan_stub_queue_file(rel: str, text: str, mut errors: Vec<str>) {
+    let lines = text.lines()
+    for idx in 0u64..lines.len() {
+        let code = strip_line_comment_keep_strings(lines[idx])
+        let lineno = idx + 1u64
+        for n in 0u64..STUB_QUEUE_NEEDLES.len() {
+            if code.contains(STUB_QUEUE_NEEDLES[n]) {
+                errors.push("$rel:$lineno: stub queue handler text `${STUB_QUEUE_NEEDLES[n]}` forbidden")
+            }
+        }
+        if code.contains("status: .Failed") && code.contains("\"Cancelled\"") {
+            errors.push("$rel:$lineno: fake cancel (`status: .Failed` with `\"Cancelled\"`) forbidden; use `.Cancelled`")
+        }
+    }
+    let arm_lines = extract_match_arm_lines(text, "CancelQueueItem")
+    for pair in arm_lines {
+        let (lineno, line) = pair
+        let code = strip_line_comment_keep_strings(line)
+        if code.contains("status: .Failed") {
+            errors.push("$rel:$lineno: `CancelQueueItem` must not emit `status: .Failed`; use `.Cancelled`")
+        }
+    }
+}
+
+/// Guard 10: Ban stub `"Retry requested"` and fake cancel patterns in `worker_io.blood` and `workers/`.
+pub fn check_no_stub_queue_handlers(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let io_rel = "blood/shiv_ui/worker_io.blood"
+    if read_text_opt(join_path(root, io_rel)) is .Some(text) {
+        scan_stub_queue_file(io_rel, text, mut errors)
+    }
+    let workers_dir = join_path(root, "blood/shiv_ui/workers")
+    if is_dir(workers_dir) {
+        let blood_exts: [str; 1] = [".blood"]
+        let files: Vec<str> = []
+        collect_files_rec_exts(workers_dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+        for path in files {
+            let rel = std.path.relative(root, path)
+            let text = read_text_opt(path) ?? continue
+            scan_stub_queue_file(rel, text, mut errors)
+        }
+    }
+    errors
+}
+
 /// Run every guardrail check against `root` and return separated `errors` and Phase 6 `debt`.
 pub fn run_all_checks(root: str) -> GuardReport needs { std.sys.Fs } {
     let report = GuardReport {}
@@ -1071,6 +1205,8 @@ pub fn run_all_checks(root: str) -> GuardReport needs { std.sys.Fs } {
     Vec.append_move(mut report.errors, move check_no_hardcoded_steam_running_false(root))
     Vec.append_move(mut report.errors, move check_no_primary_on_tab_or_filter_pills(root))
     Vec.append_move(mut report.errors, move check_no_unguarded_repair_rename(root))
+    Vec.append_move(mut report.errors, move check_worker_cmd_matrix_coverage(root))
+    Vec.append_move(mut report.errors, move check_no_stub_queue_handlers(root))
     Vec.append_move(mut report.errors, move check_private_strings(root))
     check_blood_file_sizes(root, mut report)
     check_blood_folder_shapes(root, mut report)

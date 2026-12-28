@@ -94,7 +94,10 @@ pub fn worker_record_activity(
         target: target.clone()
         folder: folder.clone()
     }
-    let _ = try shiv_core.activity_append_to(path, move entry)
+    match (try shiv_core.activity_append_to(path, move entry)) {
+        .Ok(_) => {}
+        .Err(e) => { let _ = e.message() }
+    }
 }
 
 pub fn worker_is_safe_http_url(url: str, allow_http: bool) -> bool {
@@ -128,7 +131,11 @@ pub fn worker_download_stream_to_file(
         return .Err("could not create download directory $parent: ${e.kind.message()}")
     }
     let part_path = "$dest_path.part"
-    let _ = try std.sys.Fs.remove(part_path)
+    if (try std.sys.Fs.remove(part_path)) is .Err(e) {
+        if !(e.kind is .NotFound) {
+            return .Err("could not clear stale download $part_path: ${e.kind.message()}")
+        }
+    }
     let fd = match (try std.sys.Fs.open(part_path, .Truncate)) {
         .Ok(f) => move f
         .Err(e) => return .Err("could not open $part_path: ${e.kind.message()}")
@@ -151,18 +158,31 @@ pub fn worker_download_stream_to_file(
             allow_http,
         )?
     }
-    let _ = try std.sys.Fs.close(move fd)
+    let close_err: Option<str> = match (try std.sys.Fs.close(move fd)) {
+        .Ok(()) => .None
+        .Err(e) => .Some("close failed for $part_path: ${e.kind.message()}")
+    }
     match total_res {
         .Ok(total) => {
+            if close_err is .Some(ce) {
+                return .Err(ce)
+            }
             if (try std.sys.Fs.rename(part_path, dest_path)) is .Err(e) {
-                let _ = try std.sys.Fs.remove(part_path)
+                match (try std.sys.Fs.remove(part_path)) {
+                    .Ok(()) => {}
+                    .Err(re) => return .Err("move failed (${e.kind.message()}) and cleanup failed (${re.kind.message()})")
+                }
                 return .Err("could not move downloaded file into place: ${e.kind.message()}")
             }
             .Ok(total)
         }
         .Err(err) => {
-            let _ = try std.sys.Fs.remove(part_path)
-            .Err(worker_format_api_error(err))
+            let msg = worker_format_api_error(err)
+            match (try std.sys.Fs.remove(part_path)) {
+                .Ok(()) => {}
+                .Err(re) => return .Err("$msg (cleanup failed: ${re.kind.message()})")
+            }
+            .Err(msg)
         }
     }
 }
