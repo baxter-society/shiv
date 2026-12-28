@@ -109,6 +109,7 @@ static bool load_gles_api(void) {
 typedef struct {
     GLuint   prog;
     GLint    u_vp;
+    GLint    u_target_px;
     GLint    u_scale;
     GLint    u_clip_count;
     GLint    u_clips;
@@ -296,6 +297,7 @@ static bool init_prog(GlesProg *out, GlesProgCache *cache, const char *vs, const
     }
     if (!out->prog) return false;
     out->u_vp = g_api.glGetUniformLocation(out->prog, "u_viewport_pt");
+    out->u_target_px = g_api.glGetUniformLocation(out->prog, "u_target_px");
     out->u_scale = g_api.glGetUniformLocation(out->prog, "u_scale");
     out->u_clip_count = g_api.glGetUniformLocation(out->prog, "u_clip_count");
     out->u_clips = g_api.glGetUniformLocation(out->prog, "u_clips");
@@ -992,6 +994,7 @@ static void grow_cpu(void **ptr, uint32_t *cap, uint32_t need, uint32_t hard_max
 static void use_prog(const UiGpu *g, const GlesProg *p, uint32_t clip_count) {
     g_api.glUseProgram(p->prog);
     if (p->u_vp >= 0) g_api.glUniform2f(p->u_vp, (float)g->width_pt, (float)g->height_pt);
+    if (p->u_target_px >= 0) g_api.glUniform2f(p->u_target_px, (float)g->px_w, (float)g->px_h);
     if (p->u_scale >= 0) g_api.glUniform1f(p->u_scale, g->scale);
     if (p->u_clip_count >= 0) g_api.glUniform1ui(p->u_clip_count, clip_count);
 }

@@ -1,4 +1,4 @@
-// Disk cache for linked GLES 3.0 program binaries (SGPC v1), keyed by driver string + shader sources.
+// Disk cache for linked GLES 3.0 program binaries (SGPC v2), keyed by driver string + shader sources.
 // Eliminates NVIDIA's ~54 MB unfreeable GLSL compiler heap on warm starts.
 #pragma once
 #include <errno.h>
@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 #define SGPC_MAGIC      0x43504753u // "SGPC" LE
-#define SGPC_VERSION    1u
+#define SGPC_VERSION    2u
 #define SGPC_MAX_PROGS  8u
 #define SGPC_MAX_FILE   (4u * 1024u * 1024u)
 #ifndef GL_NUM_PROGRAM_BINARY_FORMATS
@@ -71,13 +71,13 @@ static void sgpc_init_paths(GlesProgCache *c) {
     const char *xdg = getenv("XDG_CACHE_HOME");
     if (xdg && xdg[0] == '/') {
         int nd = snprintf(c->dir, sizeof(c->dir), "%s/shiv", xdg);
-        int np = snprintf(c->path, sizeof(c->path), "%s/shiv/gles-progs-v1.bin", xdg);
+        int np = snprintf(c->path, sizeof(c->path), "%s/shiv/gles-progs-v2.bin", xdg);
         if (nd > 0 && (size_t)nd < sizeof(c->dir) && np > 0 && (size_t)np < sizeof(c->path)) return;
     } else {
         const char *home = getenv("HOME");
         if (home && home[0] == '/') {
             int nd = snprintf(c->dir, sizeof(c->dir), "%s/.cache/shiv", home);
-            int np = snprintf(c->path, sizeof(c->path), "%s/.cache/shiv/gles-progs-v1.bin", home);
+            int np = snprintf(c->path, sizeof(c->path), "%s/.cache/shiv/gles-progs-v2.bin", home);
             if (nd > 0 && (size_t)nd < sizeof(c->dir) && np > 0 && (size_t)np < sizeof(c->path)) return;
         }
     }

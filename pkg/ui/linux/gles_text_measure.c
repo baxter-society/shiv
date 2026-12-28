@@ -21,14 +21,14 @@
 
 static uint16_t ui_linux_size_milli(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
-    if (size_pt >= 4095.9375f) return 65535u;
-    long long sm = llround((double)size_pt * 16.0);
+    if (size_pt >= 1023.984375f) return 65535u;
+    long long sm = llround((double)size_pt * 64.0);
     if (sm < 1) sm = 1;
     return (uint16_t)sm;
 }
 
 static uint32_t ui_linux_px_q4(uint16_t size_milli, float sc) {
-    float pt = (float)size_milli / 16.0f;
+    float pt = (float)size_milli / 64.0f;
     if (pt < 6.0f) pt = 6.0f;
     float q4 = roundf(pt * sc * 4.0f);
     return q4 < 24.0f ? 24u : (q4 > 65535.0f ? 65535u : (uint32_t)q4);
@@ -133,10 +133,12 @@ UI_LINUX_DEP_LIB("freetype");
 #include <stdlib.h>
 #include <strings.h>
 #include <fontconfig/fontconfig.h>
+#include "fc_linux.h"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <hb.h>
 #include <hb-ft.h>
+#include "hb_linux.h"
 
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u
@@ -199,49 +201,26 @@ static int ui_measure_fc_weight(uint32_t w) {
     return w == 0u ? FC_WEIGHT_REGULAR : (w == 1u ? FC_WEIGHT_MEDIUM : (w == 2u ? FC_WEIGHT_SEMIBOLD : FC_WEIGHT_BOLD));
 }
 
-static bool ui_measure_name_matches(FcPattern *m, const char *object, const char *want) {
-    FcChar8 *got = NULL;
-    for (int i = 0; FcPatternGetString(m, object, i, &got) == FcResultMatch; i++) {
-        if (got && strcasecmp((const char *)got, want) == 0) return true;
-    }
-    return false;
-}
-
-static bool ui_measure_fc_find(const char *object, const char *name, int weight, bool exact, MeasureFaceFile *out) {
+static bool ui_measure_ensure_fc(void) {
     if (!g_measure.fc_inited) {
         if (!FcInit()) return false;
         g_measure.fc_inited = true;
     }
-    FcPattern *pat = FcPatternCreate();
-    if (!pat) return false;
-    FcPatternAddString(pat, object, (const FcChar8 *)name);
-    FcPatternAddInteger(pat, FC_WEIGHT, weight);
-    FcConfigSubstitute(NULL, pat, FcMatchPattern);
-    FcDefaultSubstitute(pat);
-    FcResult res = FcResultNoMatch;
-    FcPattern *m = FcFontMatch(NULL, pat, &res);
-    bool ok = false;
-    if (m) {
-        FcChar8 *file = NULL;
-        int fix = 0;
-        if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file &&
-            (!exact || ui_measure_name_matches(m, object, name))) {
-            if (FcPatternGetInteger(m, FC_INDEX, 0, &fix) != FcResultMatch) fix = 0;
-            int nw = snprintf(out->path, sizeof(out->path), "%s", (const char *)file);
-            if (nw > 0 && (size_t)nw < sizeof(out->path)) {
-                out->path_hash = ui_measure_fnv1a((const uint8_t *)out->path, (size_t)nw);
-                out->face_ix = fix;
-                out->set = true;
-                ok = true;
-            }
-        }
-        FcPatternDestroy(m);
-    }
-    FcPatternDestroy(pat);
-    return ok;
+    return true;
 }
 
-static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len, uint32_t weight, bool allow_alias, MeasureFaceFile *out) {
+static bool ui_measure_fc_find(const char *name, int weight, bool exact, MeasureFaceFile *out) {
+    if (!ui_measure_ensure_fc()) return false;
+    size_t n = 0u;
+    if (!ui_fc_find_family(name, weight, exact, out->path, sizeof(out->path), &out->face_ix, &n)) {
+        return false;
+    }
+    out->path_hash = ui_measure_fnv1a((const uint8_t *)out->path, n);
+    out->set = true;
+    return true;
+}
+
+static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len, uint32_t weight, bool allow_generic, MeasureFaceFile *out) {
     memset(out, 0, sizeof(*out));
     if (memchr(name, '/', len) != NULL) {
         FT_Face probe = NULL;
@@ -258,11 +237,18 @@ static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len,
         }
         return false;
     }
+    if (!ui_measure_ensure_fc()) return false;
     int fw = ui_measure_fc_weight(weight == UI_FACE_LIGHT ? UI_FACE_LIGHT : (weight > 3u ? 3u : weight));
-    if (ui_measure_fc_find(FC_FAMILY, name, fw, true, out)) return true;
-    if (ui_measure_fc_find(FC_POSTSCRIPT_NAME, name, fw, true, out)) return true;
-    if (allow_alias) return ui_measure_fc_find(FC_FAMILY, name, fw, false, out);
-    return false;
+    size_t n = 0u;
+    bool ok = allow_generic
+        ? ui_fc_resolve_name(name, fw, out->path, sizeof(out->path), &out->face_ix, &n)
+        : (ui_fc_find_family(name, fw, true, out->path, sizeof(out->path), &out->face_ix, &n) ||
+           ui_fc_find_postscript(name, out->path, sizeof(out->path), &out->face_ix, &n));
+    if (ok) {
+        out->path_hash = ui_measure_fnv1a((const uint8_t *)out->path, n);
+        out->set = true;
+    }
+    return ok;
 }
 
 static const MeasureFaceFile *ui_measure_ensure_sys_face_locked(UiText *t, uint32_t slot) {
@@ -282,11 +268,11 @@ static const MeasureFaceFile *ui_measure_ensure_sys_face_locked(UiText *t, uint3
                 ff->face_ix = fix;
                 ff->set = true;
             } else if (slot == UI_FACE_MONO) {
-                ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[slot]);
+                ui_measure_fc_find("monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[slot]);
             } else if (slot == UI_FACE_LIGHT) {
-                ui_measure_fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[slot]);
+                ui_measure_fc_find("sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[slot]);
             } else if (slot < 4u) {
-                ui_measure_fc_find(FC_FAMILY, "sans-serif", ui_measure_fc_weight(slot), false, &g_measure.sys_faces[slot]);
+                ui_measure_fc_find("sans-serif", ui_measure_fc_weight(slot), false, &g_measure.sys_faces[slot]);
             }
         }
     }
@@ -309,8 +295,8 @@ static void ui_measure_ensure_base_fallback_locked(UiText *t) {
         return;
     }
     MeasureFaceFile base_fb = { 0 };
-    if (ui_measure_fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &base_fb) ||
-        ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &base_fb)) {
+    if (ui_measure_fc_find("DejaVu Sans", FC_WEIGHT_REGULAR, true, &base_fb) ||
+        ui_measure_fc_find("Noto Sans", FC_WEIGHT_REGULAR, true, &base_fb)) {
         g_measure.fallbacks[0] = base_fb;
         g_measure.fallback_count = 1u;
     } else {
@@ -558,9 +544,7 @@ float ui_text_measure(
         memcpy(fname, family, (size_t)family_len);
         fname[family_len] = '\0';
         uint32_t cw = weight == UI_FACE_LIGHT ? UI_FACE_LIGHT : (weight <= 3u ? weight : 0u);
-        bool is_generic = strcasecmp(fname, "monospace") == 0 || strcasecmp(fname, "sans-serif") == 0 ||
-                          strcasecmp(fname, "serif") == 0 || strcasecmp(fname, "system-ui") == 0;
-        if (ui_measure_resolve_spec(g_measure.ft, fname, (size_t)family_len, cw, is_generic, &custom_ff)) {
+        if (ui_measure_resolve_spec(g_measure.ft, fname, (size_t)family_len, cw, true, &custom_ff)) {
             ff = &custom_ff;
         }
     }
@@ -581,11 +565,7 @@ float ui_text_measure(
         return 0.0f;
     }
 
-    hb_buffer_clear_contents(g_measure.buf);
-    hb_buffer_set_cluster_level(g_measure.buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
-    hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);
-    hb_buffer_guess_segment_properties(g_measure.buf);
-    hb_shape(f->hb, g_measure.buf, NULL, 0);
+    ui_hb_shape_utf8(f->hb, f->ft, g_measure.buf, text, (uint32_t)text_len);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
@@ -672,8 +652,8 @@ static bool ui_linux_measure_visible(
     UiText *t, float sc, uint8_t face, uint16_t size_milli,
     const uint8_t *s, uint32_t len, float *out_pt
 ) {
-    uint16_t eff_sm = size_milli < 96u ? 96u : size_milli;
-    float real_pt = (float)eff_sm / 16.0f;
+    uint16_t eff_sm = size_milli < 384u ? 384u : size_milli;
+    float real_pt = (float)eff_sm / 64.0f;
     double need_w = (double)len * (double)real_pt * 2.0 + 512.0;
     float box_w = need_w > 1048576.0 ? 1048576.0f : (float)need_w;
     float box_h = real_pt * 1.5f;
@@ -724,7 +704,7 @@ float ui_text_measure(
     float sc = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
     uint16_t size_milli = ui_linux_size_milli(size_pt);
     if (size_milli == 0u) return 0.0f;
-    if (size_milli < 96u) size_milli = 96u;
+    if (size_milli < 384u) size_milli = 384u;
     uint8_t face = (uint8_t)(weight < UI_FACE_SLOTS ? weight : 0u);
     if (family && family_len == 9u && memcmp(family, "monospace", 9u) == 0) face = UI_FACE_MONO;
     uint32_t px_q4 = ui_linux_px_q4(size_milli, sc);
