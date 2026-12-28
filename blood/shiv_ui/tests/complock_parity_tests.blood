@@ -1,0 +1,244 @@
+/// Hermetic parity tests for CompLock Pack Studio: real `complock-options.json` PackLoad parsing,
+/// `r_aspectratio` ConVar staging (never `fov_scale`), real `/dl/pack/*.z` URL resolution,
+/// `ToggleOption` effect wiring, FPS gain calculation sanity, preview URL collection,
+/// fail-closed pak install on invalid URL, and view hygiene assertions.
+namespace shiv_ui
+
+priv fn load_real_complock_pack() -> Option<shiv_core.PackLoad> needs { std.sys.Env, std.sys.Fs } {
+    let opts_json = (try shiv_core.complock_bundled_options()).ok() ?? ""
+    let gi_text = (try shiv_core.complock_bundled_gameinfo()).ok() ?? ""
+    if opts_json.is_empty() || gi_text.is_empty() { return .None }
+    let .Some(parsed) = shiv_core.parse_complock_pack_data(opts_json) else { return .None }
+    let entries = shiv_core.complock_entries_of(gi_text)
+    if entries.is_empty() { return .None }
+    .Some(shiv_core.PackLoad {
+        origin: .Baked
+        compat: .Adopted
+        game: "6860"
+        revision: .Some(325_000_001u64)
+        fetched: "2026-12-22"
+        source_sha256: "bundled"
+        gameinfo_text: gi_text
+        data: parsed
+        entries
+    })
+}
+
+test "real PackLoad staging produces non-empty convars with r_aspectratio and never fov_scale" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let pack_opt = load_real_complock_pack()
+        assert pack_opt is .Some(_)
+        let .Some(pack) = pack_opt else { return }
+        let cs = complock_new()
+        complock_apply_pack_load(mut cs, pack, Map.new(), .None, .None)
+        assert cs.options.len() >= 6u64
+        assert cs.fov_value == "2.15"
+
+        let sh = ShellState {}
+        sh.complock = cs
+        let out: Vec<WorkerCmd> = []
+        emit_effects_studios(sh, .CompLock { msg: .StageChanges }, mut out)
+        assert out.len() == 1u64
+        let (fov, tokens): (str, Vec<str>) = match out[0u64] {
+            .StageCompLock { fov, options } => (fov.clone(), options.clone())
+            _ => ("", [])
+        }
+        assert fov == "2.15"
+        assert !tokens.is_empty()
+        let (entries, diff) = worker_build_complock_entries(fov, tokens.view_of())
+        assert !entries.is_empty()
+        assert !diff.is_empty()
+
+        let saw_aspect = false
+        let saw_fov_scale = false
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if e.path.len() >= 2u64 {
+                if e.path[1u64] == "r_aspectratio" { saw_aspect = true }
+                if e.path[1u64] == "fov_scale" { saw_fov_scale = true }
+            }
+        }
+        assert saw_aspect
+        assert !saw_fov_scale
+
+        // Bare fake option IDs must never inject deprecated fov_scale or hardcoded ConVars.
+        let (bare_entries, _) = worker_build_complock_entries("2.15", ["particles", "lighting-flat", "fps-cull"])
+        assert bare_entries.len() == 1u64
+        assert bare_entries[0u64].path[1u64] == "r_aspectratio"
+        assert bare_entries[0u64].value == .Some("2.15")
+    }
+}
+
+test "real PackLoad resolves valid /dl/pack/*.z URLs accepted by complock_part_url" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let pack_opt = load_real_complock_pack()
+        assert pack_opt is .Some(_)
+        let .Some(pack) = pack_opt else { return }
+        let cs = complock_new()
+        complock_apply_pack_load(mut cs, pack, Map.new(), .None, .None)
+
+        let hud_res = complock_hud_pak_url(cs)
+        assert hud_res is .Some(_)
+        if hud_res is .Some((_, url)) {
+            assert url.starts_with("https://github.com/baxter-society/complock/releases/")
+            assert url.ends_with(".z")
+            assert shiv_core.complock_part_url(url) is .Some(_)
+        }
+
+        let part_res = complock_option_pak_url(cs, "particles")
+        assert part_res is .Some(_)
+        if part_res is .Some((_, url)) {
+            assert url.starts_with("https://github.com/baxter-society/complock/releases/")
+            assert url.ends_with(".z")
+            assert shiv_core.complock_part_url(url) is .Some(_)
+        }
+
+        let sh = ShellState {}
+        sh.complock = cs
+        let out: Vec<WorkerCmd> = []
+        emit_effects_studios(sh, .CompLock { msg: .InstallHudPak }, mut out)
+        emit_effects_studios(sh, .CompLock { msg: .InstallOptionPak { opt_id: "particles" } }, mut out)
+        assert out.len() == 2u64
+        match out[0u64] {
+            .InstallCompLockPak { mod_id, pak, .. } => {
+                assert mod_id == "complock-hud"
+                assert shiv_core.complock_part_url(pak) is .Some(_)
+            }
+            _ => assert false
+        }
+        match out[1u64] {
+            .InstallCompLockPak { mod_id, pak, .. } => {
+                assert mod_id == "complock-particles"
+                assert shiv_core.complock_part_url(pak) is .Some(_)
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "ToggleOption emits real post-toggle enable state and option ConVars" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let pack_opt = load_real_complock_pack()
+        assert pack_opt is .Some(_)
+        let .Some(pack) = pack_opt else { return }
+        let cs = complock_new()
+        complock_apply_pack_load(mut cs, pack, Map.new(), .None, .None)
+
+        let sh = ShellState {}
+        sh.complock = cs
+        let out: Vec<WorkerCmd> = []
+        // ragdolls defaults OFF -> toggling emits enable=true with cl_disable_ragdolls=true
+        emit_effects_studios(sh, .CompLock { msg: .ToggleOption { id: "ragdolls" } }, mut out)
+        assert out.len() == 1u64
+        match out[0u64] {
+            .ToggleCompLockOption { opt_id, enable, convars } => {
+                assert opt_id == "ragdolls"
+                assert enable
+                assert !convars.is_empty()
+                assert convars[0u64].0 == "ConVars/cl_disable_ragdolls"
+                assert convars[0u64].1 == "true"
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "CompLock FPS gain math matches deadlockconfig.com / Rust v0.34.0 scale (no bogus +80.8%)" {
+    let cs = complock_new()
+    seed_complock_sample(mut cs)
+    let (avg_f, low_f) = complock_estimated_fps(cs)
+    let avg_s = shiv_app.format_signed_pct(avg_f)
+    let low_s = shiv_app.format_signed_pct(low_f)
+    // Default sample: HUD++ + gameinfo + soundcap + particles(stock) ≈ +48.2% avg / +44.1% 1% low.
+    assert avg_f > 0.45 && avg_f < 0.55
+    assert low_f > 0.40 && low_f < 0.50
+    assert avg_s != "+0.0%"
+    assert low_s != "+80.8%"
+
+    // Switching particles to reduced matches ~+50.4% avg / ~+45.7% 1% low.
+    let cmds = ui.Cmds.new<CompLockMsg>()
+    update_complock(mut cs, .SelectOptionChoice { opt_id: "particles", choice_id: "reduced" }, mut cmds)
+    let (avg_r, low_r) = complock_estimated_fps(cs)
+    assert avg_r > 0.49 && avg_r < 0.52
+    assert low_r > 0.44 && low_r < 0.47
+}
+
+test "complock_collect_preview_urls resolves real deadlockconfig.com asset URLs" {
+    let cs = complock_new()
+    seed_complock_sample(mut cs)
+    let urls = complock_collect_preview_urls(cs)
+    let has_fov = false
+    let has_before = false
+    let has_shot = false
+    for i in 0u64..urls.len() {
+        let u = urls[i]
+        assert u.starts_with("https://deadlockconfig.com/")
+        if u.contains("/docs/img/pack/fov-fight.webp") { has_fov = true }
+        if u.contains("/docs/img/particles-before.webp") { has_before = true }
+        if u.contains("/docs/img/hudpp/top-bar-6844.webp") { has_shot = true }
+    }
+    assert has_fov
+    assert has_before
+    assert has_shot
+}
+
+test "worker_exec_install_complock_pak fails closed on unresolvable pak name" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        shiv_platform.PlatformSys
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-complock-fail-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        let citadel = std.path.join(root, "game/citadel")
+        std.sys.Fs.make_dir_all(std.path.join(citadel, "addons"))?
+        std.sys.Fs.make_dir_all(std.path.join(citadel, "cfg"))?
+        std.sys.Fs.write(std.path.join(citadel, "gameinfo.gi"), std.bytes.of_str("\"GameInfo\" { \"ConVars\" { \"r_aspectratio\" \"2.15\" } }"))?
+
+        let ctx = WorkerContext {
+            game_root: .Some(root.clone())
+            settings_path: .Some(std.path.join(root, "settings.json"))
+            cache_dir: .Some(std.path.join(root, "cache"))
+            user_dir: .Some(std.path.join(root, "user"))
+        }
+        let state = WorkerState.new()
+        defer { state.close() }
+        let events: Vec<WorkerEvent> = []
+        let _ = execute_worker_cmd(
+            .InstallCompLockPak { mod_id: "complock-hud", title: "HUD++", pak: "hud", fov: "2.15", convars: [] },
+            mut ctx,
+            mut state,
+        ) { move ev => events.push(move ev) }
+        assert !events.is_empty()
+        let saw_err = false
+        let saw_fake_ok = false
+        for i in 0u64..events.len() {
+            match events[i] {
+                .ErrorToast { .. } => saw_err = true
+                .Notice { message } => if message.contains("Applied CompLock") { saw_fake_ok = true }
+                _ => {}
+            }
+        }
+        assert saw_err
+        assert !saw_fake_ok
+    }
+}
+
+test "complock_view removes crosshair textures, Watch video clip, and uses over_srgb" {
+    provide { std.sys.SystemFs } {
+        let src = std.sys.Fs.read_text("blood/shiv_ui/complock_view.blood")?
+        assert !src.contains("crosshair_street")
+        assert !src.contains("crosshair_sandbox")
+        assert !src.contains("watch_clip")
+        assert src.contains("ui.Color.over_srgb")
+        assert !src.contains("p.accent_soft")
+    }
+}

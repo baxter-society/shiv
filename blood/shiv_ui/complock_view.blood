@@ -1,7 +1,7 @@
-/// CompLock Pack Studio view: 4 section tabs, FOV viewport with `fov_zoom_scale` &
-/// dashed Stock 16:9 box, clickable Damage Numbers chooser + Enhanced HUD++ + HUD gallery,
-/// collapsible groups with per-option preview drawers & CTAs, compact pack summary bar with
-/// expandable manifest drawer, and real web builder confirmation modal.
+/// CompLock Pack Studio view: header + Build pill + top summary/receipt bar, 4 section tabs,
+/// real FOV viewport (`fov.src` or stylized lane framing diagram, dashed Stock 16:9 box),
+/// full-bleed 16:9 animated Damage Numbers WebP cards with corner pop-out icon, HUD++ gallery,
+/// interactive before/after compare wipe, collapsible groups, and web builder confirmation modal.
 namespace shiv_ui
 
 priv fn complock_group_title(g: shiv_core.ComplockGroup, lang: Locale) -> str {
@@ -16,93 +16,179 @@ priv fn complock_group_desc(g: shiv_core.ComplockGroup, lang: Locale) -> str {
     if t == key { g.text.clone() } else { t }
 }
 
-/// Paint the FOV viewport overlay: real scaled frame (`fov_zoom_scale`) + dashed `Stock 16:9` box (`fov_stock_box_ratio`).
+priv fn lookup_complock_preview(s: CompLockState, raw_path: Option<str>) -> Option<ui.ImageId> {
+    let .Some(raw) = raw_path else { return .None }
+    let .Some(url) = shiv_core.complock_site_url(raw) else { return .None }
+    s.preview_slots.lookup(url)
+}
+
+priv fn draw_rect_solid(
+    mut ctx: ui.canvas.Ctx,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    col: ui.Color,
+) {
+    ctx.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), col, 0u32)
+    ctx.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), col, 0u32)
+}
+
+/// Paint a clean stylized lane-framing schematic when the remote `fov-fight.webp` preview is not cached.
+priv fn paint_fov_backdrop_schematic(mut ctx: ui.canvas.Ctx, p: Palette, zoom: f32) {
+    let w = ctx.bounds.w
+    let h = ctx.bounds.h
+    let cx = w * 0.5
+    let hy = h * 0.44
+    let sky = ui.Color.over_srgb(p.sunken, p.surface_raised, 0.55)
+    let ground = ui.Color.over_srgb(p.sunken, p.bg, 0.40)
+    draw_rect_solid(mut ctx, 0.0, 0.0, w, hy, sky)
+    draw_rect_solid(mut ctx, 0.0, hy, w, h, ground)
+
+    // Side walkway masses shifting subtly with zoom to reflect real horizontal FOV widening.
+    let pillar_w = (54.0 * zoom).min(w * 0.28)
+    let wall_col = ui.Color.over_srgb(p.sunken, p.border_strong, 0.28)
+    let wall_edge = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.over_srgb(p.sunken, p.border_strong, 0.65) }
+    ctx.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(pillar_w, hy * 0.62), ui.canvas.Pt.new(0.0, h), wall_col, 0u32)
+    ctx.tri_solid(ui.canvas.Pt.new(w, 0.0), ui.canvas.Pt.new(w - pillar_w, hy * 0.62), ui.canvas.Pt.new(w, h), wall_col, 0u32)
+    ctx.line(ui.canvas.Pt.new(0.0, hy * 0.10), ui.canvas.Pt.new(pillar_w, hy * 0.62), wall_edge)
+    ctx.line(ui.canvas.Pt.new(w, hy * 0.10), ui.canvas.Pt.new(w - pillar_w, hy * 0.62), wall_edge)
+
+    // Subtle vanishing-point lane guides
+    let guide_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.over_srgb(p.sunken, p.text_subtle, 0.24) }
+    ctx.line(ui.canvas.Pt.new(0.0, hy), ui.canvas.Pt.new(w, hy), guide_st)
+    for k in -2i64..3i64 {
+        let bx = cx + k.to_f32() * 98.0 * zoom
+        ctx.line(ui.canvas.Pt.new(cx, hy), ui.canvas.Pt.new(bx, h), guide_st)
+    }
+
+    // Minimal hero silhouette markers along sightline for spatial framing reference.
+    let marker_col = ui.Color.over_srgb(p.sunken, p.text_muted, 0.55)
+    let accent_dot = ui.Color.over_srgb(p.sunken, p.accent, 0.72)
+    draw_rect_solid(mut ctx, cx - 8.0, hy + 4.0, cx + 8.0, hy + 40.0, marker_col)
+    draw_rect_solid(mut ctx, cx - 44.0, hy + 10.0, cx - 30.0, hy + 38.0, marker_col)
+    draw_rect_solid(mut ctx, cx + 82.0 * (1.0 / zoom.max(0.8)), hy + 6.0, cx + 96.0 * (1.0 / zoom.max(0.8)), hy + 34.0, accent_dot)
+}
+
+/// Paint the FOV viewport overlay: dashed `Stock 16:9` inset box (`fov_stock_box_ratio`) and center sightline.
 priv fn paint_fov_overlay(
     mut ctx: ui.canvas.Ctx,
     p: Palette,
     fov_value: str,
     src_at: f64,
+    has_real_image: bool,
 ) {
     let w = ctx.bounds.w
     let h = ctx.bounds.h
     let cx = w * 0.5
     let cy = h * 0.5
     let zoom = shiv_app.fov_zoom_scale(fov_value, src_at).to_f32()
+    if !has_real_image {
+        paint_fov_backdrop_schematic(mut ctx, p, zoom)
+    }
+
     let stock_ratio = shiv_app.fov_stock_box_ratio(fov_value).to_f32()
-
-    // Subtle viewport framing grid scaled by zoom
-    let grid_ink = tint(p, 0.08)
-    let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: grid_ink }
-    let step = (44.0 * zoom).max(24.0)
-    let gx = cx - step
-    while gx > 0.0 {
-        ctx.line(ui.canvas.Pt.new(gx, 0.0), ui.canvas.Pt.new(gx, h), grid_st)
-        gx -= step
-    }
-    let rx = cx + step
-    while rx < w {
-        ctx.line(ui.canvas.Pt.new(rx, 0.0), ui.canvas.Pt.new(rx, h), grid_st)
-        rx += step
-    }
-    ctx.line(ui.canvas.Pt.new(0.0, cy), ui.canvas.Pt.new(w, cy), grid_st)
-
-    // Dashed Stock 16:9 inset box representing vanilla framing inside current FOV
-    let box_w = w * stock_ratio
-    let box_h = h * stock_ratio
-    let x0 = cx - box_w * 0.5
-    let y0 = cy - box_h * 0.5
-    let x1 = x0 + box_w
-    let y1 = y0 + box_h
-    let dash_st = ui.canvas.StrokeStyle { width: 1.5, ink: p.accent }
-    let dash: f32 = 8.0
-    let gap: f32 = 5.0
-    let dx = x0
-    while dx < x1 {
-        let nx = (dx + dash).min(x1)
-        ctx.line(ui.canvas.Pt.new(dx, y0), ui.canvas.Pt.new(nx, y0), dash_st)
-        ctx.line(ui.canvas.Pt.new(dx, y1), ui.canvas.Pt.new(nx, y1), dash_st)
-        dx += dash + gap
-    }
-    let dy = y0
-    while dy < y1 {
-        let ny = (dy + dash).min(y1)
-        ctx.line(ui.canvas.Pt.new(x0, dy), ui.canvas.Pt.new(x0, ny), dash_st)
-        ctx.line(ui.canvas.Pt.new(x1, dy), ui.canvas.Pt.new(x1, ny), dash_st)
-        dy += dash + gap
+    if fov_value != "0" && stock_ratio < 0.995 {
+        let box_w = w * stock_ratio
+        let box_h = h * stock_ratio
+        let x0 = cx - box_w * 0.5
+        let y0 = cy - box_h * 0.5
+        let x1 = x0 + box_w
+        let y1 = y0 + box_h
+        let dash_st = ui.canvas.StrokeStyle { width: 1.5, ink: p.accent }
+        let dash: f32 = 8.0
+        let gap: f32 = 5.0
+        let dx = x0
+        while dx < x1 {
+            let nx = (dx + dash).min(x1)
+            ctx.line(ui.canvas.Pt.new(dx, y0), ui.canvas.Pt.new(nx, y0), dash_st)
+            ctx.line(ui.canvas.Pt.new(dx, y1), ui.canvas.Pt.new(nx, y1), dash_st)
+            dx += dash + gap
+        }
+        let dy = y0
+        while dy < y1 {
+            let ny = (dy + dash).min(y1)
+            ctx.line(ui.canvas.Pt.new(x0, dy), ui.canvas.Pt.new(x0, ny), dash_st)
+            ctx.line(ui.canvas.Pt.new(x1, dy), ui.canvas.Pt.new(x1, ny), dash_st)
+            dy += dash + gap
+        }
     }
 
-    // Center sightline cross
-    let aim_st = ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.with_alpha(p.text, 0.65) }
-    ctx.line(ui.canvas.Pt.new(cx - 8.0, cy), ui.canvas.Pt.new(cx + 8.0, cy), aim_st)
-    ctx.line(ui.canvas.Pt.new(cx, cy - 8.0), ui.canvas.Pt.new(cx, cy + 8.0), aim_st)
+    let aim_st = ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.over_srgb(p.sunken, p.text, 0.72) }
+    ctx.line(ui.canvas.Pt.new(cx - 7.0, cy), ui.canvas.Pt.new(cx + 7.0, cy), aim_st)
+    ctx.line(ui.canvas.Pt.new(cx, cy - 7.0), ui.canvas.Pt.new(cx, cy + 7.0), aim_st)
 }
 
-/// Paint an interactive before/after split wipe canvas for an option preview drawer.
-priv fn paint_compare_wipe(
+/// Paint a clean architectural schematic backdrop for offline before/after compare slots.
+priv fn paint_compare_schematic(
     mut ctx: ui.canvas.Ctx,
     p: Palette,
     split: f32,
+    draw_bg: bool,
 ) {
     let w = ctx.bounds.w
     let h = ctx.bounds.h
     let sx = (w * split).max(2.0).min(w - 2.0)
 
-    // Left (Stock): denser warm atmospheric shade
-    let left_col = ui.Color.with_alpha(p.warn, 0.14)
-    ctx.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(sx, 0.0), ui.canvas.Pt.new(sx, h), left_col, 0u32)
-    ctx.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(sx, h), ui.canvas.Pt.new(0.0, h), left_col, 0u32)
+    if draw_bg {
+        let hy = h * 0.52
+        // Left (Stock): denser atmospheric haze and ambient particle silhouettes.
+        let stock_sky = ui.Color.over_srgb(p.sunken, p.warn, 0.08)
+        let stock_gnd = ui.Color.over_srgb(p.bg, p.warn, 0.05)
+        draw_rect_solid(mut ctx, 0.0, 0.0, sx, hy, stock_sky)
+        draw_rect_solid(mut ctx, 0.0, hy, sx, h, stock_gnd)
+        let haze_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.over_srgb(p.sunken, p.warn, 0.25) }
+        let gx: f32 = 24.0
+        while gx < sx {
+            ctx.line(ui.canvas.Pt.new(gx, 0.0), ui.canvas.Pt.new(gx - 18.0, h), haze_st)
+            gx += 32.0
+        }
+        // Subtle ambient bloom rings on stock side
+        let fog_fill = ui.Color.over_srgb(p.sunken, p.warn, 0.16)
+        if sx > 60.0 {
+            draw_rect_solid(mut ctx, 38.0, hy - 34.0, (98.0f32).min(sx - 6.0), hy + 18.0, fog_fill)
+        }
+        if sx > 150.0 {
+            draw_rect_solid(mut ctx, 130.0, hy - 48.0, (210.0f32).min(sx - 6.0), hy + 12.0, fog_fill)
+        }
 
-    // Right (CompLock): clean high-contrast tint
-    let right_col = ui.Color.with_alpha(p.accent, 0.10)
-    ctx.tri_solid(ui.canvas.Pt.new(sx, 0.0), ui.canvas.Pt.new(w, 0.0), ui.canvas.Pt.new(w, h), right_col, 0u32)
-    ctx.tri_solid(ui.canvas.Pt.new(sx, 0.0), ui.canvas.Pt.new(w, h), ui.canvas.Pt.new(sx, h), right_col, 0u32)
+        // Right (CompLock): clean flat high-contrast surface without fog/sparks.
+        let clean_sky = ui.Color.over_srgb(p.sunken, p.surface_raised, 0.45)
+        let clean_gnd = ui.Color.over_srgb(p.bg, p.surface, 0.35)
+        draw_rect_solid(mut ctx, sx, 0.0, w, hy, clean_sky)
+        draw_rect_solid(mut ctx, sx, hy, w, h, clean_gnd)
+        let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.over_srgb(p.sunken, p.accent, 0.16) }
+        let rx = sx + 28.0
+        while rx < w {
+            ctx.line(ui.canvas.Pt.new(rx, 0.0), ui.canvas.Pt.new(rx, h), grid_st)
+            rx += 44.0
+        }
+        // Horizon and crisp target silhouette bars across full stage
+        let hor_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.over_srgb(p.sunken, p.border_strong, 0.50) }
+        ctx.line(ui.canvas.Pt.new(0.0, hy), ui.canvas.Pt.new(w, hy), hor_st)
+        let sil_col = ui.Color.over_srgb(p.sunken, p.text_muted, 0.48)
+        let cx = w * 0.5
+        if cx + 12.0 < w {
+            draw_rect_solid(mut ctx, cx - 10.0, hy - 28.0, cx + 10.0, hy + 24.0, sil_col)
+        }
+        if cx + 110.0 < w {
+            draw_rect_solid(mut ctx, cx + 92.0, hy - 22.0, cx + 110.0, hy + 24.0, ui.Color.over_srgb(p.sunken, p.accent, 0.65))
+        }
+        if cx - 110.0 > 0.0 && cx - 92.0 < sx {
+            draw_rect_solid(mut ctx, cx - 110.0, hy - 22.0, (cx - 92.0).min(sx), hy + 24.0, sil_col)
+        }
+    }
 
-    // Divider hairline + diamond grip handle
-    let div_st = ui.canvas.StrokeStyle { width: 2.0, ink: p.text }
+    // Crisp vertical wipe hairline + center grip bar
+    let div_st = ui.canvas.StrokeStyle { width: 2.0, ink: p.accent }
     ctx.line(ui.canvas.Pt.new(sx, 0.0), ui.canvas.Pt.new(sx, h), div_st)
-    let hy = h * 0.5
-    ctx.tri_solid(ui.canvas.Pt.new(sx, hy - 6.0), ui.canvas.Pt.new(sx + 6.0, hy), ui.canvas.Pt.new(sx, hy + 6.0), p.accent, 0u32)
-    ctx.tri_solid(ui.canvas.Pt.new(sx, hy - 6.0), ui.canvas.Pt.new(sx, hy + 6.0), ui.canvas.Pt.new(sx - 6.0, hy), p.accent, 0u32)
+    let hy_mid = h * 0.5
+    draw_rect_solid(mut ctx, sx - 13.0, hy_mid - 13.0, sx + 13.0, hy_mid + 13.0, p.accent)
+    draw_rect_solid(mut ctx, sx - 11.0, hy_mid - 11.0, sx + 11.0, hy_mid + 11.0, p.surface)
+    let grip_st = ui.canvas.StrokeStyle { width: 1.5, ink: p.accent }
+    ctx.line(ui.canvas.Pt.new(sx - 4.0, hy_mid - 5.0), ui.canvas.Pt.new(sx - 4.0, hy_mid + 5.0), grip_st)
+    ctx.line(ui.canvas.Pt.new(sx, hy_mid - 5.0), ui.canvas.Pt.new(sx, hy_mid + 5.0), grip_st)
+    ctx.line(ui.canvas.Pt.new(sx + 4.0, hy_mid - 5.0), ui.canvas.Pt.new(sx + 4.0, hy_mid + 5.0), grip_st)
 }
 
 priv fn draw_builder_modal(
@@ -194,20 +280,32 @@ priv fn draw_fov_card(
     s: CompLockState,
     lang: Locale,
     p: Palette,
-    textures: UiTextures,
     mut v: ui.View<CompLockMsg>,
 ) {
-    let card_st = scr_card_style(mut v, p, 14.0, 12.0)
+    let card_st = scr_card_style(mut v, p, 16.0, 14.0)
+    let title_st = scr_text_style(mut v, 14.5, ui.FACE_SEMIBOLD, p.text)
     let kicker_st = scr_mono_style(mut v, 10.5, p.text_subtle)
+    let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+    let ok_mono = scr_mono_style(mut v, 11.5, p.ok)
     let deg = shiv_app.fov_degrees(s.fov_value)
     let stock_deg = shiv_app.fov_degrees("0")
     let delta_deg = if deg > stock_deg { deg - stock_deg } else { 0u32 }
+    let gi_avg: Option<str> = match s.pack { .Some(pk) => match pk.data.gameinfo { .Some(g) => g.avg.clone(), .None => .None }, .None => .None }
+    let gi_low: Option<str> = match s.pack { .Some(pk) => match pk.data.gameinfo { .Some(g) => g.low.clone(), .None => .None }, .None => .None }
+    let gi_text: str = match s.pack {
+        .Some(pk) => match pk.data.gameinfo { .Some(g) => (g.text ?? "CompLock's engine settings.").clone(), .None => "CompLock's engine settings." }
+        .None => "CompLock's engine settings."
+    }
+    let fov_src: Option<str> = match s.pack {
+        .Some(pk) => match pk.data.gameinfo {
+            .Some(gi) => match gi.fov { .Some(f) => f.src.clone(), .None => .None }
+            .None => .None
+        }
+        .None => .None
+    }
     let src_at: f64 = match s.pack {
         .Some(pk) => match pk.data.gameinfo {
-            .Some(gi) => match gi.fov {
-                .Some(f) => f.src_at ?? 2.60
-                .None => 2.60
-            }
+            .Some(gi) => match gi.fov { .Some(f) => f.src_at ?? 2.60, .None => 2.60 }
             .None => 2.60
         }
         .None => 2.60
@@ -217,57 +315,90 @@ priv fn draw_fov_card(
     } else { 0u64 }
     let max_idx = if s.fov_stops.is_empty() { 0u64 } else { s.fov_stops.len() - 1u64 }
     let widest_val = if !s.fov_stops.is_empty() { s.fov_stops[max_idx].clone() } else { "2.60" }
+    let fov_img = lookup_complock_preview(s, fov_src)
 
-    v.col("fov-card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }, |mut v| {
-        v.row("fhdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            v.row("fl", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                v.text("k", tr(lang, "complock.fov"), kicker_st)
-                scr_pill_accent(mut v, "deg-pill", "${deg}°", p)
-                if delta_deg > 0u32 {
-                    scr_pill_ok(mut v, "over-pill", tr_1(lang, "complock.over_stock", "deg", "$delta_deg"), p)
-                }
+    v.col("fov-card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }, |mut v| {
+        v.row("fhdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.col("ftitle", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.text("gt", "gameinfo.gi", title_st)
+                v.text("gd", gi_text, muted_st)
             })
-            v.row("presets", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                scr_btn(mut v, "fov-stock", tr(lang, "complock.stock"), p, if s.fov_value == "0" { .Selected } else { .Ghost }, false, .SetFov { value: "0" })
-                scr_btn(mut v, "fov-def", tr(lang, "complock.preset"), p, if s.fov_value == s.fov_default { .Selected } else { .Ghost }, false, .SetFov { value: s.fov_default.clone() })
-                scr_btn(mut v, "fov-wide", tr(lang, "complock.widest"), p, if s.fov_value == widest_val { .Selected } else { .Ghost }, false, .SetFov { value: widest_val.clone() })
-            })
-        })
-        // Framed FOV viewport side-by-side with slider & telemetry controls (zero dead black space)
-        let fov_val_copy = s.fov_value.clone()
-        let vp_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 10.0, clip_children: true })
-        v.row("fov-body", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }, |mut v| {
-            v.stack("fov-vp", ui.Box { w: .Fixed { pt: 520.0 }, h: .Fixed { pt: 196.0 }, align: .Center, justify: .Center, style: vp_st }, |mut v| {
-                if textures.crosshair_street is .Some(img_id) {
-                    let zoom = shiv_app.fov_zoom_scale(fov_val_copy, src_at).to_f32()
-                    v.image("fov-bg", ui.Size { w: 520.0 * zoom, h: 196.0 * zoom }, img_id)
-                }
-                v.canvas_static("fov-ov", ui.Size { w: 520.0, h: 196.0 }, |mut ctx| {
-                    paint_fov_overlay(mut ctx, p, fov_val_copy, src_at)
-                })
-                v.row("stock-tag", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets.all(8.0) }, |mut v| {
-                    scr_pill_neutral(mut v, "st-lbl", tr(lang, "complock.stock_16_9"), p)
-                })
-            })
-            v.col("fov-right", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
-                let deg_big = scr_text_style(mut v, 24.0, ui.FACE_BOLD, p.text)
-                let mono_st = scr_mono_style(mut v, 12.0, p.accent)
-                let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
-                v.row("deg-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    v.text("deg-v", "${deg}°", deg_big)
-                    v.text("fov-raw", "r_aspectratio ${s.fov_value}", mono_st)
-                })
-                // Continuous slider over fov_stops + -/+ steppers
-                v.row("fov-ctrl", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    scr_btn(mut v, "fov-dec", "-", p, .Neutral, cur_idx == 0u64, .StepFov { delta: -1i64 })
-                    if max_idx > 0u64 {
-                        let stops = s.fov_stops.clone()
-                        scr_slider(mut v, "fov-sl", cur_idx.to_f32(), 0.0, max_idx.to_f32(), 1.0, 260.0, p, |val| {
-                            let idx = std.num.clamp(val.to_i64(), 0i64, max_idx.to_i64()).to_u64()
-                            .SetFov { value: stops[idx].clone() }
-                        })
+            if gi_avg is .Some(avg) {
+                v.col("fgain", ui.Box { w: .Hug, h: .Hug, gap: 1.0, align: .End }, |mut v| {
+                    v.text("favg", "$avg ${tr(lang, "complock.avg")}", ok_mono)
+                    if gi_low is .Some(low) {
+                        v.text("flow", "$low ${tr(lang, "complock.low")}", muted_st)
                     }
-                    scr_btn(mut v, "fov-inc", "+", p, .Neutral, cur_idx >= max_idx, .StepFov { delta: 1i64 })
+                })
+            }
+        })
+        scr_divider_h(mut v, "fdiv", p)
+
+        let fov_val_copy = s.fov_value.clone()
+        let vp_w: f32 = 448.0
+        let vp_h: f32 = 252.0
+        let vp_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border_strong), border_w: 1.0, radius: 10.0, clip_children: true })
+        let has_real_img = fov_img.is_some()
+        v.row("fov-body", ui.Box { w: .Fill, h: .Hug, gap: 20.0, align: .Center }, |mut v| {
+            v.stack("fov-vp", ui.Box { w: .Fixed { pt: vp_w }, h: .Fixed { pt: vp_h }, align: .Center, justify: .Center, style: vp_st }, |mut v| {
+                if fov_img is .Some(img_id) {
+                    let zoom = shiv_app.fov_zoom_scale(fov_val_copy, src_at).to_f32()
+                    v.image("fov-bg", ui.Size { w: vp_w * zoom, h: vp_h * zoom }, img_id)
+                }
+                v.canvas_static("fov-ov", ui.Size { w: vp_w, h: vp_h }, |mut ctx| {
+                    paint_fov_overlay(mut ctx, p, fov_val_copy, src_at, has_real_img)
+                })
+                let chip_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.over_srgb(p.sunken, p.bg, 0.25))
+                    border: .Some(p.border_strong)
+                    border_w: 1.0
+                    radius: 5.0
+                    pad: ui.Insets.xy(7.0, 3.0)
+                })
+                let chip_txt = scr_mono_style(mut v, 10.5, p.accent)
+                let deg_txt = scr_mono_style(mut v, 12.0, p.text)
+                let over_txt = scr_mono_style(mut v, 10.5, if delta_deg > 0u32 { p.ok } else { p.text_muted })
+                if fov_val_copy != "0" {
+                    v.row("stock-tag", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, pad: ui.Insets.all(12.0) }, |mut v| {
+                        v.row("st-pill", ui.Box { w: .Hug, h: .Hug, style: chip_st }, |mut v| {
+                            v.text("st-lbl", tr(lang, "complock.stock_16_9"), chip_txt)
+                        })
+                    })
+                }
+                v.row("tel-tag", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets.all(10.0) }, |mut v| {
+                    v.row("tel-pill", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: chip_st }, |mut v| {
+                        v.text("td", "${deg}°", deg_txt)
+                        v.text("to", tr_1(lang, "complock.over_stock", "deg", "$delta_deg"), over_txt)
+                    })
+                })
+            })
+            v.col("fov-right", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+                let deg_big = scr_text_style(mut v, 20.0, ui.FACE_BOLD, p.text)
+                let mono_st = scr_mono_style(mut v, 11.5, p.accent)
+                v.row("deg-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.text("k", tr(lang, "complock.fov"), kicker_st)
+                    v.row("deg-r", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.text("deg-v", "${deg}°", deg_big)
+                        v.text("fov-raw", "r_aspectratio ${s.fov_value}", mono_st)
+                    })
+                })
+                if max_idx > 0u64 {
+                    let stops = s.fov_stops.clone()
+                    scr_slider(mut v, "fov-sl", cur_idx.to_f32(), 0.0, max_idx.to_f32(), 1.0, 620.0, p, |val| {
+                        let idx = std.num.clamp(val.to_i64(), 0i64, max_idx.to_i64()).to_u64()
+                        .SetFov { value: stops[idx].clone() }
+                    })
+                }
+                v.row("preset-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.row("presets", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        scr_btn(mut v, "fov-stock", tr(lang, "complock.stock"), p, if s.fov_value == "0" { .Selected } else { .Neutral }, false, .SetFov { value: "0" })
+                        scr_btn(mut v, "fov-def", tr(lang, "complock.preset"), p, if s.fov_value == s.fov_default { .Selected } else { .Neutral }, false, .SetFov { value: s.fov_default.clone() })
+                        scr_btn(mut v, "fov-wide", tr(lang, "complock.widest"), p, if s.fov_value == widest_val { .Selected } else { .Neutral }, false, .SetFov { value: widest_val.clone() })
+                    })
+                    v.row("steppers", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        scr_btn(mut v, "fov-dec", "-", p, .Neutral, cur_idx == 0u64, .StepFov { delta: -1i64 })
+                        scr_btn(mut v, "fov-inc", "+", p, .Neutral, cur_idx >= max_idx, .StepFov { delta: 1i64 })
+                    })
                 })
                 v.text("fov-hint", tr(lang, "complock.stage_hint"), muted_st)
             })
@@ -282,28 +413,63 @@ priv fn draw_hud_card(
     textures: UiTextures,
     mut v: ui.View<CompLockMsg>,
 ) {
-    let card_st = scr_card_style(mut v, p, 14.0, 12.0)
+    let card_st = scr_card_style(mut v, p, 16.0, 14.0)
     let kicker_st = scr_mono_style(mut v, 10.5, p.text_subtle)
-    let title_st = scr_text_style(mut v, 13.5, ui.FACE_SEMIBOLD, p.text)
+    let hdr_st = scr_text_style(mut v, 14.5, ui.FACE_SEMIBOLD, p.text)
     let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+    let ok_mono = scr_mono_style(mut v, 11.5, p.ok)
     let hud_installed = s.installed_packs.contains("complock-hud")
+    let hud_avg: Option<str> = match s.pack { .Some(pk) => match pk.data.hud { .Some(h) => h.avg.clone(), .None => .None }, .None => .None }
+    let hud_low: Option<str> = match s.pack { .Some(pk) => match pk.data.hud { .Some(h) => h.low.clone(), .None => .None }, .None => .None }
+    let hud_text: str = match s.pack {
+        .Some(pk) => match pk.data.hud { .Some(h) => (h.text ?? "").clone(), .None => "" }
+        .None => ""
+    }
+    let hud_pak_bytes: u64 = match s.pack {
+        .Some(pk) => match pk.data.hud {
+            .Some(h) => match h.default_pak { .Some(dp) => dp.download_size(), .None => 0u64 }
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+    let hud_cta_lbl = if hud_installed {
+        tr(lang, "performance.reinstall")
+    } else if hud_pak_bytes > 0u64 {
+        "${tr(lang, "common.install")} \u{00b7} ${shiv_app.fmt_bytes(hud_pak_bytes)}"
+    } else {
+        tr(lang, "common.install")
+    }
 
     v.col("hud-card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }, |mut v| {
-        v.row("hhdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            v.row("hl", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                v.text("k", tr(lang, "complock.damage_numbers"), kicker_st)
-                if hud_installed {
-                    scr_pill_ok(mut v, "hinst", tr(lang, "common.installed"), p)
+        v.row("hhdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.col("htitle", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.row("ht-row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.text("ht", "HUD++", hdr_st)
+                    if hud_installed {
+                        scr_pill_ok(mut v, "hinst", tr(lang, "common.installed"), p)
+                    }
+                })
+                if !hud_text.is_empty() {
+                    v.text("hd", hud_text, muted_st)
                 }
             })
-            scr_btn(mut v, "inst-hud", if hud_installed { tr(lang, "performance.reinstall") } else { tr(lang, "common.install") }, p, if hud_installed { .Neutral } else { .Selected }, s.game_running, .InstallHudPak)
+            v.row("hr", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                if hud_avg is .Some(avg) {
+                    v.col("hgain", ui.Box { w: .Hug, h: .Hug, gap: 1.0, align: .End }, |mut v| {
+                        v.text("havg", "$avg ${tr(lang, "complock.avg")}", ok_mono)
+                        if hud_low is .Some(low) {
+                            v.text("hlow", "$low ${tr(lang, "complock.low")}", muted_st)
+                        }
+                    })
+                }
+                scr_btn(mut v, "inst-hud", hud_cta_lbl, p, if hud_installed { .Neutral } else { .Selected }, s.game_running, .InstallHudPak)
+            })
         })
-        // 3 clickable Damage Numbers cards
+        v.text("k", tr(lang, "complock.damage_numbers"), kicker_st)
+
+        // 3 full-bleed 16:9 Damage Numbers cards (animated live by DamageAnimPlayer).
         let choices: Vec<shiv_core.Choice> = match s.pack {
-            .Some(pk) => match pk.data.hud {
-                .Some(h) => h.choices.clone()
-                .None => []
-            }
+            .Some(pk) => match pk.data.hud { .Some(h) => h.choices.clone(), .None => [] }
             .None => []
         }
         v.row("dmg-cards", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
@@ -315,45 +481,72 @@ priv fn draw_hud_card(
             ]
             for ci in 0u64..std.num.min<u64>(count, 3u64) {
                 let selected = s.hud_choice == ci
-                let c_title = if ci < choices.len() { choices[ci].title.clone() } else if ci == 0u64 { "Vanilla" } else if ci == 1u64 { "Cumulative" } else { "Hidden" }
-                let c_avg = if ci < choices.len() { choices[ci].avg ?? "+0%" } else { "+0%" }
-                let c_low = if ci < choices.len() { choices[ci].low ?? "+0%" } else { "+0%" }
-                let clip_url: Option<str> = if ci < choices.len() { choices[ci].clip_mp4.clone() } else { .None }
+                let c_title = if ci < choices.len() { choices[ci].title.clone() } else if ci == 0u64 { "Vanilla damage" } else if ci == 1u64 { "Cumulative damage" } else { "Hidden damage" }
+                let c_avg: Option<str> = if ci < choices.len() { choices[ci].avg.clone() } else { .None }
+                let c_low: Option<str> = if ci < choices.len() { choices[ci].low.clone() } else { .None }
+                let clip_url: Option<str> = if ci < choices.len() {
+                    match choices[ci].clip_mp4 {
+                        .Some(r) => shiv_core.complock_site_url(r)
+                        .None => match choices[ci].clip_webm {
+                            .Some(r) => shiv_core.complock_site_url(r)
+                            .None => .None
+                        }
+                    }
+                } else { .None }
+                let tile_bg = if selected { ui.Color.over_srgb(p.surface, p.accent, 0.14) } else { p.sunken }
+                let tile_hover = if selected { tile_bg } else { ui.Color.over_srgb(p.sunken, p.text, 0.04) }
                 let tile_st = v.style(ui.Style {
-                    bg: .Some(if selected { p.accent_soft } else { p.sunken })
-                    hover_bg: .Some(if selected { p.accent_soft } else { p.pill })
+                    bg: .Some(tile_bg)
+                    hover_bg: .Some(tile_hover)
                     border: .Some(if selected { p.accent } else { p.border })
                     border_w: 1.0
                     radius: 10.0
                     squircle: true
                     pad: ui.Insets.all(10.0)
                 })
-                v.col("dmg-$ci", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: tile_st }, |mut v| {
+                let lbl_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, if selected { p.accent } else { p.text })
+                v.col("dmg-$ci", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: tile_st }, |mut v| {
                     v.on_click(.SelectHudChoice { idx: ci })
-                    if imgs[ci] is .Some(img_id) {
-                        let img_wrap = v.style(ui.Style { bg: .Some(p.bg), radius: 6.0, clip_children: true })
-                        v.row("frame", ui.Box { w: .Fill, h: .Fixed { pt: 90.0 }, align: .Center, justify: .Center, style: img_wrap }, |mut v| {
-                            v.image("img", ui.Size { w: 160.0, h: 90.0 }, img_id)
-                        })
-                    }
-                    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                        v.text("t", c_title, title_st)
-                        scr_pill_ok(mut v, "avg", "$c_avg ${tr(lang, "complock.avg")}", p)
-                    })
-                    v.row("bot", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                        scr_pill_neutral(mut v, "low", "$c_low ${tr(lang, "complock.low")}", p)
-                        if clip_url is .Some(url) {
-                            scr_btn(mut v, "clip", tr(lang, "complock.damage_preview.watch_clip"), p, .Ghost, false, .OpenExternalUrl { url })
+                    let img_wrap = v.style(ui.Style { bg: .Some(p.bg), radius: 6.0, clip_children: true })
+                    v.row("frame", ui.Box { w: .Fill, h: .Fixed { pt: 162.0 }, align: .Center, justify: .Center, style: img_wrap }, |mut v| {
+                        if imgs[ci] is .Some(img_id) {
+                            v.image("img", ui.Size { w: 344.0, h: 193.5 }, img_id)
                         }
                     })
+                    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                        v.text("t", c_title, lbl_st)
+                        if clip_url is .Some(url) {
+                            let icon_st = v.style(ui.Style {
+                                bg: .Some(p.pill)
+                                hover_bg: .Some(p.pill_hover)
+                                border: .Some(p.border)
+                                border_w: 1.0
+                                radius: 5.0
+                            })
+                            v.row("clip-btn", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: icon_st }, |mut v| {
+                                v.on_click(.OpenExternalUrl { url })
+                                draw_icon(mut v, "ext", .ExternalLink, 11.0, p.text_muted)
+                            })
+                        }
+                    })
+                    if c_avg is .Some(avg) {
+                        let gain_txt = match c_low {
+                            .Some(low) => "$avg ${tr(lang, "complock.avg")}  /  $low ${tr(lang, "complock.low")}"
+                            .None => "$avg ${tr(lang, "complock.avg")}"
+                        }
+                        v.text("gain", gain_txt, ok_mono)
+                    } else {
+                        v.text("gain", "\u{2014}", muted_st)
+                    }
                 })
             }
         })
+
         // Enhanced HUD++ Switch + enhancement chips
         scr_divider_h(mut v, "hdiv", p)
         v.row("enh-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
             v.col("ecopy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                v.text("et", tr(lang, "complock.hud_enhanced"), title_st)
+                v.text("et", tr(lang, "complock.hud_enhanced"), hdr_st)
                 v.text("ed", tr(lang, "complock.hud_enhanced_desc"), muted_st)
             })
             scr_switch(mut v, "enh-sw", "", s.hud_enhanced, p, .ToggleHudEnhanced)
@@ -366,7 +559,6 @@ priv fn draw_hud_card(
                     }
                 })
             }
-            // Collapsible HUD screenshots strip
             if pk.data.hud is .Some(h) && !h.shots.is_empty() {
                 v.row("shots-hdr", ui.Box { w: .Fill, h: .Hug, justify: .Start }, |mut v| {
                     let lbl = if s.hud_gallery_open { tr(lang, "complock.hud_shots.hide") } else { tr(lang, "complock.hud_shots.show") }
@@ -376,8 +568,17 @@ priv fn draw_hud_card(
                     v.row("shots-strip", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
                         for si in 0u64..h.shots.len() {
                             let sh = h.shots[si]
-                            let shot_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0) })
-                            v.col("shot-$si", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: shot_st }, |mut v| {
+                            let shot_img = lookup_complock_preview(s, .Some(sh.src.clone()))
+                            let shot_frame = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 6.0, clip_children: true })
+                            let title_st = scr_text_style(mut v, 12.0, ui.FACE_SEMIBOLD, p.text)
+                            v.col("shot-$si", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                                v.row("sframe", ui.Box { w: .Fill, h: .Fixed { pt: 92.0 }, align: .Center, justify: .Center, style: shot_frame }, |mut v| {
+                                    if shot_img is .Some(id) {
+                                        v.image("simg", ui.Size { w: 204.0, h: 92.0 }, id)
+                                    } else {
+                                        v.text("sarea", sh.area, kicker_st)
+                                    }
+                                })
                                 v.text("st", sh.title, title_st)
                                 v.text("sc", sh.caption, muted_st)
                             })
@@ -454,18 +655,24 @@ priv fn draw_option_row(
     } else {
         false
     }
-    let has_preview = opt.how.is_some() || opt.warn.is_some() || opt.before_label.is_some()
-    let preview_open = has_preview && !s.collapsed_previews.contains(opt.id)
+    let has_compare = opt.before.is_some() && opt.after.is_some()
+    let has_preview = has_compare || !opt.pics.is_empty() || opt.how.is_some()
+    let force_open = s.compare_mode && opt.id == "particles"
+    let preview_open = has_preview && (force_open || !s.collapsed_previews.contains(opt.id))
     let split = s.compare_splits.lookup(opt.id) ?? s.compare_split
 
-    v.col("opt-$oi", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 } }, |mut v| {
+    v.col("opt-$oi", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0 } }, |mut v| {
         v.row("main", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
             scr_switch(mut v, "sw", "", opt.enabled, p, .ToggleOption { id: opt.id.clone() })
             v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
                 v.row("trow", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
                     v.text("title", opt.title, title_st)
-                    scr_pill_ok(mut v, "avg", "${opt.avg_gain} ${tr(lang, "complock.avg")}", p)
-                    scr_pill_neutral(mut v, "low", "${opt.low_gain} ${tr(lang, "complock.low")}", p)
+                    if opt.avg_gain != "+0%" {
+                        scr_pill_ok(mut v, "avg", "${opt.avg_gain} ${tr(lang, "complock.avg")}", p)
+                    }
+                    if opt.low_gain != "+0%" {
+                        scr_pill_neutral(mut v, "low", "${opt.low_gain} ${tr(lang, "complock.low")}", p)
+                    }
                     if opt.has_pak && is_installed {
                         scr_pill_accent(mut v, "inst", tr(lang, "common.installed"), p)
                     }
@@ -475,12 +682,6 @@ priv fn draw_option_row(
                 }
             })
             v.row("right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                if !opt.choices.is_empty() {
-                    for ci in 0u64..opt.choices.len() {
-                        let cid = if ci < opt.choice_ids.len() { opt.choice_ids[ci].clone() } else { "$ci" }
-                        scr_btn(mut v, "ch-$ci", opt.choices[ci], p, if ci == opt.selected_choice { .Selected } else { .Ghost }, false, .SelectOptionChoice { opt_id: opt.id.clone(), choice_id: cid })
-                    }
-                }
                 if has_preview {
                     let plbl = if preview_open { tr(lang, "complock.preview.hide") } else { tr(lang, "complock.preview.show") }
                     scr_btn(mut v, "prev", plbl, p, .Ghost, false, .TogglePreview { opt_id: opt.id.clone() })
@@ -500,44 +701,128 @@ priv fn draw_option_row(
                 }
             })
         })
-        // Per-option preview drawer with drag wipe + 15/35/50/65/85% presets + how/warn
+        if opt.warn is .Some(warn_txt) {
+            callout_banner(mut v, "warn", warn_txt, "", .Warn, p)
+        }
+        if !opt.choices.is_empty() {
+            v.row("choices", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+                for ci in 0u64..opt.choices.len() {
+                    let cid = if ci < opt.choice_ids.len() { opt.choice_ids[ci].clone() } else { "$ci" }
+                    let on = ci == opt.selected_choice
+                    let ch_bg = if on { ui.Color.over_srgb(p.surface, p.accent, 0.14) } else { p.sunken }
+                    let ch_st = v.style(ui.Style {
+                        bg: .Some(ch_bg)
+                        hover_bg: .Some(if on { ch_bg } else { ui.Color.over_srgb(p.sunken, p.text, 0.04) })
+                        border: .Some(if on { p.accent } else { p.border })
+                        border_w: 1.0
+                        radius: 8.0
+                        pad: ui.Insets.xy(12.0, 9.0)
+                    })
+                    let ch_lbl = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, if on { p.accent } else { p.text })
+                    v.row("ch-$ci", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: ch_st }, |mut v| {
+                        v.on_click(.SelectOptionChoice { opt_id: opt.id.clone(), choice_id: cid })
+                        v.text("ct", opt.choices[ci], ch_lbl)
+                    })
+                }
+            })
+        }
         if preview_open {
-            let drawer_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(12.0) })
+            let drawer_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(14.0) })
             let opt_id_drag = opt.id.clone()
             let pct = (split * 100.0).to_u64()
-            v.col("drawer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: drawer_st }, |mut v| {
-                if opt.before_label.is_some() || s.compare_mode {
-                    v.row("wipe-hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
-                        scr_pill_neutral(mut v, "bef", opt.before_label ?? tr(lang, "complock.before"), p)
-                        v.text("drag-lbl", tr_1(lang, "complock.drag_compare", "pct", "$pct"), meta_st)
-                        scr_pill_accent(mut v, "aft", opt.after_label ?? tr(lang, "complock.after"), p)
+            v.col("drawer", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: drawer_st }, |mut v| {
+                if opt.how is .Some(how_txt) {
+                    v.text("how", how_txt, meta_st)
+                }
+                if has_compare || (s.compare_mode && opt.id == "particles") {
+                    let bef_img = lookup_complock_preview(s, opt.before)
+                    let aft_img = lookup_complock_preview(s, opt.after)
+                    let has_imgs = bef_img.is_some() && aft_img.is_some()
+                    let stage_w: f32 = 1120.0
+                    let stage_h: f32 = 280.0
+                    let track_st = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border_strong), border_w: 1.0, radius: 8.0, clip_children: true })
+                    let badge_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.over_srgb(p.sunken, p.bg, 0.30))
+                        border: .Some(p.border_strong)
+                        border_w: 1.0
+                        radius: 5.0
+                        pad: ui.Insets.xy(8.0, 3.0)
                     })
-                    let track_st = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 8.0, clip_children: true })
-                    v.stack("wipe-stage", ui.Box { w: .Fill, h: .Fixed { pt: 110.0 }, style: track_st }, |mut v| {
+                    let bef_lbl_st = scr_mono_style(mut v, 10.5, p.text)
+                    let aft_lbl_st = scr_mono_style(mut v, 10.5, p.accent)
+                    v.stack("wipe-stage", ui.Box { w: .Fill, h: .Fixed { pt: stage_h }, style: track_st }, |mut v| {
                         v.on_drag(|ev: ui.DragEvent| -> Option<CompLockMsg> {
                             if ev.kind is .Cancel || ev.rect.w <= 0.0 { return .None }
                             let r = std.num.clamp((ev.x - ev.rect.x) / ev.rect.w, 0.05, 0.95)
                             .Some(.SetOptionCompareSplit { opt_id: opt_id_drag.clone(), split: r })
                         })
-                        v.canvas_static("wipe-cvs", ui.Size { w: 500.0, h: 110.0 }, |mut ctx| {
-                            paint_compare_wipe(mut ctx, p, split)
+                        if has_imgs {
+                            if bef_img is .Some(bi) {
+                                v.image("wipe-bef", ui.Size { w: stage_w, h: stage_h }, bi)
+                            }
+                            if aft_img is .Some(ai) {
+                                let clip_st = v.style(ui.Style { clip_children: true })
+                                v.row("wipe-clip", ui.Box { w: .Fixed { pt: stage_w * split }, h: .Fixed { pt: stage_h }, style: clip_st }, |mut v| {
+                                    v.image("wipe-aft", ui.Size { w: stage_w, h: stage_h }, ai)
+                                })
+                            }
+                        }
+                        v.canvas_static("wipe-cvs", ui.Size { w: stage_w, h: stage_h }, |mut ctx| {
+                            paint_compare_schematic(mut ctx, p, split, !has_imgs)
+                        })
+                        v.row("wipe-badges", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .SpaceBetween, pad: ui.Insets.all(10.0) }, |mut v| {
+                            v.row("b-left", ui.Box { w: .Hug, h: .Hug, style: badge_st }, |mut v| {
+                                v.text("bt", opt.before_label ?? tr(lang, "complock.before"), bef_lbl_st)
+                            })
+                            v.row("b-right", ui.Box { w: .Hug, h: .Hug, style: badge_st }, |mut v| {
+                                v.text("at", opt.after_label ?? tr(lang, "complock.after"), aft_lbl_st)
+                            })
                         })
                     })
-                    v.row("split-presets", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                        let stops: [f32; 5] = [0.15, 0.35, 0.50, 0.65, 0.85]
-                        let labels: [str; 5] = ["15%", "35%", "50%", "65%", "85%"]
-                        for si in 0u64..5u64 {
-                            let st_v = stops[si]
-                            let on = (split - st_v) > -0.03 && (split - st_v) < 0.03
-                            scr_btn(mut v, "sp-$si", labels[si], p, if on { .Selected } else { .Ghost }, false, .SetOptionCompareSplit { opt_id: opt.id.clone(), split: st_v })
+                    v.row("split-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                        v.text("drag-lbl", tr_1(lang, "complock.drag_compare", "pct", "$pct"), meta_st)
+                        v.row("split-presets", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                            let stops: [f32; 5] = [0.15, 0.35, 0.50, 0.65, 0.85]
+                            let labels: [str; 5] = ["15%", "35%", "50%", "65%", "85%"]
+                            for si in 0u64..5u64 {
+                                let st_v = stops[si]
+                                let on = (split - st_v) > -0.03 && (split - st_v) < 0.03
+                                let chip_bg = if on { ui.Color.over_srgb(p.surface, p.accent, 0.16) } else { p.pill }
+                                let chip_st = v.style(ui.Style {
+                                    bg: .Some(chip_bg)
+                                    border: .Some(if on { p.accent } else { p.border })
+                                    border_w: 1.0
+                                    radius: 5.0
+                                    pad: ui.Insets.xy(8.0, 4.0)
+                                })
+                                let chip_txt = scr_mono_style(mut v, 11.0, if on { p.accent } else { p.text_muted })
+                                v.row("sp-$si", ui.Box { w: .Hug, h: .Hug, style: chip_st }, |mut v| {
+                                    v.on_click(.SetOptionCompareSplit { opt_id: opt.id.clone(), split: st_v })
+                                    v.text("sl", labels[si], chip_txt)
+                                })
+                            }
+                        })
+                    })
+                } else if !opt.pics.is_empty() {
+                    v.row("pics-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+                        for pi in 0u64..opt.pics.len() {
+                            let pic = opt.pics[pi]
+                            let pic_img = lookup_complock_preview(s, .Some(pic.src.clone()))
+                            let pf_st = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 6.0, clip_children: true })
+                            v.col("pic-$pi", ui.Box { w: .Fixed { pt: 220.0 }, h: .Hug, gap: 4.0 }, |mut v| {
+                                v.row("pf", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 150.0 }, align: .Center, justify: .Center, style: pf_st }, |mut v| {
+                                    if pic_img is .Some(id) {
+                                        v.image("pimg", ui.Size { w: 220.0, h: 150.0 }, id)
+                                    } else {
+                                        v.text("palt", pic.alt, meta_st)
+                                    }
+                                })
+                                if !pic.caption.is_empty() {
+                                    v.text("pc", pic.caption, meta_st)
+                                }
+                            })
                         }
                     })
-                }
-                if opt.how is .Some(how_txt) {
-                    v.text("how", how_txt, meta_st)
-                }
-                if opt.warn is .Some(warn_txt) {
-                    callout_banner(mut v, "warn", warn_txt, "", .Warn, p)
                 }
             })
         }
@@ -554,28 +839,38 @@ priv fn draw_pack_summary_bar(
     let manifest = complock_resolved_manifest(s)
     let deg = shiv_app.fov_degrees(s.fov_value)
     let enabled_n = complock_enabled_set(s).len()
-    let bar_st = scr_card_style(mut v, p, 14.0, 10.0)
-    let kicker_st = scr_mono_style(mut v, 10.5, p.text_subtle)
+    let bar_st = scr_card_style(mut v, p, 14.0, 12.0)
+    let kicker_st = scr_mono_style(mut v, 10.0, p.text_subtle)
     let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
     let title_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.text)
+    let metric_ok = scr_mono_style(mut v, 15.0, p.ok)
+    let metric_unit = scr_text_style(mut v, 11.0, ui.FACE_REGULAR, p.text_muted)
+    let contents_lbl = tr_1(lang, "complock.pack_contents_count", "count", "${manifest.paks.len()}")
+    let contents_st = scr_mono_style(mut v, 11.0, if s.manifest_open { p.accent } else { p.text_muted })
 
     v.col("summary-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: bar_st }, |mut v| {
-        v.row("srow", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            v.row("sleft", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        v.row("srow", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.row("sleft", ui.Box { w: .Hug, h: .Hug, gap: 18.0, align: .Center }, |mut v| {
                 v.col("est", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
                     v.text("k", tr(lang, "complock.est_fps"), kicker_st)
-                    v.row("vals", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                        scr_pill_ok(mut v, "avg", "${shiv_app.format_signed_pct(avg_f)} ${tr(lang, "complock.avg")}", p)
-                        scr_pill_neutral(mut v, "low", "${shiv_app.format_signed_pct(low_f)} ${tr(lang, "complock.low")}", p)
+                    v.row("vals", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.text("avg-v", shiv_app.format_signed_pct(avg_f), metric_ok)
+                        v.text("avg-u", tr(lang, "complock.avg"), metric_unit)
+                        v.text("low-v", shiv_app.format_signed_pct(low_f), metric_ok)
+                        v.text("low-u", tr(lang, "complock.low"), metric_unit)
                     })
                 })
-                let active_lbl = tr_plural(lang, "complock.active_options", enabled_n)
-                let size_lbl = shiv_app.fmt_bytes(manifest.total_bytes)
-                v.text("meta", "${deg}° FOV · $active_lbl · $size_lbl", muted_st)
+                v.col("meta-col", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }, |mut v| {
+                    let active_lbl = tr_plural(lang, "complock.active_options", enabled_n)
+                    let size_lbl = shiv_app.fmt_bytes(manifest.total_bytes)
+                    v.text("meta", "${deg}° FOV  \u{00b7}  $active_lbl  \u{00b7}  $size_lbl", muted_st)
+                    v.row("manifest-trig", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                        v.on_click(.ToggleManifest)
+                        v.text("mt", if s.manifest_open { "v $contents_lbl" } else { "> $contents_lbl" }, contents_st)
+                    })
+                })
             })
             v.row("sright", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                let contents_lbl = tr_1(lang, "complock.pack_contents_count", "count", "${manifest.paks.len()}")
-                scr_btn(mut v, "manifest-btn", contents_lbl, p, if s.manifest_open { .Selected } else { .Ghost }, false, .ToggleManifest)
                 scr_btn(mut v, "stage-btn", tr(lang, "performance.stage"), p, .Neutral, s.game_running, .StageChanges)
                 if s.can_restore {
                     scr_btn(mut v, "undo-gi", tr(lang, "common.undo"), p, .Ghost, s.game_running, .RestoreBackup)
@@ -587,6 +882,7 @@ priv fn draw_pack_summary_bar(
                     scr_btn(mut v, "rm-all", tr(lang, "complock.remove_all"), p, .Danger, s.game_running, .RequestRemoveAll)
                 }
                 scr_btn(mut v, "apply-btn", tr_plural(lang, "performance.apply_changes", s.staged_diff.len()), p, .Primary, s.game_running || s.staged_diff.is_empty(), .ApplyStaged)
+                scr_btn(mut v, "reset", tr(lang, "complock.reset"), p, .Ghost, false, .ResetDefaults)
             })
         })
         if s.manifest_open {
@@ -616,20 +912,49 @@ pub fn draw_complock(
     textures: UiTextures = UiTextures {},
 ) {
     let bg_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.all(20.0) })
-    let build_sub = if s.pack is .Some(pk) {
+    let build_pill_txt = if s.pack is .Some(pk) {
         tr_2(lang, "complock.build_pill", "build", pk.game, "date", pk.fetched)
     } else if !s.latest_version.is_empty() {
         tr_1(lang, "complock.build_version", "ver", s.latest_version)
     } else {
-        tr(lang, "complock.title")
+        ""
     }
+    let intro = tr_fmt(lang, "complock.intro", [
+        ("hoppcx", "HoppCX"),
+        ("jcstani", "jcStani"),
+        ("site", "deadlockconfig.com"),
+        ("discord", "Discord"),
+        ("sponsor", tr(lang, "complock.sponsor_link")),
+    ])
+    let active_tab_idx = if s.compare_mode && s.section is .All {
+        CompLockSection.Effects.index()
+    } else {
+        s.section.index()
+    }
+    let show_base = s.section.shows_base() && !s.compare_mode
 
     v.stack("complock-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         v.col("complock-main", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: bg_st }, |mut v| {
-            scr_page_header(mut v, "hdr", tr(lang, "complock.title"), build_sub, p, |mut v| {
-                scr_btn(mut v, "reset", tr(lang, "complock.reset"), p, .Ghost, false, .ResetDefaults)
-                scr_btn(mut v, "upd", tr(lang, "common.update"), p, .Neutral, s.game_running, .UpdatePack)
+            // Header: title left, Build pill + Check for updates right, full intro below.
+            let title_st = scr_text_style(mut v, 21.0, ui.FACE_BOLD, p.text)
+            let intro_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+            v.col("hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                v.row("htop", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.text("ht", tr(lang, "complock.title"), title_st)
+                    v.row("hacts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        if !build_pill_txt.is_empty() {
+                            let bp_st = v.style(ui.Style { bg: .Some(p.pill), border: .Some(p.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 5.0) })
+                            let bp_txt = scr_mono_style(mut v, 11.0, p.text_muted)
+                            v.row("build-pill", ui.Box { w: .Hug, h: .Hug, style: bp_st }, |mut v| {
+                                v.text("bt", build_pill_txt, bp_txt)
+                            })
+                        }
+                        scr_btn(mut v, "upd", tr(lang, "installed.check_updates"), p, .Neutral, s.game_running, .UpdatePack)
+                    })
+                })
+                v.text("intro-txt", intro, intro_st)
             })
+
             if s.outdated {
                 callout_banner(mut v, "too-old", tr(lang, "complock.update_shiv_title"), tr(lang, "complock.update_shiv_body"), .Warn, p)
             }
@@ -639,7 +964,10 @@ pub fn draw_complock(
             if s.notice is .Some(msg) {
                 scr_notice(mut v, "notice", msg, p, 1u8)
             }
-            // 4 section filter tabs (All / Base / Effects / Physics)
+
+            // Top summary bar matching Rust v0.34.0 layout.
+            draw_pack_summary_bar(s, lang, p, mut v)
+
             let tabs: [str; 4] = [
                 CompLockSection.All.label(lang),
                 CompLockSection.Base.label(lang),
@@ -647,25 +975,16 @@ pub fn draw_complock(
                 CompLockSection.Physics.label(lang),
             ]
             v.row("top-bar", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                scr_tabs(mut v, "sec-tabs", tabs, s.section.index(), p, |idx| .SetSection { section: CompLockSection.from_index(idx) })
-                let intro_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
-                let intro = tr_fmt(lang, "complock.intro", [
-                    ("hoppcx", "hoppcx"),
-                    ("jcstani", "jcstani"),
-                    ("site", "deadlockconfig.com"),
-                    ("discord", "Discord"),
-                    ("sponsor", tr(lang, "complock.sponsor_link")),
-                ])
-                v.text("intro-txt", scr_utf8_truncate(intro, 92u64), intro_st)
+                scr_tabs(mut v, "sec-tabs", tabs, active_tab_idx, p, |idx| .SetSection { section: CompLockSection.from_index(idx) })
             })
+
             v.scroll("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
                 v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }, |mut v| {
-                    if s.section.shows_base() {
-                        draw_fov_card(s, lang, p, textures, mut v)
+                    if show_base {
+                        draw_fov_card(s, lang, p, mut v)
                         draw_hud_card(s, lang, p, textures, mut v)
                         draw_web_builders_row(s, lang, p, mut v)
                     }
-                    // Collapsible groups from PackLoad
                     let groups: Vec<shiv_core.ComplockGroup> = match s.pack {
                         .Some(pk) => pk.data.groups.clone()
                         .None => []
@@ -674,11 +993,16 @@ pub fn draw_complock(
                     let gd_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
                     for gi in 0u64..groups.len() {
                         let grp = groups[gi]
-                        if !s.section.shows_group(grp.id) { continue }
-                        let collapsed = s.collapsed_groups.contains(grp.id)
+                        let group_visible = if s.compare_mode && s.section is .All {
+                            grp.id == "effects"
+                        } else {
+                            s.section.shows_group(grp.id)
+                        }
+                        if !group_visible { continue }
+                        let collapsed = s.collapsed_groups.contains(grp.id) && !(s.compare_mode && grp.id == "effects")
                         let gcard = scr_card_style(mut v, p, 0.0, 4.0)
                         v.col("grp-$gi", ui.Box { w: .Fill, h: .Hug, style: gcard }, |mut v| {
-                            v.row("ghdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 } }, |mut v| {
+                            v.row("ghdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0 } }, |mut v| {
                                 v.on_click(.ToggleGroup { group_id: grp.id.clone() })
                                 v.col("gcopy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
                                     v.text("gt", complock_group_title(grp, lang), gh_st)
@@ -698,8 +1022,6 @@ pub fn draw_complock(
                     }
                 })
             })
-            // Sticky compact Pack Summary & Receipt Bar
-            draw_pack_summary_bar(s, lang, p, mut v)
         })
         if s.builder_modal_open {
             draw_builder_modal(s, lang, p, mut v)

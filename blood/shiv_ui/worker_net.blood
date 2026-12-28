@@ -44,60 +44,149 @@ priv fn collect_complock_pack_status(
     (installed_packs, builder_hpbars, builder_hitsound, can_restore, update_count)
 }
 
-pub fn exec_fetch_complock(ctx: WorkerContext, state: WorkerState, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
-    let ua = "shiv/${ctx.app_version}"
-    let pack_opt: Option<(shiv_core.ArtifactMeta, shiv_core.PackLoad)> = match (try shiv_api.complock_mirror_text(shiv_core.COMPLOCK_MIRROR_PACK_URL, ua, 2u64 * 1024u64 * 1024u64)) {
-        .Ok(pack_text) => match (try shiv_api.complock_mirror_text(shiv_core.COMPLOCK_MIRROR_SIG_URL, ua, 16u64 * 1024u64)) {
-            .Ok(sig_text) => {
-                let pack_bytes = std.bytes.of_str(pack_text)
-                if !shiv_core.verify_pack_signature(pack_bytes.view_of(), sig_text.trim()) {
-                    emit(.ErrorToast { context: "CompLock feed", detail: "Ed25519 signature verification failed" })
-                    return
-                }
-                let meta = match (try shiv_api.complock_mirror_text(shiv_core.COMPLOCK_MIRROR_META_URL, ua, 65_536u64)) {
-                    .Ok(mt) => shiv_core.parse_artifact_meta(mt) ?? shiv_core.ArtifactMeta { schema: 1u64, game: "deadlock", fetched: "live", source_sha256: "" }
-                    .Err(_) => shiv_core.ArtifactMeta { schema: 1u64, game: "deadlock", fetched: "live", source_sha256: "" }
-                }
-                match shiv_core.complock_build_pack_load(pack_text, meta, .Live) {
-                    .Some(load) => .Some((meta, load))
-                    .None => {
-                        emit(.ErrorToast { context: "CompLock feed", detail: "failed to parse verified CompLock pack" })
-                        return
-                    }
-                }
-            }
-            .Err(err) => {
-                emit(.ErrorToast { context: "CompLock signature", detail: worker_format_api_error(err) })
-                return
-            }
-        }
-        .Err(err) => {
-            if worker_effective_cache_dir(ctx) is .Some(cdir) {
-                if shiv_core.complock_load_cached_pack(cdir, shiv_core.COMPLOCK_UPSTREAM_PUBLIC_KEY_B64) is .Some((meta, load)) {
-                    let ver = artifact_meta_version(meta)
-                    let (inst, hb, hs, can_r, upd) = collect_complock_pack_status(ctx, load)
-                    let note = "Offline: loaded verified cached CompLock pack $ver."
-                    emit(.CompLockPackLoaded {
-                        pack: load
-                        installed_packs: inst
-                        builder_hpbars: hb
-                        builder_hitsound: hs
-                        can_restore: can_r
-                        outdated: upd > 0u64
-                        notice: .Some(note.clone())
-                    })
-                    emit(.CompLockLoaded { version: ver.clone(), latest: ver, can_restore: can_r, diff: state.staged_complock_diff.clone(), notice: .Some(note) })
-                    return
-                }
-            }
-            emit(.ErrorToast { context: "CompLock feed", detail: worker_format_api_error(err) })
+priv fn fetch_complock_text_with_fallback(
+    primary_url: str,
+    fallback_url: str,
+    ua: str,
+    max_bytes: u64,
+) -> Result<str, shiv_api.ApiError> needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    match (try shiv_api.complock_mirror_text(primary_url, ua, max_bytes)) {
+        .Ok(txt) => .Ok(txt)
+        .Err(_) => try shiv_api.complock_mirror_text(fallback_url, ua, max_bytes)
+    }
+}
+
+priv fn persist_complock_cache(
+    cache_dir: str,
+    meta_text: str,
+    pack_text: str,
+    sig_text: str,
+    enh_text: Option<str>,
+) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(cache_dir)
+    let _ = try shiv_core.write_atomic(std.path.join(cache_dir, shiv_core.COMPLOCK_PACK_CACHE_FILE), std.bytes.of_str(pack_text).view_of())
+    let _ = try shiv_core.write_atomic(std.path.join(cache_dir, shiv_core.COMPLOCK_PACK_SIG_CACHE_FILE), std.bytes.of_str(sig_text).view_of())
+    let _ = try shiv_core.write_atomic(std.path.join(cache_dir, shiv_core.COMPLOCK_PACK_META_CACHE_FILE), std.bytes.of_str(meta_text).view_of())
+    if enh_text is .Some(et) {
+        let _ = try shiv_core.write_atomic(std.path.join(cache_dir, shiv_core.COMPLOCK_ENHANCED_CACHE_FILE), std.bytes.of_str(et).view_of())
+    }
+}
+
+priv fn emit_complock_cached_fallback(
+    ctx: WorkerContext,
+    state: WorkerState,
+    err: shiv_api.ApiError,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Env, std.sys.Fs } {
+    if worker_effective_cache_dir(ctx) is .Some(cdir) {
+        if shiv_core.complock_load_cached_pack(cdir, shiv_core.COMPLOCK_UPSTREAM_PUBLIC_KEY_B64) is .Some((meta, load)) {
+            let ver = artifact_meta_version(meta)
+            let (inst, hb, hs, can_r, upd) = collect_complock_pack_status(ctx, load)
+            let note = "Offline: loaded verified cached CompLock pack $ver."
+            emit(.CompLockPackLoaded {
+                pack: load
+                installed_packs: inst
+                builder_hpbars: hb
+                builder_hitsound: hs
+                can_restore: can_r
+                outdated: upd > 0u64
+                notice: .Some(note.clone())
+            })
+            emit(.CompLockLoaded { version: ver.clone(), latest: ver, can_restore: can_r, diff: state.staged_complock_diff.clone(), notice: .Some(note) })
             return
         }
     }
-    let .Some((meta, load)) = pack_opt else { return }
+    emit(.ErrorToast { context: "CompLock feed", detail: worker_format_api_error(err) })
+}
+
+pub fn exec_fetch_complock(ctx: WorkerContext, state: WorkerState, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+    let ua = "shiv/${ctx.app_version}"
+    let pack_text = match fetch_complock_text_with_fallback(
+        shiv_core.COMPLOCK_MIRROR_PACK_URL,
+        shiv_core.COMPLOCK_ARTIFACT_PACK_URL,
+        ua,
+        shiv_core.COMPLOCK_MAX_PACK_BYTES,
+    ) {
+        .Ok(t) => t
+        .Err(err) => {
+            emit_complock_cached_fallback(ctx, state, err, emit)
+            return
+        }
+    }
+    let sig_text = match fetch_complock_text_with_fallback(
+        shiv_core.COMPLOCK_MIRROR_SIG_URL,
+        shiv_core.COMPLOCK_ARTIFACT_SIG_URL,
+        ua,
+        shiv_core.COMPLOCK_MAX_SIG_BYTES,
+    ) {
+        .Ok(t) => t
+        .Err(err) => {
+            emit(.ErrorToast { context: "CompLock signature", detail: worker_format_api_error(err) })
+            return
+        }
+    }
+    let pack_bytes = std.bytes.of_str(pack_text)
+    if !shiv_core.verify_pack_signature(pack_bytes.view_of(), sig_text.trim()) {
+        emit(.ErrorToast { context: "CompLock feed", detail: "Ed25519 signature verification failed" })
+        return
+    }
+    let meta_text = match fetch_complock_text_with_fallback(
+        shiv_core.COMPLOCK_MIRROR_META_URL,
+        shiv_core.COMPLOCK_ARTIFACT_META_URL,
+        ua,
+        shiv_core.COMPLOCK_MAX_META_BYTES,
+    ) {
+        .Ok(t) => t
+        .Err(err) => {
+            emit(.ErrorToast { context: "CompLock metadata", detail: worker_format_api_error(err) })
+            return
+        }
+    }
+    let .Some(meta) = shiv_core.parse_artifact_meta(meta_text) else {
+        emit(.ErrorToast { context: "CompLock metadata", detail: "invalid meta.json schema or digest" })
+        return
+    }
+    if meta.schema != shiv_core.COMPLOCK_ARTIFACT_SCHEMA || meta.model > shiv_core.COMPLOCK_MODEL_LEVEL {
+        emit(.ErrorToast { context: "CompLock metadata", detail: "unsupported CompLock artifact schema or model" })
+        return
+    }
+    let pack_sha = shiv_api.sha256_hex(pack_bytes.view_of())
+    if pack_sha != meta.source_sha256 {
+        emit(.ErrorToast { context: "CompLock feed", detail: "pack-data.json SHA-256 mismatch against meta.json" })
+        return
+    }
+    let .Some(load) = shiv_core.complock_build_pack_load(pack_text, meta.clone(), .Live) else {
+        emit(.ErrorToast { context: "CompLock feed", detail: "failed to parse verified CompLock pack" })
+        return
+    }
+    let requires_newer = shiv_core.complock_app_requires_newer_shiv(pack_text)
+    if requires_newer {
+        load.compat = .AppMinExceeded
+    }
+    let enh_text_opt: Option<str> = match fetch_complock_text_with_fallback(
+        shiv_core.COMPLOCK_ENHANCED_HUD_URL,
+        shiv_core.COMPLOCK_ARTIFACT_ENHANCED_HUD_URL,
+        ua,
+        shiv_core.COMPLOCK_MAX_ENHANCED_BYTES,
+    ) {
+        .Ok(et) => {
+            if shiv_core.EnhancedHud.parse(et) is .Some(eh) {
+                load.enhanced_hud = .Some(eh)
+                .Some(et)
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+    if worker_effective_cache_dir(ctx) is .Some(cdir) {
+        persist_complock_cache(cdir, meta_text, pack_text, sig_text, enh_text_opt)
+    }
     let ver = artifact_meta_version(meta)
     let (installed_packs, builder_hpbars, builder_hitsound, can_restore, update_count) = collect_complock_pack_status(ctx, load)
-    let note = if update_count == 0u64 {
+    let note = if requires_newer {
+        "CompLock pack $ver requires a newer Shiv release."
+    } else if update_count == 0u64 {
         "Verified CompLock pack $ver (up to date)."
     } else {
         "Verified CompLock pack $ver (${count_noun(update_count, "update", "updates")} available)."
@@ -108,7 +197,7 @@ pub fn exec_fetch_complock(ctx: WorkerContext, state: WorkerState, emit: |move W
         builder_hpbars
         builder_hitsound
         can_restore
-        outdated: update_count > 0u64
+        outdated: requires_newer || update_count > 0u64
         notice: .Some(note.clone())
     })
     emit(.CompLockLoaded { version: ver.clone(), latest: ver, can_restore, diff: state.staged_complock_diff.clone(), notice: .Some(note) })
