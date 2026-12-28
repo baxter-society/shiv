@@ -7,6 +7,7 @@
 #if defined(__linux__)
 #include <linux/fs.h>
 #include <malloc.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #endif
 
@@ -417,6 +418,10 @@ int32_t shiv_plat_unix_close(uint64_t tok) {
     return SHIV_OK;
 }
 
+int32_t shiv_plat_unix_raw_fd(uint64_t tok) {
+    return sock_get(tok);
+}
+
 int32_t shiv_plat_unix_unlink(const uint8_t *path, uint64_t len) {
     char *cpath = shiv_plat_i_cstr(path, len, SHIV_MAX_PATH_BYTES);
     if (!cpath) return SHIV_ERR_INVALID_ARG;
@@ -425,6 +430,148 @@ int32_t shiv_plat_unix_unlink(const uint8_t *path, uint64_t len) {
     free(cpath);
     if (r == 0 || err == ENOENT) return SHIV_OK;
     return SHIV_ERR_IO;
+}
+
+// ============================================================================
+// Wake descriptors (Linux eventfd, macOS/POSIX non-blocking CLOEXEC pipe)
+// ============================================================================
+
+#define SHIV_WAKE_SLOTS 64u
+
+typedef struct {
+    uint64_t gen;
+    int      rfd;
+    int      wfd;
+    bool     used;
+} ShivWakeSlot;
+
+static pthread_mutex_t g_wake_mu = PTHREAD_MUTEX_INITIALIZER;
+static ShivWakeSlot    g_wake_slots[SHIV_WAKE_SLOTS];
+static uint64_t        g_wake_gen = 1u;
+
+static ShivWakeSlot *wake_slot_locked(uint64_t tok) {
+    if (tok == 0u) return NULL;
+    uint64_t s1 = tok & 0xFFFFu;
+    uint64_t gen = tok >> 16;
+    if (s1 == 0u || s1 > SHIV_WAKE_SLOTS || gen == 0u) return NULL;
+    ShivWakeSlot *slot = &g_wake_slots[s1 - 1u];
+    return (slot->used && slot->gen == gen) ? slot : NULL;
+}
+
+int32_t shiv_plat_wake_open(uint64_t *out_tok) {
+    if (!out_tok) return SHIV_ERR_INVALID_ARG;
+    *out_tok = 0u;
+    int rfd = -1;
+    int wfd = -1;
+#if defined(__linux__)
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) return SHIV_ERR_IO;
+    rfd = efd;
+    wfd = efd;
+#else
+    int fds[2] = { -1, -1 };
+    if (pipe(fds) != 0) return SHIV_ERR_IO;
+    set_nonblock_cloexec(fds[0]);
+    set_nonblock_cloexec(fds[1]);
+    rfd = fds[0];
+    wfd = fds[1];
+#endif
+    pthread_mutex_lock(&g_wake_mu);
+    uint32_t idx = SHIV_WAKE_SLOTS;
+    for (uint32_t i = 0u; i < SHIV_WAKE_SLOTS; i++) {
+        if (!g_wake_slots[i].used) { idx = i; break; }
+    }
+    if (idx == SHIV_WAKE_SLOTS) {
+        pthread_mutex_unlock(&g_wake_mu);
+        close(rfd);
+        if (wfd != rfd) close(wfd);
+        return SHIV_ERR_TOO_MANY;
+    }
+    uint64_t gen = g_wake_gen++;
+    if (gen == 0u) gen = g_wake_gen++;
+    g_wake_slots[idx] = (ShivWakeSlot){ .gen = gen, .rfd = rfd, .wfd = wfd, .used = true };
+    *out_tok = (gen << 16) | (uint64_t)(idx + 1u);
+    pthread_mutex_unlock(&g_wake_mu);
+    return SHIV_OK;
+}
+
+int32_t shiv_plat_wake_fd(uint64_t tok) {
+    pthread_mutex_lock(&g_wake_mu);
+    ShivWakeSlot *slot = wake_slot_locked(tok);
+    int fd = slot ? slot->rfd : -1;
+    pthread_mutex_unlock(&g_wake_mu);
+    return fd;
+}
+
+int32_t shiv_plat_wake_signal(uint64_t tok) {
+    // Hold g_wake_mu across the non-blocking write so concurrent wake_close cannot reuse wfd.
+    pthread_mutex_lock(&g_wake_mu);
+    ShivWakeSlot *slot = wake_slot_locked(tok);
+    if (!slot) {
+        pthread_mutex_unlock(&g_wake_mu);
+        return SHIV_ERR_INVALID_ARG;
+    }
+    int wfd = slot->wfd;
+    ssize_t n = 0;
+#if defined(__linux__)
+    uint64_t one = 1uLL;
+    do { n = write(wfd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
+#else
+    uint8_t b = 1u;
+    do { n = write(wfd, &b, 1u); } while (n < 0 && errno == EINTR);
+#endif
+    int err = (n < 0) ? errno : 0;
+    pthread_mutex_unlock(&g_wake_mu);
+    if (n >= 0 || err == EAGAIN || err == EWOULDBLOCK) return SHIV_OK;
+    return SHIV_ERR_IO;
+}
+
+int32_t shiv_plat_wake_drain(uint64_t tok) {
+    pthread_mutex_lock(&g_wake_mu);
+    ShivWakeSlot *slot = wake_slot_locked(tok);
+    if (!slot) {
+        pthread_mutex_unlock(&g_wake_mu);
+        return SHIV_ERR_INVALID_ARG;
+    }
+    int rfd = slot->rfd;
+    int err = 0;
+#if defined(__linux__)
+    uint64_t val = 0uLL;
+    ssize_t n = 0;
+    do { n = read(rfd, &val, sizeof(val)); } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) err = errno;
+#else
+    uint8_t buf[64];
+    for (;;) {
+        ssize_t n = read(rfd, buf, sizeof(buf));
+        if (n > 0) continue;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) err = errno;
+        break;
+    }
+#endif
+    pthread_mutex_unlock(&g_wake_mu);
+    return err == 0 ? SHIV_OK : SHIV_ERR_IO;
+}
+
+int32_t shiv_plat_wake_close(uint64_t tok) {
+    if (tok == 0u) return SHIV_OK;
+    int rfd = -1;
+    int wfd = -1;
+    pthread_mutex_lock(&g_wake_mu);
+    ShivWakeSlot *slot = wake_slot_locked(tok);
+    if (slot) {
+        rfd = slot->rfd;
+        wfd = slot->wfd;
+        slot->rfd = -1;
+        slot->wfd = -1;
+        slot->gen = 0u;
+        slot->used = false;
+    }
+    pthread_mutex_unlock(&g_wake_mu);
+    if (rfd >= 0) close(rfd);
+    if (wfd >= 0 && wfd != rfd) close(wfd);
+    return SHIV_OK;
 }
 
 #else // Windows stubs
@@ -440,7 +587,13 @@ int32_t shiv_plat_unix_send_all(uint64_t s, const uint8_t *d, uint64_t l, uint32
 int32_t shiv_plat_unix_recv(uint64_t s, uint64_t m, uint32_t t, uint64_t *ot, uint64_t *ol) { (void)s; (void)m; (void)t; (void)ot; (void)ol; return SHIV_ERR_UNSUPPORTED; }
 int32_t shiv_plat_unix_recv_exact(uint64_t s, uint64_t m, uint32_t t, uint64_t *ot, uint64_t *ol) { (void)s; (void)m; (void)t; (void)ot; (void)ol; return SHIV_ERR_UNSUPPORTED; }
 int32_t shiv_plat_unix_close(uint64_t s) { (void)s; return SHIV_OK; }
+int32_t shiv_plat_unix_raw_fd(uint64_t s) { (void)s; return -1; }
 int32_t shiv_plat_unix_unlink(const uint8_t *p, uint64_t l) { (void)p; (void)l; return SHIV_OK; }
+int32_t shiv_plat_wake_open(uint64_t *out_tok) { if (out_tok) *out_tok = 0u; return SHIV_ERR_UNSUPPORTED; }
+int32_t shiv_plat_wake_fd(uint64_t tok) { (void)tok; return -1; }
+int32_t shiv_plat_wake_signal(uint64_t tok) { (void)tok; return SHIV_OK; }
+int32_t shiv_plat_wake_drain(uint64_t tok) { (void)tok; return SHIV_OK; }
+int32_t shiv_plat_wake_close(uint64_t tok) { (void)tok; return SHIV_OK; }
 
 #endif
 

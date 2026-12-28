@@ -1031,7 +1031,7 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
             handles[n - 2] = w->handle;
             fds[n++] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
         }
-        s->fd_waiting = timeout > 0;
+        s->fd_waiting = timeout != 0;
         pthread_mutex_unlock(&g_fd_mu);
     }
 
@@ -1176,6 +1176,11 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
     return ok ? 1u : 0u;
 }
 
+static int clamp_wait_ms(uint64_t wait_ms) {
+    if (wait_ms == UINT64_MAX) return -1;
+    return wait_ms > 60000uLL ? 60000 : (int)wait_ms;
+}
+
 uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
     BORROW_SHELL(s, host);
     if (!s || !ev_buf || ev_cap == 0) return 0;
@@ -1186,7 +1191,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0;
-        int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
+        int timeout = clamp_wait_ms(wait_ms);
         (void)ui_linux_poll_fds(s, host, NULL, empty ? timeout : 0);
         return drain_events(s, host, ev_buf, ev_cap);
     }
@@ -1208,16 +1213,18 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     // their own queue: they can neither delay this read nor take the room its events need.
     bool read_wayland = s->kind == UI_SURFACE_WAYLAND && inbox_empty;
     if ((empty || read_wayland) && !ui_shell_core_is_closing(&s->core)) {
-        int timeout = !empty ? 0 : (wait_ms > 2000u ? 2000 : (int)wait_ms);
+        int timeout = !empty ? 0 : clamp_wait_ms(wait_ms);
         if (drive_ticks) {
             int t = ms_until(s->next_tick_ns, now);
-            if (t < timeout) timeout = t;
+            if (timeout < 0 || t < timeout) timeout = t;
         }
         if (s->rep_active) {
             int t = ms_until(s->rep_next_ns, now);
-            if (t < timeout) timeout = t;
+            if (timeout < 0 || t < timeout) timeout = t;
         }
         if (s->dead) {
+            // Never sleep indefinitely on a dead display; wake periodically to check closing.
+            if (timeout < 0) timeout = 60000;
             // Its fd would report hangup at once on every read: sleep out the wait, never spin.
             (void)ui_linux_poll_fds(s, host, NULL, timeout);
         } else if (s->kind == UI_SURFACE_WAYLAND) {

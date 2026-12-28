@@ -877,6 +877,9 @@ priv fn queue_visible_browse_thumbs(
     }
 }
 
+priv const IPC_WAKE_EV_KIND: u32 = 0x4002u32
+priv const WORKER_WAKE_EV_KIND: u32 = 0x4003u32
+
 /// Run the live desktop GPU window with dedicated background OS worker threads
 /// (`core_worker` + `media_worker`), non-blocking event draining, lazy animated WebP
 /// CompLock playback, and GPU texture trimming on screen/modal transitions.
@@ -938,6 +941,9 @@ pub fn run_live_window(
     let unfocused_since_ns: u64 = 0u64
     let rest_trimmed = false
     let had_host_event = true
+    let force_poll_game = false
+    let ipc_fired = true
+    let worker_fired = true
 
     let core_env = snapshot_worker_env()
     let media_env = snapshot_worker_env()
@@ -952,6 +958,14 @@ pub fn run_live_window(
             return 3u8
         }
     }
+    let has_ipc = ipc_listener.is_some()
+    let ipc_wake: Option<ui.FdWake> = if ipc_listener is .Some(l) {
+        sh.watch_fd(l.raw_fd(), IPC_WAKE_EV_KIND)
+    } else {
+        .None
+    }
+    let worker_wake: Option<ui.FdWake> = sh.watch_fd(rt.wake_fd(), WORKER_WAKE_EV_KIND)
+    let ipc_fd_ready = !has_ipc || ipc_wake.is_some()
 
     let _ = rt.dispatch(.BootLoad { api_url: ctx.api_url.clone() })
     if perf_catalog_requested {
@@ -998,7 +1012,8 @@ pub fn run_live_window(
             let _ = sh.set_window_level(if last_pinned { .Floating } else { .Normal })
         }
 
-        if ipc_listener is .Some(l) {
+        if ipc_listener is .Some(l) && (ipc_fired || ipc_wake.is_none()) {
+            ipc_fired = false
             let acc: Result<Option<shiv_platform.UnixStream>, shiv_platform.Error> = try l.accept(0u32)
             match move acc {
                 .Ok(.Some(stream)) => {
@@ -1016,6 +1031,9 @@ pub fn run_live_window(
                 }
                 .Ok(.None) => {}
                 .Err(_) => {}
+            }
+            if ipc_wake is .Some(iw) {
+                let _ = iw.rearm()
             }
         }
         let pending_drops = shiv_platform.drain_dropped_files()
@@ -1059,7 +1077,11 @@ pub fn run_live_window(
         }
 
         // Sync viewport-ordered missing thumbnails only when viewport/revisions change or retry backoff expires.
-        let retry_due = !last_desired_thumbs.is_empty() && now_ns >= last_thumb_sync_ns && (now_ns - last_thumb_sync_ns) >= 4_500_000_000u64
+        let retry_elapsed = window_focused
+            && !last_desired_thumbs.is_empty()
+            && now_ns >= last_thumb_sync_ns
+            && (now_ns - last_thumb_sync_ns) >= 4_500_000_000u64
+        let retry_due = retry_elapsed && !rt.all_thumbs_failed(last_desired_thumbs, now_ns)
         let thumb_sync_dirty = app.shell.screen != last_thumb_screen
             || app.shell.browse.row_rev != last_thumb_row_rev
             || app.shell.browse.col_rev != last_thumb_col_rev
@@ -1082,10 +1104,19 @@ pub fn run_live_window(
         queue_complock_previews(app.shell, mut requested_complock_previews, mut app.pending.items)
         let pane_scrolled = apply_pending_pane_scroll(mut scene, mut app.shell, now_ns)
         let toast_dismissed = app.shell.toast.tick(now_ns)
-        let poll_interval_ns: u64 = if window_focused { 5_000_000_000u64 } else { 30_000_000_000u64 }
-        if now_ns >= last_poll_ns && (now_ns - last_poll_ns) >= poll_interval_ns {
+        let game_session_active = app.shell.game_running
+            || (app.shell.launch.activity is .Running)
+            || (app.shell.launch.activity is .VanillaRunning)
+        if force_poll_game {
+            force_poll_game = false
             last_poll_ns = now_ns
             app.pending.items.push(.PollGameRunning)
+        } else if window_focused || game_session_active {
+            let poll_interval_ns: u64 = if window_focused { 5_000_000_000u64 } else { 30_000_000_000u64 }
+            if now_ns >= last_poll_ns && (now_ns - last_poll_ns) >= poll_interval_ns {
+                last_poll_ns = now_ns
+                app.pending.items.push(.PollGameRunning)
+            }
         }
 
         // Trim RAM and off-screen GPU textures once the window has rested unfocused for 3 seconds.
@@ -1102,6 +1133,12 @@ pub fn run_live_window(
             let _ = rt.dispatch(move cmd)
         }
 
+        // Drain wake fd BEFORE draining worker events, then rearm to prevent lost wakes.
+        let do_drain_worker = worker_fired || worker_wake.is_none()
+        worker_fired = false
+        if do_drain_worker {
+            rt.drain_wake()
+        }
         // Drain completed worker events non-blockingly and upload decoded textures on the UI thread.
         let pending_thumbs: Vec<(str, shiv_app.RgbaImage, bool)> = []
         let got_any_ev = false
@@ -1142,6 +1179,13 @@ pub fn run_live_window(
                 other => apply_worker_event(mut app.shell, move other)
             }
         }
+        if drained == 64u64 {
+            worker_fired = true
+        } else if do_drain_worker {
+            if worker_wake is .Some(ww) {
+                let _ = ww.rearm()
+            }
+        }
         if should_trim_heap {
             let _ = shiv_platform.malloc_trim_zero()
         }
@@ -1179,12 +1223,25 @@ pub fn run_live_window(
             let kind = scene.step_host_with(app, mut sh, draw_live_shell)
             let _ = sh.present(mut scene, kind, false)
         }
-        let wait_ms: u64 = if scene.wants_frame_now() || rt.has_inflight() {
+        let wait_ms: u64 = if scene.wants_frame_now() || (rt.has_inflight() && worker_wake.is_none()) || drained == 64u64 {
             16u64
         } else if damage_anim.is_active() {
             damage_anim.next_frame_wait_ms(now_ns)
         } else if !window_focused && !rest_trimmed {
-            3_000u64
+            let elapsed = if now_ns >= unfocused_since_ns { now_ns - unfocused_since_ns } else { 0u64 }
+            if elapsed >= 3_000_000_000u64 {
+                0u64
+            } else {
+                std.num.max<u64>(50u64, (3_000_000_000u64 - elapsed + 999_999u64) / 1_000_000u64)
+            }
+        } else if worker_wake.is_some() && ipc_fd_ready {
+            if window_focused {
+                5_000u64
+            } else if game_session_active {
+                30_000u64
+            } else {
+                std.u64.MAX
+            }
         } else if window_focused {
             2_000u64
         } else {
@@ -1205,8 +1262,19 @@ pub fn run_live_window(
         for ei in 0u64..32u64 {
             let ek = ev_buf[ei].kind
             if ek == 0u32 { break }
+            if ek == IPC_WAKE_EV_KIND {
+                ipc_fired = true
+                continue
+            }
+            if ek == WORKER_WAKE_EV_KIND {
+                worker_fired = true
+                continue
+            }
             had_host_event = true
             if ek == ui.engine.EV_FOCUS {
+                if !window_focused {
+                    force_poll_game = true
+                }
                 window_focused = true
                 rest_trimmed = false
             } else if ek == ui.engine.EV_BLUR {
@@ -1228,6 +1296,14 @@ pub fn run_live_window(
     release_complock_previews(mut sh, mut app.shell.complock)
     release_complock_textures(mut sh, mut app.shell)
     release_crosshair_textures(mut sh, mut app.shell)
+    match move ipc_wake {
+        .Some(iw) => iw.close()
+        .None => {}
+    }
+    match move worker_wake {
+        .Some(ww) => ww.close()
+        .None => {}
+    }
     match move ipc_listener {
         .Some(l) => l.close()
         .None => {}
