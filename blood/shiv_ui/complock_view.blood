@@ -4,6 +4,98 @@
 /// and sticky bottom receipt bar.
 namespace shiv_ui
 
+/// Return the choice index of `o` whose pak revision matches the installed sidecar revision,
+/// or `def_idx` when no choice matches.
+pub fn complock_match_installed_choice(
+    o: shiv_core.PackOption,
+    installed_packs: Map<str, str>,
+    def_idx: u64,
+) -> u64 {
+    let mod_id = "${shiv_core.COMPLOCK_MOD_PREFIX}${o.id}"
+    let .Some(inst_rev) = installed_packs.lookup(mod_id) else { return def_idx }
+    if inst_rev.is_empty() { return def_idx }
+    for j in 0u64..o.choices.len() {
+        if o.choices[j].pak is .Some(cp) {
+            if shiv_core.complock_revision(cp) == inst_rev {
+                return j
+            }
+        }
+    }
+    def_idx
+}
+
+/// Resolve the published revision string expected for `opt`'s currently selected choice.
+pub fn complock_option_wanted_rev(s: CompLockState, opt: CompLockOptionRow) -> str {
+    if s.pack is .Some(pk) {
+        for i in 0u64..pk.data.options.len() {
+            let o = pk.data.options[i]
+            if o.id != opt.id { continue }
+            if o.pak is .Some(p) {
+                return shiv_core.complock_revision(p)
+            }
+            if opt.selected_choice < o.choices.len() {
+                if o.choices[opt.selected_choice].pak is .Some(cp) {
+                    return shiv_core.complock_revision(cp)
+                }
+            }
+            for j in 0u64..o.choices.len() {
+                if o.choices[j].is_default {
+                    if o.choices[j].pak is .Some(cp) {
+                        return shiv_core.complock_revision(cp)
+                    }
+                }
+            }
+        }
+    }
+    opt.pak_revision.clone()
+}
+
+/// Resolve the published revision string expected for the active HUD++ variant.
+pub fn complock_hud_wanted_rev(s: CompLockState) -> str {
+    let .Some(pk) = s.pack else { return "" }
+    let .Some(h) = pk.data.hud else { return "" }
+    let idx = if s.hud_choice < h.choices.len() { s.hud_choice } else { 0u64 }
+    let flag: Option<str> = if idx < h.choices.len() { h.choices[idx].flag.clone() } else { .None }
+    if s.hud_enhanced {
+        if pk.enhanced_hud is .Some(eh) {
+            if flag is .Some(fl) {
+                if eh.variants.get_cloned(fl) is .Some(vp) {
+                    return shiv_core.complock_revision(vp)
+                }
+            }
+            if eh.default_pak is .Some(dp) {
+                return shiv_core.complock_revision(dp)
+            }
+        }
+    }
+    if idx < h.choices.len() {
+        if h.choices[idx].pak is .Some(cp) {
+            return shiv_core.complock_revision(cp)
+        }
+    }
+    if flag is .Some(fl) {
+        if h.variants.get_cloned(fl) is .Some(vp) {
+            return shiv_core.complock_revision(vp)
+        }
+    }
+    if h.default_pak is .Some(dp) {
+        return shiv_core.complock_revision(dp)
+    }
+    ""
+}
+
+/// True when `complock-<opt_id>` is installed with a revision different from `wanted_rev`.
+/// Never flags custom HP Bar Builder builds as needing an update against the stock pak.
+pub fn complock_pak_needs_update(s: CompLockState, opt_id: str, wanted_rev: str) -> bool {
+    let mod_id = "${shiv_core.COMPLOCK_MOD_PREFIX}$opt_id"
+    let .Some(installed_rev) = s.installed_packs.lookup(mod_id) else { return false }
+    if wanted_rev.is_empty() { return false }
+    if opt_id == "hpbars" && (installed_rev == "custom" || s.builder_hpbars_installed.is_some()) {
+        return false
+    }
+    installed_rev != wanted_rev
+}
+
 priv fn complock_group_title(g: shiv_core.ComplockGroup, lang: Locale) -> str {
     let key = "complock.group.${g.id}.title"
     let t = tr(lang, key)
@@ -232,6 +324,8 @@ priv fn draw_core_hud_row(
     let hdr_st = scr_text_style(mut v, 13.5, ui.FACE_SEMIBOLD, p.text)
     let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
     let hud_installed = s.installed_packs.contains("complock-hud")
+    let hud_wanted_rev = complock_hud_wanted_rev(s)
+    let hud_needs_update = complock_pak_needs_update(s, "hud", hud_wanted_rev)
     let hud_text: str = match s.pack {
         .Some(pk) => match pk.data.hud { .Some(h) => (h.text ?? "").clone(), .None => "" }
         .None => ""
@@ -243,13 +337,16 @@ priv fn draw_core_hud_row(
         }
         .None => 0u64
     }
-    let hud_cta_lbl = if hud_installed {
+    let hud_cta_lbl = if hud_needs_update {
+        tr(lang, "common.update")
+    } else if hud_installed {
         tr(lang, "performance.reinstall")
     } else if hud_pak_bytes > 0u64 {
         "${tr(lang, "common.install")} \u{00b7} ${shiv_app.fmt_bytes(hud_pak_bytes)}"
     } else {
         tr(lang, "common.install")
     }
+    let hud_cta_tone: ScrBtnTone = if hud_needs_update { .Primary } else if hud_installed { .Neutral } else { .Selected }
 
     v.col("hud-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(16.0) }, |mut v| {
         v.row("hhdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
@@ -266,7 +363,7 @@ priv fn draw_core_hud_row(
             })
             v.row("hr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
                 scr_btn(mut v, "hud-det", tr(lang, "repair.row.expand_details"), p, .Ghost, false, .OpenDetail { target: "hud" })
-                scr_btn(mut v, "inst-hud", hud_cta_lbl, p, if hud_installed { .Neutral } else { .Selected }, s.game_running, .InstallHudPak)
+                scr_btn(mut v, "inst-hud", hud_cta_lbl, p, hud_cta_tone, s.game_running, .InstallHudPak)
             })
         })
 
@@ -447,12 +544,9 @@ priv fn draw_option_row(
     let meta_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
     let warn_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.warn)
     let mod_id = "${shiv_core.COMPLOCK_MOD_PREFIX}${opt.id}"
-    let installed_rev = s.installed_packs.lookup(mod_id)
-    let is_installed = installed_rev.is_some()
-    let needs_update = match installed_rev {
-        .Some(rev) => !opt.pak_revision.is_empty() && rev != opt.pak_revision
-        .None => false
-    }
+    let is_installed = s.installed_packs.contains(mod_id)
+    let wanted_rev = complock_option_wanted_rev(s, opt)
+    let needs_update = complock_pak_needs_update(s, opt.id, wanted_rev)
 
     v.col("opt-$oi", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: 16.0, top: 13.0, right: 16.0, bottom: 13.0 } }, |mut v| {
         v.row("main", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
@@ -460,10 +554,10 @@ priv fn draw_option_row(
             v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
                 v.row("trow", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                     v.text("title", opt.title, title_st)
-                    if opt.has_pak && is_installed {
-                        scr_pill_ok(mut v, "inst", tr(lang, "common.installed"), p)
-                    } else if opt.id == "hpbars" && s.builder_hpbars_installed.is_some() {
+                    if opt.id == "hpbars" && s.builder_hpbars_installed.is_some() {
                         scr_pill_ok(mut v, "hp-c", tr(lang, "complock.custom_build"), p)
+                    } else if opt.has_pak && is_installed {
+                        scr_pill_ok(mut v, "inst", tr(lang, "common.installed"), p)
                     }
                 })
                 if !opt.detail.is_empty() {

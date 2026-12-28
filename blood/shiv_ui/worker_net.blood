@@ -14,11 +14,45 @@ priv fn artifact_meta_version(m: shiv_core.ArtifactMeta) -> str {
     }
 }
 
-priv fn collect_complock_pack_status(
+priv fn find_matching_complock_pak(
+    vpk_path: str,
+    all_paks: [(str, shiv_core.Pak)],
+    only_mod_id: Option<str>,
+) -> Option<(str, shiv_core.Pak)> needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.stat(vpk_path)) else { return .None }
+    let size_match = false
+    for i in 0u64..all_paks.len() {
+        let (mid, pk) = all_paks[i]
+        if only_mod_id is .Some(target) && mid != target { continue }
+        for j in 0u64..pk.parts.len() {
+            if pk.parts[j].size == st.len {
+                size_match = true
+                break
+            }
+        }
+        if size_match { break }
+    }
+    if !size_match { return .None }
+    let .Ok(crc) = (try shiv_core.complock_crc32_file(vpk_path)) else { return .None }
+    for i in 0u64..all_paks.len() {
+        let (mid, pk) = all_paks[i]
+        if only_mod_id is .Some(target) && mid != target { continue }
+        for j in 0u64..pk.parts.len() {
+            if pk.parts[j].size == st.len && pk.parts[j].crc == crc {
+                return .Some((mid.clone(), pk.clone()))
+            }
+        }
+    }
+    .None
+}
+
+pub fn collect_complock_pack_status(
     ctx: WorkerContext,
     load: shiv_core.PackLoad,
-) -> (Vec<str>, bool, bool, bool, u64) needs { std.sys.Env, std.sys.Fs } {
-    let installed_packs: Vec<str> = []
+) -> (Vec<(str, str)>, bool, bool, bool, u64) needs { std.sys.Env, std.sys.Fs } {
+    let installed_packs: Vec<(str, str)> = []
+    let seen: Map<str, str> = Map.new()
+    let all_paks = load.all_mod_paks()
     let builder_hpbars = false
     let builder_hitsound = false
     let can_restore = false
@@ -28,21 +62,71 @@ priv fn collect_complock_pack_status(
         if (try shiv_core.list_mods_across_shards(paths.addons)) is .Ok(installed) {
             for i in 0u64..installed.len() {
                 let im = installed[i]
+                let insp_is_custom_hp = false
+                if !im.vpks.is_empty() {
+                    match shiv_core.complock_inspect_vpk(im.vpks[0].file, im.sidecar).builder_pak {
+                        .Some(.HpBars { custom: true }) => {
+                            builder_hpbars = true
+                            insp_is_custom_hp = true
+                        }
+                        .Some(.Hitsound) => builder_hitsound = true
+                        _ => {}
+                    }
+                }
+                let scan_unmanaged = match im.sidecar {
+                    .None => true
+                    .Some(sc) => sc.mod_id.starts_with("local:")
+                }
                 if im.sidecar is .Some(sc) {
                     if sc.mod_id == shiv_core.COMPLOCK_LEGACY_HPBAR_ID { builder_hpbars = true }
                     if sc.mod_id == shiv_core.COMPLOCK_LEGACY_HITSOUND_ID { builder_hitsound = true }
-                    if sc.mod_id.starts_with("complock-") || shiv_core.is_legacy_complock_id(sc.mod_id) {
-                        installed_packs.push(sc.mod_id.clone())
-                        if shiv_core.drift(im, load.published(sc.mod_id)) is .UpdateAvailable {
+                    if sc.mod_id.starts_with(shiv_core.COMPLOCK_MOD_PREFIX) || shiv_core.is_legacy_complock_id(sc.mod_id) {
+                        let untouched = shiv_core.files_untouched(im)
+                        let rev: Option<str> = if untouched == .Some(true) { sc.version.clone() } else { .None }
+                        if rev.is_none() || (rev is .Some(rv) && rv.is_empty()) {
+                            for j in 0u64..im.vpks.len() {
+                                if !im.vpks[j].enabled { continue }
+                                if find_matching_complock_pak(im.vpks[j].file, all_paks.view_of(), .Some(sc.mod_id.clone())) is .Some((_, pk)) {
+                                    rev = .Some(shiv_core.complock_revision(pk))
+                                    break
+                                }
+                            }
+                        }
+                        if rev.is_none() || (rev is .Some(rv) && rv.is_empty()) {
+                            for j in 0u64..im.vpks.len() {
+                                if im.vpks[j].enabled { continue }
+                                if find_matching_complock_pak(im.vpks[j].file, all_paks.view_of(), .Some(sc.mod_id.clone())) is .Some((_, pk)) {
+                                    rev = .Some(shiv_core.complock_revision(pk))
+                                    break
+                                }
+                            }
+                        }
+                        if (rev.is_none() || (rev is .Some(rv) && rv.is_empty())) && untouched.is_none() {
+                            rev = sc.version.clone()
+                        }
+                        if sc.mod_id == "complock-hpbars" && rev == .Some("custom") {
+                            builder_hpbars = true
+                        }
+                        let rev_str = rev.clone() ?? ""
+                        if !seen.contains(sc.mod_id) {
+                            seen.insert(sc.mod_id.clone(), rev_str.clone())
+                            installed_packs.push((sc.mod_id.clone(), rev_str))
+                        }
+                        let is_custom_hp = sc.mod_id == "complock-hpbars" && (rev == .Some("custom") || insp_is_custom_hp)
+                        if !is_custom_hp && (shiv_core.drift_state(untouched, rev, load.published(sc.mod_id)) is .UpdateAvailable) {
                             update_count += 1u64
                         }
                     }
                 }
-                if !im.vpks.is_empty() {
-                    match shiv_core.complock_inspect_vpk(im.vpks[0].file, im.sidecar).builder_pak {
-                        .Some(.HpBars { custom: true }) => builder_hpbars = true
-                        .Some(.Hitsound) => builder_hitsound = true
-                        _ => {}
+                if scan_unmanaged {
+                    for j in 0u64..im.vpks.len() {
+                        if find_matching_complock_pak(im.vpks[j].file, all_paks.view_of(), .None) is .Some((matched_id, pk)) {
+                            if !seen.contains(matched_id) {
+                                let rev_str = shiv_core.complock_revision(pk)
+                                seen.insert(matched_id.clone(), rev_str.clone())
+                                installed_packs.push((matched_id, rev_str))
+                            }
+                        }
                     }
                 }
             }
