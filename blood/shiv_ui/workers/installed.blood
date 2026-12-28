@@ -217,6 +217,12 @@ pub fn worker_install_local_one(
     let qid = state.next_queue_id
     state.next_queue_id += 1u64
     let base = shiv_core.path_basename(clean)
+    state.queue_titles.insert(qid, base.clone())
+    state.retry_targets.insert(qid, .LocalInstall { path: clean.clone() })
+    if state.cancelled_queue_ids.contains(qid) {
+        emit(.QueueProgress { id: qid, title: base, subtitle: "Cancelled", progress: 0.0, status: .Cancelled, error_detail: "" })
+        return
+    }
     emit(.QueueProgress { id: qid, title: base.clone(), subtitle: "Acquiring install lock...", progress: 0.15, status: .Running, error_detail: "" })
     let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
         .Ok(g) => move g
@@ -228,10 +234,17 @@ pub fn worker_install_local_one(
         }
     }
     defer { guard.release() }
+    if state.cancelled_queue_ids.contains(qid) {
+        emit(.QueueProgress { id: qid, title: base, subtitle: "Cancelled", progress: 0.0, status: .Cancelled, error_detail: "" })
+        return
+    }
     let meta = shiv_core.InstallMeta { mod_id: shiv_core.new_local_id(paths.addons), name: base.clone() }
     match (try shiv_core.install_from_path(paths.addons, clean, meta, shiv_platform.ArchiveLimits.default(), guard.permit())) {
         .Ok(res) => {
-            let _ = try shiv_core.sync_shard_mounts(paths)
+            if (try shiv_core.sync_shard_mounts(paths)) is .Err(e) {
+                emit(.ActivityAdded { level: .Warn, message: "Shard mount sync failed: ${e.message()}" })
+            }
+            let _ = state.retry_targets.remove(qid)
             emit(.QueueProgress { id: qid, title: base, subtitle: "Installed ${res.placed_files.len()} file(s)", progress: 1.0, status: .Done, error_detail: "" })
             emit(.ActivityAdded { level: .Ok, message: "Installed ${res.sidecar.name} (${res.placed_files.len()} file(s))." })
             worker_record_activity(ctx, .Installed, res.sidecar.name, "Installed ${res.placed_files.len()} file(s)", .Some(res.sidecar.mod_id.clone()), .Some(paths.addons.clone()))
@@ -303,8 +316,15 @@ pub fn worker_exec_uninstall_mod(mod_id: str, ctx: WorkerContext, emit: |move Wo
             // Support removing unmanaged `file:<stem>` VPKs directly.
             if worker_find_vpks_for_mod(paths.addons, mod_id) is .Ok(vpks) {
                 for i in 0u64..vpks.len() {
-                    let _ = try std.sys.Fs.remove(vpks[i].file)
-                    for c in vpks[i].chunks { let _ = try std.sys.Fs.remove(c) }
+                    if (try std.sys.Fs.remove(vpks[i].file)) is .Err(e) {
+                        emit(.ErrorToast { context: "Uninstall", detail: e.kind.message() })
+                        return
+                    }
+                    for c in vpks[i].chunks {
+                        if (try std.sys.Fs.remove(c)) is .Err(e) {
+                            emit(.ActivityAdded { level: .Warn, message: "Failed removing chunk $c: ${e.kind.message()}" })
+                        }
+                    }
                 }
                 emit(.ActivityAdded { level: .Ok, message: "Removed $mod_id." })
                 worker_emit_installed_reload(paths.addons, .Some("Removed $mod_id."), emit)
@@ -334,8 +354,14 @@ pub fn worker_exec_bulk_uninstall_mods(mod_ids: [str], ctx: WorkerContext, emit:
             .Ok(false) => {
                 if worker_find_vpks_for_mod(paths.addons, mid) is .Ok(vpks) {
                     for j in 0u64..vpks.len() {
-                        let _ = try std.sys.Fs.remove(vpks[j].file)
-                        for c in vpks[j].chunks { let _ = try std.sys.Fs.remove(c) }
+                        if (try std.sys.Fs.remove(vpks[j].file)) is .Err(e) {
+                            emit(.ActivityAdded { level: .Warn, message: "Failed removing ${vpks[j].file}: ${e.kind.message()}" })
+                        }
+                        for c in vpks[j].chunks {
+                            if (try std.sys.Fs.remove(c)) is .Err(e) {
+                                emit(.ActivityAdded { level: .Warn, message: "Failed removing chunk $c: ${e.kind.message()}" })
+                            }
+                        }
                     }
                     removed += 1u64
                 }
@@ -391,7 +417,9 @@ pub fn worker_exec_apply_reorder(
     defer { guard.release() }
     for i in 0u64..locked_changes.len() {
         let (mid, locked) = locked_changes[i]
-        let _ = try shiv_core.sidecar_set_position_locked(paths.addons, mid, .Some(locked))
+        if (try shiv_core.sidecar_set_position_locked(paths.addons, mid, .Some(locked))) is .Err(e) {
+            emit(.ActivityAdded { level: .Warn, message: "Lock update failed for $mid: ${e.message()}" })
+        }
     }
     let ordered_vpks: Vec<shiv_core.InstalledVpk> = []
     for i in 0u64..ordered_ids.len() {
@@ -460,7 +488,10 @@ pub fn worker_exec_save_mod_edit(
         if (try shiv_core.InstallGuard.acquire(paths.addons)) is .Ok(guard) {
             defer { guard.release() }
             if worker_find_vpk_for_mod(paths.addons, mod_id) is .Ok(vpk) {
-                let _ = try shiv_core.sidecar_set_pak(paths.addons, vpk, pak_num, guard.permit())
+                if (try shiv_core.sidecar_set_pak(paths.addons, vpk, pak_num, guard.permit())) is .Err(e) {
+                    emit(.ErrorToast { context: "Set pak slot", detail: e.message() })
+                    return
+                }
             }
         }
     }

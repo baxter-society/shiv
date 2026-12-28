@@ -2,6 +2,14 @@
 /// Handlers are cleanly split across `blood/shiv_ui/workers/{common,browse,installed,profiles,studios,repair_system}.blood`.
 namespace shiv_ui
 
+/// Retryable transfer metadata recorded on `WorkerState` so `RetryQueueItem` can re-dispatch
+/// failed or cancelled transfers without relying on UI-side stubs.
+@derive(Eq, Show)
+pub enum QueueRetryTarget {
+    CatalogInstall { mod_id: str, url: str, file_name: str }
+    LocalInstall { path: str }
+}
+
 /// Mutable worker-local state kept exclusively on the worker thread.
 pub linear struct WorkerState {
     pub rpc: shiv_app.RpcController
@@ -17,6 +25,9 @@ pub linear struct WorkerState {
     pub boot_followups: Vec<WorkerCmd>
     pub last_game_running: bool
     pub launched_vanilla: bool
+    pub cancelled_queue_ids: Set<u64>
+    pub queue_titles: Map<u64, str>
+    pub retry_targets: Map<u64, QueueRetryTarget>
 }
 
 /// Create a fresh idle `WorkerState` (zero active threads, zero open sockets).
@@ -35,6 +46,9 @@ pub fn WorkerState.new() -> WorkerState {
         boot_followups: []
         last_game_running: false
         launched_vanilla: false
+        cancelled_queue_ids: Set.new()
+        queue_titles: Map.new()
+        retry_targets: Map.new()
     }
 }
 
@@ -454,7 +468,9 @@ pub fn execute_worker_cmd(
             defer { guard.release() }
             match (try shiv_core.profiles_switch_with_permit(paths, id, guard.permit())) {
                 .Ok(()) => {
-                    let _ = try shiv_core.sync_shard_mounts(paths)
+                    if (try shiv_core.sync_shard_mounts(paths)) is .Err(e) {
+                        emit(.ErrorToast { context: "Shard mounts", detail: e.message() })
+                    }
                     emit(.ActivityAdded { level: .Ok, message: "Switched to profile '$id'." })
                     worker_emit_profiles_reload(paths, .Some("Switched active profile."), emit)
                     worker_emit_installed_reload(paths.addons, .None, emit)
@@ -619,13 +635,17 @@ pub fn execute_worker_cmd(
         .DeleteCrosshairPreset { id } => worker_exec_delete_crosshair_preset(id, ctx, emit)
         .ApplyCrosshairPreset { id } => worker_exec_apply_crosshair_preset(id, ctx, emit)
         .ClearActiveCrosshairPreset => {
-            if worker_effective_user_dir(ctx) is .Ok(udir) {
-                let preset_path = std.path.join(udir, "crosshair-presets.json")
-                let store = shiv_core.crosshair_load_presets_from(preset_path)
-                store.active_preset_id = .None
-                if (try shiv_core.crosshair_save_presets_to(preset_path, store)) is .Err(e) {
-                    emit(.ErrorToast { context: "Crosshair preset", detail: e.message() })
+            match worker_effective_user_dir(ctx) {
+                .Ok(udir) => {
+                    let preset_path = std.path.join(udir, "crosshair-presets.json")
+                    let store = shiv_core.crosshair_load_presets_from(preset_path)
+                    store.active_preset_id = .None
+                    match (try shiv_core.crosshair_save_presets_to(preset_path, store)) {
+                        .Ok(()) => emit(.Notice { message: "Cleared active crosshair preset." })
+                        .Err(e) => emit(.ErrorToast { context: "Crosshair preset", detail: e.message() })
+                    }
                 }
+                .Err(e) => emit(.ErrorToast { context: "Crosshair preset", detail: e })
             }
         }
 
@@ -737,7 +757,9 @@ pub fn execute_worker_cmd(
             if worker_effective_settings_path(ctx) is .Ok(sp) {
                 let st = shiv_core.settings_load_from(sp)
                 st.game_path_override = .None
-                let _ = try shiv_core.settings_save_to(sp, st.clone())
+                if (try shiv_core.settings_save_to(sp, st)) is .Err(e) {
+                    emit(.ErrorToast { context: "Save settings", detail: e.message() })
+                }
                 emit(.AppSettingsLoaded { settings: st })
             }
             if worker_resolve_paths(ctx) is .Ok(paths) {
@@ -814,16 +836,38 @@ pub fn execute_worker_cmd(
         .RestoreDangerBackup => worker_exec_reset_all_configs(.None, ctx, emit)
         .ResetAllConfigs { account_id } => worker_exec_reset_all_configs(account_id, ctx, emit)
         .CancelQueueItem { id } => {
-            emit(.Notice { message: "Transfer #$id cannot be aborted mid-flight yet; wait for completion or restart Shiv." })
+            let _ = state.cancelled_queue_ids.insert(id)
+            let title = state.queue_titles.lookup(id) ?? "Transfer #$id"
+            emit(.QueueProgress { id, title: title.clone(), subtitle: "Cancelled", progress: 0.0, status: .Cancelled, error_detail: "" })
+            emit(.ActivityAdded { level: .Info, message: "Cancelled transfer #$id ($title)." })
         }
         .RetryQueueItem { id } => {
-            emit(.Notice { message: "Transfer #$id cannot be auto-retried yet; re-trigger the install from Browse or Installed." })
+            let .Some(target) = state.retry_targets.lookup(id) else {
+                emit(.ErrorToast { context: "Retry", detail: "no retryable transfer recorded for #$id" })
+                return true
+            }
+            let _ = state.cancelled_queue_ids.remove(id)
+            match target {
+                .CatalogInstall { mod_id, url, file_name } => {
+                    emit(.QueueProgress { id, title: mod_id.clone(), subtitle: "Retrying...", progress: 0.0, status: .Queued, error_detail: "" })
+                    worker_exec_install_catalog_mod(move mod_id, url, file_name, ctx, mut state, emit)
+                }
+                .LocalInstall { path } => {
+                    let .Some(paths) = worker_require_paths(ctx, "Retry install", emit) else { return true }
+                    emit(.QueueProgress { id, title: shiv_core.path_basename(path), subtitle: "Retrying...", progress: 0.0, status: .Queued, error_detail: "" })
+                    worker_install_local_one(paths, path, ctx, mut state, emit)
+                }
+            }
         }
         .ClearActivityLog => {
             if worker_activity_path(ctx) is .Some(p) {
-                let _ = try shiv_core.activity_clear_at(p)
+                match (try shiv_core.activity_clear_at(p)) {
+                    .Ok(()) => emit(.Notice { message: "Cleared activity log." })
+                    .Err(e) => emit(.ErrorToast { context: "Clear activity log", detail: e.message() })
+                }
+            } else {
+                emit(.Notice { message: "Cleared activity log." })
             }
-            emit(.Notice { message: "Cleared activity log." })
         }
         .CopyActivityLog { text } => worker_exec_write_clipboard(text, emit)
     }
