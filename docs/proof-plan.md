@@ -5,7 +5,7 @@ plan does the same for performance: Shiv will not be "as fast as" the webview
 managers — it will be measurably faster by a margin, and every performance,
 memory, dependency, or architecture decision has a proof that it is the best
 available one. (See `docs/engineering-core.md` for the reusable core rules and
-`docs/blood-best-practices.md` for Blood `v0.0.28` patterns.)
+`docs/blood-best-practices.md` for Blood `v0.0.29` patterns.)
 
 ## The three laws of a decision
 
@@ -36,7 +36,7 @@ available one. (See `docs/engineering-core.md` for the reusable core rules and
 
 Historical Rust/Rune, DMM, and Grimoire baselines are recorded in
 `docs/perf-results.md` (with older baselines in `docs/perf-history.md`). Full
-Blood `v0.0.28` hardware measurements on **lea** are pending Wave 4
+Blood `v0.0.29` hardware measurements on **lea** are pending Wave 4
 (`perf-bench`).
 
 ## The proof obligations, by area

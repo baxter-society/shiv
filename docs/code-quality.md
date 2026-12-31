@@ -1,9 +1,9 @@
 # How Shiv stays correct
 
 This document is Shiv's project-specific bug-to-enforcer registry on top of
-`docs/engineering-core.md` (`Exemplar` profile), adapted to the **Blood `v0.0.28`**
+`docs/engineering-core.md` (`Exemplar` profile), adapted to the **Blood `v0.0.29`**
 workspace (`blood/*` + vendored `pkg/*`). Run all checks inside `devenv shell`
-or `nix develop` (Blood `v0.0.28`, EGL 1.5 / GLES 3.0 renderer).
+or `nix develop` (Blood `v0.0.29`, EGL 1.5 / GLES 3.0 renderer).
 
 Every rule names the mechanism that enforces it (type system, capability check,
 compiler lint, static guard, or test) so a future change that weakens the
@@ -35,7 +35,7 @@ mechanism is visible in review.
 | Multi-step real user journeys & black-box binary E2E smoke | `blood/shiv_ui/tests/app_journey_tests.blood` (5 journeys + layout lint) & `scripts/app_e2e_smoke.py` (`just e2e-smoke`: ELF hygiene, 14-scene SW-EGL smoke, CLI/security lifecycle, real `AF_UNIX` IPC) |
 | Live upstream API & mirror contracts | `blood/shiv_api/live_contract.blood` via `just api-contract` and daily `.github/workflows/api-contract.yml` |
 | Differential CLI & on-disk parity vs Rust `v0.34.0` | `scripts/differential_parity.py` (`just diff-parity` and `.github/workflows/blood-ci.yml`) |
-| Single Blood `v0.0.28` / `blood-nix` (`0696399`) pin | `workspace.blood` (`toolchain: "0.0.28"`), `flake.nix`, `flake.lock`, `.github/workflows/blood-ci.yml` |
+| Single Blood `v0.0.29` / `blood-nix` (`5c5108d`) pin | `workspace.blood` (`toolchain: "0.0.29"`), `flake.nix`, `flake.lock`, `.github/workflows/blood-ci.yml` |
 | Headless UI & showcase screenshot integrity | `ui.Scene` tests + `scripts/check_screenshots.py` (`just check-screenshots`, `1440x810`, luma/variance/diff bounds vs `docs/assets/shiv-*.webp`) |
 | Honest `default-features = false` dependency surface | Optional Mod Foundry codecs (`symphonia`, `bcdec_rs`, `intel_tex_2`, `meshopt`, `texture2ddecoder`) excluded by design from `source2` and `shiv_repair` |
 

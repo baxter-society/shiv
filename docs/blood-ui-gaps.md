@@ -1,9 +1,9 @@
 # Blood Rewrite Ledger and `pkg/ui` Platform Gaps
 
-Live status of **Shiv**'s rewrite to **Blood `v0.0.28`** (`store vintage #b6a0044a`,
-compiler `#de7e0ab5`, upstream tag `c3b7430d145ebedb7248e0b92a86780d14c8c211`)
-with `grisetio/blood-nix` **`0696399`** (`06963999ff090ad0bbe278b5c8b381f9b06e3e0e`,
-providing `blood` `0.0.28` + Linux `perf` in `mkDevShell` alongside Shiv's active Linux EGL 1.5 / GLES 3.0 renderer).
+Live status of **Shiv**'s rewrite to **Blood `v0.0.29`** (`store vintage #0a10e4f8`,
+compiler `#60aab0c7`, upstream tag `e81cbcb1b714fe58b5f7105029795fb684385674`)
+with `grisetio/blood-nix` **`5c5108d`** (`5c5108debc7a5a2be5c2e363344d3071f0c2d843`,
+providing `blood` `0.0.29`, in-process `libLLVM` native builds, and Linux `perf` in `mkDevShell` alongside Shiv's active Linux EGL 1.5 / GLES 3.0 renderer).
 
 > [!NOTE]
 > This document supersedes the earlier pre-implementation audit
@@ -13,9 +13,9 @@ providing `blood` `0.0.28` + Linux `perf` in `mkDevShell` alongside Shiv's activ
 
 ## Pins and toolchain
 
-- **Workspace toolchain:** `workspace.blood` specifies `toolchain: "0.0.28"`.
-- **Nix flake:** `flake.nix` pins `github:grisetio/blood-nix/06963999ff090ad0bbe278b5c8b381f9b06e3e0e`
-  (`blood 0.0.28 #de7e0ab5`, `store vintage #b6a0044a`). On Linux, `runtimeDeps`
+- **Workspace toolchain:** `workspace.blood` specifies `toolchain: "0.0.29"`.
+- **Nix flake:** `flake.nix` pins `github:grisetio/blood-nix/5c5108debc7a5a2be5c2e363344d3071f0c2d843`
+  (`blood 0.0.29 #60aab0c7`, `store vintage #0a10e4f8`). On Linux, `runtimeDeps`
   links system graphics/platform libs (`fontconfig`, `freetype`, `harfbuzz`,
   `libxcb`, `libxkbcommon`, `wayland`, `zstd`, `zlib`, `libarchive`, `dbus.lib`,
   `libglvnd`) for Shiv's EGL 1.5 / GLES 3.0 renderer (`gles_linux.c`, replacing
@@ -26,7 +26,7 @@ providing `blood` `0.0.28` + Linux `perf` in `mkDevShell` alongside Shiv's activ
   `fuzzy`, `gpu`, `html`, `http`, `http.tls`, `image`, `log`, `lz4`, `motion`,
   `schedule`, `semver`, `time`, `tls`, `tls.io`, `ui`, `ui.app`, `ui.authority`,
   `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`, `verify`, `xz`, `zip`),
-  synced to **`v0.0.28`** (`pkg/ui/inbox` and `pkg/log/otlp` removed upstream in `v0.0.26`).
+  synced to **`v0.0.29`** (`pkg/ui/inbox` and `pkg/log/otlp` removed upstream in `v0.0.26`).
 
 ## Wave Progress Ledger
 
@@ -42,6 +42,27 @@ providing `blood` `0.0.28` + Linux `perf` in `mkDevShell` alongside Shiv's activ
 | **Wave 2: `shiv_app`** (`blood/shiv_app`) | merged | **done** | CLI, logging, `PackStore`, `BuilderBridge` HTTP server loop, Discord `RpcRunner`, thumbnails, `game_locator`, `UpdateTarget`. |
 | **Wave 3: `shiv_ui`** (`blood/shiv_ui`) | merged | **done** | Native `pkg/ui` GPU shell, 53 themes, 8-locale i18n, full Rust `v0.34.0` screen & worker parity, zero-stub `workers/*.blood`, headless `ui.Scene` + `--headless-render` screenshots. |
 | **Wave 4: `shiv_tool` & `perf-bench`** | merged | **done** | Blood-native `guards` CLI (`0 errors, 0 debt`), `platform_shim.c` split (`1,236` lines `<= 1,500`), Blood vs Rust/DMM/Grimoire measurements recorded in `docs/perf-results-blood.md`. |
+
+## Blood `v0.0.29` Sync & Adopted Improvements
+
+### `pkg/ui/linux` ported commits
+- **`#13545` (`37b5f419`):** Wayland fractional scaling (`wp_viewporter` + `wp_fractional_scale_v1`) and v6 preferred buffer scale across `pkg/ui/linux/{third_party/*,protocols_linux.c,shell_linux.h,shell_linux.c,wayland_linux.c}`, merged cleanly with Shiv's `wl_shm` CPU-boot, blur-snapshot, and Wayland DnD (`blood_linux_drain_file_drops`) patches.
+- **`#13168` (`cc3e7773`):** aligned 200% document scale cap (`UI_SCALE_MAX_MILLI` `1600 -> 2000`, `UI_SCALE_PANEL_MAX_MILLI = 1600`), tiled/maximized Wayland geometry clamping, X11 DPI updates, and `ui_gpu_resize_px` implemented in `pkg/ui/linux/gles_linux.c`.
+- **`#13225` (`23f2d2d1`) & `#13393` (`e1c5127e`):** Linux color emoji fallback with lazily allocated `UI_COLOR_ATLAS_DIM` BGRA8 glyph atlas (`GL_TEXTURE_SWIZZLE_R/B` zero-copy upload), `UI_GLES_COLOR_GLYPH_FS_BODY` in `gles_shaders.h` (bumping `gles-progs-v2.bin` → `gles-progs-v3.bin` / `SGPC_VERSION 3u`), and bounded emoji span scan + `FT_LOAD_COLOR` width measurement in `gles_text_measure.c`.
+- **`#12289` (`6b04de65`):** snapped-glyph vertical clip coverage in `text_linux.c`.
+- **`#12611` (`17a49c91`) & `#12913` (`8cff747c`):** `blood_ui_set_traffic_light_inset` / `blood_ui_titlebar_insets` Linux stubs and headless frame-clock fix in `shell_linux.c`.
+
+### Adopted Blood `v0.0.29` improvements
+- **Native raw LZMA2 decoding (`#13497`, `#13246`):** deleted `wrap_raw_lzma2_as_xz` and `push_vli` (70 lines) in `blood/shiv_repair/vdata_history.blood` and switched `decode_packed_lzma2` directly to `xz.decode_lzma2_raw` (`single_stream: true`, exact `raw_len` check).
+- **`pkg/lz4` API consolidation (`#13033`):** migrated `blood/source2/kv3_reader.blood` (`decompress_block_slice_at` → `decompress_block_slice`) and `blood/source2/source2_tests.blood` (`compress_block_with_dict` → `compress_block(..., dict: ...)`).
+- **Compile-time `@sealed` hardening (`#12672`):** annotated `InstallPermit` and `InstallGuard` in `blood/shiv_core/install_guard.blood`.
+- **Per-target `Ffi.links` (`#12371`):** migrated `blood/shiv_platform/package.blood` and `pkg/ui/package.blood` from legacy `common`/`macos`/`linux`/`windows` fields to `links: [...]`.
+- **Toolchain & CI parity:** bumped `blood-nix` to `5c5108d` (v0.10.0, Blood `v0.0.29`, in-process `libLLVM` native builds, Linux `perf`) and updated `.github/workflows/{blood-ci,pr-preview,api-contract}.yml` SHA-256 digests.
+- **Automatic `v0.0.29` compiler, stdlib & package wins:** scoped `check`/`test`/`build` store heads (`#13072`, `#13233`, `#13370`), close-cache v16, constant string handles & defaulted-struct bulk init (`#13333`, `#13328`), HTTP IPv6 + pooled TLS retry keepalive + zero-copy first chunk (`#13344`, `#13124`, `#13149`), and `zip.Options.validate_paths` defaulting to `true` on read (`#13542`).
+
+### Evaluated & intentionally deferred (`v0.0.29`)
+- **`pkg/tls/awslc` & `pkg/crypto/awslc` (`#12067`, `#13352`):** excluded from vendored `pkg/tls/`; `Ffi.archives` fetches static archives over HTTPS at build/test time, conflicting with `BLOOD_OFFLINE=1` in Nix `buildBloodPackage`. Keeping `tls.Unaudited`.
+- **Unchanged Linux `pkg/ui` items:** Wayland horizontal scroll, AT-SPI2 (`UI_LINUX_A11Y_ENABLED == 0`), `pkg/ui/desktop` Linux stub, `pkg/http` Brotli (`br`), and non-shareable `std.sys.Host` (`std.sys.EnvSys` / `std.sys.TtySys`).
 
 ## Blood `v0.0.28` Sync & Adopted Improvements
 
@@ -165,7 +186,7 @@ Matching shipped Rust `shiv` (`default-features = false`), these optional featur
 
 ## Upstream Sync Checklist
 
-When bumping Blood beyond `v0.0.28` / `grisetio/blood-nix` (`0696399`):
+When bumping Blood beyond `v0.0.29` / `grisetio/blood-nix` (`5c5108d`):
 
 1. Re-apply the `pkg/ui/linux/wayland_linux.c` `blood_linux_drain_file_drops` patch (or drop it if upstream promotes `CAP_FILE_DROP` in `pkg/ui/window/caps.blood` and implements `wl_data_device` URI drop).
 2. Re-check `pkg/tls` for TLS 1.2 fallback, session resumption, and security audit status.

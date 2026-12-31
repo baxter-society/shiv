@@ -113,72 +113,6 @@ pub fn VdataHistoryIndex.is_empty(idx: VdataHistoryIndex) -> bool {
     idx.tables.len() == 0u64 && idx.fallback.len() == 0u64
 }
 
-/// Wrap a raw LZMA2 stream (`raw_len`, `dict_size`, `stream`) into a minimal XZ container
-/// (`Check.None`) so `pkg/xz` decodes it with zero code duplication.
-priv fn wrap_raw_lzma2_as_xz(stream: [u8], raw_len: u64, dict_size: u32) -> Vec<u8> fails { RepairError } {
-    let dict_prop = xz.lzma2_dict_prop(dict_size.to_u64()) catch {
-        e => fail .InvalidInput("Invalid LZMA2 dictionary size $dict_size: $e")
-    }
-    let out: Vec<u8> = Vec.with_capacity<u8>(stream.len + 64u64)
-
-    // Stream header (12 bytes): magic (6) + flags [0, Check.None=0] (2) + CRC32 (4).
-    let magic: [u8; 6] = [0xfdu8, 0x37u8, 0x7au8, 0x58u8, 0x5au8, 0x00u8]
-    out.push_bytes(magic)
-    let flags: [u8; 2] = [0u8, 0u8]
-    out.push_bytes(flags)
-    push_u32_le_vec(mut out, xz.crc32(flags))
-
-    // Block header: size_byte, flags(has_usz=0x80, 1 filter), vli(raw_len), filter_id(0x21), props_len(1), dict_prop, pad, crc32.
-    let body: Vec<u8> = [0x80u8]
-    push_vli(mut body, raw_len)
-    push_vli(mut body, 0x21u64)
-    push_vli(mut body, 1u64)
-    body.push(dict_prop)
-    // Total header size = 1 + body.len + pad + 4 must be multiple of 4.
-    while (1u64 + body.len() + 4u64) % 4u64 != 0u64 {
-        body.push(0u8)
-    }
-    let block_header_size = 1u64 + body.len() + 4u64
-    let hdr_bytes: Vec<u8> = [((block_header_size / 4u64) - 1u64).to_u8()]
-    hdr_bytes.push_bytes(body.view_of())
-    let bh_crc = xz.crc32(hdr_bytes.view_of())
-    out.push_bytes(hdr_bytes.view_of())
-    push_u32_le_vec(mut out, bh_crc)
-
-    // Compressed LZMA2 payload + 0..3 bytes of zero padding to 4-byte alignment.
-    let unpadded = block_header_size + stream.len
-    out.push_bytes(stream)
-    while (out.len() % 4u64) != 0u64 {
-        out.push(0u8)
-    }
-
-    // Index: indicator(0) + num_records(1) + unpadded_size + uncompressed_size + pad + crc32.
-    let idx: Vec<u8> = [0u8]
-    push_vli(mut idx, 1u64)
-    push_vli(mut idx, unpadded)
-    push_vli(mut idx, raw_len)
-    while ((idx.len() + 4u64) % 4u64) != 0u64 {
-        idx.push(0u8)
-    }
-    let idx_crc = xz.crc32(idx.view_of())
-    let index_size = idx.len() + 4u64
-    out.push_bytes(idx.view_of())
-    push_u32_le_vec(mut out, idx_crc)
-
-    // Stream footer (12 bytes): crc32(backward_size + flags) + backward_size(4) + flags(2) + "YZ".
-    let footer_body: Vec<u8> = []
-    let backward_size = ((index_size / 4u64) - 1u64).to_u32()
-    push_u32_le_vec(mut footer_body, backward_size)
-    footer_body.push(0u8)
-    footer_body.push(0u8)
-    let ft_crc = xz.crc32(footer_body.view_of())
-    push_u32_le_vec(mut out, ft_crc)
-    out.push_bytes(footer_body.view_of())
-    out.push(89u8)
-    out.push(90u8)
-    out
-}
-
 priv fn push_u32_le_vec(mut out: Vec<u8>, v: u32) {
     out.push_u32_le(v)
 }
@@ -186,15 +120,6 @@ priv fn push_u32_le_vec(mut out: Vec<u8>, v: u32) {
 priv fn push_u64_le_vec(mut out: Vec<u8>, v: u64) {
     push_u32_le_vec(mut out, (v & 0xFFFFFFFFu64).to_u32())
     push_u32_le_vec(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
-}
-
-priv fn push_vli(mut out: Vec<u8>, v_in: u64) {
-    let v = v_in
-    while v >= 0x80u64 {
-        out.push(((v & 0x7Fu64) | 0x80u64).to_u8())
-        v = v >> 7u64
-    }
-    out.push(v.to_u8())
 }
 
 /// Decode an 8-byte header + raw LZMA2 `vdata-history.bin.lzma2` payload.
@@ -210,14 +135,19 @@ pub fn decode_packed_lzma2(packed: [u8]) -> VdataHistoryIndex fails { RepairErro
     if dict_size == 0u32 || dict_size > MAX_VDATA_HISTORY_DICT_BYTES {
         fail .InvalidInput("VData history dictionary size $dict_size is outside 1..=$MAX_VDATA_HISTORY_DICT_BYTES")
     }
-    let xz_bytes = wrap_raw_lzma2_as_xz(packed[8..packed.len], raw_len, dict_size)?
-    let opts = xz.Options {
-        max_out: MAX_VDATA_HISTORY_RAW_BYTES,
-        max_dict: MAX_VDATA_HISTORY_DICT_BYTES.to_u64(),
-        max_blocks: 16u64,
-    }
-    let raw = xz.decompress_with(xz_bytes.view_of(), opts) catch {
+    let raw = xz.decode_lzma2_raw(
+        packed[8..packed.len],
+        xz.Lzma2Options {
+            max_out: raw_len,
+            max_dict: MAX_VDATA_HISTORY_DICT_BYTES.to_u64(),
+            dict_size: dict_size.to_u64(),
+            single_stream: true,
+        },
+    ) catch {
         e => fail .InvalidInput("Failed to decompress VData history LZMA2 stream: $e")
+    }
+    if raw.len() != raw_len {
+        fail .InvalidInput("VData history unpacked size mismatch: got ${raw.len()}, expected $raw_len")
     }
     VdataHistoryIndex.from_bytes(raw.view_of())?
 }
