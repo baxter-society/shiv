@@ -93,7 +93,7 @@ pub fn fetch_image_bytes_with_fallback(
     api_url: str,
     allow_http: bool,
     max_bytes: u64,
-) -> Result<(str, Vec<u8>), shiv_api.ApiError> needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> Result<(str, Vec<u8>), shiv_api.ApiError> needs { std.sys.Clock, http.Client } {
     let client = shiv_api.Client.new(api_url, allow_http)
     if shiv_core.complock_mirror_media_url(url) is .Some(mirror_url) {
         if worker_is_safe_http_url(mirror_url, allow_http) {
@@ -130,7 +130,7 @@ priv fn md_exec_fetch_thumb(
     ctx: WorkerContext,
     mut state: MediaState,
     emit: |move WorkerEvent| -> (),
-) needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Clock, http.Client } {
     if !worker_is_safe_http_url(url, ctx.allow_http) {
         emit(.ErrorToast { context: "Thumbnail", detail: "refused unsafe thumbnail URL" })
         return
@@ -165,7 +165,7 @@ priv fn md_exec_fetch_preview(
     ctx: WorkerContext,
     mut state: MediaState,
     emit: |move WorkerEvent| -> (),
-) needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Clock, http.Client } {
     if !worker_is_safe_http_url(url, ctx.allow_http) {
         emit(.ActivityAdded { level: .Warn, message: "Refused unsafe preview URL: $url" })
         return
@@ -194,7 +194,7 @@ pub fn execute_media_cmd(
     ctx: WorkerContext,
     mut state: MediaState,
     emit: |move WorkerEvent| -> (),
-) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> bool needs { std.sys.Clock, http.Client } {
     match move cmd {
         .Shutdown => false
         .FetchThumbnail { url, nsfw } => { md_exec_fetch_thumb(url, nsfw, ctx, mut state, emit); true }
@@ -312,6 +312,7 @@ priv linear struct CoreThreadArg {
     env_map: std.sys.EnvMap
     ctx: WorkerContext
     wake: std.sync.Shared<WorkerWakeState>
+    host_cache: http.HostCache
 }
 
 priv linear struct MediaThreadArg {
@@ -322,6 +323,7 @@ priv linear struct MediaThreadArg {
     env_map: std.sys.EnvMap
     ctx: WorkerContext
     wake: std.sync.Shared<WorkerWakeState>
+    host_cache: http.HostCache
 }
 
 priv fn md_recv_core_cmd(
@@ -350,7 +352,7 @@ priv fn md_run_core_followups(
     ev_tx: std.sync.Sink<WorkerEvent>,
     wake: std.sync.Shared<WorkerWakeState>,
     mut alive: bool,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, shiv_platform.PlatformSys } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, http.Client, std.sys.Process, shiv_platform.PlatformSys } {
     let followups = std.mem.replace(mut state.boot_followups, [])
     for fcmd in move followups {
         if is_stopping(wake) { alive = false; break }
@@ -363,10 +365,16 @@ priv fn md_run_core_followups(
 }
 
 priv fn core_worker_entry(move arg: CoreThreadArg)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, shiv_platform.PlatformSys }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, shiv_platform.PlatformSys }
 {
-    let CoreThreadArg { cmd_ch, ev_tx, env_map, ctx, wake } = move arg
-    provide { std.sys.Env.Fixed(move env_map) } {
+    let CoreThreadArg { cmd_ch, ev_tx, env_map, ctx, wake, host_cache } = move arg
+    provide {
+        std.sys.Env.Fixed(move env_map),
+        tls.Unaudited,
+        http.DnsLookup,
+        http.HostLookup.FromCache(host_cache),
+        http.Client.Reactor(shiv_api.shiv_http_reactor_config(ctx.allow_http, ctx.allow_http)),
+    } {
         let state = WorkerState.new()
         let cur_ctx = ctx.clone()
         let alive = true
@@ -401,6 +409,7 @@ priv fn core_worker_entry(move arg: CoreThreadArg)
         }
         state.close()
     }
+    http.HostCache.release(move host_cache)
     std.sync.Channel.release(move cmd_ch)
     std.sync.Sink.release(move ev_tx)
     std.sync.Shared.release(move wake)
@@ -508,7 +517,7 @@ priv fn media_fetch_image_cached_or_remote(
     allow_http: bool,
     max_bytes: u64,
     mut wrote_disk: bool,
-) -> Result<Vec<u8>, shiv_api.ApiError> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+) -> Result<Vec<u8>, shiv_api.ApiError> needs { std.sys.Clock, std.sys.Fs, http.Client, shiv_platform.PlatformSys } {
     let raw_opt: Option<Vec<u8>> = match cache_dir_opt {
         .Some(cdir) => media_disk_cache_read(cdir, url)
         .None => .None
@@ -608,7 +617,7 @@ priv fn md_pool_fetch_thumb(
     req: MediaFetchReq,
     nsfw: bool,
     mut wrote_disk: bool,
-) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, http.Client, shiv_platform.PlatformSys } {
     if !worker_is_safe_http_url(req.url, req.ctx.allow_http) {
         md_emit_event(ev_tx, wake, .ErrorToast { context: "Thumbnail", detail: "refused unsafe thumbnail URL" })
         md_remove_inflight(queue, req.key)
@@ -631,7 +640,7 @@ priv fn md_pool_fetch_thumb(
         .Ok(raw) => {
             let decoded_opt = shiv_app.decode_thumbnail(raw.view_of(), .Fill { w: shiv_app.THUMB_DISPLAY_W, h: shiv_app.THUMB_DISPLAY_H })
             let resident_opt: Option<shiv_app.RgbaImage> = match decoded_opt {
-                .Some(dec) => if nsfw { shiv_app.obscured(dec) } else { .Some(dec) }
+                .Some(dec) => if nsfw { shiv_app.obscured(move dec) } else { .Some(move dec) }
                 .None => .None
             }
             let emit_img: Option<shiv_app.RgbaImage> = .None
@@ -680,7 +689,7 @@ priv fn md_pool_fetch_preview(
     max_h: u32,
     fill: bool,
     mut wrote_disk: bool,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+) needs { std.sys.Clock, std.sys.Fs, http.Client, shiv_platform.PlatformSys } {
     if media_check_skip_or_unsafe(queue, req.key, req.url, req.now_ns, req.ctx.allow_http, false) { return }
     let fetched_res = media_fetch_image_cached_or_remote(req.cache_dir_opt, req.url, req.ctx.api_url, req.ctx.allow_http, MEDIA_PREVIEW_MAX_BYTES, mut wrote_disk)
     let shape: shiv_app.ThumbShape = if fill { .Fill { w: max_w, h: max_h } } else { .Fit { w: max_w, h: max_h } }
@@ -710,7 +719,7 @@ priv fn md_pool_fetch_hero(
     req: MediaFetchReq,
     hero: str,
     mut wrote_disk: bool,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys } {
+) needs { std.sys.Clock, std.sys.Fs, http.Client, shiv_platform.PlatformSys } {
     if media_check_skip_or_unsafe(queue, req.key, req.url, req.now_ns, req.ctx.allow_http, true) { return }
     let fetched_res = media_fetch_image_cached_or_remote(req.cache_dir_opt, req.url, req.ctx.api_url, req.ctx.allow_http, shiv_app.THUMB_MAX_DOWNLOAD_BYTES, mut wrote_disk)
     let done_ns = std.sys.Clock.now()
@@ -744,10 +753,16 @@ priv fn md_maybe_prune_disk(
 }
 
 priv fn media_worker_entry(move arg: MediaThreadArg)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, shiv_platform.PlatformSys }
 {
-    let MediaThreadArg { idx, queue, wake_ch, ev_tx, env_map, ctx, wake } = move arg
-    provide { std.sys.Env.Fixed(move env_map) } {
+    let MediaThreadArg { idx, queue, wake_ch, ev_tx, env_map, ctx, wake, host_cache } = move arg
+    provide {
+        std.sys.Env.Fixed(move env_map),
+        tls.Unaudited,
+        http.DnsLookup,
+        http.HostLookup.FromCache(host_cache),
+        http.Client.Reactor(shiv_api.shiv_http_reactor_config(ctx.allow_http, ctx.allow_http)),
+    } {
         let cache_dir_opt = worker_effective_cache_dir(ctx)
         while !is_stopping(wake) {
             let now_ns = std.sys.Clock.now()
@@ -796,6 +811,7 @@ priv fn media_worker_entry(move arg: MediaThreadArg)
         }
     }
     mark_media_slot_dead(wake, idx)
+    http.HostCache.release(move host_cache)
     std.sync.Shared.release_mutex(move queue)
     std.sync.Channel.release(move wake_ch)
     std.sync.Sink.release(move ev_tx)
@@ -810,6 +826,7 @@ pub linear struct WorkerRuntime {
     media_queue: std.sync.Shared<std.sync.Mutex<MediaQueueState>>
     ev_ch: std.sync.Channel<WorkerEvent>
     wake: std.sync.Shared<WorkerWakeState>
+    host_cache: http.HostCache
     media_env: std.sys.EnvMap
     ctx: WorkerContext
     core_thread: std.sys.Thread<()>
@@ -830,8 +847,9 @@ priv fn spawn_one_media_thread(
     move env_map: std.sys.EnvMap,
     ctx: WorkerContext,
     move wake: std.sync.Shared<WorkerWakeState>,
+    move host_cache: http.HostCache,
 ) -> Result<std.sys.Thread<()>, str>
-    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys }
+    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, shiv_platform.PlatformSys }
 {
     let arg = MediaThreadArg {
         idx
@@ -841,13 +859,15 @@ priv fn spawn_one_media_thread(
         env_map: move env_map
         ctx: ctx.clone()
         wake: move wake
+        host_cache: move host_cache
     }
     let opts = std.sys.Thread.Options { name: .Some("shiv-media-$idx") }
     match std.sys.Thread.spawn(move arg, opts, { move a => media_worker_entry(move a) }) {
         .Ok(th) => .Ok(move th)
         .Err(err) => {
             let std.sys.Thread.SpawnError { arg: lost, error } = move err
-            let MediaThreadArg { queue: q, wake_ch: wc, ev_tx: et, wake: w, .. } = move lost
+            let MediaThreadArg { queue: q, wake_ch: wc, ev_tx: et, wake: w, host_cache: hc, .. } = move lost
+            http.HostCache.release(move hc)
             std.sync.Shared.release_mutex(move q)
             std.sync.Channel.release(move wc)
             std.sync.Sink.release(move et)
@@ -892,13 +912,14 @@ priv fn reap_dead_media_slots(mut rt: WorkerRuntime) {
 }
 
 priv fn spawn_media_slot(mut rt: WorkerRuntime, slot: u64)
-    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys }
+    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, shiv_platform.PlatformSys }
 {
     let ch = std.sync.Channel.new<u8>(8u64)
     let tx = ch.sink()
     let q = rt.media_queue.share()
     let ev_tx = rt.ev_ch.sink()
     let w = rt.wake.share()
+    let hc = rt.host_cache.share()
     rt.wake.with { ws =>
         if slot == 0u64 {
             ws.media_live0.store(true, .Release)
@@ -906,7 +927,7 @@ priv fn spawn_media_slot(mut rt: WorkerRuntime, slot: u64)
             ws.media_live1.store(true, .Release)
         }
     }
-    match spawn_one_media_thread(slot, move q, move ch, move ev_tx, rt.media_env.clone(), rt.ctx, move w) {
+    match spawn_one_media_thread(slot, move q, move ch, move ev_tx, rt.media_env.clone(), rt.ctx, move w, move hc) {
         .Ok(th) => {
             let old_tx = if slot == 0u64 {
                 std.mem.replace(mut rt.wake_tx0, .Some(move tx))
@@ -936,7 +957,7 @@ priv fn spawn_media_slot(mut rt: WorkerRuntime, slot: u64)
 }
 
 priv fn ensure_media_workers(mut rt: WorkerRuntime, want: u64)
-    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys }
+    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, shiv_platform.PlatformSys }
 {
     if rt.is_stopping() || want == 0u64 { return }
     reap_dead_media_slots(mut rt)
@@ -968,13 +989,21 @@ pub fn spawn_worker_runtime(
     move core_env: std.sys.EnvMap,
     move media_env: std.sys.EnvMap,
 ) -> Result<WorkerRuntime, str>
-    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, shiv_platform.PlatformSys }
+    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, shiv_platform.PlatformSys }
 {
     let core_ch = std.sync.Channel.new<WorkerCmd>(128u64)
     let core_tx = core_ch.sink()
     let ev_ch = std.sync.Channel.new<WorkerEvent>(512u64)
     let core_ev_tx = ev_ch.sink()
     let media_queue = std.sync.Shared.new_mutex<MediaQueueState>(MediaQueueState.new())
+    let host_cache = try {
+        http.HostCache.new(http.HostCacheConfig { ttl_ns: shiv_api.DNS_CACHE_TTL_NS })?
+    } catch {
+        std.sys.IoError => http.HostCache.with_key(
+            std.crypto.SipKey.from_bytes([0u8; 16]),
+            http.HostCacheConfig { ttl_ns: 0u64 },
+        ),
+    }
     let wake_tok = shiv_platform.wake_open()
     let wake = std.sync.Shared.new(WorkerWakeState {
         inflight: std.sync.Atomic.new(0u64)
@@ -993,13 +1022,16 @@ pub fn spawn_worker_runtime(
         env_map: move core_env
         ctx: ctx.clone()
         wake: wake.share()
+        host_cache: host_cache.share()
     }
     let core_opts = std.sys.Thread.Options { name: .Some("shiv-core") }
     let core_thread = match std.sys.Thread.spawn(move core_arg, core_opts, { move a => core_worker_entry(move a) }) {
         .Ok(th) => move th
         .Err(err) => {
             let std.sys.Thread.SpawnError { arg: lost, error } = move err
-            let CoreThreadArg { cmd_ch: cch, ev_tx: cet, wake: cw, .. } = move lost
+            let CoreThreadArg { cmd_ch: cch, ev_tx: cet, wake: cw, host_cache: chc, .. } = move lost
+            http.HostCache.release(move chc)
+            http.HostCache.release(move host_cache)
             std.sync.Channel.release(move cch)
             std.sync.Sink.release(move cet)
             std.sync.Shared.release(move cw)
@@ -1019,6 +1051,7 @@ pub fn spawn_worker_runtime(
         media_queue: move media_queue
         ev_ch: move ev_ch
         wake: move wake
+        host_cache: move host_cache
         media_env: move media_env
         ctx: ctx.clone()
         core_thread: move core_thread
@@ -1058,7 +1091,7 @@ pub fn WorkerRuntime.all_thumbs_failed(rt: WorkerRuntime, desired: [(str, bool)]
 
 /// Replace the viewport-ordered list of missing thumbnails so fast scrolling drops stale URLs immediately.
 pub fn WorkerRuntime.set_visible_thumbs(mut rt: WorkerRuntime, desired: Vec<(str, bool)>)
-    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys }
+    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, shiv_platform.PlatformSys }
 {
     let n = desired.len()
     let pending = n
@@ -1075,7 +1108,7 @@ pub fn WorkerRuntime.set_visible_thumbs(mut rt: WorkerRuntime, desired: Vec<(str
 
 /// Dispatch a `WorkerCmd`, routing media fetch commands to `media_pool` and all others to `core_worker`.
 pub fn WorkerRuntime.dispatch(mut rt: WorkerRuntime, move cmd: WorkerCmd) -> bool
-    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, shiv_platform.PlatformSys }
+    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, shiv_platform.PlatformSys }
 {
     match move cmd {
         .FetchThumbnail { url, nsfw } => {
@@ -1171,7 +1204,7 @@ pub fn WorkerRuntime.try_recv_event(rt: WorkerRuntime) -> Option<WorkerEvent> {
 /// Shut down and join `core_worker` and any live `media_pool` threads cleanly.
 pub fn WorkerRuntime.close(move rt: WorkerRuntime) needs { shiv_platform.PlatformSys } {
     rt.request_stop()
-    let WorkerRuntime { core_tx, wake_tx0, wake_tx1, media_queue, ev_ch, wake, media_env: _, ctx: _, core_thread, media_t0, media_t1 } = move rt
+    let WorkerRuntime { core_tx, wake_tx0, wake_tx1, media_queue, ev_ch, wake, host_cache, media_env: _, ctx: _, core_thread, media_t0, media_t1 } = move rt
     std.sync.Sink.close(core_tx)
     std.sync.Sink.release(move core_tx)
     match move wake_tx0 {
@@ -1199,6 +1232,7 @@ pub fn WorkerRuntime.close(move rt: WorkerRuntime) needs { shiv_platform.Platfor
     }
     let wake_tok = wake.with { w => w.wake_tok }
     shiv_platform.wake_close(wake_tok)
+    http.HostCache.release(move host_cache)
     std.sync.Shared.release_mutex(move media_queue)
     std.sync.Channel.release(move ev_ch)
     std.sync.Shared.release(move wake)

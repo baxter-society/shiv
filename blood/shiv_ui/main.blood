@@ -144,7 +144,7 @@ priv fn try_forward_single_instance(uri: Option<str>) -> bool needs { shiv_platf
     r.is_ok()
 }
 
-priv fn run_prepare_scene_cache(out_dir: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, shiv_platform.PlatformSys } {
+priv fn run_prepare_scene_cache(out_dir: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, shiv_platform.PlatformSys } {
     let target_dir = if out_dir.trim().is_empty() {
         shiv_core.cache_dir() ?? "."
     } else {
@@ -154,20 +154,34 @@ priv fn run_prepare_scene_cache(out_dir: str) -> u8 needs { std.sys.Clock, std.s
         std.sys.Stdio.eprintln("prepare-scene-cache mkdir failed: $e")
         return 1u8
     }
-    let client = shiv_api.Client.default()
-    match (try client.list_mods_conditional(.None)) {
-        .Ok(.Some(resp)) => {
-            let saved: Option<()> = try shiv_app.catalog_cache_save_to(target_dir, resp.etag, resp.mods.view_of())
-            if saved.is_none() {
-                std.sys.Stdio.eprintln("prepare-scene-cache save failed for $target_dir")
-                return 1u8
+    try {
+        provide {
+            tls.Unaudited,
+            http.DnsLookup,
+            http.HostLookup.Cached(shiv_api.DNS_CACHE_TTL_NS),
+            http.Client.Reactor(shiv_api.shiv_http_reactor_config(false)),
+        } {
+            let client = shiv_api.Client.default()
+            match (try client.list_mods_conditional(.None)) {
+                .Ok(.Some(resp)) => {
+                    let saved: Option<()> = try shiv_app.catalog_cache_save_to(target_dir, resp.etag, resp.mods.view_of())
+                    if saved.is_none() {
+                        std.sys.Stdio.eprintln("prepare-scene-cache save failed for $target_dir")
+                        return 1u8
+                    }
+                    let _ = try { let _ = std.sys.Stdio.write_out(std.bytes.of_str("Prepared scene cache (${resp.mods.len()} mods) in $target_dir.\n"))?; true } catch { std.sys.IoError => false }
+                    0u8
+                }
+                .Ok(.None) => 0u8
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("prepare-scene-cache failed: ${worker_format_api_error(e)}")
+                    1u8
+                }
             }
-            let _ = try { let _ = std.sys.Stdio.write_out(std.bytes.of_str("Prepared scene cache (${resp.mods.len()} mods) in $target_dir.\n"))?; true } catch { std.sys.IoError => false }
-            0u8
         }
-        .Ok(.None) => 0u8
-        .Err(e) => {
-            std.sys.Stdio.eprintln("prepare-scene-cache failed: ${worker_format_api_error(e)}")
+    } catch {
+        std.sys.IoError => {
+            std.sys.Stdio.eprintln("failed to initialize HTTP client")
             1u8
         }
     }
@@ -229,7 +243,22 @@ pub fn main() -> u8 {
                 2u8
             }
             .Command(cmd) => {
-                let out = run_cli_command(cmd)
+                let out_res = try {
+                    provide {
+                        tls.Unaudited,
+                        http.DnsLookup,
+                        http.HostLookup.Cached(shiv_api.DNS_CACHE_TTL_NS),
+                        http.Client.Reactor(shiv_api.shiv_http_reactor_config(false)),
+                    } {
+                        run_cli_command(cmd)
+                    }
+                } catch {
+                    std.sys.IoError => {
+                        std.sys.Stdio.eprintln("failed to initialize HTTP client")
+                        return 1u8
+                    }
+                }
+                let out = out_res
                 if !out.stdout.is_empty() {
                     std.sys.Stdio.write_out(std.bytes.of_str(out.stdout)) catch { std.sys.IoError => return 1u8 }
                 }

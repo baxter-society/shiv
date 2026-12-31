@@ -1,9 +1,9 @@
 # Blood Rewrite Ledger and `pkg/ui` Platform Gaps
 
-Live status of **Shiv**'s rewrite to **Blood `v0.0.26`** (`store vintage #33f2e756`,
-compiler `#9278c48e`, upstream tag `5e39bf1df33b6f948a10ad29dc8060682bf0233d`)
-with `grisetio/blood-nix` **`39f16cf`** (`39f16cf1e8253857508411dc90cf9fdd732ca3b1`,
-providing `blood` `0.0.26` alongside Shiv's active Linux EGL 1.5 / GLES 3.0 renderer).
+Live status of **Shiv**'s rewrite to **Blood `v0.0.28`** (`store vintage #b6a0044a`,
+compiler `#de7e0ab5`, upstream tag `c3b7430d145ebedb7248e0b92a86780d14c8c211`)
+with `grisetio/blood-nix` **`0696399`** (`06963999ff090ad0bbe278b5c8b381f9b06e3e0e`,
+providing `blood` `0.0.28` + Linux `perf` in `mkDevShell` alongside Shiv's active Linux EGL 1.5 / GLES 3.0 renderer).
 
 > [!NOTE]
 > This document supersedes the earlier pre-implementation audit
@@ -13,9 +13,9 @@ providing `blood` `0.0.26` alongside Shiv's active Linux EGL 1.5 / GLES 3.0 rend
 
 ## Pins and toolchain
 
-- **Workspace toolchain:** `workspace.blood` specifies `toolchain: "0.0.26"`.
-- **Nix flake:** `flake.nix` pins `github:grisetio/blood-nix/39f16cf1e8253857508411dc90cf9fdd732ca3b1`
-  (`blood 0.0.26 #9278c48e`, `store vintage #33f2e756`). On Linux, `runtimeDeps`
+- **Workspace toolchain:** `workspace.blood` specifies `toolchain: "0.0.28"`.
+- **Nix flake:** `flake.nix` pins `github:grisetio/blood-nix/06963999ff090ad0bbe278b5c8b381f9b06e3e0e`
+  (`blood 0.0.28 #de7e0ab5`, `store vintage #b6a0044a`). On Linux, `runtimeDeps`
   links system graphics/platform libs (`fontconfig`, `freetype`, `harfbuzz`,
   `libxcb`, `libxkbcommon`, `wayland`, `zstd`, `zlib`, `libarchive`, `dbus.lib`,
   `libglvnd`) for Shiv's EGL 1.5 / GLES 3.0 renderer (`gles_linux.c`, replacing
@@ -26,7 +26,7 @@ providing `blood` `0.0.26` alongside Shiv's active Linux EGL 1.5 / GLES 3.0 rend
   `fuzzy`, `gpu`, `html`, `http`, `http.tls`, `image`, `log`, `lz4`, `motion`,
   `schedule`, `semver`, `time`, `tls`, `tls.io`, `ui`, `ui.app`, `ui.authority`,
   `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`, `verify`, `xz`, `zip`),
-  synced to **`v0.0.26`** (`pkg/ui/inbox` and `pkg/log/otlp` removed upstream).
+  synced to **`v0.0.28`** (`pkg/ui/inbox` and `pkg/log/otlp` removed upstream in `v0.0.26`).
 
 ## Wave Progress Ledger
 
@@ -42,6 +42,47 @@ providing `blood` `0.0.26` alongside Shiv's active Linux EGL 1.5 / GLES 3.0 rend
 | **Wave 2: `shiv_app`** (`blood/shiv_app`) | merged | **done** | CLI, logging, `PackStore`, `BuilderBridge` HTTP server loop, Discord `RpcRunner`, thumbnails, `game_locator`, `UpdateTarget`. |
 | **Wave 3: `shiv_ui`** (`blood/shiv_ui`) | merged | **done** | Native `pkg/ui` GPU shell, 53 themes, 8-locale i18n, full Rust `v0.34.0` screen & worker parity, zero-stub `workers/*.blood`, headless `ui.Scene` + `--headless-render` screenshots. |
 | **Wave 4: `shiv_tool` & `perf-bench`** | merged | **done** | Blood-native `guards` CLI (`0 errors, 0 debt`), `platform_shim.c` split (`1,236` lines `<= 1,500`), Blood vs Rust/DMM/Grimoire measurements recorded in `docs/perf-results-blood.md`. |
+
+## Blood `v0.0.28` Sync & Adopted Improvements
+
+### `pkg/ui/linux` ported commits
+- **`#12326` (`c816a996`):** smooth discrete mouse-wheel scrolling across `pkg/motion/wheel.blood`, `pkg/ui/ui_host_abi.h` (`UI_WHEEL_NOTCH` / `UI_WHEEL_PAGE`), `pkg/ui/window/core.blood`, `pkg/ui/routing/{ephemera,overscroll}.blood`, `pkg/ui/step.blood`, and surgical Linux patches in `pkg/ui/linux/{shell_linux.h,wayland_linux.c,x11_linux.c}` (`axis_discrete_y`, `120 pt/notch`, `UI_WHEEL_NOTCH` / `UI_WHEEL_PRECISE`).
+
+### Adopted Blood `v0.0.28` improvements
+- **Browse wheel step calibration (`#12326`):** `blood/shiv_ui/browse_view.blood` scales `wheel_scroll_step` by `120.0` for discrete wheels (`precise: false`) and `40.0` for precise trackpads (`precise: true`) so notched Linux mice advance 1 row per detent instead of 3; covered by discrete-notch and `MotionPref.Full` `WheelEase` tests in `blood/shiv_ui/tests/live_fixes_tests.blood`.
+- **Unicode punctuation word boundaries (`#12455`):** synced `pkg/ui/text/edit_core.blood` and `edit_core_tests.blood`.
+- **`banned_knob_name` cleanup (`#12433`):** renamed `ModCardCtx` → `ModCardContext`, `browse_card_ctx` → `browse_card_context`, and `Kv3ReadCtx` → `Kv3ReadContext`.
+- **Toolchain & CI parity:** bumped `blood-nix` to `0696399` (adds Linux `perf` in `mkDevShell`) and synced stale `.github/workflows/api-contract.yml` (`0.0.25` → `0.0.28`).
+- **Automatic `v0.0.28` compiler, stdlib & package wins:** `std.f32.pow` plain-`f64` fast path (`#12298`), signed refinement ranges & switch-arm narrowing (`#12510`), `std.Unsafe` beside sibling providers (`#12323`), stricter `std.ffi` typed pointer origin checks (`#12333`), seeded `verify` VM fiber scheduler (`#12483`), `store_v2` compaction & test-selection speedups (`#12426`, `#12427`, `#11968`), `std.mime` `.glb`/`.gltf` (`#12498`).
+
+### Evaluated & intentionally deferred (`v0.0.28`)
+- **`pkg/tls/awslc` & `pkg/crypto/awslc` (`#12067`):** replaces `pkg/*/openssl` upstream with `Ffi.archives` static archives, which fetch over HTTPS at build/test time and conflict with `BLOOD_OFFLINE=1` in Nix `buildBloodPackage`; `tls.awslc` also remains unaudited TLS 1.3-only without session resumption or automatic AEAD key rotation. Keeping `tls.Unaudited`.
+- **Unchanged Linux `pkg/ui` items:** Wayland horizontal scroll, AT-SPI2 (`UI_LINUX_A11Y_ENABLED == 0`), `pkg/ui/desktop` Linux stub, `pkg/http` Brotli (`br`), and non-shareable `std.sys.Host` (`std.sys.EnvSys` / `std.sys.TtySys`).
+
+## Blood `v0.0.27` Sync & Adopted Improvements
+
+### `pkg/ui/linux` ported commits
+- **`#11714` (`bb133d9a`):** `pkg/ui/linux/gles_linux.c` raised `MAX_IMAGES` from `256` to `UI_MAX_IMAGES` (`1024u`, matching `pkg/ui/ui_host_abi.h` and `wgpu_linux.c`).
+- **`#11225` (`0f0b6372`):** `pkg/ui/linux/shell_linux.c` added `blood_ui_show_alert(...)` stub (returning `0uLL`) in both `#if UI_LINUX_HAS_SHELL` and `#else` blocks.
+
+### Adopted Blood `v0.0.27` optimizations
+- **SIMD streaming image resampler (`#11166`):** deleted the 95-line scalar `f64` resampler (`AxisTap`, `build_triangle_taps`, `resize_rgba_region` with 16.6 MiB `Vec<f64>`) in `blood/shiv_app/thumbs.blood`; migrated `crop_resize_rgba`, `decode_thumbnail`, and `obscure_rgba` to `pkg/image`'s `image.resample_region` / `image.resample` (`.Bilinear`, zero-copy `move img` ownership) and updated `upload_crosshair_pair` in `blood/shiv_ui/assets.blood`.
+- **Explicit `tls.Tls` (`#12111`, `#12131`, `#12139`) + pooled `http.Client.Reactor` (`#11212`) + shared `http.HostCache`:** migrated `blood/shiv_api/http.blood` and all 29 network functions to `needs { http.Client }` with defense-in-depth `if !allow_http && !is_https(current)` checks, true 16 KiB streaming in `http_download_stream` (no full-body RAM buffering), `http.Client.Decompress(max_bytes)` only on buffered JSON/GET/POST, fail-closed `shiv_http_reactor_config(allow_http, allow_private_ips)`, shared refcounted `http.HostCache` (60 s TTL) across `shiv-core` + `shiv-media-0/1` with per-worker long-lived `Client.Reactor` + `tls.Unaudited`, `http.HostLookup.Cached(60s)` for CLI & `prepare-scene-cache` (`std.sys.IoError` handled cleanly), and hermetic `http.Client.Stub` tests.
+- **`UI_MAX_IMAGES` `256 -> 1024` (`#11714`)** across `pkg/ui/ui_host_abi.h` and `pkg/ui/linux/gles_linux.c`.
+- **Bulk byte copies & zero-alloc ASCII helpers:** `catalog_cache.blood` (`SHVC`) switched byte loops to `push_bytes` / `push_u64_le`; `shiv_app/util.blood` switched to zero-copy `[u8]` views, `std.bytes.load_u64_le`, and `std.enc.hex_digit_lower`; `cli_runner.blood` switched `mod_matches_partial` to zero-alloc `find_ascii_ci` (guarded by `@budget(max_heap_allocs: 0)` in `core_app_tests.blood`); `settings_state.blood` uses `std.text.ascii_lower`.
+- **Automatic `v0.0.27` compiler & package wins:** 2/4-shard Release tiers (`#12107`), bulk-copy constant `Vec` (`#12030`), `std.f64.{expm1,sinh,cosh,tanh}` (`#12237`), `ui.Scene.start_tracks` static skip (`#11123`), shared field glyph stops (`#11679`), `Scroll`/`List` `border_w` inset (`#12182`), `tls` P-384 ECDHE (`#4851`), `pkg/motion` small-`t` spring (`#12043`), `pkg/fuzzy` 1-alloc decode (`#12021`).
+
+### Blood `v0.0.27` `Thread.spawn` layer rule
+- `v0.0.27` enforces both `worker_violation` (no stateful/cleanup layer such as `tls.Unaudited`, `http.HostLookup.Cached`, `http.Client.Reactor`, or `http.Client.Stub` may sit outside `std.sys.Thread.spawn`) and Law S1 (non-entry functions may provide those layers only when holding all capability-bearing services in `needs`). Shiv therefore passes stateless `shareable` layers (`std.sys.*`, `std.tasks.PoolTasks`, `shiv_platform.PlatformSys`) plus a shared `std.sync.Shared`-backed `http.HostCache` across `Thread.spawn`, and mounts `tls.Unaudited`, `http.DnsLookup`, `http.HostLookup.FromCache(host_cache)`, and `http.Client.Reactor(...)` inside `core_worker_entry` and `media_worker_entry`.
+
+### Evaluated & intentionally deferred (`v0.0.27`)
+- **`pkg/tls/openssl`:** Linux-only, still TLS 1.3-only, no session resumption or AEAD key rotation, adds `libssl`/`libcrypto` FFI dep. Keeping `tls.Unaudited` keeps the swap to a future audited backend a 2-line root change.
+- **`ui.Window.show_alert` (`#11225`):** macOS-only native `NSAlert`; Linux/Windows stubs return `0`.
+- **`pkg/text/font` (`#3534`):** outlines/metrics only, no HarfBuzz shaping.
+- **`std.compress.zstd.compress_options_with_scratch_into` (`#11634`):** Shiv only decompresses zstd in production.
+- **`std.Box` linear (`#10984`), `std.path.anchor_in` (`#11790`), `ui.doc.LengthLimit` (`#11194`):** no immediate win over existing Shiv primitives.
+- **`std.sys.Host` `fork`:** `std.sys.EnvSys` and `std.sys.TtySys` remain non-shareable in `v0.0.27`; Shiv continues using `std.sys.Thread.spawn` + `Env.Fixed`.
+- **Unchanged Linux `pkg/ui` items:** Wayland horizontal scroll, AT-SPI2 (`UI_LINUX_A11Y_ENABLED == 0`), `pkg/ui/desktop` Linux stub, and `pkg/http` Brotli (`br`).
 
 ## Blood `v0.0.26` Sync & Adopted Improvements
 
@@ -70,7 +111,7 @@ providing `blood` `0.0.26` alongside Shiv's active Linux EGL 1.5 / GLES 3.0 rend
 ### Evaluated & intentionally deferred
 - **`pkg/tls/openssl` (`#9798`):** Linux-only, still TLS 1.3-only, adds an OpenSSL FFI/link dependency, and is not auto-wired into `http.ClientFetch`.
 - **`pkg/brotli`:** `pkg/http` `Client.Decompress` still defers `br`.
-- **`std.sys.Host` `fork`:** `std.sys.EnvSys` and `std.sys.TtySys` remain non-shareable in `v0.0.26` (see `worker_violation` below).
+- **`std.sys.Host` `fork`:** `std.sys.EnvSys` and `std.sys.TtySys` remain non-shareable in `v0.0.26`–`v0.0.27` (see `worker_violation` below).
 - **`Scene.shift_list` (`#8475`):** applies to `Kind.List`; Shiv currently uses windowed `v.col`/`v.row_rev`.
 - **Wayland horizontal scroll, AT-SPI2, and Linux `pkg/ui/desktop`:** tracked in Remaining Linux `pkg/ui` Items below.
 
@@ -89,12 +130,12 @@ providing `blood` `0.0.26` alongside Shiv's active Linux EGL 1.5 / GLES 3.0 rend
 
 ### `pkg/tls` and `pkg/http` (discovered in Wave 1 `shiv_api`)
 - **`pkg/tls` is TLS 1.3 only** — no TLS 1.2 fallback, no session resumption, no 0-RTT, no client certificate auth, no OCSP/CRL, and unaudited pre-alpha status. Trust roots come from `std.sys.TlsRoots` (`caps: [.Fs]`). Verify against every production endpoint (Deadlock Mods API, GameBanana, GitHub Releases/Pages, `deadlock-api.com`) during live integration testing.
-- **`pkg/http` streaming byte limit:** `http.Client.Live` / `ClientFetch` does **not** enforce `ClientRequest.max_response_bytes` during streaming `open`. `blood/shiv_api/http.blood` compensates by enforcing explicit byte ceilings on every buffered and streaming read loop (`append_bounded`) and failing closed.
+- **`pkg/http` streaming byte limit:** `http.Client.Live` / `Client.Reactor` does **not** enforce `ClientRequest.max_response_bytes` during streaming `open`. `blood/shiv_api/http.blood` compensates by enforcing explicit byte ceilings on every buffered and streaming read loop (`append_bounded`) and failing closed.
 - **`Accept-Encoding`:** `http.Client.Decompress` supports `gzip`, `deflate`, and `zstd` (no `br` yet).
 - **Caller capabilities:** live HTTP functions require `needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }`.
 
 ### Pure-Blood codecs eliminate planned FFI
-- Contrary to the earlier `v0.0.19` gap audit, Blood `v0.0.26`'s stdlib (since `v0.0.24`) includes pure-Blood **`std.compress.zstd`** (`decompress`, `decompress_into`, `decompress_with_dict`, `compress`, `scan_frame`) and **`std.hash.crc32`**, so `blood/source2` needed **zero C FFI** (no `libzstd` wrapper, no `allow_ffi: true` on dependents).
+- Contrary to the earlier `v0.0.19` gap audit, Blood's stdlib (since `v0.0.24`) includes pure-Blood **`std.compress.zstd`** (`decompress`, `decompress_into`, `decompress_with_dict`, `compress`, `scan_frame`) and **`std.hash.crc32`**, so `blood/source2` needed **zero C FFI** (no `libzstd` wrapper, no `allow_ffi: true` on dependents).
 - Archive extraction (`.zip`/`.7z`/`.rar`/`.rar5`/`.tar`) and raw-DEFLATE still use `libarchive` + `zlib` inside `blood/shiv_platform/platform_shim.c`.
 
 ## Local `pkg/*` Patches
@@ -124,7 +165,7 @@ Matching shipped Rust `shiv` (`default-features = false`), these optional featur
 
 ## Upstream Sync Checklist
 
-When bumping Blood beyond `v0.0.26` / `grisetio/blood-nix` (`39f16cf`):
+When bumping Blood beyond `v0.0.28` / `grisetio/blood-nix` (`0696399`):
 
 1. Re-apply the `pkg/ui/linux/wayland_linux.c` `blood_linux_drain_file_drops` patch (or drop it if upstream promotes `CAP_FILE_DROP` in `pkg/ui/window/caps.blood` and implements `wl_data_device` URI drop).
 2. Re-check `pkg/tls` for TLS 1.2 fallback, session resumption, and security audit status.

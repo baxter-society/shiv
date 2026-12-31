@@ -1,17 +1,33 @@
-/// Bounded, fail-closed HTTP/TLS client helpers over `pkg/http` and `pkg/http/tls`.
+/// Bounded, fail-closed HTTP/TLS client helpers over `pkg/http` (`http.Client`).
 ///
 /// Transport note: `pkg/tls` is TLS 1.3 only (no TLS 1.2 fallback, no session resumption,
-/// no 0-RTT, no OCSP/CRL checking). Trust anchors come from `std.sys.TlsRoots`.
-/// `http.Client.Live` does not enforce `ClientRequest.max_response_bytes` during streaming
-/// `open`, so every read loop here enforces explicit byte ceilings and fails closed.
+/// no 0-RTT, no OCSP/CRL checking). Callers provide `tls.Tls` (e.g. `tls.Unaudited` or
+/// `tls.Disabled`), `http.HostLookup` (e.g. `http.HostLookup.Cached`), and a long-lived
+/// `http.Client.Reactor` at worker/CLI root (or `http.Client.Stub` in hermetic tests).
+/// Every read loop here enforces explicit byte ceilings and fails closed.
 namespace shiv_api
 
 pub const CONNECT_TIMEOUT_MS: u64 = 10_000u64
 pub const READ_TIMEOUT_MS: u64 = 30_000u64
 pub const STREAM_READ_TIMEOUT_MS: u64 = 60_000u64
 pub const MAX_REDIRECTS: u64 = 5u64
+pub const DNS_CACHE_TTL_NS: u64 = 60_000_000_000u64
 pub const DEFAULT_USER_AGENT: str = "shiv/0.1.0"
 pub const READ_CHUNK_BYTES: u64 = 16_384u64
+
+/// Fail-closed pooled `http.ClientReactorConfig` (SSRF-blocked, optional loopback HTTP).
+pub fn shiv_http_reactor_config(
+    allow_http: bool = false,
+    allow_private_ips: bool = false,
+) -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
+        allow_http,
+        allow_private_ips,
+        max_idle_per_host: 4u64,
+        max_idle_total: 16u64,
+        idle_pool_timeout_ms: 30_000u64,
+    }
+}
 
 /// Buffered HTTP response returned by `http_get_bounded` / `http_post_json_bounded`.
 pub struct HttpReply {
@@ -529,17 +545,17 @@ pub fn http_get_bounded(
     allowed_origins: Option<Vec<str>>,
     max_bytes: u64,
     allow_http: bool = false,
-) -> HttpReply needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+) -> HttpReply needs { http.Client } fails { ApiError } {
     validate_safe_url(url)?
-    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig.default().with_allow_http(allow_http)
     provide {
-        http.DnsLookup,
-        http.ClientFetch(fetch_cfg),
         http.Client.Decompress(max_bytes),
     } {
         let current: str = url.clone()
         loop (hop: u64 = 0u64) {
             validate_safe_url(current)?
+            if !allow_http && !is_https(current) {
+                fail .RedirectRefused { detail: "cleartext HTTP forbidden: $current" }
+            }
             match allowed_origins {
                 .Some(origins) => {
                     if !origin_allowed(current, origins.view_of()) {
@@ -580,7 +596,7 @@ pub fn http_get_conditional(
     allowed_origins: Option<Vec<str>>,
     max_bytes: u64,
     allow_http: bool = false,
-) -> ConditionalFetch needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+) -> ConditionalFetch needs { http.Client } fails { ApiError } {
     let hdrs: Vec<HeaderPair> = [HeaderPair { name: "User-Agent", value: user_agent.clone() }]
     match etag {
         .Some(raw) => match sanitize_header_token(raw) {
@@ -643,39 +659,36 @@ pub fn http_download_stream(
     max_bytes: u64,
     on_chunk: |[u8]| -> Result<(), ApiError>,
     allow_http: bool = false,
-) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+) -> u64 needs { http.Client } fails { ApiError } {
     validate_safe_url(url)?
-    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig.default().with_allow_http(allow_http)
-    provide {
-        http.DnsLookup,
-        http.ClientFetch(fetch_cfg),
-    } {
-        let current: str = url.clone()
-        loop (hop: u64 = 0u64) {
-            validate_safe_url(current)?
-            let req: http.ClientRequest = build_client_request(
-                .Get,
-                current,
-                headers,
-                .None,
-                .None,
-                max_bytes,
-                0u64,
-            )?
-            let opened: http.OpenedResponse = open_client_request(req)?
-            let status: u16 = opened.status
-            if is_redirect_status(status) {
-                current = follow_redirect(move opened, current, hop, .None)?
-                continue(hop + 1u64)
-            }
-            if status < 200u16 || status >= 300u16 {
-                let (_, _, rhandle) = http.OpenedResponse.into_parts(move opened)
-                let close_err: Option<http.ClientError> = (try { http.Client.close_body(move rhandle)? }).err()
-                if close_err is .Some(e) { fail .Network { detail: e.describe() } }
-                fail .Http { status, url: current }
-            }
-            break stream_opened_body(move opened, max_bytes, on_chunk)?
+    let current: str = url.clone()
+    loop (hop: u64 = 0u64) {
+        validate_safe_url(current)?
+        if !allow_http && !is_https(current) {
+            fail .RedirectRefused { detail: "cleartext HTTP forbidden: $current" }
         }
+        let req: http.ClientRequest = build_client_request(
+            .Get,
+            current,
+            headers,
+            .None,
+            .None,
+            max_bytes,
+            0u64,
+        )?
+        let opened: http.OpenedResponse = open_client_request(req)?
+        let status: u16 = opened.status
+        if is_redirect_status(status) {
+            current = follow_redirect(move opened, current, hop, .None)?
+            continue(hop + 1u64)
+        }
+        if status < 200u16 || status >= 300u16 {
+            let (_, _, rhandle) = http.OpenedResponse.into_parts(move opened)
+            let close_err: Option<http.ClientError> = (try { http.Client.close_body(move rhandle)? }).err()
+            if close_err is .Some(e) { fail .Network { detail: e.describe() } }
+            fail .Http { status, url: current }
+        }
+        break stream_opened_body(move opened, max_bytes, on_chunk)?
     }
 }
 
@@ -686,17 +699,17 @@ pub fn http_post_json_bounded(
     headers: [HeaderPair],
     max_bytes: u64,
     allow_http: bool = false,
-) -> HttpReply needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ApiError } {
+) -> HttpReply needs { http.Client } fails { ApiError } {
     validate_safe_url(url)?
-    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig.default().with_allow_http(allow_http)
     provide {
-        http.DnsLookup,
-        http.ClientFetch(fetch_cfg),
         http.Client.Decompress(max_bytes),
     } {
         let current: str = url.clone()
         loop (hop: u64 = 0u64) {
             validate_safe_url(current)?
+            if !allow_http && !is_https(current) {
+                fail .RedirectRefused { detail: "cleartext HTTP forbidden: $current" }
+            }
             let req: http.ClientRequest = build_client_request(
                 .Post,
                 current,

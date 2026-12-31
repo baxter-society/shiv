@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-c9a84c?labelColor=121110"></a>
-  <img alt="Built with Blood v0.0.26" src="https://img.shields.io/badge/built%20with-Blood%20v0.0.26-c9a84c?labelColor=121110">
+  <img alt="Built with Blood v0.0.28" src="https://img.shields.io/badge/built%20with-Blood%20v0.0.28-c9a84c?labelColor=121110">
   <img alt="UI: pkg/ui (EGL/GLES 3.0)" src="https://img.shields.io/badge/UI-pkg%2Fui%20(EGL%2FGLES%203.0)-c9a84c?labelColor=121110">
   <img alt="Platform: Linux, Windows, and macOS (Experimental)" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS%20(Exp.)-c9a84c?labelColor=121110">
 </p>
@@ -12,7 +12,7 @@
 **Shiv** is a native GPU mod manager for
 [Deadlock](https://store.steampowered.com/app/1422450/Deadlock/) (Linux, Windows, and experimental macOS; best tested on Linux). No Electron or WebView — just a fast native GPU app focused on installing mods, built-in CompLock integration, and low resource usage.
 
-On branch `feat/blood-rewrite`, Shiv is migrating from its shipped Rust + Rune codebase (`crates/`, read-only reference) to pure **Blood `v0.0.26`** (`blood/*`) using the vendored **`pkg/ui`** (Linux EGL 1.5 / GLES 3.0 renderer) toolkit via `grisetio/blood-nix` (`39f16cf`). See [docs/blood-ui-gaps.md](docs/blood-ui-gaps.md) for live Wave 1–4 rewrite status.
+On branch `feat/blood-rewrite`, Shiv is migrating from its shipped Rust + Rune codebase (`crates/`, read-only reference) to pure **Blood `v0.0.28`** (`blood/*`) using the vendored **`pkg/ui`** (Linux EGL 1.5 / GLES 3.0 renderer) toolkit via `grisetio/blood-nix` (`0696399`). See [docs/blood-ui-gaps.md](docs/blood-ui-gaps.md) for live Wave 1–4 rewrite status.
 
 > **Project maturity:** Shiv started in November 2026 and is much newer than Deadlock Mod Manager and Grimoire, so it can still have occasional bugs — though it ships with a comprehensive automated test suite and bugs get fixed quickly. There is no 3D model viewer or mature skin tooling (use Grimoire for skins), and the Vault-backed profiles have less real-world field mileage than DMM and Grimoire. See [docs/comparison.md](docs/comparison.md) for an honest breakdown.
 
@@ -139,7 +139,7 @@ For a declarative NixOS or Home Manager setup, add Shiv as a flake input:
 }
 ```
 
-The flake exports `packages.<system>.default` (alias `packages.<system>.shiv`) for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` (built via `grisetio/blood-nix` `39f16cf` on `feat/blood-rewrite`). Update later with `nix flake update shiv`.
+The flake exports `packages.<system>.default` (alias `packages.<system>.shiv`) for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` (built via `grisetio/blood-nix` `0696399` on `feat/blood-rewrite`). Update later with `nix flake update shiv`.
 
 To follow the latest unreleased commits on `main` instead, pin `github:baxter-society/shiv`. Those commits may not be cached yet, so you may rebuild.
 
@@ -185,9 +185,9 @@ shiv self-update                         # Check for and apply the latest Shiv r
 
 Run `shiv --help` for all commands and flags.
 
-## Development (Blood `v0.0.26`)
+## Development (Blood `v0.0.28`)
 
-> **Toolchain trap:** if your host `PATH` has Blood `0.0.22`, always run commands inside `nix develop` (provides Blood `v0.0.26` + Linux EGL 1.5 / GLES 3.0 renderer via `grisetio/blood-nix` `39f16cf`).
+> **Toolchain trap:** if your host `PATH` has Blood `0.0.22`, always run commands inside `nix develop` (provides Blood `v0.0.28` + Linux EGL 1.5 / GLES 3.0 renderer via `grisetio/blood-nix` `0696399`).
 
 ```sh
 git clone https://github.com/baxter-society/shiv.git
