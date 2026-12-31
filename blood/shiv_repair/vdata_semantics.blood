@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// VData reference extraction, native class/enum validation, and retired-dependency helpers.
+namespace shiv_repair
+
+pub const ABILITIES_VDATA_PATH: str = "scripts/abilities.vdata_c"
+
+pub struct VdataReference {
+    pub path: Vec<source2.Kv3Seg>
+    pub table: str
+    pub row: str
+    pub inheritance: bool
+}
+
+/// Extract VData table references (`_base`, `_multibase`, `m_mapBoundAbilities`, ability trigger fields).
+pub fn vdata_references(value: source2.Kv3Value, file_path: str) -> Vec<VdataReference> {
+    let out: Vec<VdataReference> = []
+    let path: Vec<source2.Kv3Seg> = []
+    walk_vdata_refs(value, file_path, mut path, mut out)
+    out
+}
+
+priv fn is_ability_ref_field(key: str, file_path: str) -> bool {
+    if key == "m_mapBoundAbilities" { return true }
+    if file_path != ABILITIES_VDATA_PATH { return false }
+    key == "m_AbilityToTrigger"
+        || key == "m_NewWeaponAbility"
+        || key == "m_StartingWeaponAbility"
+        || key == "m_strBaseSlideAbility"
+        || key == "m_strViperSlideAbility"
+}
+
+priv fn ref_target_table(key: str, file_path: str) -> Option<(str, bool)> {
+    if key == "_base" || key == "_multibase" {
+        return .Some((file_path.clone(), true))
+    }
+    if is_ability_ref_field(key, file_path) {
+        return .Some((ABILITIES_VDATA_PATH, false))
+    }
+    .None
+}
+
+priv fn walk_vdata_refs(
+    value: source2.Kv3Value,
+    file_path: str,
+    mut path: Vec<source2.Kv3Seg>,
+    mut out: Vec<VdataReference>,
+) {
+    match value {
+        .Object(fields) => {
+            for p in fields {
+                if eq_ascii_ci(p.key, "_editor") { continue }
+                path.push(.Key(p.key.clone()))
+                match ref_target_table(p.key, file_path) {
+                    .Some((table, inheritance)) => collect_ref_targets(p.value, table, inheritance, mut path, mut out)
+                    .None => walk_vdata_refs(p.value, file_path, mut path, mut out)
+                }
+                if !path.is_empty() { let _ = try path.pop() }
+            }
+        }
+        .Array(items) => {
+            for i in 0..items.len() {
+                path.push(.Index(i))
+                walk_vdata_refs(items[i], file_path, mut path, mut out)
+                if !path.is_empty() { let _ = try path.pop() }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn clone_kv3_segs(src: [source2.Kv3Seg]) -> Vec<source2.Kv3Seg> {
+    let out: Vec<source2.Kv3Seg> = Vec.with_capacity<source2.Kv3Seg>(src.len)
+    for s in src { out.push(source2.kv3_seg_clone(s)) }
+    out
+}
+
+priv fn collect_ref_targets(
+    value: source2.Kv3Value,
+    table: str,
+    inheritance: bool,
+    mut path: Vec<source2.Kv3Seg>,
+    mut out: Vec<VdataReference>,
+) {
+    match value {
+        .String(row_name) => {
+            if !row_name.is_empty() {
+                out.push(VdataReference {
+                    path: clone_kv3_segs(path.view_of()),
+                    table: table.clone(),
+                    row: row_name.clone(),
+                    inheritance,
+                })
+            }
+        }
+        .Object(fields) => {
+            for p in fields {
+                path.push(.Key(p.key.clone()))
+                collect_ref_targets(p.value, table, inheritance, mut path, mut out)
+                if !path.is_empty() { match (try path.pop()) { .Ok(_) => {}, .Err(_) => {} } }
+            }
+        }
+        .Array(items) => {
+            for i in 0..items.len() {
+                path.push(.Index(i))
+                collect_ref_targets(items[i], table, inheritance, mut path, mut out)
+                if !path.is_empty() { match (try path.pop()) { .Ok(_) => {}, .Err(_) => {} } }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// True when `row`'s `_class` exists in `current_root`.
+pub fn vdata_known_native_class(row: source2.Kv3Value, current_root: source2.Kv3Value) -> bool {
+    let .Some(cls) = kv3_value_get_str_ci(row, "_class") else { return false }
+    let .Object(rows) = current_root else { return false }
+    for p in rows {
+        if kv3_value_get_str_ci(p.value, "_class") is .Some(c) && c == cls {
+            return true
+        }
+    }
+    false
+}
+
+/// Return the first unsupported `_class` or `m_e*` enum token in `row`, or `.None` if valid.
+pub fn vdata_unsupported_definition(
+    row: source2.Kv3Value,
+    current_root: source2.Kv3Value,
+) -> Option<str> {
+    let .Some(cls) = kv3_value_get_str_ci(row, "_class") else { return .Some("_class") }
+    if !vdata_known_native_class(row, current_root) {
+        return .Some("_class=$cls")
+    }
+    let authored: Set<str> = Set.new()
+    let known: Set<str> = Set.new()
+    let path: Vec<str> = []
+    collect_vdata_enums(row, mut path, mut authored)
+    if current_root is .Object(rows) {
+        for p in rows {
+            path.clear()
+            collect_vdata_enums(p.value, mut path, mut known)
+        }
+    }
+    for entry in authored.items_view() {
+        if !known.contains(entry) {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_enum_field_name(name: str) -> bool {
+    let .Some(tail) = strip_prefix(name, "m_e") else { return false }
+    if tail.is_empty() { return false }
+    let b = tail.byte(0u64)
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn record_enum_flags(path: [str], raw: str, mut out: Set<str>) {
+    let pkey = ""
+    for i in 0..path.len() {
+        if i > 0 { pkey.push(".") }
+        pkey.push(path[i])
+    }
+    for item in raw.split("|") {
+        let trimmed = item.trim()
+        if !trimmed.is_empty() {
+            let _ = out.insert("$pkey=$trimmed")
+        }
+    }
+}
+
+priv fn collect_vdata_enums(
+    value: source2.Kv3Value,
+    mut path: Vec<str>,
+    mut out: Set<str>,
+) {
+    match value {
+        .Object(fields) => {
+            for p in fields {
+                if eq_ascii_ci(p.key, "_editor") { continue }
+                path.push(p.key.clone())
+                if is_enum_field_name(p.key) && p.value is .String(s) {
+                    record_enum_flags(path.view_of(), s, mut out)
+                }
+                collect_vdata_enums(p.value, mut path, mut out)
+                if !path.is_empty() { let _ = try path.pop() }
+            }
+        }
+        .Array(items) => {
+            path.push("[]")
+            for item in items {
+                collect_vdata_enums(item, mut path, mut out)
+            }
+            if !path.is_empty() { let _ = try path.pop() }
+        }
+        _ => {}
+    }
+}

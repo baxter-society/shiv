@@ -1,0 +1,676 @@
+/// Native `dmm-source` (protocol version 1.0) registry descriptor, catalog, and validation client.
+namespace shiv_api
+
+priv const NATIVE_JSON_LIMIT: u64 = 10u64 * 1024u64 * 1024u64
+priv const NATIVE_MAX_CATALOG_PAGES: u64 = 100u64
+
+/// Catalog transport mode declared by a `dmm-source.json` descriptor.
+@derive(std.Eq, std.Show)
+pub enum CatalogConfig {
+    Static { index_url: str },
+    Api { list_url: str },
+}
+
+/// Validated native registry descriptor (`dmm-source.json`).
+pub struct SourceDescriptor {
+    pub descriptor_url: str = "",
+    pub source_id: str = "",
+    pub name: str = "",
+    pub catalog: CatalogConfig = .Static { index_url: "" },
+    pub release_history_url_template: Option<str> = .None,
+    pub api_origins: Vec<str> = [],
+    pub download_origins: Vec<str> = [],
+    pub media_origins: Vec<str> = [],
+}
+
+/// One downloadable artifact inside a native release.
+@derive(std.Eq, std.Show)
+pub struct NativeArtifact {
+    pub id: str = "",
+    pub filename: str = "",
+    pub url: str = "",
+    pub size: Option<u64> = .None,
+    pub sha256: Option<str> = .None,
+    pub md5: Option<str> = .None,
+    pub resolver_url: Option<str> = .None,
+}
+
+/// One release version of a native mod listing.
+pub struct NativeRelease {
+    pub id: str = "",
+    pub content_revision: str = "",
+    pub version: Option<str> = .None,
+    pub published_at: Option<str> = .None,
+    pub changelog: Option<str> = .None,
+    pub artifacts: Vec<NativeArtifact> = [],
+    pub installation: Option<ComponentPlan> = .None,
+}
+
+/// One mod listing inside a native `dmm-source` catalog.
+pub struct NativeListing {
+    pub id: str = "",
+    pub title: str = "",
+    pub available: bool = false,
+    pub removed: bool = false,
+    pub nsfw: Option<bool> = .None,
+    pub description: Option<str> = .None,
+    pub description_format: Option<str> = .None,
+    pub homepage_url: Option<str> = .None,
+    pub author: Option<str> = .None,
+    pub hero: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+    pub tags: Vec<str> = [],
+    pub images: Vec<str> = [],
+    pub updated_at: Option<str> = .None,
+    pub release: Option<NativeRelease> = .None,
+    pub release_history_url: Option<str> = .None,
+    pub detail_url: Option<str> = .None,
+    pub problem: Option<str> = .None,
+}
+
+/// True when the listing has no validation problem, is available, and has at least one artifact.
+pub fn NativeListing.installable(listing: NativeListing) -> bool {
+    if listing.problem is .Some(_) { return false }
+    if !listing.available || listing.removed { return false }
+    match listing.release {
+        .Some(r) => r.artifacts.len() > 0u64,
+        .None => false,
+    }
+}
+
+/// First image URL if present.
+pub fn NativeListing.thumbnail_url(listing: NativeListing) -> Option<str> {
+    if listing.images.len() > 0u64 { .Some(listing.images[0u64].clone()) } else { .None }
+}
+
+/// Best download URL to try first (direct URL, else resolver URL).
+pub fn NativeArtifact.download_url(artifact: NativeArtifact) -> str {
+    if !artifact.url.is_empty() {
+        artifact.url.clone()
+    } else {
+        artifact.resolver_url.clone() ?? ""
+    }
+}
+
+/// Verify that descriptor URLs stay within the origins it declares.
+pub fn SourceDescriptor.verify_origins(src: SourceDescriptor) fails { ApiError } {
+    if !origin_allowed(src.descriptor_url, src.api_origins.view_of()) {
+        fail .Parse { detail: "descriptor URL is outside declared api origins" }
+    }
+    let cat_url: str = match src.catalog {
+        .Static { index_url } => index_url,
+        .Api { list_url } => list_url,
+    }
+    if !origin_allowed(cat_url, src.api_origins.view_of()) {
+        fail .Parse { detail: "catalog URL is outside declared api origins: $cat_url" }
+    }
+}
+
+priv fn validate_origin_list(kind: str, val: Option<view std.json.Value>) -> Vec<str> fails { ApiError } {
+    let out: Vec<str> = []
+    let .Some(arr) = val else { return out }
+    if !arr.is_array() {
+        fail .Parse { detail: "$kind origins must be an array" }
+    }
+    for i in 0u64..arr.len() {
+        let .Some(raw) = arr.at_view(i).and_then { move v => v.as_str() } else { continue }
+        let .Some(orig) = origin_of(raw) else {
+            fail .Parse { detail: "invalid $kind origin: $raw" }
+        }
+        if !is_https_or_loopback(orig) {
+            fail .RedirectRefused { detail: "$kind origin must use HTTPS or loopback HTTP: $orig" }
+        }
+        out.push(orig)
+    }
+    out
+}
+
+priv fn parse_descriptor_catalog(descriptor_url: str, cat_val: view std.json.Value) -> CatalogConfig fails { ApiError } {
+    let cat_mode: str = cat_val.get_view("kind").and_then { move v => v.as_str() } ?? "static"
+    if cat_mode == "static" {
+        let .Some(idx) = cat_val.get_view("indexUrl").and_then { move v => v.as_str() } else {
+            fail .Parse { detail: "static catalog has no indexUrl" }
+        }
+        return .Static { index_url: resolve_url(descriptor_url, idx) }
+    }
+    if cat_mode == "api" {
+        let .Some(list) = cat_val.get_view("listUrl").and_then { move v => v.as_str() } else {
+            fail .Parse { detail: "api catalog has no listUrl" }
+        }
+        return .Api { list_url: resolve_url(descriptor_url, list) }
+    }
+    fail .Parse { detail: "unsupported catalog kind: $cat_mode" }
+}
+
+priv fn parse_descriptor_origins(root: view std.json.Value) -> (Vec<str>, Vec<str>, Vec<str>) fails { ApiError } {
+    let origins_node: Option<view std.json.Value> = match root.get_view("networkOrigins") {
+        .Some(n) => .Some(n),
+        .None => root.get_view("origins"),
+    }
+    let .Some(o) = origins_node else {
+        fail .Parse { detail: "the source declares no API or download origins" }
+    }
+    let api_origins: Vec<str> = validate_origin_list("API", o.get_view("api"))?
+    let download_origins: Vec<str> = validate_origin_list("download", o.get_view("downloads"))?
+    let media_origins: Vec<str> = validate_origin_list("media", o.get_view("media"))?
+    if api_origins.is_empty() || download_origins.is_empty() {
+        fail .Parse { detail: "the source declares no API or download origins" }
+    }
+    (api_origins, download_origins, media_origins)
+}
+
+priv fn parse_release_history_template(
+    root: view std.json.Value,
+    cat_val: view std.json.Value,
+) -> Option<str> {
+    let cat_hist: Option<str> = cat_val.get_view("releaseHistoryUrlTemplate").and_then { move v => v.as_str() }
+    if cat_hist is .Some(t) {
+        let trimmed: str = t.trim()
+        if !trimmed.is_empty() { return .Some(trimmed) }
+    }
+    let top_hist: Option<str> = root.get_view("releaseHistoryUrlTemplate").and_then { move v => v.as_str() }
+    if top_hist is .Some(t) {
+        let trimmed: str = t.trim()
+        if !trimmed.is_empty() { return .Some(trimmed) }
+    }
+    .None
+}
+
+priv fn require_non_empty_field(root: view std.json.Value, key: str, err_msg: str) -> str fails { ApiError } {
+    let .Some(val) = root.get_view(key).and_then { move v => v.as_str() } else {
+        fail .Parse { detail: err_msg.clone() }
+    }
+    if val.trim().is_empty() {
+        fail .Parse { detail: err_msg.clone() }
+    }
+    val
+}
+
+/// Parse and strictly validate a `dmm-source.json` descriptor from raw JSON bytes.
+pub fn parse_source_descriptor_bytes(descriptor_url: str, bytes: [u8]) -> SourceDescriptor fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid source descriptor JSON" },
+    }
+    let .Some(fmt) = root.get_view("format").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "the source descriptor has no format" }
+    }
+    if fmt != "dmm-source" {
+        fail .Parse { detail: "the document is a $fmt source, not dmm-source" }
+    }
+    let .Some(proto) = root.get_view("protocolVersion").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "the source descriptor has no protocolVersion" }
+    }
+    if proto != "1.0" {
+        fail .Parse { detail: "the source speaks protocol $proto, Shiv speaks 1.0" }
+    }
+    let .Some(game_id) = root.get_view("gameId").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "the source descriptor has no gameId" }
+    }
+    if game_id != "deadlock" {
+        fail .Parse { detail: "the source serves $game_id, not deadlock" }
+    }
+    let spec_source_id: Option<str> = root.get_view("sourceId").and_then { move v => v.as_str() }
+    let source_id: str = match spec_source_id {
+        .Some(s) if !s.trim().is_empty() => s,
+        .Some(_) => fail .Parse { detail: "the source descriptor has no id" },
+        .None => require_non_empty_field(root, "id", "the source descriptor has no id")?,
+    }
+    let name: str = require_non_empty_field(root, "name", "the source descriptor has no name")?
+    let .Some(cat_val) = root.get_view("catalog") else {
+        fail .Parse { detail: "the source descriptor has no catalog section" }
+    }
+    let catalog: CatalogConfig = parse_descriptor_catalog(descriptor_url, cat_val)?
+    let (api_origins, download_origins, media_origins) = parse_descriptor_origins(root)?
+    let hist_tmpl: Option<str> = parse_release_history_template(root, cat_val)
+    let desc: SourceDescriptor = SourceDescriptor {
+        descriptor_url: descriptor_url.clone(),
+        source_id,
+        name,
+        catalog,
+        release_history_url_template: hist_tmpl,
+        api_origins,
+        download_origins,
+        media_origins,
+    }
+    desc.verify_origins()?
+    desc
+}
+
+priv fn valid_hex_digest(raw: Option<str>, expect_len: u64) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    let low: str = lowercase_ascii(s.trim())
+    if low.len() != expect_len { return .None }
+    for i in 0u64..low.len() {
+        let b: u8 = low.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return .None }
+    }
+    .Some(low)
+}
+
+priv fn nested_str_field(
+    primary: Option<view std.json.Value>,
+    fallback: view std.json.Value,
+    key: str,
+) -> Option<str> {
+    let nested: Option<str> = primary.and_then { move d => d.get_view(key) }.and_then { move v => v.as_str() }
+    if nested is .Some(s) { return .Some(s) }
+    fallback.get_view(key).and_then { move v => v.as_str() }
+}
+
+priv fn parse_release_artifact(
+    av: view std.json.Value,
+    rid: str,
+    base_url: str,
+    source: SourceDescriptor,
+) -> NativeArtifact fails { ApiError } {
+    let .Some(aid) = av.get_view("id").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "artifact in release $rid has no id" }
+    }
+    let .Some(fname) = av.get_view("filename").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "artifact $aid has no filename" }
+    }
+    if !is_safe_basename(fname) {
+        fail .Parse { detail: "artifact $aid has unsafe file name: $fname" }
+    }
+    let dl_node: Option<view std.json.Value> = av.get_view("download")
+    let raw_url: str = nested_str_field(dl_node, av, "url") ?? ""
+    let url: str = if raw_url.is_empty() { "" } else { resolve_url(base_url, raw_url) }
+    if !url.is_empty() && !origin_allowed(url, source.download_origins.view_of()) {
+        fail .Parse { detail: "artifact $aid download URL is outside download origins: $url" }
+    }
+    let resolver_url: Option<str> = match nested_str_field(dl_node, av, "resolverUrl") {
+        .Some(ru) => {
+            let r: str = resolve_url(base_url, ru)
+            if !origin_allowed(r, source.api_origins.view_of()) {
+                fail .Parse { detail: "artifact $aid resolverUrl is outside api origins" }
+            }
+            .Some(r)
+        },
+        .None => .None,
+    }
+    if url.is_empty() && resolver_url is .None {
+        fail .Parse { detail: "artifact $aid has neither url nor resolverUrl" }
+    }
+    let size: Option<u64> = av.get_view("size").and_then { move v => v.as_u64() }
+    let hashes_node: Option<view std.json.Value> = av.get_view("hashes")
+    let sha256: Option<str> = valid_hex_digest(nested_str_field(hashes_node, av, "sha256"), 64u64)
+    let md5: Option<str> = valid_hex_digest(nested_str_field(hashes_node, av, "md5"), 32u64)
+    NativeArtifact { id: aid, filename: fname, url, size, sha256, md5, resolver_url }
+}
+
+priv fn parse_release_value(
+    rv: view std.json.Value,
+    base_url: str,
+    source: SourceDescriptor,
+) -> NativeRelease fails { ApiError } {
+    let .Some(rid) = rv.get_view("id").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "release has no id" }
+    }
+    let content_rev: str = rv.get_view("contentRevision").and_then { move v => v.as_str() } ?? rid.clone()
+    let version: Option<str> = rv.get_view("version").and_then { move v => v.as_str() }
+    let published_at: Option<str> = rv.get_view("publishedAt").and_then { move v => v.as_str() }
+    let changelog: Option<str> = rv.get_view("changelog").and_then { move v => v.as_str() }
+    let artifacts: Vec<NativeArtifact> = []
+    let artifact_ids: Set<str> = Set.new<str>()
+    if rv.get_view("artifacts") is .Some(aarr) && aarr.is_array() {
+        for i in 0u64..aarr.len() {
+            let .Some(av) = aarr.at_view(i) else { continue }
+            let artifact: NativeArtifact = parse_release_artifact(av, rid, base_url, source)?
+            artifact_ids.insert(artifact.id.clone())
+            artifacts.push(artifact)
+        }
+    }
+    let installation: Option<ComponentPlan> = match rv.get_view("installation") {
+        .Some(iv) => parse_installation_plan(iv, rid, artifact_ids)?,
+        .None => .None,
+    }
+    NativeRelease {
+        id: rid,
+        content_revision: content_rev,
+        version,
+        published_at,
+        changelog,
+        artifacts,
+        installation,
+    }
+}
+
+priv fn parse_listing_tags(item: view std.json.Value) -> Vec<str> {
+    let tags: Vec<str> = []
+    let .Some(tarr) = item.get_view("tags") else { return tags }
+    if !tarr.is_array() { return tags }
+    for j in 0u64..tarr.len() {
+        let tag_opt: Option<str> = tarr.at_view(j).and_then { move v => v.as_str() }
+        if tag_opt is .Some(t) {
+            tags.push(t)
+        }
+    }
+    tags
+}
+
+priv fn parse_listing_images(
+    item: view std.json.Value,
+    page_url: str,
+    source: SourceDescriptor,
+) -> Vec<str> {
+    let images: Vec<str> = []
+    let .Some(iarr) = item.get_view("images") else { return images }
+    if !iarr.is_array() { return images }
+    for j in 0u64..iarr.len() {
+        if j >= 4u64 { break }
+        let .Some(href) = iarr.at_view(j).and_then { move v => v.as_str() } else { continue }
+        let img_url: str = resolve_url(page_url, href)
+        if origin_allowed(img_url, source.media_origins.view_of()) {
+            images.push(img_url)
+        }
+    }
+    images
+}
+
+priv fn parse_listing_release(
+    item: view std.json.Value,
+    id: str,
+    page_url: str,
+    source: SourceDescriptor,
+) -> (Option<NativeRelease>, Option<str>) {
+    let .Some(rv) = item.get_view("release") else { return (.None, .None) }
+    let has_rel_url: bool = item.get_view("releaseUrl").and_then { move v => v.as_str() }.is_some()
+    if has_rel_url {
+        return (.None, .Some("listing $id declares both release and releaseUrl"))
+    }
+    match (try { parse_release_value(rv, page_url, source)? }) {
+        .Ok(r) => (.Some(r), .None),
+        .Err(e) => (.None, .Some(e.describe())),
+    }
+}
+
+priv fn parse_listing_history_url(
+    item: view std.json.Value,
+    id: str,
+    page_url: str,
+    source: SourceDescriptor,
+) -> Option<str> {
+    let raw_hist: Option<str> = item.get_view("releaseHistoryUrl").and_then { move v => v.as_str() }
+    if raw_hist is .Some(hu) {
+        let trimmed: str = hu.trim()
+        if !trimmed.is_empty() {
+            let resolved: str = resolve_url(page_url, trimmed)
+            return if origin_allowed(resolved, source.api_origins.view_of()) { .Some(resolved) } else { .None }
+        }
+    }
+    let .Some(tmpl) = source.release_history_url_template else { return .None }
+    if tmpl.trim().is_empty() { return .None }
+    let expanded: str = tmpl.replace("{id}", encode_segment(id))
+    let resolved: str = resolve_url(source.descriptor_url, expanded)
+    if origin_allowed(resolved, source.api_origins.view_of()) { .Some(resolved) } else { .None }
+}
+
+priv fn parse_native_listing_value(
+    source: SourceDescriptor,
+    page_url: str,
+    item: view std.json.Value,
+) -> NativeListing fails { ApiError } {
+    let .Some(id) = item.get_view("id").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "catalog item has no id" }
+    }
+    if id.trim().is_empty() {
+        fail .Parse { detail: "catalog item has empty id" }
+    }
+    let avail: str = item.get_view("availability").and_then { move v => v.as_str() } ?? "unavailable"
+    let title: str = item.get_view("title").and_then { move v => v.as_str() } ?? id.clone()
+    let tags: Vec<str> = parse_listing_tags(item)
+    let images: Vec<str> = parse_listing_images(item, page_url, source)
+    let (release, problem) = parse_listing_release(item, id, page_url, source)
+    let release_history_url: Option<str> = parse_listing_history_url(item, id, page_url, source)
+    let raw_detail: Option<str> = item.get_view("detailUrl").and_then { move v => v.as_str() }
+    let detail_url: Option<str> = match raw_detail {
+        .Some(du) if !du.trim().is_empty() => .Some(resolve_url(page_url, du.trim())),
+        _ => .None,
+    }
+    NativeListing {
+        id,
+        title,
+        available: avail == "available",
+        removed: avail == "removed",
+        nsfw: item.get_view("isNsfw").and_then { move v => v.as_bool() },
+        description: item.get_view("description").and_then { move v => v.as_str() },
+        description_format: item.get_view("descriptionFormat").and_then { move v => v.as_str() },
+        homepage_url: item.get_view("homepageUrl").and_then { move v => v.as_str() },
+        author: item.get_view("author").and_then { move v => v.as_str() },
+        hero: item.get_view("hero").and_then { move v => v.as_str() },
+        content_type: item.get_view("contentType").and_then { move v => v.as_str() },
+        tags,
+        images,
+        updated_at: item.get_view("updatedAt").and_then { move v => v.as_str() },
+        release,
+        release_history_url,
+        detail_url,
+        problem,
+    }
+}
+
+/// Parse one native static/API catalog page JSON into `(listings, next_url_or_cursor)`.
+pub fn parse_native_catalog_page(
+    source: SourceDescriptor,
+    page_url: str,
+    bytes: [u8],
+) -> (Vec<NativeListing>, Option<str>) fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid native catalog page JSON" },
+    }
+    let .Some(items_arr) = root.get_view("items") else {
+        fail .Parse { detail: "catalog page has no items array" }
+    }
+    if !items_arr.is_array() {
+        fail .Parse { detail: "catalog page items is not an array" }
+    }
+    let listings: Vec<NativeListing> = []
+    let seen_ids: Set<str> = Set.new<str>()
+    for i in 0u64..items_arr.len() {
+        let .Some(item) = items_arr.at_view(i) else { continue }
+        let listing = parse_native_listing_value(source, page_url, item)?
+        if !seen_ids.insert(listing.id.clone()) {
+            fail .Parse { detail: "catalog lists ${listing.id} twice" }
+        }
+        listings.push(listing)
+    }
+    let next_raw: Option<str> = root.get_view("nextUrl").and_then { move v => v.as_str() }
+    let next_url: Option<str> = match next_raw {
+        .Some(nu) => {
+            let trimmed: str = nu.trim()
+            if trimmed.is_empty() { .None } else { .Some(resolve_url(page_url, trimmed)) }
+        },
+        .None => .None,
+    }
+    (listings, next_url)
+}
+
+/// Client for native `dmm-source` (protocol 1.0) mod registries.
+@derive(Copy)
+pub struct NativeSourceClient {
+    pub allow_http: bool = false,
+}
+
+pub fn NativeSourceClient.new(allow_http: bool = false) -> NativeSourceClient {
+    NativeSourceClient { allow_http }
+}
+
+/// Fetch and validate a registry descriptor pinned to its own initial origin.
+pub fn NativeSourceClient.fetch_descriptor(
+    client: NativeSourceClient,
+    url: str,
+) -> SourceDescriptor needs { http.Client } fails { ApiError } {
+    let .Some(orig) = origin_of(url) else {
+        fail .Parse { detail: "the descriptor URL has no valid origin: $url" }
+    }
+    let reply: HttpReply = http_get_bounded(url, [], .Some([orig]), NATIVE_JSON_LIMIT, client.allow_http)?
+    parse_source_descriptor_bytes(url, reply.body.view_of())?
+}
+
+priv fn check_static_snapshot(body: [u8], mut snapshot: str) fails { ApiError } {
+    let p_root: std.json.Value = std.json.Value.parse_bytes(body) catch {
+        _ => fail .Parse { detail: "invalid native catalog page JSON" },
+    }
+    let page_snap: str = p_root.get_view("snapshotId").and_then { move v => v.as_str() } ?? ""
+    if page_snap.is_empty() { return }
+    if snapshot.is_empty() {
+        snapshot = page_snap
+        return
+    }
+    if snapshot != page_snap {
+        fail .Parse { detail: "the catalog pages describe different snapshots: $snapshot and $page_snap" }
+    }
+}
+
+priv fn fetch_listing_detail(
+    client: NativeSourceClient,
+    source: SourceDescriptor,
+    expected_id: str,
+    du: str,
+) -> Result<NativeListing, str> needs { http.Client } {
+    if !origin_allowed(du, source.api_origins.view_of()) {
+        return .Err("detail URL outside API origins: $du")
+    }
+    let dreply: HttpReply = match (try http_get_bounded(du, [], .Some(source.api_origins.clone()), NATIVE_JSON_LIMIT, client.allow_http)) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e.describe()),
+    }
+    let droot: std.json.Value = match (try std.json.Value.parse_bytes(dreply.body.view_of())) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("invalid detail JSON"),
+    }
+    let detail: NativeListing = match (try parse_native_listing_value(source, du, droot)) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e.describe()),
+    }
+    if detail.id != expected_id {
+        return .Err("detail id '${detail.id}' does not match '$expected_id'")
+    }
+    .Ok(detail)
+}
+
+/// Fetch all catalog pages declared by `source`, rejecting cycles, page overflow, and origin escapes.
+pub fn NativeSourceClient.fetch_catalog(
+    client: NativeSourceClient,
+    source: SourceDescriptor,
+) -> Vec<NativeListing> needs { http.Client } fails { ApiError } {
+    let start_url: str = match source.catalog {
+        .Static { index_url } => index_url.clone(),
+        .Api { list_url } => list_url.clone(),
+    }
+    let is_static: bool = source.catalog is .Static { .. }
+    let snapshot: str = ""
+    let listings: Vec<NativeListing> = []
+    let seen_pages: Set<str> = Set.new<str>()
+    let seen_ids: Set<str> = Set.new<str>()
+    let next: Option<str> = .Some(start_url)
+    loop () {
+        let .Some(page_url) = next else { break }
+        if !seen_pages.insert(page_url.clone()) {
+            fail .Parse { detail: "catalog cycles through the same page: $page_url" }
+        }
+        if seen_pages.len() > NATIVE_MAX_CATALOG_PAGES {
+            fail .Parse { detail: "catalog exceeds $NATIVE_MAX_CATALOG_PAGES pages" }
+        }
+        if !origin_allowed(page_url, source.api_origins.view_of()) {
+            fail .RedirectRefused { detail: "catalog page outside API origins: $page_url" }
+        }
+        let reply: HttpReply = http_get_bounded(
+            page_url,
+            [],
+            .Some(source.api_origins.clone()),
+            NATIVE_JSON_LIMIT,
+            client.allow_http,
+        )?
+        if is_static {
+            check_static_snapshot(reply.body.view_of(), mut snapshot)?
+        }
+        let (page_items, next_opt) = parse_native_catalog_page(source, page_url, reply.body.view_of())?
+        for i in 0u64..page_items.len() {
+            let item: NativeListing = page_items[i].clone()
+            if !seen_ids.insert(item.id.clone()) {
+                fail .Parse { detail: "catalog lists ${item.id} twice" }
+            }
+            if item.detail_url is .Some(du) {
+                match fetch_listing_detail(client, source, item.id, du) {
+                    .Ok(detail) => listings.push(detail),
+                    .Err(prob) => {
+                        item.problem = .Some(prob)
+                        listings.push(item)
+                    },
+                }
+            } else {
+                listings.push(item)
+            }
+        }
+        next = next_opt
+        continue()
+    }
+    listings
+}
+
+/// Resolve an artifact's direct or resolver-served download URL within declared origins.
+pub fn NativeSourceClient.resolve_artifact_url(
+    client: NativeSourceClient,
+    source: SourceDescriptor,
+    artifact: NativeArtifact,
+) -> str needs { http.Client } fails { ApiError } {
+    let .Some(resolver) = artifact.resolver_url else {
+        return artifact.url.clone()
+    }
+    let resolver_url: str = resolve_url(source.descriptor_url, resolver)
+    if !origin_allowed(resolver_url, source.api_origins.view_of()) {
+        fail .Parse { detail: "download resolver is outside API origins: $resolver_url" }
+    }
+    let reply: HttpReply = http_get_bounded(
+        resolver_url,
+        [],
+        .Some(source.api_origins.clone()),
+        NATIVE_JSON_LIMIT,
+        client.allow_http,
+    )?
+    let root: std.json.Value = std.json.Value.parse_bytes(reply.body.view_of()) catch {
+        _ => fail .Parse { detail: "invalid resolver JSON" },
+    }
+    let .Some(fresh) = root.get_view("url").and_then { move v => v.as_str() } else {
+        fail .Parse { detail: "the download resolver served no URL" }
+    }
+    let resolved: str = resolve_url(resolver_url, fresh)
+    if !origin_allowed(resolved, source.download_origins.view_of()) {
+        fail .Parse { detail: "resolved download is outside download origins: $resolved" }
+    }
+    resolved
+}
+
+/// Parse one native release history page into `(releases, next_url_or_cursor)`.
+pub fn parse_native_history_page(
+    source: SourceDescriptor,
+    first_url: str,
+    page_url: str,
+    bytes: [u8],
+) -> (Vec<NativeRelease>, Option<str>) fails { ApiError } {
+    let root: std.json.Value = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .Parse { detail: "invalid release history JSON" },
+    }
+    let releases: Vec<NativeRelease> = []
+    if root.get_view("items") is .Some(arr) && arr.is_array() {
+        for i in 0u64..arr.len() {
+            let .Some(rv) = arr.at_view(i) else { continue }
+            releases.push(parse_release_value(rv, page_url, source)?)
+        }
+    }
+    let next_url_raw: Option<str> = root.get_view("nextUrl").and_then { move v => v.as_str() }
+    let next_cursor_raw: Option<str> = root.get_view("nextCursor").and_then { move v => v.as_str() }
+    let next: Option<str> = match next_url_raw {
+        .Some(nu) if !nu.trim().is_empty() => .Some(resolve_url(page_url, nu.trim())),
+        _ => match next_cursor_raw {
+            .Some(cur) if !cur.trim().is_empty() => {
+                let sep: str = if first_url.contains("?") { "&" } else { "?" }
+                .Some("${first_url}${sep}cursor=${encode_segment(cur.trim())}")
+            },
+            _ => .None,
+        },
+    }
+    (releases, next)
+}

@@ -1,0 +1,430 @@
+namespace source2
+
+priv const KV3_MAGIC_V4: u32 = 0x4B563304u32
+priv const KV3_TRAILER: u32 = 0xFFEEDD00u32
+
+priv struct Kv3Ser {
+    pub string_map: Map<str, i32>
+    pub strings: Vec<str>
+    pub b1: Vec<u8>
+    pub b2: Vec<u8>
+    pub b4: Vec<u8>
+    pub b8: Vec<u8>
+    pub types: Vec<u8>
+    pub blobs: Vec<u8>
+    pub blob_lengths: Vec<i32>
+}
+
+priv fn kv3_ser_new() -> Kv3Ser {
+    let s: Kv3Ser = Kv3Ser {
+        string_map: Map.new(),
+        strings: [],
+        b1: [],
+        b2: [],
+        b4: [],
+        b8: [],
+        types: [],
+        blobs: [],
+        blob_lengths: [],
+    }
+    push_u32_le(mut s.b4, 0u32)
+    s
+}
+
+priv fn kv3_ser_string_id(mut ctx: Kv3Ser, s: str) -> i32 fails { DecodeError } {
+    if s.is_empty() { return -1 }
+    if ctx.string_map.lookup(s) is .Some(id) { return id }
+    let id: i32 = u64_to_i32_checked(ctx.strings.len())?
+    ctx.strings.push(s.clone())
+    ctx.string_map.insert(s.clone(), id)
+    id
+}
+
+priv fn kv3_align_pad(mut body: Vec<u8>, alignment: u64) {
+    let aligned: u64 = align_up(body.len(), alignment)
+    if aligned > body.len() {
+        push_zeros(mut body, aligned - body.len())
+    }
+}
+
+priv fn kv3_ser_write_encoded_type(mut ctx: Kv3Ser, datatype: u8, flag: u8) {
+    if flag == 0u8 {
+        ctx.types.push(datatype)
+    } else {
+        ctx.types.push(datatype | 0x80u8)
+        ctx.types.push(flag)
+    }
+}
+
+priv fn kv3_ser_finish(mut ctx: Kv3Ser, format: Kv3Format) -> Vec<u8> fails { DecodeError } {
+    let str_count: u32 = u64_to_i32_checked(ctx.strings.len())?.to_u32()
+    write_u32_le(mut ctx.b4, 0u64, str_count)
+
+    let body: Vec<u8> = Vec.with_capacity<u8>(ctx.b1.len() + ctx.b2.len() + ctx.b4.len() + ctx.b8.len() + ctx.types.len() + 64u64)
+    append_bytes(mut body, ctx.b1.view_of())
+    if !ctx.b2.is_empty() {
+        kv3_align_pad(mut body, 2u64)
+        append_bytes(mut body, ctx.b2.view_of())
+    }
+    if !ctx.b4.is_empty() {
+        kv3_align_pad(mut body, 4u64)
+        append_bytes(mut body, ctx.b4.view_of())
+    }
+    kv3_align_pad(mut body, 8u64)
+    if !ctx.b8.is_empty() {
+        append_bytes(mut body, ctx.b8.view_of())
+    }
+    let strings_start: u64 = body.len()
+    for i in 0..ctx.strings.len() {
+        let s: str = ctx.strings[i]
+        for j in 0..s.len() {
+            body.push(s.byte(j))
+        }
+        body.push(0u8)
+    }
+    append_bytes(mut body, ctx.types.view_of())
+    let count_types: u32 = u64_to_i32_checked(body.len() - strings_start)?.to_u32()
+
+    if ctx.blob_lengths.is_empty() {
+        push_u32_le(mut body, KV3_TRAILER)
+    } else {
+        for i in 0..ctx.blob_lengths.len() {
+            push_i32_le(mut body, ctx.blob_lengths[i])
+        }
+        push_u32_le(mut body, KV3_TRAILER)
+    }
+
+    let data_size: u32 = u64_to_i32_checked(body.len())?.to_u32()
+    let out: Vec<u8> = Vec.with_capacity<u8>(72u64 + body.len() + ctx.blobs.len() + 4u64)
+    push_u32_le(mut out, KV3_MAGIC_V4)
+    for i in 0..16 {
+        out.push(format.bytes[i])
+    }
+    push_u32_le(mut out, 0u32)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, u64_to_i32_checked(ctx.b1.len())?.to_u32())
+    push_u32_le(mut out, u64_to_i32_checked(ctx.b4.len() / 4u64)?.to_u32())
+    push_u32_le(mut out, u64_to_i32_checked(ctx.b8.len() / 8u64)?.to_u32())
+    push_u32_le(mut out, count_types)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, data_size)
+    push_u32_le(mut out, data_size)
+    push_u32_le(mut out, u64_to_i32_checked(ctx.blob_lengths.len())?.to_u32())
+    push_u32_le(mut out, u64_to_i32_checked(ctx.blobs.len())?.to_u32())
+    push_u32_le(mut out, u64_to_i32_checked(ctx.b2.len() / 2u64)?.to_u32())
+    push_u32_le(mut out, 0u32)
+    append_bytes(mut out, body.view_of())
+    if !ctx.blob_lengths.is_empty() {
+        append_bytes(mut out, ctx.blobs.view_of())
+        push_u32_le(mut out, KV3_TRAILER)
+    }
+    out
+}
+
+priv fn kv3_write_value(value: Kv3Value, mut ctx: Kv3Ser) fails { DecodeError } {
+    match value {
+        .Bool(b) => ctx.types.push(if b { NODE_BOOLEAN_TRUE } else { NODE_BOOLEAN_FALSE }),
+        .Int(i) => {
+            if i == 0 {
+                ctx.types.push(NODE_INT64_ZERO)
+            } else if i == 1 {
+                ctx.types.push(NODE_INT64_ONE)
+            } else {
+                ctx.types.push(NODE_INT64)
+                push_i64_le(mut ctx.b8, i)
+            }
+        },
+        .UInt(u) => {
+            ctx.types.push(NODE_UINT64)
+            push_u64_le(mut ctx.b8, u)
+        },
+        .Double(d) => {
+            if d == 0.0 {
+                ctx.types.push(NODE_DOUBLE_ZERO)
+            } else if d == 1.0 {
+                ctx.types.push(NODE_DOUBLE_ONE)
+            } else {
+                ctx.types.push(NODE_DOUBLE)
+                push_u64_le(mut ctx.b8, std.f64.to_bits(d))
+            }
+        },
+        .Null => ctx.types.push(NODE_NULL),
+        .String(s) => {
+            ctx.types.push(NODE_STRING)
+            let id: i32 = kv3_ser_string_id(mut ctx, s)?
+            push_i32_le(mut ctx.b4, id)
+        },
+        .Binary(bytes) => {
+            ctx.types.push(NODE_BINARY_BLOB)
+            ctx.blob_lengths.push(u64_to_i32_checked(bytes.len())?)
+            append_bytes(mut ctx.blobs, bytes.view_of())
+        },
+        .Array(items) => {
+            ctx.types.push(NODE_ARRAY)
+            push_u32_le(mut ctx.b4, u64_to_i32_checked(items.len())?.to_u32())
+            for i in 0..items.len() {
+                kv3_write_value(items[i], mut ctx)?
+            }
+        },
+        .Object(pairs) => {
+            ctx.types.push(NODE_OBJECT)
+            push_u32_le(mut ctx.b4, u64_to_i32_checked(pairs.len())?.to_u32())
+            for i in 0..pairs.len() {
+                let id: i32 = kv3_ser_string_id(mut ctx, pairs[i].key)?
+                push_i32_le(mut ctx.b4, id)
+                kv3_write_value(pairs[i].value, mut ctx)?
+            }
+        },
+    }
+}
+
+priv fn kv3_compat_int(v: i64, preferred: u8) -> u8 {
+    match preferred {
+        NODE_INT64_ZERO => if v == 0 { NODE_INT64_ZERO } else { NODE_INT64 },
+        NODE_INT64_ONE => if v == 1 { NODE_INT64_ONE } else { NODE_INT64 },
+        NODE_INT8 => if v >= -128 && v <= 127 { NODE_INT8 } else { NODE_INT64 },
+        NODE_INT32_AS_BYTE => if v >= 0 && v <= 255 { NODE_INT32_AS_BYTE } else { NODE_INT64 },
+        NODE_INT16 => if v >= -32768 && v <= 32767 { NODE_INT16 } else { NODE_INT64 },
+        NODE_INT32 => if v >= -2147483648 && v <= 2147483647 { NODE_INT32 } else { NODE_INT64 },
+        _ => NODE_INT64,
+    }
+}
+
+priv fn kv3_compat_uint(v: u64, preferred: u8) -> u8 {
+    match preferred {
+        NODE_UINT32_ZERO => if v == 0u64 { NODE_UINT32_ZERO } else { NODE_UINT64 },
+        NODE_UINT32_ONE => if v == 1u64 { NODE_UINT32_ONE } else { NODE_UINT64 },
+        NODE_UINT16 => if v <= 65535u64 { NODE_UINT16 } else { NODE_UINT64 },
+        NODE_UINT32 => if v <= 4294967295u64 { NODE_UINT32 } else { NODE_UINT64 },
+        _ => NODE_UINT64,
+    }
+}
+
+priv fn kv3_compat_double(v: f64, preferred: u8) -> u8 {
+    match preferred {
+        NODE_DOUBLE_ZERO => if v == 0.0 { NODE_DOUBLE_ZERO } else { NODE_DOUBLE },
+        NODE_DOUBLE_ONE => if v == 1.0 { NODE_DOUBLE_ONE } else { NODE_DOUBLE },
+        NODE_FLOAT => NODE_FLOAT,
+        _ => NODE_DOUBLE,
+    }
+}
+
+priv fn kv3_compat_array(preferred: u8) -> u8 {
+    match preferred {
+        NODE_ARRAY => preferred,
+        NODE_ARRAY_TYPED => preferred,
+        NODE_ARRAY_TYPE_BYTE_LENGTH => preferred,
+        NODE_ARRAY_TYPE_AUXILIARY_BUFFER => preferred,
+        _ => NODE_ARRAY,
+    }
+}
+
+priv fn kv3_compatible_datatype(value: Kv3Value, preferred: u8) -> u8 {
+    match value {
+        .Null => NODE_NULL,
+        .Bool(b) => if preferred == NODE_BOOLEAN { NODE_BOOLEAN } else if b { NODE_BOOLEAN_TRUE } else { NODE_BOOLEAN_FALSE },
+        .Int(v) => kv3_compat_int(v, preferred),
+        .UInt(v) => kv3_compat_uint(v, preferred),
+        .Double(v) => kv3_compat_double(v, preferred),
+        .String(_) => NODE_STRING,
+        .Binary(_) => NODE_BINARY_BLOB,
+        .Array(_) => kv3_compat_array(preferred),
+        .Object(_) => NODE_OBJECT,
+    }
+}
+
+priv fn kv3_preserved_datatype(value: Kv3Value, preferred: u8) -> u8 {
+    match value {
+        .UInt(u) => {
+            if (u == 0u64 && preferred == NODE_UINT32_ZERO) || (u == 1u64 && preferred == NODE_UINT32_ONE) {
+                NODE_UINT32
+            } else {
+                kv3_compatible_datatype(value, preferred)
+            }
+        },
+        .Array(items) => {
+            if items.is_empty() && (preferred == NODE_ARRAY_TYPED || preferred == NODE_ARRAY_TYPE_BYTE_LENGTH || preferred == NODE_ARRAY_TYPE_AUXILIARY_BUFFER) {
+                NODE_ARRAY
+            } else if preferred == NODE_ARRAY_TYPE_AUXILIARY_BUFFER && !items.is_empty() {
+                NODE_ARRAY_TYPED
+            } else if preferred == NODE_ARRAY_TYPE_BYTE_LENGTH && items.len() > 255u64 {
+                NODE_ARRAY_TYPED
+            } else {
+                kv3_compatible_datatype(value, preferred)
+            }
+        },
+        _ => kv3_compatible_datatype(value, preferred),
+    }
+}
+
+priv fn kv3_write_int_data(value: Kv3Value, datatype: u8, mut ctx: Kv3Ser) fails { DecodeError } {
+    let .Int(i) = value else { fail .Kv3("value does not match preserved KV3 encoding") }
+    match datatype {
+        NODE_INT64_ZERO => (),
+        NODE_INT64_ONE => (),
+        NODE_INT8 => {
+            if i < -128 || i > 127 { fail .Kv3("preserved INT8 value is out of range") }
+            ctx.b1.push(i.to_i8().to_u8())
+        },
+        NODE_INT32_AS_BYTE => {
+            if i < 0 || i > 255 { fail .Kv3("preserved INT32_AS_BYTE value is out of range") }
+            ctx.b1.push(i.to_u8())
+        },
+        NODE_INT16 => {
+            if i < -32768 || i > 32767 { fail .Kv3("preserved INT16 value is out of range") }
+            push_u16_le(mut ctx.b2, i.to_i16().to_u16())
+        },
+        NODE_INT32 => {
+            if i < -2147483648 || i > 2147483647 { fail .Kv3("preserved INT32 value is out of range") }
+            push_i32_le(mut ctx.b4, i.to_i32())
+        },
+        _ => push_i64_le(mut ctx.b8, i),
+    }
+}
+
+priv fn kv3_write_uint_data(value: Kv3Value, datatype: u8, mut ctx: Kv3Ser) fails { DecodeError } {
+    let .UInt(u) = value else { fail .Kv3("value does not match preserved KV3 encoding") }
+    match datatype {
+        NODE_UINT32_ZERO => (),
+        NODE_UINT32_ONE => (),
+        NODE_UINT16 => {
+            if u > 65535u64 { fail .Kv3("preserved UINT16 value is out of range") }
+            push_u16_le(mut ctx.b2, u.to_u16())
+        },
+        NODE_UINT32 => {
+            if u > 4294967295u64 { fail .Kv3("preserved UINT32 value is out of range") }
+            push_u32_le(mut ctx.b4, u.to_u32())
+        },
+        _ => push_u64_le(mut ctx.b8, u),
+    }
+}
+
+priv fn kv3_write_float_data(value: Kv3Value, datatype: u8, mut ctx: Kv3Ser) fails { DecodeError } {
+    let .Double(d) = value else { fail .Kv3("value does not match preserved KV3 encoding") }
+    match datatype {
+        NODE_DOUBLE_ZERO => (),
+        NODE_DOUBLE_ONE => (),
+        NODE_FLOAT => push_u32_le(mut ctx.b4, std.f32.to_bits(d.to_f32())),
+        _ => push_u64_le(mut ctx.b8, std.f64.to_bits(d)),
+    }
+}
+
+priv fn kv3_write_array_data(value: Kv3Value, encoding: Kv3Encoding, mut ctx: Kv3Ser) fails { DecodeError } {
+    let .Array(items) = value else { fail .Kv3("value does not match preserved KV3 encoding") }
+    let .Array(encs) = encoding.children else { fail .Kv3("array encoding metadata is missing") }
+    if encs.len() != items.len() { fail .Kv3("array encoding metadata length mismatch") }
+    push_u32_le(mut ctx.b4, u64_to_i32_checked(items.len())?.to_u32())
+    for i in 0..items.len() {
+        kv3_write_value_preserving(items[i], encs[i], mut ctx)?
+    }
+}
+
+priv fn kv3_write_typed_array_data(value: Kv3Value, encoding: Kv3Encoding, datatype: u8, mut ctx: Kv3Ser) fails { DecodeError } {
+    let .Array(items) = value else { fail .Kv3("value does not match preserved KV3 encoding") }
+    let .Array(encs) = encoding.children else { fail .Kv3("array encoding metadata is missing") }
+    if encs.len() != items.len() { fail .Kv3("array encoding metadata length mismatch") }
+    if items.is_empty() { fail .Kv3("typed array has no item encoding") }
+    if datatype == NODE_ARRAY_TYPE_BYTE_LENGTH {
+        if items.len() > 255u64 { fail .Kv3("byte-length array is too large") }
+        ctx.b1.push(items.len().to_u8())
+    } else {
+        push_u32_le(mut ctx.b4, u64_to_i32_checked(items.len())?.to_u32())
+    }
+    let item_dt: u8 = kv3_preserved_datatype(items[0u64], encs[0u64].datatype)
+    let item_flag: u8 = encs[0u64].flag
+    kv3_ser_write_encoded_type(mut ctx, item_dt, item_flag)
+    for i in 0..items.len() {
+        let actual_dt: u8 = kv3_preserved_datatype(items[i], encs[i].datatype)
+        if actual_dt != item_dt || encs[i].flag != item_flag {
+            fail .Kv3("typed array contains incompatible item encodings")
+        }
+        kv3_write_value_data(items[i], encs[i], actual_dt, mut ctx)?
+    }
+}
+
+priv fn kv3_find_enc_field(encs: [Kv3EncPair], key: str) -> Option<u64> {
+    for j in 0..encs.len() {
+        if encs[j].key == key { return .Some(j) }
+    }
+    .None
+}
+
+priv fn kv3_write_object_data(value: Kv3Value, encoding: Kv3Encoding, mut ctx: Kv3Ser) fails { DecodeError } {
+    let .Object(fields) = value else { fail .Kv3("value does not match preserved KV3 encoding") }
+    let .Object(encs) = encoding.children else { fail .Kv3("object encoding metadata is missing") }
+    push_u32_le(mut ctx.b4, u64_to_i32_checked(fields.len())?.to_u32())
+    for i in 0..fields.len() {
+        let key: str = fields[i].key
+        let id: i32 = kv3_ser_string_id(mut ctx, key)?
+        push_i32_le(mut ctx.b4, id)
+        let .Some(j) = kv3_find_enc_field(encs.view_of(), key) else {
+            fail .Kv3("object field encoding metadata is missing")
+        }
+        kv3_write_value_preserving(fields[i].value, encs[j].encoding, mut ctx)?
+    }
+}
+
+priv fn kv3_write_value_data(value: Kv3Value, encoding: Kv3Encoding, datatype: u8, mut ctx: Kv3Ser) fails { DecodeError } {
+    match datatype {
+        NODE_NULL => if !(value is .Null) { fail .Kv3("value does not match preserved KV3 encoding") },
+        NODE_BOOLEAN_TRUE => if !(value is .Bool(_)) { fail .Kv3("value does not match preserved KV3 encoding") },
+        NODE_BOOLEAN_FALSE => if !(value is .Bool(_)) { fail .Kv3("value does not match preserved KV3 encoding") },
+        NODE_BOOLEAN => {
+            let .Bool(b) = value else { fail .Kv3("value does not match preserved KV3 encoding") }
+            ctx.b1.push(if b { 1u8 } else { 0u8 })
+        },
+        NODE_INT64_ZERO => kv3_write_int_data(value, datatype, mut ctx)?,
+        NODE_INT64_ONE => kv3_write_int_data(value, datatype, mut ctx)?,
+        NODE_INT8 => kv3_write_int_data(value, datatype, mut ctx)?,
+        NODE_INT32_AS_BYTE => kv3_write_int_data(value, datatype, mut ctx)?,
+        NODE_INT16 => kv3_write_int_data(value, datatype, mut ctx)?,
+        NODE_INT32 => kv3_write_int_data(value, datatype, mut ctx)?,
+        NODE_INT64 => kv3_write_int_data(value, datatype, mut ctx)?,
+        NODE_UINT32_ZERO => kv3_write_uint_data(value, datatype, mut ctx)?,
+        NODE_UINT32_ONE => kv3_write_uint_data(value, datatype, mut ctx)?,
+        NODE_UINT16 => kv3_write_uint_data(value, datatype, mut ctx)?,
+        NODE_UINT32 => kv3_write_uint_data(value, datatype, mut ctx)?,
+        NODE_UINT64 => kv3_write_uint_data(value, datatype, mut ctx)?,
+        NODE_DOUBLE_ZERO => kv3_write_float_data(value, datatype, mut ctx)?,
+        NODE_DOUBLE_ONE => kv3_write_float_data(value, datatype, mut ctx)?,
+        NODE_FLOAT => kv3_write_float_data(value, datatype, mut ctx)?,
+        NODE_DOUBLE => kv3_write_float_data(value, datatype, mut ctx)?,
+        NODE_STRING => {
+            let .String(s) = value else { fail .Kv3("value does not match preserved KV3 encoding") }
+            push_i32_le(mut ctx.b4, kv3_ser_string_id(mut ctx, s)?)
+        },
+        NODE_BINARY_BLOB => {
+            let .Binary(bytes) = value else { fail .Kv3("value does not match preserved KV3 encoding") }
+            ctx.blob_lengths.push(u64_to_i32_checked(bytes.len())?)
+            append_bytes(mut ctx.blobs, bytes.view_of())
+        },
+        NODE_ARRAY => kv3_write_array_data(value, encoding, mut ctx)?,
+        NODE_ARRAY_TYPED => kv3_write_typed_array_data(value, encoding, datatype, mut ctx)?,
+        NODE_ARRAY_TYPE_BYTE_LENGTH => kv3_write_typed_array_data(value, encoding, datatype, mut ctx)?,
+        NODE_OBJECT => kv3_write_object_data(value, encoding, mut ctx)?,
+        _ => fail .Kv3("value does not match preserved KV3 encoding"),
+    }
+}
+
+priv fn kv3_write_value_preserving(value: Kv3Value, encoding: Kv3Encoding, mut ctx: Kv3Ser) fails { DecodeError } {
+    let dt: u8 = kv3_preserved_datatype(value, encoding.datatype)
+    kv3_ser_write_encoded_type(mut ctx, dt, encoding.flag)
+    kv3_write_value_data(value, encoding, dt, mut ctx)?
+}
+
+/// Encode a `Kv3Value` tree into an uncompressed binary KV3 v4 DATA payload.
+pub fn kv3_encode(value: Kv3Value, format: Kv3Format) -> Vec<u8> fails { DecodeError } {
+    let ctx: Kv3Ser = kv3_ser_new()
+    kv3_write_value(value, mut ctx)?
+    kv3_ser_finish(mut ctx, format)?
+}
+
+/// Encode a `Kv3Value` tree while retaining flags, numeric widths, and typed arrays.
+pub fn kv3_encode_preserving(value: Kv3Value, encoding: Kv3Encoding, format: Kv3Format) -> Vec<u8> fails { DecodeError } {
+    let ctx: Kv3Ser = kv3_ser_new()
+    kv3_write_value_preserving(value, encoding, mut ctx)?
+    kv3_ser_finish(mut ctx, format)?
+}
+

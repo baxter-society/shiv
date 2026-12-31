@@ -1,0 +1,113 @@
+/// Live upstream API contract checks against Deadlock Mods API v2 and the
+/// CompLock GitHub Pages mirror. Named without `test` so offline `blood test`
+/// discovery skips it; run manually or daily via `just api-contract`.
+namespace shiv_api
+
+test "live /v2/mods catalog parses >= 1000 mods and >= 98% of raw rows" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+        http.DnsLookup,
+        http.HostLookup.Cached(DNS_CACHE_TTL_NS),
+        http.Client.Reactor(shiv_http_reactor_config(false)),
+    } {
+        let reply: HttpReply = http_get_bounded(
+            "$DMM_API_DEFAULT_BASE/v2/mods",
+            [HeaderPair { name: "User-Agent", value: DEFAULT_USER_AGENT }],
+            .None,
+            64u64 * 1024u64 * 1024u64,
+            false,
+        )?
+        assert reply.status == 200u16
+        let root: std.json.Value = std.json.Value.parse_bytes(reply.body.view_of()) catch {
+            _ => fail ApiError.Parse { detail: "invalid JSON array response" },
+        }
+        assert root.is_array()
+        let raw_rows: u64 = root.len()
+        let mods: Vec<ModDto> = parse_catalog_bytes(reply.body.view_of())?
+        assert mods.len() >= 1000u64
+        assert mods.len() * 100u64 >= raw_rows * 98u64
+    }
+}
+
+test "live /v2/mods/{id}/downloads returns http(s) URLs" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+        http.DnsLookup,
+        http.HostLookup.Cached(DNS_CACHE_TTL_NS),
+        http.Client.Reactor(shiv_http_reactor_config(false)),
+    } {
+        let client: Client = Client.default()
+        let mods: Vec<ModDto> = client.list_mods()?
+        let checked: u64 = 0u64
+        let with_files: u64 = 0u64
+        for m in mods {
+            if !m.downloadable { continue }
+            if checked >= 5u64 { break }
+            let files: Vec<DownloadFile> = client.downloads(m.remote_id)?
+            for f in files {
+                assert f.url.starts_with("http://") || f.url.starts_with("https://")
+            }
+            if !files.is_empty() {
+                with_files += 1u64
+            }
+            checked += 1u64
+        }
+        assert with_files > 0u64
+    }
+}
+
+test "live CompLock mirror serves valid pack-data.json and enhanced.json" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+        http.DnsLookup,
+        http.HostLookup.Cached(DNS_CACHE_TTL_NS),
+        http.Client.Reactor(shiv_http_reactor_config(false)),
+    } {
+        let urls: [str; 2] = [
+            "https://baxter-society.github.io/complock/pack-data.json",
+            "https://baxter-society.github.io/complock/enhanced.json",
+        ]
+        let req_keys: [[str; 3]; 2] = [
+            ["game", "option", "gameinfo"],
+            ["game", "hud", "enhancements"],
+        ]
+        for i in 0u64..urls.len() {
+            let reply: HttpReply = http_get_bounded(
+                urls[i],
+                [HeaderPair { name: "User-Agent", value: DEFAULT_USER_AGENT }],
+                .Some([COMPLOCK_MIRROR_ORIGIN]),
+                16u64 * 1024u64 * 1024u64,
+                false,
+            )?
+            assert reply.status == 200u16
+            let root: std.json.Value = std.json.Value.parse_bytes(reply.body.view_of()) catch {
+                _ => fail ApiError.Parse { detail: "invalid JSON from ${urls[i]}" },
+            }
+            assert root.is_object()
+            for k in 0u64..3u64 {
+                assert root.get_view(req_keys[i][k]).is_some()
+            }
+        }
+    }
+}

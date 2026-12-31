@@ -1,0 +1,367 @@
+/// Extra static guardrails for `shiv`: isolated host side-effects (Guard 12)
+/// and `bandage` suppression / config hygiene (Guard 13).
+namespace shiv_tool
+
+priv const HOST_OPENER_NEEDLES: [str; 12] = [
+    "launch_deadlock(",
+    "open_folder(",
+    "open_system_link(",
+    "open_url(",
+    "open_files(",
+    "pick_folder(",
+    "save_file(",
+    "clipboard_read(",
+    "clipboard_write(",
+    "register_uri_handler(",
+    "unregister_uri_handler(",
+    "launch_updated_exe(",
+]
+
+priv fn has_opener_call(code: str, needle: str) -> bool {
+    let cursor: u64 = 0u64
+    loop {
+        let pos = match (try code.find_from(needle, cursor)) {
+            .Ok(p) => p
+            .Err(_) => return false
+        }
+        if pos == 0u64 || !is_word_byte(code.byte(pos - 1u64)) {
+            return true
+        }
+        cursor = pos + 1u64
+    }
+}
+
+priv fn find_host_opener_call(code: str) -> Option<str> {
+    for i in 0u64..HOST_OPENER_NEEDLES.len() {
+        if has_opener_call(code, HOST_OPENER_NEEDLES[i]) {
+            return .Some(HOST_OPENER_NEEDLES[i])
+        }
+    }
+    .None
+}
+
+priv fn scan_isolated_openers_file(rel: str, text: str, mut errors: Vec<str>) {
+    let spans = extract_fn_spans(text)
+    for span in spans {
+        let has_isolated = for pair in span.lines {
+            let (_, line) = pair
+            let code = strip_comments_and_strings(line)
+            if code.contains("ctx.isolated") {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_isolated { continue }
+        for pair in span.lines {
+            let (lineno, line) = pair
+            let code = strip_comments_and_strings(line)
+            if find_host_opener_call(code) is .Some(needle) {
+                errors.push("$rel:$lineno: host side-effect `$needle` in `${span.name}` requires a `ctx.isolated` guard")
+            }
+        }
+    }
+}
+
+/// Guard 12: Require every worker function calling a host launcher, opener, picker,
+/// clipboard, URI handler, or self-restart API to guard it with `ctx.isolated`.
+pub fn check_isolated_host_openers(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let io_rel = "blood/shiv_ui/worker_io.blood"
+    if read_text_opt(join_path(root, io_rel)) is .Some(text) {
+        scan_isolated_openers_file(io_rel, text, mut errors)
+    }
+    let workers_dir = join_path(root, "blood/shiv_ui/workers")
+    if !is_dir(workers_dir) { return errors }
+    let blood_exts: [str; 1] = [".blood"]
+    let files: Vec<str> = []
+    collect_files_rec_exts(workers_dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+    for path in files {
+        let rel = std.path.relative(root, path)
+        let text = read_text_opt(path) ?? continue
+        scan_isolated_openers_file(rel, text, mut errors)
+    }
+    errors
+}
+
+priv fn parse_complexity_max(val_str: str) -> Option<u64> {
+    let t = val_str.trim()
+    (try std.num.parse_u64(t)).ok()
+}
+
+priv fn check_bandage_toml(root: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let rel = "bandage.toml"
+    let text = match read_text_opt(join_path(root, rel)) {
+        .Some(t) => t
+        .None => return
+    }
+    let lines = text.lines()
+    let in_complexity = false
+    for i in 0u64..lines.len() {
+        let lineno = i + 1u64
+        let t = strip_line_comment_keep_strings(lines[i]).trim()
+        if t.is_empty() { continue }
+        if t.starts_with("[") {
+            in_complexity = t == "[complexity]"
+            continue
+        }
+        if t.contains("= \"off\"") || t.contains("=\"off\"") {
+            errors.push("$rel:$lineno: disabling bandage rules with `\"off\"` is forbidden")
+        }
+        if t.starts_with("public_packages") {
+            errors.push("$rel:$lineno: `public_packages` overrides are forbidden in bandage.toml")
+        }
+        if in_complexity && t.starts_with("max") {
+            if (try t.find("=")).ok() is .Some(eq) {
+                if parse_complexity_max(t[(eq + 1u64)..t.len()]) is .Some(n) && n > 25u64 {
+                    errors.push("$rel:$lineno: `[complexity] max` ($n) exceeds the 25 limit")
+                }
+            }
+        }
+    }
+}
+
+priv fn scan_bandage_ignore_file(rel: str, text: str, marker: str, mut errors: Vec<str>) {
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let lineno = i + 1u64
+        if line.contains("//") && line.contains(marker) {
+            errors.push("$rel:$lineno: inline `$marker` suppression is forbidden")
+        }
+    }
+}
+
+/// Guard 13: Ban inline `bandage` ignore comments and rule/cap weakening in `bandage.toml`.
+pub fn check_bandage_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    check_bandage_toml(root, mut errors)
+    let blood_dir = join_path(root, "blood")
+    if !is_dir(blood_dir) { return errors }
+    let marker = "bandage-"
+    marker.push("ignore")
+    let blood_exts: [str; 1] = [".blood"]
+    let files: Vec<str> = []
+    collect_files_rec_exts(blood_dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+    for path in files {
+        let rel = std.path.relative(root, path)
+        if rel == "blood/shiv_tool/shiv_tool_tests.blood" { continue }
+        let text = read_text_opt(path) ?? continue
+        scan_bandage_ignore_file(rel, text, marker, mut errors)
+    }
+    errors
+}
+
+priv fn scan_forbidden_needle(rel: str, text: str, needle: str, reason: str, mut errors: Vec<str>) {
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let code = strip_line_comment_keep_strings(lines[i])
+        if code.contains(needle) {
+            let lineno = i + 1u64
+            errors.push("$rel:$lineno: $reason")
+        }
+    }
+}
+
+priv fn check_complock_deadlockconfig(root: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let view_rel = "blood/shiv_ui/complock_view.blood"
+    if read_text_opt(join_path(root, view_rel)) is .Some(text) {
+        scan_forbidden_needle(view_rel, text, "deadlockconfig.com", "`deadlockconfig.com` forbidden in CompLock view; use `COMPLOCK_MIRROR_SITE`", mut errors)
+    }
+    let state_rel = "blood/shiv_ui/complock_state.blood"
+    if read_text_opt(join_path(root, state_rel)) is .Some(text) {
+        scan_forbidden_needle(state_rel, text, "deadlockconfig.com/", "`deadlockconfig.com/` endpoint URL forbidden; use `COMPLOCK_MIRROR_SITE`", mut errors)
+    }
+    let dir = join_path(root, "blood/shiv_ui/complock")
+    if !is_dir(dir) { return }
+    let blood_exts: [str; 1] = [".blood"]
+    let files: Vec<str> = []
+    collect_files_rec_exts(dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+    for path in files {
+        let rel = std.path.relative(root, path)
+        let text = read_text_opt(path) ?? continue
+        scan_forbidden_needle(rel, text, "deadlockconfig.com", "`deadlockconfig.com` forbidden in CompLock module; use `COMPLOCK_MIRROR_SITE`", mut errors)
+    }
+}
+
+priv fn check_complock_revision_tracking(root: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let rel = "blood/shiv_ui/workers/studios.blood"
+    let text = match read_text_opt(join_path(root, rel)) {
+        .Some(t) => t
+        .None => return
+    }
+    let spans = extract_fn_spans(text)
+    for span in spans {
+        let has_unpack = false
+        let has_revision = false
+        let unpack_line: u64 = 0u64
+        for pair in span.lines {
+            let (lineno, line) = pair
+            let code = strip_comments_and_strings(line)
+            if code.contains("complock_unpack_pak(") {
+                has_unpack = true
+                if unpack_line == 0u64 { unpack_line = lineno }
+            }
+            if code.contains("complock_revision(") {
+                has_revision = true
+            }
+        }
+        if has_unpack && !has_revision {
+            errors.push("$rel:$unpack_line: `${span.name}` unpacks CompLock pak without recording `complock_revision(...)`")
+        }
+    }
+}
+
+/// Guard 14: Ban `deadlockconfig.com` builder/download endpoints in CompLock UI modules
+/// and require `complock_revision(...)` whenever `studios.blood` unpacks a CompLock pak.
+pub fn check_complock_invariants(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    check_complock_deadlockconfig(root, mut errors)
+    check_complock_revision_tracking(root, mut errors)
+    errors
+}
+
+/// Guard 15: Verify every `*test*.blood` file in the 10 workspace packages is listed in `flake.nix`.
+pub fn check_flake_test_sync(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let flake_rel = "flake.nix"
+    let flake_text = match read_text_opt(join_path(root, flake_rel)) {
+        .Some(t) => t
+        .None => return []
+    }
+    let errors: Vec<str> = []
+    let pkgs: [str; 10] = [
+        "kv_parser", "vpk_parser", "source2",
+        "shiv_platform", "shiv_api", "shiv_core",
+        "shiv_repair", "shiv_app", "shiv_ui", "shiv_tool",
+    ]
+    let blood_exts: [str; 1] = [".blood"]
+    for i in 0u64..pkgs.len() {
+        let dir = join_path(root, "blood/${pkgs[i]}")
+        if !is_dir(dir) { continue }
+        let files: Vec<str> = []
+        collect_files_rec_exts(dir, blood_exts, SKIP_SCAN_DIRS, mut files)
+        for path in files {
+            let base = (try std.path.file_name(path)).ok() ?? ""
+            if !base.contains("test") { continue }
+            let rel = std.path.relative(root, path)
+            if !flake_text.contains("\"$rel\"") {
+                errors.push("$flake_rel: test file `$rel` is missing from `testFiles`")
+            }
+        }
+    }
+    errors
+}
+
+priv fn scan_stale_renderer_dir(root: str, dir_rel: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let dir = join_path(root, dir_rel)
+    if !is_dir(dir) { return }
+    let entries = list_sorted_dir(dir)
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".blood") { continue }
+        let path = join_path(dir, entry.name)
+        let rel = std.path.relative(root, path)
+        let text = read_text_opt(path) ?? continue
+        scan_forbidden_needle(rel, text, "Rune wgpu", "stale `Rune wgpu` string forbidden; use `EGL 1.5 / GLES 3.0`", mut errors)
+        scan_forbidden_needle(rel, text, "wgpu-native", "stale `wgpu-native` string forbidden; use `EGL 1.5 / GLES 3.0`", mut errors)
+    }
+}
+
+/// Guard 16: Ban stale `Rune wgpu` and `wgpu-native` strings in `blood/shiv_ui/*.blood` and `i18n/*.blood`.
+pub fn check_no_stale_renderer_strings(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    scan_stale_renderer_dir(root, "blood/shiv_ui", mut errors)
+    scan_stale_renderer_dir(root, "blood/shiv_ui/i18n", mut errors)
+    errors
+}
+
+priv fn file_is_non_empty(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => !bytes.is_empty()
+        .Err(_) => false
+    }
+}
+
+priv fn check_ui_ico_parity(root: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let pkg_rel = "packaging/windows/shiv.ico"
+    let pkg_bytes = match (try std.sys.Fs.read(join_path(root, pkg_rel))) {
+        .Ok(b) => b
+        .Err(_) => return
+    }
+    if pkg_bytes.is_empty() { return }
+    let ui_rel = "blood/shiv_ui/assets/shiv.ico"
+    match (try std.sys.Fs.read(join_path(root, ui_rel))) {
+        .Ok(ui_bytes) => {
+            if ui_bytes != pkg_bytes {
+                errors.push("$ui_rel: out of sync with $pkg_rel")
+            }
+        }
+        .Err(_) => errors.push("$ui_rel: missing Windows app icon (copy from $pkg_rel)")
+    }
+}
+
+/// Guard 17: Verify winning Throwing Knife SVG icon parity across `style/svg/`, `site/public/assets/`,
+/// packaging icons when `style/svg/shiv-icon.svg` is present, and `blood/shiv_ui/assets/shiv.ico`
+/// byte parity with `packaging/windows/shiv.ico`.
+pub fn check_brand_icon_parity(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    check_ui_ico_parity(root, mut errors)
+    let style_rel = "style/svg/shiv-icon.svg"
+    let style_svg = match read_text_opt(join_path(root, style_rel)) {
+        .Some(t) => t
+        .None => return errors
+    }
+    if style_svg.contains("mask id=\"bands\"") {
+        errors.push("$style_rel: legacy dagger icon (`mask id=\"bands\"`) forbidden; use Throwing Knife SVG")
+    }
+    let site_rel = "site/public/assets/shiv-icon.svg"
+    if read_text_opt(join_path(root, site_rel)) is .Some(site_svg) {
+        if site_svg != style_svg {
+            errors.push("$site_rel: out of sync with $style_rel")
+        }
+    }
+    let pkg_icons: [str; 3] = [
+        "packaging/flatpak/io.github.baxter_society.shiv.128.png",
+        "packaging/windows/shiv.ico",
+        "packaging/macos/Shiv.icns",
+    ]
+    for i in 0u64..pkg_icons.len() {
+        let rel = pkg_icons[i]
+        if !file_is_non_empty(join_path(root, rel)) {
+            errors.push("$rel: missing or empty packaging icon")
+        }
+    }
+    errors
+}
+
+priv fn has_nearby_wake_call(lines: [str], start: u64) -> bool {
+    let checked: u64 = 0u64
+    for j in start..lines.len() {
+        let code = strip_line_comment_keep_strings(lines[j]).trim()
+        if code.is_empty() { continue }
+        if code.contains("mark_worker_ready(") { return true }
+        checked += 1u64
+        if checked >= 4u64 { return false }
+    }
+    false
+}
+
+/// Guard 18: Require every `ev_tx.try_send(` in `blood/shiv_ui/media/runtime.blood`
+/// to call `mark_worker_ready(` on the same line or within the next 3 code lines.
+pub fn check_worker_wake_pairing(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let rel = "blood/shiv_ui/media/runtime.blood"
+    let text = match read_text_opt(join_path(root, rel)) {
+        .Some(t) => t
+        .None => return []
+    }
+    let errors: Vec<str> = []
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let code = strip_comments_and_strings(lines[i])
+        if !code.contains("ev_tx.try_send(") { continue }
+        if !has_nearby_wake_call(lines, i) {
+            let lineno = i + 1u64
+            errors.push("$rel:$lineno: `ev_tx.try_send(` without nearby `mark_worker_ready(` wake signal")
+        }
+    }
+    errors
+}

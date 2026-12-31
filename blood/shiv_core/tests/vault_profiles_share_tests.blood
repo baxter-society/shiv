@@ -1,0 +1,197 @@
+/// Extended hermetic parity tests for Vault, Profiles CRUD/switch/gameinfo preservation,
+/// `mp1:` share codes, and Interchange v1 round-trips.
+namespace shiv_core
+
+priv fn vp_stock_gameinfo() -> str {
+    "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame\t\t\t\tcitadel/addons\n\t\t\tGame\t\t\t\tcitadel\n\t\t\tGame\t\t\t\tcore\n\t\t}\n\t}\n\tConVars\n\t{\n\t\tr_shadows\t\t1\n\t\tfps_max\t\t400\n\t}\n}\n"
+}
+
+priv fn test_vault_verify_blob(citadel: str, sha256: str) -> bool needs { std.sys.Fs } fails { VaultError } {
+    let .Some(blob) = vault_blob_path(citadel, sha256) else { return false }
+    let data = std.sys.Fs.read(blob) catch {
+        e => fail .Io { path: blob, detail: e.kind.message() },
+    }
+    shiv_api.sha256_hex(data.view_of()) == sha256
+}
+
+priv fn vp_game(tmp: std.r#test.TempDir) -> GamePaths needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(tmp.path(), "Deadlock")
+    let gp = GamePaths.from_root(root)
+    std.sys.Fs.make_dir_all(gp.addons)?
+    std.sys.Fs.write(gp.gameinfo, std.bytes.of_str(vp_stock_gameinfo()))?
+    gp
+}
+
+test "vault rejects corrupt blob, non-regular dir, and cleans temp files on gc" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-vault-edge-")?
+        defer tmp.close_quiet()
+        let citadel = std.path.join(tmp.path(), "citadel")
+        ensure_dir(citadel)?
+
+        // Directory is rejected as NotRegularFile.
+        let sub = std.path.join(tmp.path(), "adir")
+        ensure_dir(sub)?
+        assert (try vault_ingest_copy(citadel, sub)) is .Err(.NotRegularFile { .. })
+
+        let src = std.path.join(tmp.path(), "mod.vpk")
+        std.sys.Fs.write(src, std.bytes.of_str("original-bytes"))?
+        let meta = vault_ingest_copy(citadel, src)?
+        assert test_vault_verify_blob(citadel, meta.sha256)?
+
+        // Corrupt stored blob -> verify returns false.
+        let .Some(bpath) = vault_blob_path(citadel, meta.sha256) else { assert false; return }
+        std.sys.Fs.write(bpath, std.bytes.of_str("tampered-bytes"))?
+        assert !(test_vault_verify_blob(citadel, meta.sha256)?)
+
+        // Temp file under blobs root and prefix dir is removed by GC.
+        let root = vault_blobs_root(citadel)
+        let stale_tmp = std.path.join(root, ".orphan.shiv-123.tmp")
+        std.sys.Fs.write(stale_tmp, std.bytes.of_str("tmp"))?
+        let empty_refs: Set<str> = Set.new()
+        vault_gc(citadel, empty_refs)?
+        assert !path_exists(stale_tmp)
+        assert !path_exists(bpath)
+    }
+}
+
+test "profiles store CRUD lifecycle, metadata, and blob reference tracking" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-prof-crud-")?
+        defer tmp.close_quiet()
+        let gp = vp_game(tmp)?
+
+        store_write_state(gp, ProfilesStateFile {
+            version: 1u32
+            active: DEFAULT_PROFILE_ID
+            order: [DEFAULT_PROFILE_ID]
+        })?
+        let d0 = ModProfileDoc.new("Default")
+        store_write_profile_doc(gp, DEFAULT_PROFILE_ID, d0)?
+
+        let comp = ModProfileDoc.new("Comp")
+        comp.profile.description = .Some("High FPS")
+        store_write_profile_doc(gp, "comp", comp)?
+        let ranked = ModProfileDoc.new("Ranked")
+        store_write_profile_doc(gp, "ranked", ranked)?
+
+        store_write_state(gp, ProfilesStateFile {
+            version: 1u32
+            active: DEFAULT_PROFILE_ID
+            order: [DEFAULT_PROFILE_ID, "comp", "ranked"]
+        })?
+        assert store_list_profile_ids(gp).len() == 3u64
+        let read_comp = store_read_profile_doc(gp, "comp")?
+        assert read_comp.profile.name == "Comp"
+        assert read_comp.profile.description == .Some("High FPS")
+        assert clean_profile_name("  My Set  ")? == "My Set"
+        assert (try clean_profile_name("   ")).is_err()
+    }
+}
+
+test "perf_apply_from_original preserves overflow shard mounts and restores stock convars" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-prof-switch-gi-")?
+        defer tmp.close_quiet()
+        let gp = vp_game(tmp)?
+        let .Some(a2) = shard_dir(gp.addons, 2u32) else { assert false; return }
+        ensure_dir(a2)?
+        assert sync_shard_mounts(gp)?
+
+        let gi_before = std.sys.Fs.read_text(gp.gameinfo)?
+        assert gi_before.contains("citadel/addons")
+        assert gi_before.contains("citadel/addons2")
+
+        // Apply a ConVar edit and verify addons2 mount survives.
+        perf_apply(gp, [ConfigEntry { path: ["ConVars", "r_shadows"], value: .Some("0") }])?
+        let gi_mod = std.sys.Fs.read_text(gp.gameinfo)?
+        assert gi_mod.contains("citadel/addons2")
+        assert gi_mod.contains("r_shadows")
+        let cur_mod = perf_read_current(gp)?
+        assert cur_mod.len() == 2u64
+        assert cur_mod[0u64].value == .Some("0") && cur_mod[1u64].value == .Some("400")
+
+        // Apply empty entries from original (what profile switch to stock uses) -> restores ConVar, keeps addons2 mount.
+        perf_apply_from_original(gp, [])?
+        let gi_stock = std.sys.Fs.read_text(gp.gameinfo)?
+        assert gi_stock.contains("citadel/addons")
+        assert gi_stock.contains("citadel/addons2")
+        let cur_stock = perf_read_current(gp)?
+        assert cur_stock.len() == 2u64
+        assert cur_stock[0u64].value == .Some("1") && cur_stock[1u64].value == .Some("400")
+    }
+}
+
+test "modprofile share code PortableShare mode and strict validation" {
+    provide { std.sys.Host } {
+    let doc = ModProfileDoc.new("Tourney")
+    doc.mods.push(PortableMod {
+        source: "gamebanana"
+        mod_ref: .GameBanana {
+            submission_id: 100200u64
+            file_id: 300400u64
+            section: .Some("Mod")
+            vpk_index: .Some(0u32)
+            vpk_stem: .Some("hud_clean")
+        }
+        enabled: true
+        priority: 0u32
+        hint: .Some(ModHint {
+            name: .Some("Clean HUD")
+            thumbnail_url: .Some("https://images.gamebanana.com/img/ss/mods/abc.jpg")
+        })
+    })
+
+    let code = modprofile_encode_share_code(doc, .PortableShare)?
+    assert code.starts_with(MODPROFILE_SHARE_PREFIX)
+    let dec = modprofile_decode_share_code(code)?
+    assert dec.profile.name == "Tourney"
+    assert dec.mods.len() == 1u64
+
+    let stripped = modprofile_strip_local_for_export(doc, false, false)
+    assert stripped.shiv_extension().is_none() || stripped.shiv_extension().and_then { move e => e.local }.is_none()
+
+    // Invalid prefix & base64 rejected.
+    assert (try modprofile_decode_share_code("mp2:abc")).is_err()
+    assert (try modprofile_decode_share_code("mp1:%%%")).is_err()
+
+    // Bad mod_ref with path traversal rejected.
+    let bad = "{\"format\":\"mod-profile\",\"schemaVersion\":\"1.1\",\"game\":{\"steamAppId\":1422450},\"profile\":{\"name\":\"X\"},\"mods\":[{\"source\":\"gamebanana\",\"ref\":{\"submissionId\":1,\"fileId\":2,\"vpkStem\":\"a/b\"},\"enabled\":true,\"priority\":0}]}"
+    assert (try modprofile_parse_json(std.bytes.of_str(bad).view_of())).is_err()
+    }
+}
+
+test "interchange v1 roundtrip preserves disabled state, adopts unmanaged vpks, and exports crosshairs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-ic-parity-")?
+        defer tmp.close_quiet()
+        let src_addons = std.path.join(tmp.path(), "src")
+        let dst_addons = std.path.join(tmp.path(), "dst")
+        let bundle = std.path.join(tmp.path(), "bundle")
+        ensure_dir(src_addons)?
+        ensure_dir(dst_addons)?
+        ensure_dir(bundle)?
+
+        let payload = std.bytes.of_str("shared-mod-bytes")
+        write_atomic(std.path.join(src_addons, "pak01_dir.vpk.disabled"), payload.view_of())?
+        sidecar_write(src_addons, Sidecar { mod_id: "m-x", name: "Shared X", vpks: ["pak01_dir.vpk"] })?
+
+        let xhair_map: Map<str, str> = Map.new()
+        xhair_map.insert("citadel_crosshair_pip_gap", "-2")
+        let xhair = InterchangeCrosshair { key: "dot", name: "Dot", active: true, convars: xhair_map }
+
+        let exp = interchange_export_into_with_extras(src_addons, bundle, .Some("MySet"), [], [xhair], { _ => .None })?
+        assert exp.exported.len() == 1u64
+
+        let loaded = interchange_read_manifest(bundle)?
+        assert loaded.doc.crosshairs.len() == 1u64
+        assert loaded.doc.crosshairs[0u64].convars.lookup("citadel_crosshair_pip_gap") == .Some("-2")
+
+        // Pre-seed identical unmanaged VPK in dst -> import adopts instead of duplicating!
+        write_atomic(std.path.join(dst_addons, "pak05_dir.vpk"), payload.view_of())?
+        let imp = interchange_import_into(bundle, dst_addons, false, { _ => .None })?
+        assert imp.adopted.len() == 1u64
+        assert imp.installed.is_empty()
+        assert path_exists(std.path.join(dst_addons, "pak05_dir.vpk.disabled"))
+    }
+}

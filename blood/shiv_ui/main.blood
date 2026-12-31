@@ -1,0 +1,273 @@
+/// Entry point for `shiv_ui.main`.
+/// Handles CLI dispatch via `cli_wire.blood`, single-instance forwarding,
+/// `--scene`, `--headless-render <png> [--frames N]`, `--prepare-scene-cache`,
+/// `--size WxH`, `--scale S`, `--bench`, and live native GPU window execution.
+namespace shiv_ui
+
+/// Build initial `ShellState` configured for any of the 32 named showcase scenes.
+pub fn state_for_scene(scene_name: Option<str>, vw: f32, vh: f32) -> ShellState {
+    state_for_scene_with_env(scene_name, vw, vh, .None, .None)
+}
+
+/// Build initial `ShellState` with explicit `SHIV_SCENE_THEME` / `SHIV_SCENE_MODE` overrides.
+pub fn state_for_scene_with_env(
+    scene_name: Option<str>,
+    vw: f32,
+    vh: f32,
+    env_theme: Option<str>,
+    env_mode: Option<str>,
+) -> ShellState {
+    let s = ShellState { stage_w: vw, stage_h: vh }
+    let .Some(name) = scene_name else { return s }
+    let .Some(spec) = resolve_scene(name, env_theme, env_mode) else {
+        s.boot = .Sample
+        seed_browse_sample(mut s.browse)
+        return s
+    }
+    s.boot = .Sample
+    s.screen = spec.screen
+    s.prefs.theme = spec.theme
+    s.prefs.mode = spec.mode
+    s.prefs.lang = .Fixed { code: spec.lang.clone() }
+    s.prefs.sidebar_collapsed = spec.sidebar_collapsed
+    if spec.compact {
+        s.settings.nav_layout = .TopbarCompact
+    } else if spec.topbar {
+        s.settings.nav_layout = .Topbar
+    }
+    seed_browse_sample(mut s.browse)
+    seed_installed_sample(mut s.installed)
+    seed_complock_sample(mut s.complock)
+    seed_config_sample(mut s.config)
+    seed_crosshair_sample(mut s.crosshair)
+    seed_repair_sample(mut s.repair)
+    s.profiles.profiles = sample_profile_cards()
+    s.profiles.vault_bytes = SAMPLE_PROFILES_VAULT_BYTES
+    let _ = s.profiles.expanded_ids.insert("default")
+    s.activity.queue = sample_activity_queue()
+    s.activity.log = sample_activity_log()
+    if spec.show_update_toast {
+        s.updater.phase = .Available { version: SHIV_VERSION, notes: "Pure Blood rewrite: faster startup and lower RAM." }
+        s.updater.toast_dismissed = false
+    }
+    if spec.show_theme_picker {
+        theme_picker_open(mut s.settings, spec.theme)
+    }
+    if spec.show_profile_share {
+        update_profiles(mut s.profiles, .OpenShareModal { id: "default", name: "Default" })
+        s.profiles.modal = .ShareUnified {
+            id: "default"
+            name: "Default"
+            include_gameinfo: true
+            include_crosshair: true
+            code: "mp1:eJzLSM3JyVcozy/KSVHSUQooyk/LzEktAgBjAAfg"
+        }
+    }
+    if spec.show_profile_import {
+        update_profiles(mut s.profiles, .OpenImportModal { tab: .Share })
+    }
+    if spec.show_registries {
+        browse_open_registries(mut s.browse)
+    }
+    if spec.show_detail {
+        if s.browse.mods.len() > 0u64 {
+            let first_id = s.browse.mods[0].id
+            browse_open_detail(mut s.browse, first_id)
+        }
+    }
+    if spec.complock_compare {
+        s.complock.compare_mode = true
+        s.complock.detail_target = .Some("particles")
+    }
+    if spec.settings_danger {
+        s.settings.active_section = .DangerZone
+    }
+    if spec.crosshair_tab is .Some(ctab) {
+        s.crosshair.control_tab = ctab
+    }
+    if spec.config_tab is .Some(gtab) {
+        s.config.active_tab = gtab
+    }
+    if spec.repair_tab is .Some(rtab) {
+        s.repair.tab = rtab
+    }
+    if spec.installed_list {
+        s.installed.view_mode = .List
+    }
+    if spec.installed_reorder {
+        let icmds = ui.Cmds.new<InstalledMsg>()
+        update_installed(mut s.installed, .OpenReorderModal, mut icmds)
+    }
+    if spec.settings_section is .Some(ssec) {
+        s.settings.active_section = ssec
+    }
+    s
+}
+
+priv fn run_headless_render(
+    mut s: ShellState,
+    out_path: str,
+    vw: f32,
+    vh: f32,
+    scale: f64,
+    frames: u64,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    let p = s.palette()
+    let mode: ui.SurfaceMode = if scale >= 1.5 { .Headless { scale: .Retina2x } } else { .Headless { scale: .Scale1x } }
+    let sh = ui.Window.open(vw, vh, "Shiv", tokens_theme_for(p), mode)
+    defer sh.close()
+    upload_builtin_textures(mut sh, mut s)
+    let sc = ui.Scene.open<ShellMsg>(512, vw, vh)
+    sc.prefer(.Instant)
+    if s.screen is .Crosshair {
+        let _ = sync_crosshair_reticle_texture(mut sh, mut s)
+    }
+    let n = if frames == 0u64 { 2u64 } else { frames }
+    for _ in 0u64..n {
+        let kind = sc.step_host_with(s, mut sh, draw_shell)
+        let _ = sh.present(mut sc, kind, false)
+    }
+    let ok = sh.screenshot(out_path)
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn try_forward_single_instance(uri: Option<str>) -> bool needs { shiv_platform.PlatformSys, std.sys.Env } {
+    let payload: str = match uri {
+        .Some(link) => {
+            if !shiv_platform.validate_deep_link(link) { return false }
+            link.clone()
+        }
+        .None => "shiv://focus"
+    }
+    let sock = shiv_platform.single_instance_socket_path()
+    let r = try { shiv_platform.forward_deep_link(sock, payload, 500u32)?; true }
+    r.is_ok()
+}
+
+priv fn run_prepare_scene_cache(out_dir: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, shiv_platform.PlatformSys } {
+    let target_dir = if out_dir.trim().is_empty() {
+        shiv_core.cache_dir() ?? "."
+    } else {
+        out_dir.trim().clone()
+    }
+    if (try shiv_platform.ensure_dir(target_dir)) is .Err(e) {
+        std.sys.Stdio.eprintln("prepare-scene-cache mkdir failed: $e")
+        return 1u8
+    }
+    try {
+        provide {
+            tls.Unaudited,
+            http.DnsLookup,
+            http.HostLookup.Cached(shiv_api.DNS_CACHE_TTL_NS),
+            http.Client.Reactor(shiv_api.shiv_http_reactor_config(false)),
+        } {
+            let client = shiv_api.Client.default()
+            match (try client.list_mods_conditional(.None)) {
+                .Ok(.Some(resp)) => {
+                    let saved: Option<()> = try shiv_app.catalog_cache_save_to(target_dir, resp.etag, resp.mods.view_of())
+                    if saved.is_none() {
+                        std.sys.Stdio.eprintln("prepare-scene-cache save failed for $target_dir")
+                        return 1u8
+                    }
+                    let _ = try { let _ = std.sys.Stdio.write_out(std.bytes.of_str("Prepared scene cache (${resp.mods.len()} mods) in $target_dir.\n"))?; true } catch { std.sys.IoError => false }
+                    0u8
+                }
+                .Ok(.None) => 0u8
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("prepare-scene-cache failed: ${worker_format_api_error(e)}")
+                    1u8
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError => {
+            std.sys.Stdio.eprintln("failed to initialize HTTP client")
+            1u8
+        }
+    }
+}
+
+priv fn st_load_initial_state(scene: Option<str>, vw: f32, vh: f32) -> ShellState needs { std.sys.Env, std.sys.Fs } {
+    let env_theme = std.sys.Env.var("SHIV_SCENE_THEME")
+    let env_mode = std.sys.Env.var("SHIV_SCENE_MODE")
+    let s = if env_theme is .None && env_mode is .None {
+        state_for_scene(scene, vw, vh)
+    } else {
+        state_for_scene_with_env(scene, vw, vh, env_theme, env_mode)
+    }
+    if scene is .None {
+        if shiv_core.settings_default_path() is .Some(sp) {
+            if load_ui_prefs_from(sp) is .Some(loaded_prefs) {
+                s.prefs = loaded_prefs
+            }
+        }
+    }
+    s
+}
+
+priv fn st_run_gui(uri: Option<str>, opts: shiv_app.UiOptions) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, shiv_platform.PlatformSys } {
+    if opts.prepare_scene_cache is .Some(cache_dir) {
+        return run_prepare_scene_cache(cache_dir)
+    }
+    if opts.bench {
+        std.sys.Stdio.write_out(std.bytes.of_str("shiv bench: use Wave 4 perf-bench harness.\n")) catch { std.sys.IoError => return 1u8 }
+        return 0u8
+    }
+    // Always probe single-instance on GUI boot (prevents duplicate windows & forwards URIs).
+    if !opts.is_headless_or_scene() && try_forward_single_instance(uri) {
+        return 0u8
+    }
+    let (w_u32, h_u32) = opts.size ?? (1280u32, 800u32)
+    let vw = w_u32.to_f32()
+    let vh = h_u32.to_f32()
+    let scale = opts.scale ?? 1.0
+    let s = st_load_initial_state(opts.scene, vw, vh)
+    if opts.headless_render is .Some(png_path) {
+        return run_headless_render(mut s, png_path, vw, vh, scale, opts.frames)
+    }
+    run_live_window(move s, vw, vh, WorkerContext.default_live(), uri)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.WindowHost, shiv_platform.PlatformSys } {
+        let _ = shiv_platform.tune_allocator()
+        let raw_args = std.os.args()
+        let parsed = shiv_app.parse_cli(raw_args.view_of(), SHIV_VERSION)
+        match parsed {
+            .Print(txt) => {
+                std.sys.Stdio.write_out(std.bytes.of_str("$txt\n")) catch { std.sys.IoError => return 1u8 }
+                0u8
+            }
+            .Fail(err) => {
+                std.sys.Stdio.eprintln(err)
+                2u8
+            }
+            .Command(cmd) => {
+                let out_res = try {
+                    provide {
+                        tls.Unaudited,
+                        http.DnsLookup,
+                        http.HostLookup.Cached(shiv_api.DNS_CACHE_TTL_NS),
+                        http.Client.Reactor(shiv_api.shiv_http_reactor_config(false)),
+                    } {
+                        run_cli_command(cmd)
+                    }
+                } catch {
+                    std.sys.IoError => {
+                        std.sys.Stdio.eprintln("failed to initialize HTTP client")
+                        return 1u8
+                    }
+                }
+                let out = out_res
+                if !out.stdout.is_empty() {
+                    std.sys.Stdio.write_out(std.bytes.of_str(out.stdout)) catch { std.sys.IoError => return 1u8 }
+                }
+                if !out.stderr.is_empty() {
+                    std.sys.Stdio.eprintln(out.stderr)
+                }
+                out.exit_code
+            }
+            .Run { uri, ui: opts } => st_run_gui(uri, opts)
+        }
+    }
+}

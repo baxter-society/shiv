@@ -1,11 +1,11 @@
 # Shiv Design System
 
-Shiv draws calm, high-contrast native chrome around Deadlock mods, profiles, CompLock packs, and `gameinfo.gi` tools. Visual styling lives in `crates/shiv-rune/src/theme/mod.rs`, shared primitives in `crates/shiv-rune/src/ui_kit.rs`, and the Settings layout kit in `crates/shiv-rune/src/settings/kit.rs`.
+Shiv draws calm, high-contrast native chrome around Deadlock mods, profiles, CompLock packs, and `gameinfo.gi` tools. Visual styling lives in `blood/shiv_ui/theme/` (ported from `crates/shiv-rune/src/theme/mod.rs`), shared primitives in `blood/shiv_ui/ui_kit.blood`, and the Settings layout kit in `blood/shiv_ui/settings/kit.blood`.
 
 ## Principles
 
 - **Content comes first.** Mod grids, load orders, CompLock presets, and diff tables carry the visual weight; chrome frames them quietly without nested boxes-inside-boxes or decorative borders.
-- **Calm, consistent rhythm.** Settings and configuration screens use one shared grammar (`settings/kit.rs`): grouped cards with automatic inset hairlines, uniform row heights, aligned trailing controls, and quiet footnotes.
+- **Calm, consistent rhythm.** Settings and configuration screens use one shared grammar (`settings/kit.blood`): grouped cards with automatic inset hairlines, uniform row heights, aligned trailing controls, and quiet footnotes.
 - **Distinct interaction states.** Hover, active selection, and keyboard focus never share the same cue:
   - Hover lifts a surface gently (`tint(0.05..0.07)`).
   - Selection pairs an accent tint (`accent` at 14–16%) with a crisp `1 pt` `accent` outline and primary `text` ink — never fill alone.
@@ -16,7 +16,7 @@ Shiv draws calm, high-contrast native chrome around Deadlock mods, profiles, Com
 
 ## Color & Themes
 
-Semantic tokens live in `Palette` (`crates/shiv-rune/src/theme/mod.rs`) and are skinned onto `anomaly_rune_ui::Paint` (`DensityProfile::Vault`) and `rune_kit::Kit` via `paint_from_palette` / `paint_for` and `kit_for`:
+Semantic tokens live in `Palette` (`blood/shiv_ui/theme/`) and are skinned onto `ui.tokens` and `ui.kit` via `paint_from_palette` / `paint_for` and `kit_for`:
 
 | Token | Role |
 |---|---|
@@ -31,9 +31,9 @@ Semantic tokens live in `Palette` (`crates/shiv-rune/src/theme/mod.rs`) and are 
 | `accent`, `accent_soft`, `accent_fg` | Focus rings, active selection, primary action fills, and ink on accent |
 | `ok`, `warn`, `danger` (+ `*_soft`) | Semantic status chips, notices, validation errors, and destructive states |
 
-Polarity-aware overlays (`kit::tint(p, alpha)`) layer translucent white on dark themes and translucent `text` ink on light themes, so hover lifts, hairlines, and glass rims stay balanced across all 53 palettes.
+Polarity-aware overlays (`kit.tint(p, alpha)`) layer translucent white on dark themes and translucent `text` ink on light themes, so hover lifts, hairlines, and glass rims stay balanced across all 53 palettes.
 
-Shiv ships 6 curated themes (`System / OS` with live Omarchy support, `Brass Noir`, `CompLock`, `Deadchaps`, `Statlocker`, `Cursed Jade`) plus 47 bundled community palettes, each supporting `System`, `Dark`, and `Light` modes. Swatches render a crisp `32×16 pt` rounded strip (`4.5 pt` radius with a subtle outer rim) previewing the palette's ground, surface, primary accent, and secondary highlight.
+Shiv ships 6 curated themes (`System / OS` with live Omarchy support via `shiv_platform/os_theme.blood`, `Brass Noir`, `CompLock`, `Deadchaps`, `Statlocker`, `Cursed Jade`) plus 47 bundled community palettes, each supporting `System`, `Dark`, and `Light` modes. Swatches render a crisp `32×16 pt` rounded strip (`4.5 pt` radius with a subtle outer rim) previewing the palette's ground, surface, primary accent, and secondary highlight.
 
 ## Typography
 
@@ -46,9 +46,9 @@ Shiv ships 6 curated themes (`System / OS` with live Omarchy support, `Brass Noi
   - Popover group header: `10.5 pt` uppercase (`weight 650`, `0.6` tracking) in `text_subtle`
   - Monospace (`11–12 pt`): file paths, Steam IDs, launch commands, pak numbers, and version/runtime diagnostics
 
-## Settings Architecture (`settings/kit.rs`)
+## Settings Architecture (`settings/kit.blood`)
 
-Settings uses a master-detail layout inspired by `rex-rune`:
+Settings uses a master-detail layout:
 
 - **Left section rail (`212 pt` wide, separated by a `1 pt` vertical hairline):**
   - Top **Search settings** input (`30 pt` tall, `8 pt` radius, `tint(0.055)` fill, leading magnifier). Typing replaces the section list with matching settings across all sections and jumps directly to the containing section on click.
@@ -57,7 +57,7 @@ Settings uses a master-detail layout inspired by `rex-rune`:
   - Below `680 pt` stage width, the rail collapses into a compact horizontal section strip above the page.
 - **Right content pane:**
   - `52 pt` header bar with the active section title aligned to the page inset.
-  - Scrollable single-column page (`max_w 740 pt`, `16 pt` scroll edge fade) built exclusively from `settings/kit.rs`:
+  - Scrollable single-column page (`max_w 740 pt`, `16 pt` scroll edge fade) built exclusively from `settings/kit.blood`:
     - `page`: stacks `section`s `22 pt` apart.
     - `section`: `13 pt` medium title inset `12 pt`, followed by `card`s `8 pt` apart and optional `footnote`s (`11.5 pt`, inset `12 pt`).
     - `card`: `12 pt` continuous corners, `surface` fill with a quiet hairline rim, automatically drawing `1 pt` inset dividers (`px(12)`) between rows.
@@ -65,29 +65,29 @@ Settings uses a master-detail layout inspired by `rex-rune`:
     - `disclosure_row`: full-row clickable button with trailing value and right chevron (`>`).
 - **Controls & Theme Selector:**
   - **Popup buttons** (`28 pt` pill, `14 pt` radius, subtle hover tint, `20×20` circular up/down chevron badge) are used for Theme, Font, Language, Startup screen, and Discord dropdown choices.
-  - **Anchored popovers** open over the Settings page against their trigger control (trailing-edge aligned, `4 pt` gap below or flipping above near the bottom edge), rendered on a frosted `surface_raised` sheet (`12 pt` continuous corners, `backdrop_blur(18)`, top-lit `border_gradient`, soft layered shadow) with click-outside and `Escape` dismissal.
-  - **Theme picker popover** (`308 pt` wide, explicit state machine in `settings/theme_picker.rs`): auto-focused search field with zero-alloc ASCII matching, `10 pt` scroll edge fade, grouped into `Curated` and `Community` (flat when filtered), aligned `14 pt` checkmark on the committed theme, `32×16 pt` palette swatches, and `SELECTION` highlight on the active row. Supports live theme preview across the whole app on keyboard navigation (`Up`/`Down`/`Home`/`End`, scrolling into view) and pointer hover (`180 ms` warmup, `35 ms` settle); `Enter` or click commits and saves, while `Escape` or outside click reverts cleanly.
-- **Dialogs (`ui_kit::DialogSize`):** Every modal dialog uses a named `DialogSize` preset (`Normal` `500 pt`, `Large` `680 pt`, `XLarge` `860 pt`) on a `12 pt` continuous-corner elevated card rather than ad-hoc pixel widths.
+  - **Anchored popovers** open over the Settings page against their trigger control (trailing-edge aligned, `4 pt` gap below or flipping above near the bottom edge), rendered on a frosted `surface_raised` sheet (`12 pt` continuous corners, top-lit border gradient, soft layered shadow) with click-outside and `Escape` dismissal.
+  - **Theme picker popover** (`308 pt` wide, explicit state machine in `settings/theme_picker.blood`): auto-focused search field with zero-alloc ASCII matching, `10 pt` scroll edge fade, grouped into `Curated` and `Community` (flat when filtered), aligned `14 pt` checkmark on the committed theme, `32×16 pt` palette swatches, and `SELECTION` highlight on the active row. Supports live theme preview across the whole app on keyboard navigation (`Up`/`Down`/`Home`/`End`, scrolling into view) and pointer hover (`180 ms` warmup, `35 ms` settle); `Enter` or click commits and saves, while `Escape` or outside click reverts cleanly.
+- **Dialogs (`ui_kit.DialogSize`):** Every modal dialog uses a named `DialogSize` preset (`Normal` `500 pt`, `Large` `680 pt`, `XLarge` `860 pt`) on a `12 pt` continuous-corner elevated card rather than ad-hoc pixel widths.
 
-## Widget Layer (`anomaly-rune-ui` & `rune-kit`)
+## Widget Layer (`pkg/ui` & `ui.kit`)
 
-- **Primary components (`anomaly-rune-ui`):** buttons (`Button` with `ButtonTone`/`ButtonSize`), `Segmented` controls, `Callout` notices (`surface::callout_rim`), `StatusPill`, `EmptyState`, modal dialogs (`ModalPanel`, `ModalSheet`, `ModalWidth`, `ScrimBounds`, `modal::scrim`, `modal::MODAL_RADIUS`), Settings structure (`SettingsSection`, `SettingsRow`, `settings::page`), `CopyButton` (`CopyButtonState`), `Picker` (`PickerState`, `PickerOption`, `PickerStyle`), `FactRow`, `NavItem`/`nav_group`, `field_error`, `surface::control_field`, and `SurfaceLevel::{Card, Floating, Overlay}`.
-- **Kit & theme bridging (`crates/shiv-rune/src/theme/mod.rs`):** `paint_from_palette` and `paint_for` construct `anomaly_rune_ui::Paint` with `DensityProfile::Vault`; `kit_for` builds on `anomaly_rune_ui::kit` and overlays Shiv's inverse and scrim tokens (`bg_inverse`, `text_inverse`, `icon_inverse`, `scrim`).
-- **Remaining `rune-kit` primitives:** retained strictly for lower-level controls and helpers not provided by `anomaly-rune-ui` — `Kit`, `Switch`, `Checkbox`, `Slider`, `Progress`, `TextInput`, `ScrollBar`, `IconButton`, `SortableState`, `RollingText`, `Collapsible`, `Divider`, `glyphs`, and `shell`.
-- **Action hierarchy & wrapping:** keep at most one `ButtonTone::Primary` CTA per view or header (for example, on Installed when updates are available, `Update all` stays `Primary` and `Install a mod` steps down to `Neutral`). Use `.flex_wrap()` to wrap flex children on `row()`/`col()`; `.wrap()` is for text elements only.
+- **Primary components (`pkg/ui` / `ui.kit`):** buttons (`Button` with tone/size variants), `Segmented` controls, callout notices, `StatusPill`, `EmptyState`, modal panels/sheets, Settings structure (`settings.kit`), `CopyButton`, `Picker`, `FactRow`, `NavItem`/`nav_group`, `field_error`, and surface elevation tiers (`Card`, `Floating`, `Overlay`).
+- **Kit & theme bridging (`blood/shiv_ui/theme/`):** `paint_from_palette` and `paint_for` construct semantic tokens from `Palette`; `kit_for` builds on `ui.kit` and overlays Shiv's inverse and scrim tokens (`bg_inverse`, `text_inverse`, `icon_inverse`, `scrim`).
+- **Lower-level primitives:** `Switch`, `Checkbox`, `Slider`, `Progress`, `TextInput`, `ScrollBar`, `IconButton`, `Collapsible`, `Divider`, glyphs, and shell helpers. Sortable drag reorder in `installed/` is built directly on pointer input + `pkg/motion` springs (see `docs/blood-ui-gaps.md`).
+- **Action hierarchy & wrapping:** keep at most one primary CTA per view or header (for example, on Installed when updates are available, `Update all` stays `Primary` and `Install a mod` steps down to `Neutral`).
 
 ## Radii, Elevation & Motion
 
-- **Radii:** inputs and small controls `8 pt`; medium pills and dialogs `10 pt`; cards, modals, and floating popovers `12 pt` with `continuous_corners()`.
-- **Elevation & blur:** the working canvas is flat; popovers, toasts, and modals float with a lit rim and polarity-scaled soft shadow. Restrict `.backdrop_blur()` strictly to transient overlays — never place persistent `backdrop_blur` on chrome, since on macOS Metal it flips `CAMetalLayer` to `framebufferOnly = false`, disables AFBC, and pins tens of MiB in blit slabs.
-- **Motion:** interactive kit controls and sidebar indicator glide on short, calm springs (`0.08–0.12 s`, zero bounce). Palette switches and virtualized content rows settle immediately with no crossfade.
+- **Radii:** inputs and small controls `8 pt`; medium pills and dialogs `10 pt`; cards, modals, and floating popovers `12 pt` with continuous corners.
+- **Elevation & blur:** the working canvas is flat; popovers, toasts, and modals float with a lit rim and polarity-scaled soft shadow. Restrict backdrop blur strictly to transient overlays — never place persistent blur on chrome.
+- **Motion:** interactive kit controls and sidebar indicator glide on short, calm springs (`0.08–0.12 s`, zero bounce, via `pkg/motion`). Palette switches and virtualized content rows settle immediately with no crossfade.
 
 ## Do and Don't
 
-- **Do** use `anomaly-rune-ui` widgets first and keep `rune-kit` strictly for primitives not covered by it.
-- **Do** route every color through `Palette` and `kit::tint` rather than hardcoding RGB values in views.
-- **Do** route every user-visible string through `crates/shiv-rune/src/i18n.rs` and keep all 8 locale files in sync.
-- **Do** compose Settings pages from `settings/kit.rs` so dividers, heights, and popovers stay uniform.
+- **Do** use `pkg/ui` and `ui.kit` widgets first, keeping custom primitives minimal.
+- **Do** route every color through `Palette` and `kit.tint` rather than hardcoding RGB values in views.
+- **Do** route every user-visible string through `blood/shiv_ui/i18n.blood` and keep all 8 locale files in sync.
+- **Do** compose Settings pages from `settings/kit.blood` so dividers, heights, and popovers stay uniform.
 - **Don't** nest bordered cards inside bordered cards when a single hairline-divided card fits.
-- **Don't** put blocking filesystem, process, or network work on the UI event loop.
+- **Don't** put blocking filesystem, process, archive, or network work on the UI event loop.
 - **Don't** document unimplemented controls or behaviors in this guide.

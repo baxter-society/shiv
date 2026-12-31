@@ -1,0 +1,219 @@
+/// Cross-manager migration helpers: Grimoire `mp1:` share codes,
+/// `.modprofile` files, and local DMM / Grimoire installation discovery.
+namespace shiv_core
+
+@derive(Eq, Show)
+pub enum MigrateError {
+    InvalidPrefix
+    TooLarge
+    BadBase64
+    Decompress { detail: str }
+    BadJson { detail: str }
+    EmptyProfile
+    Io { path: str, detail: str }
+}
+
+pub fn MigrateError.message(e: MigrateError) -> str {
+    match e {
+        .InvalidPrefix => "invalid share code: expected `mp1:<payload>`"
+        .TooLarge => "share code exceeds maximum allowed size"
+        .BadBase64 => "invalid base64 payload in share code"
+        .Decompress { detail } => "could not decompress share code payload: $detail"
+        .BadJson { detail } => "invalid profile JSON: $detail"
+        .EmptyProfile => "no mods found in shared profile"
+        .Io { path, detail } => "io error reading $path: $detail"
+    }
+}
+
+/// Supported external Deadlock mod managers discovered on disk.
+@derive(Copy, Eq, Show)
+pub enum ManagerKind {
+    Dmm,
+    Grimoire,
+}
+
+/// Candidate `(kind, root)` pair for `migrate_detect_managers_in`.
+@derive(Eq, Show)
+pub struct ManagerCandidate {
+    pub kind: ManagerKind
+    pub root: str
+}
+
+/// An external mod manager installation detected on disk.
+@derive(Eq, Show)
+pub struct DetectedManager {
+    pub kind: ManagerKind
+    pub name: str
+    pub root: str
+    pub bundle_paths: Vec<str>
+    pub modprofile_paths: Vec<str>
+    pub mod_count: u64
+}
+
+priv fn map_modprofile_err(err: ModProfileError) -> MigrateError {
+    match err {
+        .InvalidPrefix => .InvalidPrefix
+        .TooLarge => .TooLarge
+        .BadBase64 => .BadBase64
+        .Compress { detail } => .Decompress { detail: detail.clone() }
+        .Decompress { detail } => .Decompress { detail: detail.clone() }
+        .BadJson { detail } => .BadJson { detail: detail.clone() }
+        .UnsupportedFormat { .. } => .BadJson { detail: err.message() }
+        .UnsupportedVersion { .. } => .BadJson { detail: err.message() }
+        .WrongGame { .. } => .BadJson { detail: err.message() }
+        .InvalidModRef { .. } => .BadJson { detail: err.message() }
+        .Io { path, detail } => .Io { path: path.clone(), detail: detail.clone() }
+    }
+}
+
+/// Decode and validate a Grimoire `mp1:` share code as a full `ModProfileDoc`.
+pub fn migrate_decode_mp1_document(code: str) -> ModProfileDoc fails { MigrateError } {
+    modprofile_decode_share_code(code) catch {
+        e => fail map_modprofile_err(e),
+    }
+}
+
+priv fn trimmed_mp1_text(bytes: [u8]) -> Option<str> {
+    let .Ok(text) = (try std.text.from_utf8_slice(bytes)) else { return .None }
+    let t = text.trim()
+    if starts_with_ascii_ci(t, "mp1:") {
+        .Some(t)
+    } else {
+        .None
+    }
+}
+
+/// Read and validate a `.modprofile.json` or `mp1:`-encoded `.modprofile` file as `ModProfileDoc`.
+pub fn migrate_read_modprofile_document(path: str) -> ModProfileDoc needs { std.sys.Fs } fails { MigrateError } {
+    match (try modprofile_read_file(path)) {
+        .Ok(doc) => doc
+        .Err(.BadJson { detail }) => {
+            let bytes = read_regular_bytes_limited(path, MAX_PROFILE_FILE_BYTES) catch {
+                e => fail .Io { path: path.clone(), detail: e.message() },
+            }
+            if (trimmed_mp1_text(bytes.view_of())) is .Some(trimmed) {
+                return migrate_decode_mp1_document(trimmed)?
+            }
+            fail .BadJson { detail }
+        }
+        .Err(err) => fail map_modprofile_err(err)
+    }
+}
+
+// ============================================================================
+// External manager discovery (DMM / Grimoire)
+// ============================================================================
+
+priv fn has_non_empty_suffix_ci(haystack: str, suffix: str) -> bool {
+    if haystack.len() <= suffix.len() { return false }
+    ends_with_ascii_ci(haystack, suffix)
+}
+
+priv fn is_modprofile_filename(name: str) -> bool {
+    has_non_empty_suffix_ci(name, ".modprofile")
+        || has_non_empty_suffix_ci(name, ".modprofile.json")
+}
+
+priv fn scan_dir_shallow(
+    dir: str,
+    depth: u64,
+    mut bundles: Vec<str>,
+    mut modprofiles: Vec<str>,
+    mut mod_count: u64,
+) needs { std.sys.Fs } {
+    if depth > 2u64 { return () }
+    let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return () }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let p = std.path.join(dir, e.name)
+        let .Ok(st) = (try std.sys.Fs.lstat(p)) else { continue }
+        if st.kind == .Symlink { continue }
+        if st.kind == .File {
+            if e.name == INTERCHANGE_MANIFEST {
+                bundles.push(dir.clone())
+            } else if is_modprofile_filename(e.name) {
+                modprofiles.push(p)
+            } else if (path_ext(e.name)) is .Some(ext) {
+                if eq_ascii_ci(ext, "vpk") {
+                    mod_count += 1u64
+                }
+            }
+        } else if st.kind == .Dir && depth < 2u64 {
+            scan_dir_shallow(p, depth + 1u64, mut bundles, mut modprofiles, mut mod_count)
+        }
+    }
+}
+
+priv fn dedup_sorted(mut items: Vec<str>) {
+    items.sort()
+    let out: Vec<str> = []
+    for i in 0u64..items.len() {
+        if out.is_empty() || out[out.len() - 1u64] != items[i] {
+            out.push(items[i].clone())
+        }
+    }
+    items = out
+}
+
+/// Scan the provided `(kind, root)` candidate folders for DMM / Grimoire installations.
+pub fn migrate_detect_managers_in(candidates: [ManagerCandidate]) -> Vec<DetectedManager> needs { std.sys.Fs } {
+    let seen_roots: Set<str> = Set.new()
+    let out: Vec<DetectedManager> = []
+    for i in 0u64..candidates.len() {
+        let c = candidates[i]
+        let .Ok(st) = (try std.sys.Fs.lstat(c.root)) else { continue }
+        if st.kind != .Dir { continue }
+        let .Ok(canon) = (try std.sys.Fs.resolve(c.root)) else { continue }
+        if !seen_roots.insert(canon) { continue }
+
+        let bundles: Vec<str> = []
+        let modprofiles: Vec<str> = []
+        let mod_count: u64 = 0u64
+        scan_dir_shallow(c.root, 0u64, mut bundles, mut modprofiles, mut mod_count)
+        dedup_sorted(mut bundles)
+        dedup_sorted(mut modprofiles)
+        if !bundles.is_empty() || !modprofiles.is_empty() || mod_count > 0u64 {
+            out.push(DetectedManager {
+                kind: c.kind
+                name: match c.kind {
+                    .Dmm => "Deadlock Mod Manager"
+                    .Grimoire => "Grimoire"
+                }
+                root: c.root.clone()
+                bundle_paths: bundles
+                modprofile_paths: modprofiles
+                mod_count
+            })
+        }
+    }
+    out
+}
+
+/// Scan standard OS directories for existing DMM or Grimoire installations.
+pub fn migrate_detect_managers() -> Vec<DetectedManager> needs { std.sys.Env, std.sys.Fs } {
+    let base_dirs: Vec<str> = []
+    if (config_dir()) is .Some(d) { base_dirs.push(d) }
+    if (platform_cache_dir()) is .Some(d) { base_dirs.push(d) }
+    if (std.sys.Env.var_non_empty("HOME")) is .Some(home) {
+        base_dirs.push(std.path.join(home, ".local/share"))
+        base_dirs.push(std.path.join(home, "Downloads"))
+    }
+    let dmm_names = [
+        "deadlock-mod-manager",
+        "DeadlockModManager",
+        "Deadlock Mod Manager",
+        "dev.deadlockmods.DeadlockModManager",
+    ]
+    let grim_names = ["grimoire", "Grimoire", "deadlock-grimoire"]
+    let candidates: Vec<ManagerCandidate> = []
+    for i in 0u64..base_dirs.len() {
+        let base = base_dirs[i]
+        for j in 0u64..dmm_names.len() {
+            candidates.push(ManagerCandidate { kind: .Dmm, root: std.path.join(base, dmm_names[j]) })
+        }
+        for j in 0u64..grim_names.len() {
+            candidates.push(ManagerCandidate { kind: .Grimoire, root: std.path.join(base, grim_names[j]) })
+        }
+    }
+    migrate_detect_managers_in(candidates.view_of())
+}

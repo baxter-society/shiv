@@ -1,0 +1,388 @@
+namespace time
+
+/// One header and data block. Tuples encode (second, type) and (offset, DST byte, name index).
+priv fn block(
+    version: u8,
+    transitions: Vec<(i64, u8)>,
+    types: Vec<(i32, u8, u8)>,
+    names: [u8],
+) -> Vec<u8> {
+    let b = Vec.zeroed_u8(44)
+    b.put_u32_be(0, 0x545a_6966)
+    b[4] = version
+    b.put_u32_be(32, transitions.len().to_u32())
+    b.put_u32_be(36, types.len().to_u32())
+    b.put_u32_be(40, names.len().to_u32())
+    for (second, _) in transitions {
+        if version == 0 {
+            b.push_u32_be(second.to_u32())
+        } else {
+            b.push_u64_be(second.to_u64())
+        }
+    }
+    for (_, index) in transitions {
+        b.push(index)
+    }
+    for (offset, dst, index) in types {
+        b.push_u32_be(offset.to_u32())
+        b.push(dst)
+        b.push(index)
+    }
+    b.push_bytes(names)
+    b
+}
+
+priv fn utc_block(version: u8 = 0) -> Vec<u8> {
+    block(version, [], [(0, 0, 0)], b"UTC\0")
+}
+
+/// Prefix the active 64-bit block with an independent compatibility block.
+priv fn extended(active: Vec<u8>, footer: str = "") -> Vec<u8> {
+    let b = utc_block(active[4])
+    b.push_bytes(active.view_of())
+    b.push('\n')
+    b.push_str(footer)
+    b.push('\n')
+    b
+}
+
+priv fn footer_file(text: str, version: u8 = '2') -> Vec<u8> {
+    extended(utc_block(version), text)
+}
+
+priv fn parsed(b: Vec<u8>) -> TimeZone fails { TzError } {
+    TimeZone.parse(b.view_of())?
+}
+
+priv fn reject(b: Vec<u8>, kind: TzErrorKind, at: u64) needs { std.test.Asserts } {
+    assert (try parsed(b)) is .Err(e) && e == TzError { kind, offset: at }
+}
+
+priv fn standard(offset: i32, name: str) -> ZoneInfo {
+    ZoneInfo { offset_secs: offset, is_dst: false, abbrev: name.clone() }
+}
+
+priv fn daylight(offset: i32, name: str) -> ZoneInfo {
+    ZoneInfo { offset_secs: offset, is_dst: true, abbrev: name.clone() }
+}
+
+priv fn switch_at(tz: TimeZone, t: i64, before: ZoneInfo, after: ZoneInfo)
+    needs { std.test.Asserts }
+{
+    assert tz.offset_at(t - 1) == before
+    assert tz.offset_at(t) == after
+}
+
+priv fn check_fixed(tz: TimeZone, info: ZoneInfo) needs { std.test.Asserts } {
+    assert tz.version() is .None
+    assert tz.transition_count() == 0
+    assert tz.footer() is .None
+    for t in [std.i64.MIN, 0, 1_700_000_000, std.i64.MAX] {
+        assert tz.offset_at(t) == info
+        assert tz.resolve_local(t) == .Unique(info.clone())
+    }
+}
+
+test "fixed zones keep their type at both ends of the seconds range" {
+    check_fixed(TimeZone.utc(), standard(0, "UTC"))
+    check_fixed(TimeZone.fixed(19_800, "+0530"), standard(19_800, "+0530"))
+    check_fixed(TimeZone.fixed(std.i32.MIN, "EXT"), standard(std.i32.MIN, "EXT"))
+}
+
+test "v1 signed transitions select the new type at the transition second" {
+    let changes: Vec<(i64, u8)> = [(-90_000, 1), (70_000, 0)]
+    let records: Vec<(i32, u8, u8)> = [(-18_000, 0, 0), (-14_400, 1, 4)]
+    let tz = parsed(block(0, changes, records, b"EST\0EDT\0"))?
+    assert tz.version() is .Some(1)
+    assert tz.transition_count() == 2
+    assert tz.footer() is .None
+    let winter = standard(-18_000, "EST")
+    let summer = daylight(-14_400, "EDT")
+    switch_at(tz, -90_000, winter, summer)
+    switch_at(tz, 70_000, summer, winter)
+    assert tz.offset_at(1_000_070_000) == winter
+}
+
+test "type zero applies before the first transition even when it is DST" {
+    let first = daylight(-14_400, "EDT")
+    let records: Vec<(i32, u8, u8)> = [(-14_400, 1, 0), (-18_000, 0, 4)]
+    let tz = parsed(block(0, [(10, 1), (20, 0)], records, b"EDT\0EST\0"))?
+    switch_at(tz, 10, first, standard(-18_000, "EST"))
+    let both = parsed(block(0, [(10, 1)], [(-14_400, 1, 0), (3600, 1, 4)], b"EDT\0BST\0"))?
+    assert both.offset_at(0) == first
+    assert both.offset_at(10) == daylight(3600, "BST")
+    let empty = parsed(block(0, [], records, b"EDT\0EST\0"))?
+    assert empty.offset_at(0) == first
+    assert empty.resolve_local(0) == .Unique(first)
+}
+
+test "empty v2 through v4 footers leave the last 64-bit transition in force" {
+    for v in b"234" {
+        let body = block(v, [(3_000_000_000, 1)], [(0, 0, 0), (7200, 0, 4)], b"UTC\0EET\0")
+        let tz = parsed(extended(body))?
+        assert tz.version() is .Some(n) && n == v - '0'
+        assert tz.transition_count() == 1
+        assert tz.footer() is .None
+        let east = standard(7200, "EET")
+        switch_at(tz, 3_000_000_000, standard(0, "UTC"), east)
+        assert tz.offset_at(std.i64.MAX) == east
+    }
+    let fixed = parsed(footer_file("<+0530>-5:30"))?
+    assert fixed.transition_count() == 0
+    assert fixed.footer() is .Some("<+0530>-5:30")
+    assert fixed.offset_at(0) == standard(19_800, "+0530")
+}
+
+test "negative fractional timestamps use the preceding second" {
+    let tokyo = parsed(footer_file("JST-9"))?
+    for ns in [std.i64.MIN, -1] {
+        assert tokyo.offset_at_timestamp(std.time.Timestamp { ns }) == standard(32_400, "JST")
+    }
+    let tz = parsed(block(0, [(0, 1)], [(0, 0, 0), (3600, 0, 4)], b"UTC\0CET\0"))?
+    assert tz.offset_at_timestamp(std.time.Timestamp { ns: -1 }) == standard(0, "UTC")
+    assert tz.offset_at_timestamp(std.time.Timestamp { ns: 0 }) == standard(3600, "CET")
+}
+
+test "the parser enforces the byte limit before reading magic" {
+    assert MAX_TZIF_BYTES == 1_048_576
+    let b = Vec.zeroed_u8(MAX_TZIF_BYTES)
+    reject(b, .BadMagic, 0)
+    b.push(0)
+    reject(b, .TooLarge, 1_048_577)
+}
+
+test "short headers, magic and version errors identify the failing byte" {
+    let header = utc_block()
+    for size in [0u64, 4, 7, 43] {
+        let short = header.view_of()[0..size]
+        let got = try TimeZone.parse(short)
+        assert got is .Err(e) && e == TzError { kind: .Truncated, offset: size }
+    }
+    let b = utc_block()
+    b[3] = 'F'
+    reject(b, .BadMagic, 0)
+    for v in b"15\x01\xff" {
+        let unsupported = utc_block(v)
+        reject(unsupported, .UnsupportedVersion, 4)
+    }
+    let mismatch = footer_file("UTC0")
+    mismatch[54 + 4] = '3'
+    reject(mismatch, .UnsupportedVersion, 58)
+}
+
+test "header counts must fit the type table and available body" {
+    assert MAX_TYPE_COUNT == 256
+    let bad: Vec<(u64, u32)> = [(36, 0), (36, 257), (40, 0), (20, 2), (24, 2)]
+    for (at, count) in bad {
+        let b = utc_block()
+        b.put_u32_be(at, count)
+        reject(b, .InvalidHeader, at)
+    }
+    for at in [28u64, 32, 40] {
+        let b = utc_block()
+        b.put_u32_be(at, std.u32.MAX)
+        reject(b, .Truncated, b.len())
+    }
+}
+
+test "v1 requires an exact body and strictly increasing indexed transitions" {
+    let b = utc_block()
+    let last = b.pop()?
+    reject(b, .Truncated, 53)
+    b.push(last)
+    b.push(0)
+    reject(b, .TrailingData, 54)
+    for next in [10i64, 20] {
+        let bad = block(0, [(20, 0), (next, 0)], [(0, 0, 0)], b"A\0")
+        reject(bad, .UnsortedTransitions, 48)
+    }
+    reject(block(0, [(20, 1)], [(0, 0, 0)], b"A\0"), .InvalidTypeIndex, 48)
+}
+
+test "type records require valid fields and a final NUL even after unused names" {
+    reject(block(0, [], [(std.i32.MIN, 0, 0)], b"A\0"), .InvalidOffset, 44)
+    reject(block(0, [], [(0, 2, 0)], b"A\0"), .InvalidIsDst, 48)
+    reject(block(0, [], [(0, 0, 2)], b"A\0"), .InvalidDesigIndex, 49)
+    reject(block(0, [], [(0, 0, 0)], b"AB"), .UnterminatedAbbrev, 51)
+    reject(block(0, [], [(0, 0, 0)], b"A\0B"), .UnterminatedAbbrev, 52)
+}
+
+test "all 256 types can share one long designation" {
+    let types: Vec<(i32, u8, u8)> = []
+    for i in 0..256 {
+        types.push((i.to_i32(), 0, 0))
+    }
+    let label = std.text.repeat("A", 4096)
+    let tz = parsed(block(0, [(0, 255)], types, "$label\0"))?
+    switch_at(tz, 0, standard(0, label), standard(255, label))
+}
+
+test "a shared UTF-8 suffix must begin at a character boundary" {
+    reject(block(0, [], [(0, 0, 0)], b"\xff\xfe\0"), .InvalidAbbrev, 50)
+    let prefix = std.text.repeat("x", 254)
+    let names = "${prefix}éZ\0"
+    let valid = block(0, [(0, 1)], [(0, 0, 0), (0, 0, 254)], names)
+    assert parsed(valid)?.offset_at(0).abbrev == "éZ"
+    let bad = block(0, [], [(0, 0, 0), (0, 0, 255)], names)
+    reject(bad, .InvalidAbbrev, 56 + 255)
+    let reversed = block(0, [], [(0, 0, 254), (0, 0, 0)], names)
+    reversed[56] = 0xff
+    reject(reversed, .InvalidAbbrev, 56)
+    let tail = block(0, [], [(0, 0, 0)], names)
+    tail[50 + 256] = 255
+    reject(tail, .InvalidAbbrev, 50)
+}
+
+test "only the active TZif block rejects leap seconds" {
+    let first = utc_block()
+    first.put_u32_be(28, 1)
+    first.push_u32_be(78_796_800)
+    first.push_u32_be(1)
+    reject(first, .UnsupportedLeapSeconds, 28)
+    first[4] = '2'
+    first.push_bytes(utc_block('2').view_of())
+    first.push_bytes(b"\nJST-9\n")
+    assert parsed(first)?.offset_at(0) == standard(32_400, "JST")
+    let second = utc_block('2')
+    second.put_u32_be(28, 1)
+    second.push_u64_be(78_796_800)
+    second.push_u32_be(1)
+    reject(extended(second), .UnsupportedLeapSeconds, 54 + 28)
+}
+
+test "UT indicators require a matching standard indicator" {
+    for v in [0u8, '2'] {
+        let b = utc_block(v)
+        b.put_u32_be(20, 1)
+        b.put_u32_be(24, 1)
+        b.push(1)
+        b.push(1)
+        let valid = if v == 0 { b.clone() } else { extended(b) }
+        assert parsed(valid)?.offset_at(0) == standard(0, "UTC")
+        let start: u64 = if v == 0 { 54 } else { 108 }
+        let rows: Vec<(u8, u8, u64)> = [(2, 1, 0), (1, 2, 1), (0, 1, 1)]
+        for (wall, ut, index) in rows {
+            let bad = valid.clone()
+            bad[start] = wall
+            bad[start + 1] = ut
+            reject(bad, .InvalidIndicator, start + index)
+        }
+    }
+    let alone = utc_block()
+    alone.put_u32_be(20, 1)
+    alone.push(0)
+    assert parsed(alone)?.offset_at(0) == standard(0, "UTC")
+    alone[54] = 1
+    reject(alone, .InvalidIndicator, 54)
+}
+
+test "extended blocks require newline framing and single-byte nonzero footer text" {
+    let b = footer_file("UTC0")
+    let end = b.pop()?
+    assert end == '\n'
+    reject(b, .InvalidFooter, 112)
+    b.push(end)
+    b[108] = ' '
+    reject(b, .InvalidFooter, 108)
+    for byte in [0u8, '\n', 128] {
+        let bad = footer_file("UTC0")
+        bad[110] = byte
+        reject(bad, .InvalidFooter, 110)
+    }
+    let short = footer_file("")
+    assert short.pop()? == '\n'
+    reject(short, .InvalidFooter, 108)
+}
+
+test "the last explicit transition can open a gap or fold at the footer handoff" {
+    let t: i64 = 1_893_456_000
+    let utc = standard(0, "UTC")
+    let east = standard(7200, "EET")
+    let up = block('2', [(t, 1)], [(0, 0, 0), (7200, 0, 4)], b"UTC\0EET\0")
+    let forward = parsed(extended(up, "EET-2"))?
+    switch_at(forward, t, utc, east)
+    let gap = LocalResolve.Gap { before: utc.clone(), after: east.clone(), gap_secs: 7200 }
+    assert forward.resolve_local(t) == gap
+    assert forward.resolve_local(t + 7199) == gap
+    assert forward.resolve_local(t + 7200) == .Unique(east)
+    let changes: Vec<(i64, u8)> = [(t - 86_400, 1), (t, 0)]
+    let down = block('2', changes, [(0, 0, 0), (3600, 1, 4)], b"UTC\0BST\0")
+    let back = parsed(extended(down, "UTC0"))?
+    let bst = daylight(3600, "BST")
+    switch_at(back, t, bst, utc)
+    let fold = LocalResolve.Ambiguous { earlier: bst, later: utc.clone() }
+    assert back.resolve_local(t) == fold
+    assert back.resolve_local(t + 3599) == fold
+    assert back.resolve_local(t + 3600) == .Unique(utc)
+    for mismatch in ["EET-1", "XXX-2", "STD-1EET-2,M10.1.0,M4.1.0"] {
+        reject(extended(up, mismatch), .InvalidFooter, 54 + up.len())
+    }
+}
+
+test "a temporary standard interval hands back to permanent daylight time" {
+    let dip = midnight(2087, 3, 30) + 7200
+    let end = midnight(2087, 5, 11) + 7200
+    let types: Vec<(i32, u8, u8)> = [(3600, 1, 0), (0, 0, 4)]
+    let footer = "<+00>0<+01>,0/0,J365/25"
+    let body = block('2', [(dip, 1), (end, 0)], types, b"+01\0+00\0")
+    let tz = parsed(extended(body, footer))?
+    assert tz.version() is .Some(2)
+    assert tz.transition_count() == 2
+    let high = daylight(3600, "+01")
+    let low = standard(0, "+00")
+    switch_at(tz, dip, high, low)
+    switch_at(tz, end, low, high)
+    assert tz.offset_at(midnight(2090, 1, 1)) == high
+    assert tz.resolve_local(end + 1800) == .Gap { before: low, after: high, gap_secs: 3600 }
+    let short = block('2', [(dip, 1)], types, b"+01\0+00\0")
+    reject(extended(short, footer), .InvalidFooter, 54 + short.len())
+}
+
+priv fn at_min(before: i32, after: i32) -> TimeZone fails { TzError } {
+    let records: Vec<(i32, u8, u8)> = [(before, 0, 0), (after, 0, 4)]
+    parsed(extended(block('2', [(std.i64.MIN, 1)], records, b"LOW\0HIG\0")))?
+}
+
+test "a gap at the minimum second can exceed the signed 32-bit range" {
+    let tz = at_min(-2_000_000_000, 2_000_000_000)?
+    assert tz.resolve_local(std.i64.MIN) == .Gap {
+        before: standard(-2_000_000_000, "LOW"),
+        after: standard(2_000_000_000, "HIG"),
+        gap_secs: 4_000_000_000,
+    }
+}
+
+test "saturating the local search window retains the pre-transition interval" {
+    let local = std.i64.MIN + 1000
+    let first = standard(3600, "LOW")
+    assert at_min(3600, 7200)?.resolve_local(local) == .Unique(first.clone())
+    let overlap = at_min(3600, 0)?
+    assert overlap.resolve_local(local) == .Ambiguous {
+        earlier: first,
+        later: standard(0, "HIG"),
+    }
+    assert overlap.resolve_local(std.i64.MIN + 3600) == .Unique(standard(0, "HIG"))
+}
+
+test "dense transitions preserve the shared name in unique, gap and fold results" {
+    let changes: Vec<(i64, u8)> = []
+    for t in 1000i64..1100 {
+        changes.push((t, (t % 2).to_u8()))
+    }
+    changes.push((10_000, 0))
+    let suffix = std.text.repeat("Z", 4094)
+    let tz = parsed(block(0, changes, [(0, 0, 0), (3600, 1, 1)], "Y$suffix\0"))?
+    assert tz.transition_count() == 101
+    let low = standard(0, "Y$suffix")
+    let high = daylight(3600, suffix)
+    for t in [1000i64, 1050, 10_000] {
+        assert tz.offset_at(t) == low
+    }
+    for t in [1049i64, 1051, 1099, 9999] {
+        assert tz.offset_at(t) == high
+    }
+    assert tz.resolve_local(500) == .Unique(low.clone())
+    assert tz.resolve_local(20_000) == .Unique(low.clone())
+    assert tz.resolve_local(11_000) == .Ambiguous { earlier: high.clone(), later: low.clone() }
+    assert tz.resolve_local(2500) == .Gap { before: low, after: high, gap_secs: 3600 }
+}

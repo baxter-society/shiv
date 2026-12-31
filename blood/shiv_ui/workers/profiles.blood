@@ -1,0 +1,581 @@
+/// Profile management, portable export/import (`mp1:`, `.modprofile.json`, DMM Share),
+/// Vault materialization + missing remote mod downloads, Interchange v1, and manager detection.
+namespace shiv_ui
+
+priv fn lookup_portable_origin(mod_id: str) -> Option<shiv_core.PortableOrigin> {
+    let (kind, rid) = worker_parse_gb_id(mod_id)
+    if shiv_core.is_all_ascii_digits(rid) {
+        let parsed_opt: Option<u64> = try std.num.parse_u64(rid)
+        if parsed_opt is .Some(sub_id) && sub_id > 0u64 {
+            return .Some(shiv_core.PortableOrigin {
+                submission_id: sub_id
+                file_id: .None
+                is_audio: kind.is_audio()
+                file_label: .None
+                original_file_name: .None
+            })
+        }
+    }
+    .None
+}
+
+priv fn lookup_remote_ref(mod_id: str) -> Option<shiv_core.RemoteRef> {
+    let (kind, rid) = worker_parse_gb_id(mod_id)
+    if shiv_core.is_all_ascii_digits(rid) {
+        return .Some(shiv_core.RemoteRef {
+            submission_id: rid.clone()
+            is_audio: kind.is_audio()
+        })
+    }
+    .None
+}
+
+priv fn selected_mod_set(selected: Option<Vec<str>>) -> Option<Set<str>> {
+    let .Some(ids) = selected else { return .None }
+    let s: Set<str> = Set.new()
+    for i in 0u64..ids.len() {
+        let _ = s.insert(ids[i].clone())
+    }
+    .Some(s)
+}
+
+priv fn vault_has_submission(vault_ids: Set<str>, submission_id: u64) -> bool {
+    if submission_id == 0u64 { return false }
+    let raw = "$submission_id"
+    vault_ids.contains("gb-$raw") || vault_ids.contains(raw)
+}
+
+/// Collect `ProfileCard`s using `shiv_core.profile_inspect` for full mod list, sizes, and metadata.
+pub fn worker_collect_profile_cards(paths: shiv_core.GamePaths) -> Result<(Vec<ProfileCard>, str), str> needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } {
+    let ps = try { shiv_core.profiles_load(paths)? } catch { e => return .Err(e.message()) }
+    let disk_lbl = shiv_app.fmt_bytes(shiv_core.vault_disk_bytes(paths))
+    let cards: Vec<ProfileCard> = []
+    for i in 0u64..ps.profiles.len() {
+        let pr = ps.profiles[i]
+        let is_active = pr.id == ps.active
+        let mod_count: u32 = 0u32
+        let enabled_count: u32 = 0u32
+        let total_bytes: u64 = 0u64
+        let gameinfo_preset: Option<str> = .None
+        let mods: Vec<ProfileModItem> = []
+        match (try shiv_core.profile_inspect(paths, pr.id)) {
+            .Ok(sum) => {
+                mod_count = sum.total_mods.to_u32()
+                enabled_count = sum.enabled_mods.to_u32()
+                total_bytes = sum.total_bytes
+                gameinfo_preset = match sum.gameinfo {
+                    .Some(gi) => match gi.preset {
+                        .Stock => .None
+                        .CompLock => .Some("CompLock")
+                        .Pretty => .Some("Pretty")
+                        .Balanced => .Some("Balanced")
+                        .Sweaty => .Some("Sweaty")
+                        .Potato => .Some("Potato")
+                        .Custom => .Some("")
+                    }
+                    .None => .None
+                }
+                for mi in 0u64..sum.mods.len() {
+                    let me = sum.mods[mi]
+                    mods.push(ProfileModItem {
+                        mod_id: me.mod_id.clone()
+                        name: me.name.clone()
+                        version: me.version.clone() ?? ""
+                        enabled: me.enabled
+                        pak_numbers: me.pak_numbers.clone()
+                        size_bytes: me.size_bytes
+                        source_name: me.source_name.clone() ?? ""
+                        is_audio: me.is_audio
+                    })
+                }
+            }
+            .Err(_) => {
+                mod_count = shiv_core.profile_mod_count(paths, pr.id).to_u32()
+            }
+        }
+        cards.push(ProfileCard {
+            id: pr.id.clone()
+            name: pr.name.clone()
+            active: is_active
+            mod_count
+            enabled_count
+            vault_disk_label: if is_active { disk_lbl.clone() } else { "Vault" }
+            description: pr.description.clone() ?? ""
+            created_date: pr.created_at.clone() ?? ""
+            last_used_date: pr.last_used.clone() ?? ""
+            is_default: pr.id == shiv_core.DEFAULT_PROFILE_ID
+            total_bytes
+            gameinfo_preset
+            mods
+        })
+    }
+    .Ok((cards, ps.active))
+}
+
+pub fn worker_emit_profiles_reload(paths: shiv_core.GamePaths, move notice: Option<str>, emit: |move WorkerEvent| -> ()) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } {
+    let vault_initialized = shiv_core.is_dir_path(shiv_core.vault_blobs_root(paths.citadel_dir()))
+    match worker_collect_profile_cards(paths) {
+        .Ok((profiles, active_id)) => {
+            let available = vault_initialized || !profiles.is_empty()
+            emit(.ProfilesLoaded { profiles, active_id, notice: move notice, available })
+        }
+        .Err(e) => {
+            if !vault_initialized {
+                emit(.ProfilesLoaded { profiles: [], active_id: "", notice: move notice, available: false })
+            } else {
+                emit(.ErrorToast { context: "Profiles reload", detail: e })
+            }
+        }
+    }
+}
+
+pub fn worker_exec_toggle_profile_mod(
+    profile_id: str,
+    mod_id: str,
+    enabled: bool,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Profile mod toggle", emit) else { return }
+    match (try shiv_core.profiles_set_mod_enabled(paths, profile_id, mod_id, enabled)) {
+        .Ok(()) => {
+            worker_emit_profiles_reload(paths, .Some("Updated mod state in profile."), emit)
+            worker_emit_installed_reload(paths.addons, .None, emit)
+        }
+        .Err(e) => emit(.ErrorToast { context: "Profile mod toggle", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_open_profile_folder(id: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if ctx.isolated {
+        emit(.Notice { message: "Open profile folder skipped in isolated context." })
+        return
+    }
+    let .Some(paths) = worker_require_paths(ctx, "Profile folder", emit) else { return }
+    let folder = shiv_core.profile_folder_of(paths, id) ?? shiv_core.store_profiles_dir(paths)
+    match (try shiv_core.open_folder(folder)) {
+        .Ok(()) => emit(.Notice { message: "Opened $folder." })
+        .Err(e) => emit(.ErrorToast { context: "Profile folder", detail: e.message() })
+    }
+}
+
+priv fn worker_exec_export_profile_code(
+    id: str,
+    include_gameinfo: bool,
+    include_crosshair: bool,
+    selected_mods: Option<Vec<str>>,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Export code", emit) else { return }
+    let sel_set = selected_mod_set(selected_mods)
+    let exp = match (try shiv_core.export_portable_selected(paths, id, lookup_portable_origin, sel_set, include_gameinfo, include_crosshair)) {
+        .Ok(x) => x
+        .Err(e) => {
+            emit(.ErrorToast { context: "Export code", detail: e.message() })
+            return
+        }
+    }
+    match (try shiv_core.modprofile_encode_share_code(exp.doc, .PortableShare)) {
+        .Ok(code) => {
+            let warn_note = if exp.warnings.is_empty() {
+                "Generated portable mp1 share code."
+            } else {
+                "Generated mp1 share code (${exp.warnings.len()} local-only warning(s))."
+            }
+            emit(.ProfileExported { id: id.clone(), code: .Some(code), path: .None, notice: warn_note })
+        }
+        .Err(e) => emit(.ErrorToast { context: "Export code", detail: e.message() })
+    }
+}
+
+priv fn worker_exec_export_profile_file(
+    id: str,
+    include_gameinfo: bool,
+    include_crosshair: bool,
+    selected_mods: Option<Vec<str>>,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if ctx.isolated {
+        emit(.Notice { message: "Export file picker skipped in isolated context." })
+        return
+    }
+    let .Some(paths) = worker_require_paths(ctx, "Export file", emit) else { return }
+    let default_dir = worker_effective_user_dir(ctx).ok() ?? "."
+    let default_name = "$id.modprofile.json"
+    let out_path = match (try shiv_platform.save_file("Export profile", default_dir, default_name, ["json"])) {
+        .Ok(.Some(chosen)) => chosen
+        .Ok(.None) => return
+        .Err(_) => {
+            if (try shiv_platform.ensure_dir(default_dir)) is .Err(e) {
+                emit(.ErrorToast { context: "Export file", detail: "could not create export dir: $e" })
+                return
+            }
+            std.path.join(default_dir, default_name)
+        }
+    }
+    let sel_set = selected_mod_set(selected_mods)
+    let exp = match (try shiv_core.export_portable_selected(paths, id, lookup_portable_origin, sel_set, include_gameinfo, include_crosshair)) {
+        .Ok(x) => x
+        .Err(e) => {
+            emit(.ErrorToast { context: "Export file", detail: e.message() })
+            return
+        }
+    }
+    match (try shiv_core.modprofile_write_file(out_path, exp.doc)) {
+        .Ok(()) => emit(.ProfileExported { id: id.clone(), code: .None, path: .Some(out_path.clone()), notice: "Exported profile to $out_path." })
+        .Err(e) => emit(.ErrorToast { context: "Export file", detail: e.message() })
+    }
+}
+
+priv fn worker_exec_upload_dmm_share(
+    id: str,
+    include_gameinfo: bool,
+    include_crosshair: bool,
+    selected_mods: Option<Vec<str>>,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+    let .Some(paths) = worker_require_paths(ctx, "DMM share", emit) else { return }
+    let sel_set = selected_mod_set(selected_mods)
+    let exp = match (try shiv_core.export_portable_selected(paths, id, lookup_portable_origin, sel_set, include_gameinfo, include_crosshair)) {
+        .Ok(x) => x
+        .Err(e) => {
+            emit(.ErrorToast { context: "DMM share", detail: e.message() })
+            return
+        }
+    }
+    let payload = shiv_core.dmm_share_payload_from_doc(exp.doc)
+    let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+    match (try client.share_profile(payload.profile_name, payload.mods, payload.load_order)) {
+        .Ok(share_id) => {
+            if !ctx.isolated {
+                if (try shiv_platform.clipboard_write(share_id)) is .Err(e) {
+                    emit(.ActivityAdded { level: .Warn, message: "Clipboard copy failed: $e" })
+                }
+            }
+            emit(.ProfileExported { id: id.clone(), code: .Some(share_id.clone()), path: .None, notice: "Uploaded DMM share ID: $share_id (copied to clipboard)." })
+        }
+        .Err(err) => emit(.ErrorToast { context: "DMM share", detail: worker_format_api_error(err) })
+    }
+}
+
+priv fn wk_push_gb_portable_mod(
+    mut doc: shiv_core.ModProfileDoc,
+    raw_id: str,
+    section: Option<str>,
+    priority: u32,
+) {
+    let sub_opt: Option<u64> = try std.num.parse_u64(raw_id)
+    if sub_opt is .Some(sub_id) && sub_id > 0u64 {
+        doc.mods.push(shiv_core.PortableMod {
+            source: "gamebanana"
+            mod_ref: .GameBanana {
+                submission_id: sub_id
+                file_id: 0u64
+                section: section.clone()
+                vpk_index: .None
+                vpk_stem: .None
+            }
+            enabled: true
+            priority
+        })
+    }
+}
+
+priv fn wk_decode_dmm_share(id: str, ctx: WorkerContext) -> Result<shiv_core.ModProfileDoc, str> needs { std.sys.Clock, http.Client } {
+    let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+    let shared = try { client.fetch_shared_profile(id)? } catch { e => return .Err(worker_format_api_error(e)) }
+    let doc = shiv_core.ModProfileDoc.new(if shared.name.is_empty() { "Shared $id" } else { shared.name.clone() })
+    for i in 0u64..shared.payload.mods.len() {
+        let sm = shared.payload.mods[i]
+        wk_push_gb_portable_mod(mut doc, sm.remote_id, sm.submission_type.clone(), (i + 1u64).to_u32())
+    }
+    .Ok(doc)
+}
+
+priv fn wk_decode_gb_collection(url: str) -> Result<shiv_core.ModProfileDoc, str> needs { std.sys.Clock, http.Client } {
+    let parsed = shiv_app.classify(url)
+    let .Ok(.Some(.GameBananaCollection { id })) = parsed else {
+        return .Err("could not extract GameBanana collection ID")
+    }
+    let coll = try { shiv_api.GameBananaClient.default().collection(id)? } catch { e => return .Err(worker_format_api_error(e)) }
+    let doc = shiv_core.ModProfileDoc.new(coll.name)
+    for i in 0u64..coll.items.len() {
+        let it = coll.items[i]
+        wk_push_gb_portable_mod(mut doc, it.id, .Some(it.model_name.clone()), (i + 1u64).to_u32())
+    }
+    .Ok(doc)
+}
+
+priv fn decode_profile_input_doc(
+    raw: str,
+    is_file: bool,
+    ctx: WorkerContext,
+) -> Result<shiv_core.ModProfileDoc, str> needs { std.sys.Clock, std.sys.Fs, http.Client } {
+    let trimmed = raw.trim()
+    if is_file || shiv_core.is_regular_file(trimmed) {
+        return try { .Ok(shiv_core.migrate_read_modprofile_document(trimmed)?) } catch { e => .Err(e.message()) }
+    }
+    match shiv_core.classify_share_input(trimmed) {
+        .Mp1Code { code } => try { .Ok(shiv_core.modprofile_decode_share_code(code)?) } catch { e => .Err(e.message()) }
+        .ModProfileJson { json } => try { .Ok(shiv_core.modprofile_parse_json(std.bytes.of_str(json).view_of())?) } catch { e => .Err(e.message()) }
+        .DmmShareId { id } => wk_decode_dmm_share(id, ctx)
+        .GameBananaCollection { url } => wk_decode_gb_collection(url)
+        .Empty => .Err("share code or path is empty")
+        .Invalid { reason } => .Err(reason)
+    }
+}
+
+priv fn wk_collect_vault_ids(ctx: WorkerContext) -> Set<str> needs { std.sys.Env, std.sys.Fs } {
+    let vault_ids: Set<str> = Set.new()
+    let .Ok(paths) = worker_resolve_paths(ctx) else { return vault_ids }
+    let .Ok(scs) = (try shiv_core.sidecar_list_all(paths.addons)) else { return vault_ids }
+    for sc in scs {
+        let _ = vault_ids.insert(sc.mod_id.clone())
+        let (_, norm_rid) = worker_parse_gb_id(sc.mod_id)
+        if shiv_core.is_all_ascii_digits(norm_rid) {
+            let _ = vault_ids.insert(norm_rid)
+        }
+    }
+    vault_ids
+}
+
+priv fn wk_count_share_mods(doc: shiv_core.ModProfileDoc, vault_ids: Set<str>) -> (u64, u64, u64) {
+    let resolved: u64 = 0u64
+    let in_vault: u64 = 0u64
+    let unresolvable: u64 = 0u64
+    for i in 0u64..doc.mods.len() {
+        match doc.mods[i].mod_ref {
+            .GameBanana { submission_id, .. } => {
+                if vault_has_submission(vault_ids, submission_id) {
+                    in_vault += 1u64
+                    resolved += 1u64
+                } else if submission_id > 0u64 {
+                    resolved += 1u64
+                } else {
+                    unresolvable += 1u64
+                }
+            }
+            .Raw { .. } => unresolvable += 1u64
+        }
+    }
+    (resolved, in_vault, unresolvable)
+}
+
+pub fn worker_exec_resolve_profile_share(input: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+    let is_file = shiv_core.is_regular_file(input.trim())
+    match decode_profile_input_doc(input, is_file, ctx) {
+        .Ok(doc) => {
+            let vault_ids = wk_collect_vault_ids(ctx)
+            let (resolved, in_vault, unresolvable) = wk_count_share_mods(doc, vault_ids)
+            let has_gi = match doc.shiv_extension() { .Some(ext) => ext.gameinfo.is_some(), .None => false }
+            let has_xh = match doc.grimoire_extension() { .Some(ext) => ext.crosshair.is_some(), .None => false }
+            emit(.ProfileSharePreview {
+                name: doc.profile.name.clone()
+                total_mods: doc.mods.len()
+                resolved_mods: resolved
+                in_vault
+                unresolvable
+                has_gameinfo: has_gi
+                has_crosshair: has_xh
+                raw_input: input.trim()
+                is_file
+                error: .None
+            })
+        }
+        .Err(err) => {
+            emit(.ProfileSharePreview {
+                name: ""
+                total_mods: 0u64
+                resolved_mods: 0u64
+                in_vault: 0u64
+                unresolvable: 0u64
+                has_gameinfo: false
+                has_crosshair: false
+                raw_input: input.trim()
+                is_file
+                error: .Some(err)
+            })
+        }
+    }
+}
+
+priv fn wk_download_missing_profile_mods(
+    doc: shiv_core.ModProfileDoc,
+    addons: str,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) -> u64 needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+    let installed_ids = installed_sidecar_ids(addons)
+    let downloaded: u64 = 0u64
+    for i in 0u64..doc.mods.len() {
+        let .Some((submission_id, gid, kind)) = missing_gb_profile_target(doc.mods[i].mod_ref, installed_ids) else { continue }
+        let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+        let files = match (try client.downloads("$submission_id")) {
+            .Ok(fs) if !fs.is_empty() => fs
+            _ => (try shiv_api.GameBananaClient.default().downloads(kind, "$submission_id")).ok() ?? []
+        }
+        if !files.is_empty() {
+            worker_exec_install_catalog_mod(gid, files[0].url, files[0].name, ctx, mut state, emit)
+            downloaded += 1u64
+        }
+    }
+    downloaded
+}
+
+priv fn wk_apply_profile_extensions(
+    doc: shiv_core.ModProfileDoc,
+    paths: shiv_core.GamePaths,
+    apply_gameinfo: bool,
+    apply_crosshair: bool,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Env, std.sys.Fs } {
+    if apply_gameinfo {
+        if doc.shiv_extension() is .Some(ext) {
+            if ext.gameinfo is .Some(gi) && !gi.entries.is_empty() {
+                if (try shiv_core.perf_apply(paths, gi.entries.view_of())) is .Err(e) {
+                    emit(.ActivityAdded { level: .Warn, message: "Profile gameinfo apply failed: ${e.message()}" })
+                }
+            }
+        }
+    }
+    if apply_crosshair {
+        if doc.grimoire_extension() is .Some(ext) {
+            if ext.crosshair is .Some(gxh) {
+                let xh_dir = worker_steam_deadlock_user_dir(ctx, .None) ?? (worker_effective_user_dir(ctx).ok() ?? ".")
+                let cfg = gxh.to_crosshair_config()
+                if (try shiv_core.crosshair_apply(paths, xh_dir, cfg)) is .Err(e) {
+                    emit(.ActivityAdded { level: .Warn, message: "Profile crosshair apply failed: ${e.message()}" })
+                }
+            }
+        }
+    }
+}
+
+priv fn wk_materialize_profile_doc(
+    paths: shiv_core.GamePaths,
+    profile_id: str,
+    emit: |move WorkerEvent| -> (),
+) -> bool needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Fs } {
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            emit(.ErrorToast { context: "Import profile lock", detail: e.message() })
+            return false
+        }
+    }
+    let mat_res = try shiv_core.materialize_profile(paths, profile_id, guard.permit())
+    guard.release()
+    if mat_res is .Err(e) {
+        emit(.ErrorToast { context: "Import materialize", detail: e.message() })
+    }
+    true
+}
+
+priv fn worker_exec_commit_profile_import(
+    name: str,
+    code_or_path: str,
+    is_file: bool,
+    apply_gameinfo: bool,
+    apply_crosshair: bool,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+    let .Some(paths) = worker_require_paths(ctx, "Import profile", emit) else { return }
+    if shiv_core.running_at(paths.root) {
+        emit(.ErrorToast { context: "Import profile", detail: "Deadlock is running; close the game before importing a profile." })
+        return
+    }
+    let doc = match decode_profile_input_doc(code_or_path, is_file, ctx) {
+        .Ok(d) => d
+        .Err(err) => {
+            emit(.ErrorToast { context: "Import profile", detail: err })
+            return
+        }
+    }
+    let lbl = if name.trim().is_empty() { doc.profile.name.clone() } else { name.trim().clone() }
+    doc.profile.name = lbl.clone()
+    let created = match (try shiv_core.profiles_create(paths, lbl)) {
+        .Ok(pr) => pr
+        .Err(e) => {
+            emit(.ErrorToast { context: "Import profile", detail: e.message() })
+            return
+        }
+    }
+    if (try shiv_core.store_write_profile_doc(paths, created.id, doc)) is .Err(e) {
+        emit(.ErrorToast { context: "Import profile", detail: e.message() })
+        return
+    }
+    if !wk_materialize_profile_doc(paths, created.id.clone(), emit) { return }
+    let downloaded = wk_download_missing_profile_mods(doc, paths.addons, ctx, mut state, emit)
+    wk_apply_profile_extensions(doc, paths, apply_gameinfo, apply_crosshair, ctx, emit)
+    if (try shiv_core.sync_shard_mounts(paths)) is .Err(e) {
+        emit(.ActivityAdded { level: .Warn, message: "Shard mount sync failed: ${e.message()}" })
+    }
+    let summary = if downloaded > 0u64 {
+        "Imported profile '$lbl' (${doc.mods.len()} mod(s), downloaded $downloaded)."
+    } else {
+        "Imported profile '$lbl' (${count_noun(doc.mods.len(), "mod", "mods")})."
+    }
+    emit(.ActivityAdded { level: .Ok, message: summary.clone() })
+    worker_record_activity(ctx, .Installed, lbl, summary, .Some(created.id), .Some(paths.addons.clone()))
+    worker_emit_profiles_reload(paths, .Some(summary), emit)
+    worker_emit_installed_reload(paths.addons, .None, emit)
+}
+
+pub fn worker_exec_export_interchange(id: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Interchange export", emit) else { return }
+    let out_dir = match worker_effective_user_dir(ctx) {
+        .Ok(d) => d
+        .Err(e) => {
+            emit(.ErrorToast { context: "Interchange export", detail: e })
+            return
+        }
+    }
+    let dest = std.path.join(out_dir, "$id.interchange")
+    match (try shiv_core.interchange_export(paths.addons, dest, lookup_remote_ref)) {
+        .Ok(rep) => emit(.ProfileExported { id: id.clone(), code: .None, path: .Some(dest), notice: "Exported Interchange bundle (${rep.exported} mod(s))." })
+        .Err(e) => emit(.ErrorToast { context: "Interchange export", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_import_interchange(path: str, name: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Interchange import", emit) else { return }
+    let clean = path.trim()
+    if clean.is_empty() {
+        emit(.ErrorToast { context: "Interchange import", detail: "bundle path is empty" })
+        return
+    }
+    let running = shiv_core.running_at(paths.root)
+    match (try shiv_core.interchange_import(clean, paths, running, { _ => .None })) {
+        .Ok(rep) => {
+            if (try shiv_core.sync_shard_mounts(paths)) is .Err(e) {
+                emit(.ActivityAdded { level: .Warn, message: "Shard mount sync failed: ${e.message()}" })
+            }
+            let lbl = if name.trim().is_empty() { "Interchange bundle" } else { name.trim() }
+            let msg = "Imported $lbl (${rep.installed.len() + rep.adopted.len()} mod(s), ${rep.skipped.len()} skipped)."
+            emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+            worker_emit_profiles_reload(paths, .Some(msg), emit)
+            worker_emit_installed_reload(paths.addons, .None, emit)
+        }
+        .Err(e) => emit(.ErrorToast { context: "Interchange import", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_detect_managers(emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let found = shiv_core.migrate_detect_managers()
+    if found.is_empty() {
+        emit(.Notice { message: "No other Deadlock mod managers detected." })
+    } else {
+        let names: Vec<str> = []
+        for i in 0u64..found.len() {
+            names.push("${found[i].kind} (${found[i].root})")
+        }
+        emit(.Notice { message: "Detected managers: ${std.text.join(names, ", ")}" })
+    }
+}

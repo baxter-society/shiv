@@ -1,0 +1,596 @@
+/// Unified Config / Performance screen view:
+/// - `gameinfo.gi`: 2-pane ConVar list + Inspector (slider/enum/bool/Comment out/safety lock/Undo) + sticky pending footer
+/// - `autoexec.cfg`: 2-column searchable 6-category preset library + managed list + read-only manual commands + Clear modal
+/// - `Launch Options`: Steam `localconfig.vdf` sync panel + `+exec autoexec` / `-condebug` quick chips + Refresh
+namespace shiv_ui
+
+priv fn tier_label_tr(tier: shiv_core.Tier, lang: Locale) -> str {
+    match tier {
+        .Pretty => tr(lang, "performance.tier.pretty")
+        .Balanced => tr(lang, "performance.tier.balanced")
+        .Sweaty => tr(lang, "performance.tier.sweaty")
+        .Potato => tr(lang, "performance.tier.potato")
+    }
+}
+
+priv fn autoexec_cat_label(cat: shiv_core.PresetCategoryId, lang: Locale) -> str {
+    match cat {
+        .Performance => tr(lang, "autoexec.cat.performance")
+        .Network => tr(lang, "autoexec.cat.network")
+        .Hud => tr(lang, "autoexec.cat.hud")
+        .Minimap => tr(lang, "autoexec.cat.minimap")
+        .Matchmaking => tr(lang, "autoexec.cat.matchmaking")
+        .Mouse => tr(lang, "autoexec.cat.mouse")
+    }
+}
+
+priv fn cfg_collect_categories(s: ConfigState) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..s.convars.len() {
+        let c = s.convars[i].category
+        if !c.is_empty() && !out.contains(c) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+priv fn cv_draw_convar_editor(
+    r: ConvarRow,
+    dirty: bool,
+    game_running: bool,
+    muted_st: ui.StyleId,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ConfigMsg>,
+) {
+    if r.kind is .Bool {
+        let on = !r.pending_commented && (r.pending_value == "1" || r.pending_value == "true")
+        v.row("bool-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("bl", if on { tr(lang, "common.enabled") } else { tr(lang, "common.disabled") }, muted_st)
+            scr_switch(mut v, "bsw", "", on, p, .ToggleBoolConvar { key: r.key.clone() })
+        })
+    } else if r.kind is .Enum && !r.enum_values.is_empty() {
+        v.col("enum-tiles", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+            for ei in 0u64..r.enum_values.len() {
+                let ev = r.enum_values[ei]
+                let active = !r.pending_commented && r.pending_value == ev.value
+                scr_btn(mut v, "ev-$ei", "${ev.label} (${ev.value})", p, if active { .Selected } else { .Neutral }, game_running, .SetConvarValue { key: r.key.clone(), value: ev.value.clone() })
+            }
+        })
+    } else {
+        cv_draw_convar_scalar_input(r, lang, p, mut v)
+    }
+    v.row("i-acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        scr_btn(mut v, "cmt", tr(lang, "performance.comment_out"), p, if r.pending_commented { .Selected } else { .Ghost }, game_running, .CommentOutConvar { key: r.key.clone() })
+        if dirty {
+            scr_btn(mut v, "undo", tr(lang, "common.undo"), p, .Neutral, false, .UndoConvar { key: r.key.clone() })
+        }
+    })
+}
+
+priv fn cv_draw_convar_scalar_input(
+    r: ConvarRow,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ConfigMsg>,
+) {
+    if (r.kind is .Int || r.kind is .Float) && r.min_val is .Some(lo) && r.max_val is .Some(hi) && hi > lo {
+        let cur_num = (std.num.parse_f64(r.pending_value) ?? lo).to_f32()
+        let step_f = (r.step_val ?? 1.0).to_f32()
+        let is_int = r.kind is .Int
+        let k_copy = r.key.clone()
+        scr_slider(mut v, "num-sl", cur_num, lo.to_f32(), hi.to_f32(), step_f, 300.0, p, |val| {
+            let formatted = if is_int { "${val.to_i64()}" } else { "$val" }
+            .SetConvarValue { key: k_copy.clone(), value: formatted }
+        })
+    }
+    let k_field = r.key.clone()
+    scr_field(mut v, "val-in", tr(lang, "performance.value_placeholder"), r.pending_value, p, .Fill, { move text => .SetConvarValue { key: k_field.clone(), value: text } })
+}
+
+priv fn draw_convar_inspector(
+    s: ConfigState,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ConfigMsg>,
+) {
+    let card_st = scr_card_style(mut v, p, 14.0, 14.0)
+    let kicker_st = scr_mono_style(mut v, 10.5, p.text_subtle)
+    let title_st = scr_text_style(mut v, 14.0, ui.FACE_SEMIBOLD, p.text)
+    let key_st = scr_mono_style(mut v, 11.5, p.accent)
+    let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+
+    v.col("inspector", ui.Box { w: .Fixed { pt: 350.0 }, h: .Hug, gap: 10.0, style: card_st }, |mut v| {
+        v.text("kick", tr(lang, "performance.inspector_kicker"), kicker_st)
+        let picked_idx: Option<u64> = match s.selected_convar {
+            .Some(sel) => for i in 0u64..s.convars.len() {
+                if s.convars[i].key == sel { break .Some(i) }
+            } else { .None }
+            .None => .None
+        }
+        let .Some(idx) = picked_idx else {
+            v.text("empty", tr(lang, "performance.select_convar"), muted_st)
+            return
+        }
+        let r = s.convars[idx]
+        let dirty = convar_is_dirty(r)
+        let locked = r.denied_reason.is_some() || r.status is .Blocked
+
+        v.col("hdr", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+            v.text("lbl", r.label, title_st)
+            v.text("key", r.key, key_st)
+            if !r.description.is_empty() {
+                v.text("desc", r.description, muted_st)
+            }
+        })
+        let def_str = if r.default_value.is_empty() { tr(lang, "performance.unset") } else { r.default_value.clone() }
+        let cur_str = if r.on_disk_unset || r.value.is_empty() { tr(lang, "performance.unset") } else { r.value.clone() }
+        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("def", tr_1(lang, "performance.default_val", "val", def_str), muted_st)
+            v.text("cur", tr_1(lang, "performance.current_on_disk", "val", cur_str), muted_st)
+        })
+        scr_divider_h(mut v, "idiv", p)
+
+        if locked {
+            let reason = r.denied_reason ?? ""
+            callout_banner(mut v, "lock-ban", tr(lang, "performance.locked_safety"), reason, .Danger, p)
+        } else {
+            cv_draw_convar_editor(r, dirty, s.game_running, muted_st, lang, p, mut v)
+        }
+    })
+}
+
+priv fn draw_pending_footer(
+    s: ConfigState,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ConfigMsg>,
+) {
+    let dirty = config_dirty_count(s)
+    if dirty == 0u64 && !s.review_open { return }
+    let bar_st = scr_card_style(mut v, p, 14.0, 10.0)
+    let title_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.text)
+    let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+
+    v.col("pending-footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: bar_st }, |mut v| {
+        v.row("prow", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.row("pl", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                scr_pill_warn(mut v, "pcnt", tr_plural(lang, "performance.pending_changes", dirty), p)
+                if s.game_running {
+                    scr_pill_danger(mut v, "gr", tr(lang, "performance.game_running"), p)
+                }
+            })
+            v.row("pr", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                let rev_lbl = if s.review_open { tr(lang, "performance.hide_review") } else { tr(lang, "performance.review") }
+                scr_btn(mut v, "rev", rev_lbl, p, .Ghost, false, .ToggleReview)
+                scr_btn(mut v, "discard", tr(lang, "performance.discard_all"), p, .Neutral, false, .RevertGameInfo)
+                scr_btn(mut v, "apply", tr_plural(lang, "performance.apply_changes", dirty), p, .Primary, s.game_running || dirty == 0u64, .ApplyGameInfo)
+            })
+        })
+        if s.review_open {
+            let well_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0) })
+            v.col("rev-well", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: well_st }, |mut v| {
+                let del_st = scr_mono_style(mut v, 11.0, p.danger)
+                let add_st = scr_mono_style(mut v, 11.0, p.ok)
+                for i in 0u64..s.convars.len() {
+                    let r = s.convars[i]
+                    if !convar_is_dirty(r) { continue }
+                    v.text("rm-$i", "- \"${r.key}\" \"${r.value}\"", del_st)
+                    let next_lbl = if r.pending_commented { tr(lang, "performance.comment_out_val") } else { "\"${r.pending_value}\"" }
+                    v.text("add-$i", "+ \"${r.key}\" $next_lbl", add_st)
+                }
+                v.text("hint", tr(lang, "performance.staged_apply_hint"), muted_st)
+            })
+        }
+        let _ = title_st
+    })
+}
+
+priv fn cv_convar_matches(r: ConvarRow, active_cat: Option<str>, low_q: str) -> bool {
+    if active_cat is .Some(cat) && r.category != cat { return false }
+    if low_q.is_empty() { return true }
+    shiv_core.ascii_lower(r.key).contains(low_q) || shiv_core.ascii_lower(r.label).contains(low_q)
+}
+
+priv fn cv_draw_convar_row(
+    r: ConvarRow,
+    idx: u64,
+    selected: bool,
+    key_st: ui.StyleId,
+    label_st: ui.StyleId,
+    desc_st: ui.StyleId,
+    val_st: ui.StyleId,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ConfigMsg>,
+) {
+    let dirty = convar_is_dirty(r)
+    let locked = r.denied_reason.is_some() || r.status is .Blocked
+    let row_st = if selected {
+        v.style(ui.Style {
+            bg: .Some(soft_over(p.surface, p.accent, if p.is_dark { 0.14 } else { 0.11 }))
+            border: .Some(p.accent)
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets { left: 13.0, top: 9.0, right: 13.0, bottom: 9.0 }
+        })
+    } else {
+        v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(p, 0.04)), pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 } })
+    }
+    v.row("cv-$idx", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }, |mut v| {
+        v.on_click(.SelectConvar { key: r.key.clone() })
+        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                v.text("label", r.label, label_st)
+                v.text("key", r.key, key_st)
+                if locked {
+                    draw_icon(mut v, "lk", .Lock, 12.0, p.danger)
+                }
+                if dirty {
+                    scr_pill_warn(mut v, "mod", tr(lang, "performance.pending"), p)
+                }
+            })
+            if !r.description.is_empty() {
+                v.text("desc", r.description, desc_st)
+            }
+        })
+        let disp = if r.pending_commented {
+            tr(lang, "performance.commented")
+        } else if r.pending_value.is_empty() {
+            tr(lang, "performance.unset")
+        } else {
+            r.pending_value.clone()
+        }
+        v.text("val", disp, val_st)
+    })
+}
+
+priv fn draw_config_gameinfo(
+    s: ConfigState,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ConfigMsg>,
+) {
+    if s.presets_locked {
+        callout_banner(mut v, "cl-lock", tr(lang, "performance.complock_locked_title"), tr(lang, "performance.complock_locked_body"), .Warn, p)
+    }
+    if s.catalog_offline {
+        callout_banner(mut v, "cat-off", tr(lang, "performance.catalog_offline"), tr(lang, "performance.catalog_not_cached"), .Neutral, p)
+    }
+    let tiers = shiv_core.perf_all_tiers()
+    v.row("tier-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.row("tiers", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            for ti in 0u64..tiers.len() {
+                let tier = tiers[ti]
+                let selected = s.active_tier is .Some(cur) && cur == tier
+                scr_btn(mut v, "tier-$ti", tier_label_tr(tier, lang), p, if selected { .Selected } else { .Neutral }, s.presets_locked || s.game_running, .SelectPresetTier { tier })
+            }
+        })
+        scr_btn(mut v, "restore-orig", tr(lang, "common.restore_backup"), p, .Ghost, s.game_running, .RestoreOriginalGameInfo)
+    })
+    v.row("search-bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        scr_field(mut v, "cv-search", tr(lang, "performance.search_placeholder"), s.search, p, .Fill, { move text => .SetSearch { text } })
+        scr_btn(mut v, "cat-all", tr(lang, "complock.section.all"), p, if s.active_category is .None { .Selected } else { .Ghost }, false, .SetCategory { category: .None })
+        let cats = cfg_collect_categories(s)
+        for ci in 0u64..cats.len() {
+            let cat = cats[ci].clone()
+            let active = s.active_category is .Some(c) && c == cat
+            scr_btn(mut v, "cat-$ci", cat.clone(), p, if active { .Selected } else { .Ghost }, false, .SetCategory { category: .Some(cat) })
+        }
+    })
+    let low_q = shiv_core.ascii_lower(s.search.trim())
+    v.row("split", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
+        let card_st = scr_card_style(mut v, p, 0.0, 4.0)
+        let key_st = scr_mono_style(mut v, 11.5, p.accent)
+        let label_st = scr_text_style(mut v, 13.0, ui.FACE_MEDIUM, p.text)
+        let desc_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+        let val_st = scr_mono_style(mut v, 11.5, p.text)
+
+        v.col("cv-card", ui.Box { w: .Fill, h: .Hug, style: card_st }, |mut v| {
+            let shown: u64 = 0u64
+            for i in 0u64..s.convars.len() {
+                let r = s.convars[i]
+                if !cv_convar_matches(r, s.active_category, low_q) { continue }
+                if shown > 0u64 {
+                    scr_divider_h(mut v, "cvd-$i", p)
+                }
+                shown += 1u64
+                let selected = s.selected_convar is .Some(sel) && sel == r.key
+                cv_draw_convar_row(r, i, selected, key_st, label_st, desc_st, val_st, lang, p, mut v)
+            }
+        })
+        draw_convar_inspector(s, lang, p, mut v)
+    })
+}
+
+priv fn autoexec_preset_matches(pr: shiv_core.PresetCommand, low_q: str, lang: Locale) -> bool {
+    if low_q.is_empty() { return true }
+    let nm = tr(lang, "autoexec.preset.${pr.id}.name")
+    let ds = tr(lang, "autoexec.preset.${pr.id}.desc")
+    shiv_core.ascii_lower(nm).contains(low_q)
+        || shiv_core.ascii_lower(ds).contains(low_q)
+        || shiv_core.ascii_lower(pr.command).contains(low_q)
+}
+
+priv fn cv_draw_autoexec_presets_col(
+    s: ConfigState,
+    low_q: str,
+    shown_presets: u64,
+    card_st: ui.StyleId,
+    h_st: ui.StyleId,
+    kicker_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    title_st: ui.StyleId,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ConfigMsg>,
+) {
+    let cats = shiv_core.preset_categories()
+    let total_presets = s.autoexec_presets.len()
+    v.col("ae-left", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }, |mut v| {
+        v.row("lhdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.col("lt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.text("t", tr(lang, "autoexec.presets.title"), h_st)
+                v.text("s", tr(lang, "autoexec.presets.subtitle"), muted_st)
+            })
+            scr_pill_neutral(mut v, "cnt", tr_2(lang, "autoexec.presets.count", "shown", "$shown_presets", "total", "$total_presets"), p)
+        })
+        scr_field(mut v, "ae-search", tr(lang, "autoexec.presets.search_placeholder"), s.autoexec_search, p, .Fill, { move text => .SetAutoexecSearch { text } })
+        if shown_presets == 0u64 {
+            empty_state(mut v, "ae-no-res", .Search, tr(lang, "autoexec.presets.no_results"), tr(lang, "autoexec.presets.no_results_hint"), p)
+            return
+        }
+        for ci in 0u64..cats.len() {
+            let cat = cats[ci]
+            let cat_matches: Vec<u64> = []
+            for pi in 0u64..s.autoexec_presets.len() {
+                let pr = s.autoexec_presets[pi]
+                if pr.category == cat && autoexec_preset_matches(pr, low_q, lang) {
+                    cat_matches.push(pi)
+                }
+            }
+            if cat_matches.is_empty() { continue }
+            v.text("cat-$ci", autoexec_cat_label(cat, lang), kicker_st)
+            for mi in 0u64..cat_matches.len() {
+                let pi = cat_matches[mi]
+                let pr = s.autoexec_presets[pi]
+                let already = s.autoexec_commands.contains(pr.command)
+                let row_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 8.0) })
+                v.row("pre-$pi", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: row_st }, |mut v| {
+                    v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        v.text("nm", tr(lang, "autoexec.preset.${pr.id}.name"), title_st)
+                        v.text("ds", tr(lang, "autoexec.preset.${pr.id}.desc"), muted_st)
+                        v.text("cmd", pr.command, mono_st)
+                    })
+                    if already {
+                        scr_pill_ok(mut v, "added", tr(lang, "common.active"), p)
+                    } else {
+                        scr_btn(mut v, "add", tr(lang, "autoexec.commands.add"), p, .Neutral, false, .AppendAutoexecPreset { command: pr.command.clone() })
+                    }
+                })
+            }
+        }
+    })
+}
+
+priv fn cv_draw_autoexec_managed_col(
+    s: ConfigState,
+    card_st: ui.StyleId,
+    h_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    title_st: ui.StyleId,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ConfigMsg>,
+) {
+    v.col("ae-right", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }, |mut v| {
+        v.row("rhdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("t", tr_1(lang, "autoexec.commands.title", "count", "${s.autoexec_commands.len()}"), h_st)
+            v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                scr_btn(mut v, "cp", if s.autoexec_copied { tr(lang, "autoexec.commands.copied") } else { tr(lang, "autoexec.commands.copy") }, p, .Ghost, s.autoexec_commands.is_empty(), .CopyAutoexec)
+                scr_btn(mut v, "clr", tr(lang, "autoexec.commands.clear"), p, .Danger, s.autoexec_commands.is_empty(), .RequestClearAutoexec)
+                scr_btn(mut v, "sav", tr(lang, "autoexec.commands.save"), p, .Primary, false, .SaveAutoexec)
+            })
+        })
+        v.row("cust-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            scr_field(mut v, "cust-in", tr(lang, "autoexec.commands.custom_placeholder"), s.custom_cmd_input, p, .Fill, { move text => .SetCustomCmdInput { text } })
+            scr_btn(mut v, "cust-add", tr(lang, "autoexec.commands.add"), p, .Selected, s.custom_cmd_input.trim().is_empty(), .AddCustomCommand)
+        })
+        if s.autoexec_commands.is_empty() {
+            empty_state(mut v, "ae-empty", .Config, tr(lang, "autoexec.commands.empty_title"), tr(lang, "autoexec.commands.empty_desc"), p)
+        } else {
+            v.col("managed-list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                for ci in 0u64..s.autoexec_commands.len() {
+                    let cmd = s.autoexec_commands[ci]
+                    let line_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) })
+                    v.row("mc-$ci", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: line_st }, |mut v| {
+                        v.text("c", cmd, mono_st)
+                        let del_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(soft_over(p.surface, p.danger, 0.16)), radius: 6.0, pad: ui.Insets.all(4.0) })
+                        v.row("del", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: del_st }, |mut v| {
+                            v.on_click(.RemoveAutoexecCommand { idx: ci })
+                            draw_icon(mut v, "tr", .Trash, 13.0, p.danger)
+                        })
+                    })
+                }
+            })
+        }
+        if !s.manual_commands.is_empty() {
+            scr_divider_h(mut v, "mdiv", p)
+            v.text("mt", tr(lang, "autoexec.commands.manual_title"), title_st)
+            v.text("md", tr(lang, "autoexec.commands.manual_desc"), muted_st)
+            let mwell = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0) })
+            let mline_st = scr_mono_style(mut v, 11.0, p.text_subtle)
+            v.col("manual-list", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: mwell }, |mut v| {
+                for mi in 0u64..s.manual_commands.len() {
+                    v.text("ml-$mi", s.manual_commands[mi], mline_st)
+                }
+            })
+        }
+    })
+}
+
+priv fn draw_config_autoexec(
+    s: ConfigState,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ConfigMsg>,
+) {
+    let card_st = scr_card_style(mut v, p, 14.0, 12.0)
+    let h_st = scr_text_style(mut v, 13.5, ui.FACE_SEMIBOLD, p.text)
+    let kicker_st = scr_mono_style(mut v, 10.5, p.text_subtle)
+    let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+    let mono_st = scr_mono_style(mut v, 11.5, p.accent)
+    let title_st = scr_text_style(mut v, 12.5, ui.FACE_MEDIUM, p.text)
+
+    v.row("ae-status", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.row("st-l", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            if s.autoexec_exists {
+                scr_pill_ok(mut v, "ex", tr(lang, "autoexec.status.active"), p)
+            } else {
+                scr_pill_neutral(mut v, "ex", tr(lang, "autoexec.status.missing"), p)
+            }
+            if s.autoexec_dirty {
+                scr_pill_warn(mut v, "drt", tr(lang, "autoexec.status.unsaved"), p)
+            } else if s.autoexec_exists {
+                scr_pill_ok(mut v, "svd", tr(lang, "autoexec.status.saved"), p)
+            }
+        })
+        scr_btn(mut v, "ae-ref", tr(lang, "config.refresh"), p, .Ghost, false, .ReloadAutoexec)
+    })
+
+    let low_q = shiv_core.ascii_lower(s.autoexec_search.trim())
+    let shown_presets: u64 = 0u64
+    for i in 0u64..s.autoexec_presets.len() {
+        if autoexec_preset_matches(s.autoexec_presets[i], low_q, lang) {
+            shown_presets += 1u64
+        }
+    }
+
+    v.row("ae-cols", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Start }, |mut v| {
+        cv_draw_autoexec_presets_col(s, low_q, shown_presets, card_st, h_st, kicker_st, muted_st, mono_st, title_st, lang, p, mut v)
+        cv_draw_autoexec_managed_col(s, card_st, h_st, muted_st, mono_st, title_st, lang, p, mut v)
+    })
+}
+
+priv fn draw_config_launch(
+    s: ConfigState,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<ConfigMsg>,
+) {
+    let card_st = scr_card_style(mut v, p, 14.0, 14.0)
+    let h_st = scr_text_style(mut v, 13.5, ui.FACE_SEMIBOLD, p.text)
+    let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+    let mono_st = scr_mono_style(mut v, 11.5, p.text)
+    let has_condebug = shiv_core.provides_condebug(s.launch_options)
+    let has_exec = s.launch_options.contains("+exec autoexec")
+
+    v.col("launch-card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }, |mut v| {
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.col("hl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.text("title", tr(lang, "launch_options.title"), h_st)
+                v.text("sub", tr(lang, "launch_options.subtitle"), muted_st)
+            })
+            v.row("hr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                if s.launch_steam_found {
+                    if s.launch_in_sync {
+                        scr_pill_ok(mut v, "sync", tr(lang, "launch_options.in_sync"), p)
+                    } else {
+                        scr_pill_warn(mut v, "sync", tr(lang, "launch_options.in_steam_now"), p)
+                    }
+                }
+                scr_btn(mut v, "lo-ref", tr(lang, "config.refresh"), p, .Ghost, false, .ReloadLaunchOptions)
+            })
+        })
+
+        if !s.launch_steam_found {
+            callout_banner(mut v, "no-stm", tr(lang, "launch_options.steam_missing"), "", .Warn, p)
+        }
+        if s.launch_steam_running {
+            callout_banner(mut v, "stm-run", tr(lang, "launch_options.steam_running"), "", .Warn, p)
+        }
+        if s.launch_steam_account is .Some(acct) {
+            v.text("acct", tr_1(lang, "launch_options.account", "id", "$acct"), muted_st)
+        }
+
+        scr_field(mut v, "launch-in", tr(lang, "launch_options.placeholder"), s.launch_options, p, .Fill, { move text => .SetLaunchOptions { text } })
+
+        // Quick-add chips: +exec autoexec & -condebug
+        v.row("chips", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.row("qchips", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                scr_btn(mut v, "chip-ae", tr(lang, "launch_options.add_exec_autoexec"), p, if has_exec { .Selected } else { .Neutral }, false, .ToggleExecAutoexec)
+                scr_btn(mut v, "chip-cd", tr(lang, "launch_options.add_condebug"), p, if has_condebug { .Selected } else { .Neutral }, false, .ToggleCondebug)
+            })
+            v.row("sacts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                scr_btn(mut v, "save-lo", tr(lang, "common.save"), p, .Neutral, false, .SaveLaunchOptions)
+                let write_lbl = if s.launch_writing { tr(lang, "launch_options.writing") } else { tr(lang, "launch_options.write_now") }
+                scr_btn(mut v, "write-stm", write_lbl, p, .Primary, s.launch_steam_running || !s.launch_steam_found || s.launch_writing, .WriteLaunchOptionsNow)
+            })
+        })
+
+        // On-disk Steam VDF readout
+        let well_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0) })
+        v.col("vdf-well", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: well_st }, |mut v| {
+            v.text("lbl", tr(lang, "launch_options.in_steam_now"), muted_st)
+            let disk_val = match s.launch_in_steam {
+                .Some(val) => if val.trim().is_empty() { tr(lang, "launch_options.empty_value") } else { val.clone() }
+                .None => tr(lang, "launch_options.empty_value")
+            }
+            v.text("val", disk_val, mono_st)
+            if !s.launch_in_sync {
+                v.text("ow", tr(lang, "launch_options.will_overwrite"), muted_st)
+            }
+        })
+    })
+}
+
+/// Draw the unified Config / Performance screen.
+pub fn draw_config(
+    s: ConfigState,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<ConfigMsg>,
+) {
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.all(20.0) })
+    let tabs: [str; 3] = [
+        ConfigTab.GameInfo.label(lang),
+        ConfigTab.Autoexec.label(lang),
+        ConfigTab.LaunchOptions.label(lang),
+    ]
+
+    v.stack("config-stack", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("config-root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: bg_st }, |mut v| {
+            scr_page_header(mut v, "hdr", tr(lang, "nav.performance"), tr(lang, "config.subtitle"), p, |mut v| {
+                scr_tabs(mut v, "cfg-tabs", tabs, s.active_tab.index(), p, |idx| .SetTab { tab: ConfigTab.from_index(idx) })
+            })
+            if s.notice is .Some(msg) {
+                scr_notice(mut v, "notice", msg, p, 1u8)
+            }
+            v.scroll("cfg-scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                v.col("cfg-body", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+                    match s.active_tab {
+                        .GameInfo => draw_config_gameinfo(s, lang, p, mut v)
+                        .Autoexec => draw_config_autoexec(s, lang, p, mut v)
+                        .LaunchOptions => draw_config_launch(s, lang, p, mut v)
+                    }
+                })
+            })
+            if s.active_tab is .GameInfo {
+                draw_pending_footer(s, lang, p, mut v)
+            }
+        })
+        if s.autoexec_clear_confirm {
+            scr_modal(mut v, "ae-clr-modal", .Normal, tr(lang, "autoexec.confirm.clear_title"), p, .CancelClearAutoexec, |mut v| {
+                let muted_st = scr_text_style(mut v, 12.5, ui.FACE_REGULAR, p.text_muted)
+                v.text("body", tr_1(lang, "autoexec.confirm.clear_body", "count", "${s.autoexec_commands.len()}"), muted_st)
+                v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                    scr_btn(mut v, "no", tr(lang, "common.cancel"), p, .Ghost, false, .CancelClearAutoexec)
+                    scr_btn(mut v, "yes", tr(lang, "autoexec.commands.clear"), p, .Danger, false, .ConfirmClearAutoexec)
+                })
+            })
+        }
+    })
+}

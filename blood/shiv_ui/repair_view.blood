@@ -1,0 +1,556 @@
+/// Post-patch Repair screen view backed by `shiv_repair` — 100% localized via `tr(lang, ...)`.
+namespace shiv_ui
+
+priv fn repair_status_pill(mut v: ui.View<RepairMsg>, key: str, status: str, lang: Locale, p: Palette) {
+    match status {
+        "works" => scr_pill_ok(mut v, key, tr(lang, "repair.status.works"), p)
+        "fixed" => scr_pill_ok(mut v, key, tr(lang, "repair.status.repaired"), p)
+        "fixable" => scr_pill_warn(mut v, key, tr(lang, "repair.status.fixable"), p)
+        "partlyFixable" => scr_pill_warn(mut v, key, tr(lang, "repair.status.partly_fixable"), p)
+        "needsUpdate" => scr_pill_danger(mut v, key, tr(lang, "repair.status.needs_update"), p)
+        "originalFiles" => scr_pill_neutral(mut v, key, tr(lang, "repair.status.original_files"), p)
+        _ => scr_pill_neutral(mut v, key, tr(lang, "repair.status.not_checked"), p)
+    }
+}
+
+priv fn repair_overlay_label(ov: shiv_repair.OverlayState, lang: Locale) -> str {
+    match ov {
+        .Current => tr(lang, "repair.overlay.active")
+        .Stale => tr(lang, "repair.overlay.stale")
+        .Absent => tr(lang, "repair.overlay.absent")
+    }
+}
+
+priv fn repair_symptom_label(sym: str, lang: Locale) -> str {
+    match sym {
+        "cameraAim" => tr(lang, "repair.symptom.camera_aim")
+        "animations" => tr(lang, "repair.symptom.animations")
+        "appearance" => tr(lang, "repair.symptom.appearance")
+        "model" => tr(lang, "repair.symptom.model")
+        "gameData" => tr(lang, "repair.symptom.game_data")
+        "crashRisk" => tr(lang, "repair.symptom.crash_risk")
+        _ => sym.clone()
+    }
+}
+
+priv fn draw_repair_preview_modal(
+    s: RepairState,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<RepairMsg>,
+) {
+    let title = tr(lang, "repair.confirm.build_title")
+    scr_modal(mut v, "repair-preview", .Large, title, p, .ClosePreviewDiff, |mut v| {
+        let well_st = v.style(ui.Style { bg: .Some(p.sunken), radius: 10.0, pad: ui.Insets.all(12.0) })
+        v.scroll("diff-scroll", ui.Box { w: .Fill, h: .Fixed { pt: 280.0 }, style: well_st }, |mut v| {
+            v.col("lines", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                if s.preview_diff.is_empty() {
+                    let muted_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+                    v.text("empty", tr(lang, "repair.no_mods"), muted_st)
+                } else {
+                    for i in 0u64..s.preview_diff.len() {
+                        let line = s.preview_diff[i]
+                        let col = if line.starts_with("+") {
+                            p.ok
+                        } else if line.starts_with("!") {
+                            p.warn
+                        } else {
+                            p.accent
+                        }
+                        let st = scr_mono_style(mut v, 11.5, col)
+                        v.text("ln-$i", line, st)
+                    }
+                }
+            })
+        })
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+            scr_btn(mut v, "cancel", tr(lang, "common.cancel"), p, .Neutral, false, .ClosePreviewDiff)
+            scr_btn(mut v, "apply", tr(lang, "repair.confirm.build_btn"), p, .Primary, s.preview_diff.is_empty() || s.game_running, .ApplyFixes)
+        })
+    })
+}
+
+priv fn draw_repair_confirm_modal(
+    confirm: RepairConfirmModal,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<RepairMsg>,
+) {
+    let (title, body, btn_label, danger_btn) = match confirm {
+        .BuildOverlay => (
+            tr(lang, "repair.confirm.build_title"),
+            tr(lang, "repair.confirm.build_body"),
+            tr(lang, "repair.confirm.build_btn"),
+            false,
+        )
+        .CrashRisk => (
+            tr(lang, "repair.confirm.crash_title"),
+            tr(lang, "repair.confirm.crash_body"),
+            tr(lang, "repair.confirm.build_btn"),
+            true,
+        )
+        .UndoLast => (
+            tr(lang, "repair.confirm.undo_title"),
+            tr(lang, "repair.confirm.undo_body"),
+            tr(lang, "repair.undo_last"),
+            false,
+        )
+        .RemovePackage => (
+            tr(lang, "repair.confirm.remove_title"),
+            tr(lang, "repair.confirm.remove_body"),
+            tr(lang, "repair.confirm.remove_btn"),
+            true,
+        )
+        .RestoreBackup { id } => (
+            tr(lang, "repair.confirm.restore_backup_title"),
+            tr_1(lang, "repair.confirm.restore_backup_body", "name", id),
+            tr(lang, "repair.restore_btn"),
+            false,
+        )
+        .DeleteBackup { id } => (
+            tr(lang, "repair.confirm.delete_backup_title"),
+            tr_1(lang, "repair.confirm.delete_backup_body", "name", id),
+            tr(lang, "common.delete"),
+            true,
+        )
+        .QuarantineBroken => (
+            tr(lang, "repair.confirm.quarantine_title"),
+            tr(lang, "repair.confirm.quarantine_body"),
+            tr(lang, "repair.health.quarantine_confirm_btn"),
+            true,
+        )
+    }
+    scr_modal(mut v, "repair-confirm", .Normal, title, p, .CloseConfirm, |mut v| {
+        let kicker_st = scr_text_style(mut v, 10.5, ui.FACE_SEMIBOLD, p.accent)
+        let body_st = scr_text_style(mut v, 12.5, ui.FACE_REGULAR, p.text_muted)
+        v.text("kicker", tr(lang, "repair.confirm_kicker"), kicker_st)
+        v.text("body", body, body_st)
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+            scr_btn(mut v, "cancel", tr(lang, "common.cancel"), p, .Neutral, false, .CloseConfirm)
+            let accept_msg: RepairMsg = match confirm {
+                .BuildOverlay | .CrashRisk => .ApplyFixes
+                .UndoLast => .RestoreLastBackup
+                .RemovePackage => .RemovePackage
+                .RestoreBackup { id } => .ConfirmRestoreNamedBackup { id: id.clone() }
+                .DeleteBackup { id } => .ConfirmDeleteBackup { id: id.clone() }
+                .QuarantineBroken => .ConfirmQuarantineBroken
+            }
+            scr_btn(mut v, "ok", btn_label, p, if danger_btn { .Danger } else { .Primary }, false, move accept_msg)
+        })
+    })
+}
+
+priv fn rv_draw_mod_details(
+    m: shiv_repair.ModHealth,
+    kicker_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<RepairMsg>,
+) {
+    let det_st = v.style(ui.Style { bg: .Some(p.sunken), radius: 8.0, pad: ui.Insets.all(10.0) })
+    v.col("details", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: det_st }, |mut v| {
+        if m.detail is .Some(d) && !d.remaining_symptoms.is_empty() {
+            v.row("syms", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                for si in 0u64..d.remaining_symptoms.len() {
+                    let sym = d.remaining_symptoms[si]
+                    scr_pill_warn(mut v, "sym-$si", repair_symptom_label(sym, lang), p)
+                }
+            })
+        }
+        if !m.changes.is_empty() {
+            let ck = if m.status == "fixed" { tr(lang, "repair.fixed_kicker") } else { tr(lang, "repair.fixes_kicker") }
+            v.text("ck", ck, kicker_st)
+            for ci in 0u64..m.changes.len() {
+                v.text("ch-$ci", "+ ${m.changes[ci]}", mono_st)
+            }
+        }
+        if !m.remaining.is_empty() {
+            v.text("rk", tr(lang, "repair.remaining_kicker"), kicker_st)
+            for ri in 0u64..m.remaining.len() {
+                v.text("rm-$ri", "! ${m.remaining[ri]}", mono_st)
+            }
+        }
+        v.row("det-acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+            scr_btn(mut v, "copy-j", tr(lang, "repair.copy_mod_diag"), p, .Ghost, false, .CopyModDiagnostics { mod_id: m.mod_id.clone() })
+        })
+    })
+}
+
+priv fn rv_draw_mod_card(
+    m: shiv_repair.ModHealth,
+    idx: u64,
+    selected: bool,
+    expanded: bool,
+    checked: bool,
+    opted: bool,
+    title_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    kicker_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<RepairMsg>,
+) {
+    let rst = if selected {
+        v.style(ui.Style {
+            bg: .Some(soft_over(p.surface, p.accent, if p.is_dark { 0.13 } else { 0.10 }))
+            border: .Some(p.accent)
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets.xy(13.0, 9.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(tint(p, 0.04))
+            pad: ui.Insets.xy(14.0, 10.0)
+        })
+    }
+    v.col("mod-$idx", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: rst }, |mut v| {
+        v.row("row-top", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+            let chk_st = v.style(ui.Style {
+                bg: .Some(if checked { p.accent } else { ui.Color.clear() })
+                border: .Some(if checked { p.accent } else { p.border_strong })
+                border_w: 1.5
+                radius: 4.0
+            })
+            v.row("chk", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: chk_st }, |mut v| {
+                v.on_click(.ToggleCheckMod { mod_id: m.mod_id.clone() })
+                if checked {
+                    draw_icon(mut v, "ic", .Check, 11.0, p.accent_fg)
+                }
+            })
+            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                v.on_click(.SelectMod { mod_id: m.mod_id.clone() })
+                v.row("title-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.text("name", m.name, title_st)
+                    repair_status_pill(mut v, "status", m.status, lang, p)
+                    if m.has_crash_risk() {
+                        scr_pill_danger(mut v, "crash", tr(lang, "repair.symptom.crash_risk"), p)
+                    }
+                })
+                let sub_line = if !m.enabled {
+                    tr(lang, "repair.disabled_hint")
+                } else if m.status == "works" {
+                    tr(lang, "repair.row.healthy_hint")
+                } else {
+                    m.summary.clone()
+                }
+                v.text("sum", sub_line, muted_st)
+            })
+            if m.is_repairable() || opted {
+                let opt_lbl = if opted { tr(lang, "repair.reenable_repair") } else { tr(lang, "repair.use_original_files") }
+                scr_switch(mut v, "opt", opt_lbl, !opted, p, .ToggleOptOut { mod_id: m.mod_id.clone() })
+            }
+            if !m.changes.is_empty() || !m.remaining.is_empty() || !m.warnings.is_empty() {
+                let det_lbl = if expanded { tr(lang, "repair.row.hide_details") } else { tr(lang, "repair.row.expand_details") }
+                scr_btn(mut v, "exp", det_lbl, p, .Ghost, false, .ToggleExpandMod { mod_id: m.mod_id.clone() })
+            }
+        })
+        if expanded {
+            rv_draw_mod_details(m, kicker_st, mono_st, p, lang, mut v)
+        }
+    })
+}
+
+priv fn rv_draw_compat_bulk_bar(
+    s: RepairState,
+    title_st: ui.StyleId,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<RepairMsg>,
+) {
+    if s.checked_mods.is_empty() { return }
+    let bulk_st = v.style(ui.Style { bg: .Some(soft_over(p.surface, p.accent, if p.is_dark { 0.14 } else { 0.11 })), border: .Some(p.accent), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(14.0, 8.0) })
+    v.row("bulk-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: bulk_st }, |mut v| {
+        v.row("bulk-l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            v.text("sel-n", tr_plural(lang, "repair.bulk.selected", s.checked_mods.len()), title_st)
+            scr_btn(mut v, "sel-all", tr(lang, "repair.bulk.select_all"), p, .Ghost, false, .SelectAllVisible)
+            scr_btn(mut v, "sel-clr", tr(lang, "repair.bulk.clear"), p, .Ghost, false, .ClearSelection)
+        })
+        v.row("bulk-r", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            scr_btn(mut v, "bulk-orig", tr(lang, "repair.bulk.original_selected"), p, .Neutral, s.game_running, .OptOutSelectedMods)
+            scr_btn(mut v, "bulk-dis", tr(lang, "repair.bulk.disable_selected"), p, .Danger, s.game_running, .DisableSelectedMods)
+        })
+    })
+}
+
+priv fn draw_repair_compat_tab(
+    s: RepairState,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<RepairMsg>,
+) {
+    let fixable = repair_fixable_count(s)
+    let card_st = scr_card_style(mut v, p, 14.0, 12.0)
+    let big_st = scr_text_style(mut v, 19.0, ui.FACE_SEMIBOLD, p.text)
+    let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+    let kicker_st = scr_text_style(mut v, 10.0, ui.FACE_SEMIBOLD, p.text_subtle)
+    let title_st = scr_text_style(mut v, 13.5, ui.FACE_SEMIBOLD, p.text)
+    let mono_st = scr_mono_style(mut v, 11.0, p.text_muted)
+
+    let repaired_n: u64 = 0u64
+    for m in s.mods {
+        if m.status == "fixed" { repaired_n += 1u64 }
+    }
+
+    v.row("stats", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+        v.col("st-ov", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: card_st }, |mut v| {
+            v.text("k", tr(lang, "repair.kpi.overlay"), kicker_st)
+            v.text("v", repair_overlay_label(s.overlay_state, lang), big_st)
+        })
+        v.col("st-fix", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: card_st }, |mut v| {
+            v.text("k", tr(lang, "repair.kpi.fixable"), kicker_st)
+            v.text("v", "$fixable", big_st)
+        })
+        v.col("st-rep", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: card_st }, |mut v| {
+            v.text("k", tr(lang, "repair.kpi.repaired"), kicker_st)
+            v.text("v", "$repaired_n", big_st)
+        })
+        v.col("st-fld", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: card_st }, |mut v| {
+            v.text("k", tr(lang, "repair.kpi.folder"), kicker_st)
+            v.text("v", "${s.health_issues.len()}", big_st)
+        })
+    })
+
+    v.row("filters-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        scr_field(mut v, "search", tr(lang, "repair.search_placeholder"), s.search, p, .Fixed { pt: 220.0 }, |move q| .SetSearch { query: move q })
+        scr_btn(mut v, "f-all", tr_1(lang, "repair.filter.all", "count", "${repair_filter_count(s, .All)}"), p, if s.filter is .All { .Selected } else { .Neutral }, false, .SetFilter { filter: .All })
+        scr_btn(mut v, "f-att", tr_1(lang, "repair.filter.attention", "count", "${repair_filter_count(s, .Attention)}"), p, if s.filter is .Attention { .Selected } else { .Neutral }, false, .SetFilter { filter: .Attention })
+        scr_btn(mut v, "f-fix", tr_1(lang, "repair.filter.fixable", "count", "${repair_filter_count(s, .Fixable)}"), p, if s.filter is .Fixable { .Selected } else { .Neutral }, false, .SetFilter { filter: .Fixable })
+        scr_btn(mut v, "f-rep", tr_1(lang, "repair.filter.repaired", "count", "${repair_filter_count(s, .Repaired)}"), p, if s.filter is .Repaired { .Selected } else { .Neutral }, false, .SetFilter { filter: .Repaired })
+        scr_btn(mut v, "f-upd", tr_1(lang, "repair.filter.needs_update", "count", "${repair_filter_count(s, .NeedsUpdate)}"), p, if s.filter is .NeedsUpdate { .Selected } else { .Neutral }, false, .SetFilter { filter: .NeedsUpdate })
+        scr_btn(mut v, "f-wrk", tr_1(lang, "repair.filter.works", "count", "${repair_filter_count(s, .Works)}"), p, if s.filter is .Works { .Selected } else { .Neutral }, false, .SetFilter { filter: .Works })
+    })
+
+    rv_draw_compat_bulk_bar(s, title_st, p, lang, mut v)
+
+    if s.phase is .Scanning {
+        v.col("scanning-card", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }, |mut v| {
+            v.text("scan-msg", tr(lang, "repair.scanning_mods"), title_st)
+        })
+        return
+    }
+    if s.mods.is_empty() {
+        v.col("empty-card", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }, |mut v| {
+            v.text("empty-msg", tr(lang, "repair.no_mods"), muted_st)
+        })
+        return
+    }
+
+    let list_card = scr_card_style(mut v, p, 0.0, 4.0)
+    v.col("health-card", ui.Box { w: .Fill, h: .Hug, style: list_card }, |mut v| {
+        let shown: u64 = 0u64
+        for i in 0u64..s.mods.len() {
+            let m = s.mods[i]
+            if !repair_mod_matches(m, s.filter, s.search) { continue }
+            if shown > 0u64 {
+                scr_divider_h(mut v, "hdiv-$i", p)
+            }
+            shown += 1u64
+            let selected = s.selected_mod_id is .Some(id) && id == m.mod_id
+            let expanded = s.expanded_mods.contains(m.mod_id)
+            let checked = s.checked_mods.contains(m.mod_id)
+            let opted = s.opted_out.contains(m.mod_id)
+            rv_draw_mod_card(m, i, selected, expanded, checked, opted, title_st, muted_st, kicker_st, mono_st, p, lang, mut v)
+        }
+    })
+}
+
+priv fn draw_repair_conflicts_tab(
+    s: RepairState,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<RepairMsg>,
+) {
+    let card_st = scr_card_style(mut v, p, 14.0, 12.0)
+    let title_st = scr_text_style(mut v, 13.5, ui.FACE_SEMIBOLD, p.text)
+    let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+    let mono_st = scr_mono_style(mut v, 11.0, p.text_subtle)
+
+    v.row("conf-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        scr_field(mut v, "csearch", tr(lang, "repair.conflicts.search_placeholder"), s.conflict_search, p, .Fixed { pt: 260.0 }, |move q| .SetConflictSearch { query: move q })
+        let btn_lbl = if s.analyzing_conflicts {
+            tr(lang, "repair.analyzing_conflicts")
+        } else if s.combined_review_ran {
+            tr(lang, "repair.reanalyze_conflicts")
+        } else {
+            tr(lang, "repair.analyze_conflicts")
+        }
+        scr_btn(mut v, "an-conf", btn_lbl, p, .Selected, s.analyzing_conflicts, .AnalyzeConflicts)
+    })
+
+    if s.overlaps.is_empty() {
+        v.col("conf-empty", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }, |mut v| {
+            let msg = if s.combined_review_ran {
+                tr(lang, "repair.no_conflicts_found")
+            } else {
+                tr(lang, "repair.review_prompt")
+            }
+            v.text("msg", msg, muted_st)
+        })
+        return
+    }
+
+    let q = shiv_core.ascii_lower(s.conflict_search.trim())
+    v.col("overlaps-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
+        v.text("otitle", tr_1(lang, "repair.section.file_overlaps", "count", "${s.overlaps.len()}"), title_st)
+        let shown: u64 = 0u64
+        for oi in 0u64..s.overlaps.len() {
+            let ov = s.overlaps[oi]
+            if !q.is_empty() && !shiv_core.ascii_lower(ov.path).contains(q) && !shiv_core.ascii_lower(ov.winner_name).contains(q) {
+                continue
+            }
+            if shown > 0u64 {
+                scr_divider_h(mut v, "odiv-$oi", p)
+            }
+            shown += 1u64
+            let shad_names: Vec<str> = []
+            for sh_m in ov.shadowed {
+                shad_names.push(sh_m.name.clone())
+            }
+            let detail = tr_fmt(lang, "repair.overlap_detail", [
+                ("winner", ov.winner_name.clone()),
+                ("pak", "${ov.winner_pak}"),
+                ("shadowed", std.text.join(shad_names, ", ")),
+            ])
+            v.row("ov-$oi", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                    v.text("path", ov.path, mono_st)
+                    v.text("win", detail, muted_st)
+                })
+                scr_pill_warn(mut v, "shad", "${ov.shadowed.len()}", p)
+            })
+        }
+        if shown == 0u64 {
+            v.text("no-match", tr(lang, "repair.conflicts.empty_filtered"), muted_st)
+        }
+    })
+}
+
+priv fn draw_repair_health_tab(
+    s: RepairState,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<RepairMsg>,
+) {
+    let card_st = scr_card_style(mut v, p, 14.0, 12.0)
+    let kicker_st = scr_text_style(mut v, 10.5, ui.FACE_SEMIBOLD, p.text_subtle)
+    let title_st = scr_text_style(mut v, 13.0, ui.FACE_SEMIBOLD, p.text)
+    let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+    let mono_st = scr_mono_style(mut v, 11.0, p.text_subtle)
+
+    // Addons folder health section
+    v.col("folder-health", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
+        v.row("fh-hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("k", tr(lang, "repair.health.folder_kicker"), kicker_st)
+            if !s.health_issues.is_empty() {
+                scr_btn(mut v, "quar", tr_plural(lang, "repair.health.quarantine_btn", s.health_issues.len()), p, .Danger, s.game_running, .RequestQuarantineBroken)
+            }
+        })
+        if s.health_issues.is_empty() {
+            v.text("ok", tr(lang, "repair.row.healthy_hint"), muted_st)
+        } else {
+            for hi in 0u64..s.health_issues.len() {
+                v.text("issue-$hi", s.health_issues[hi], mono_st)
+            }
+        }
+    })
+
+    // Backup snapshots section
+    v.col("backups-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
+        v.text("bk-k", tr_1(lang, "repair.backups_kicker", "count", "${s.backups.len()}"), kicker_st)
+        if s.backups.is_empty() {
+            v.text("bk-empty", tr(lang, "repair.backups_empty"), muted_st)
+        } else {
+            for bi in 0u64..s.backups.len() {
+                let (bk_id, bk_ts, bk_files) = s.backups[bi]
+                if bi > 0u64 { scr_divider_h(mut v, "bdiv-$bi", p) }
+                v.row("bk-$bi", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        v.text("id", bk_id, title_st)
+                        v.text("meta", "$bk_ts  ·  ${tr_plural(lang, "repair.backup.show_files", bk_files)}", muted_st)
+                    })
+                    v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }, |mut v| {
+                        scr_btn(mut v, "rest", tr(lang, "repair.restore_btn"), p, .Neutral, s.game_running, .RequestRestoreNamedBackup { id: bk_id.clone() })
+                        scr_btn(mut v, "del", tr(lang, "common.delete"), p, .Ghost, s.game_running, .RequestDeleteBackup { id: bk_id.clone() })
+                    })
+                })
+            }
+        }
+    })
+}
+
+/// Draw the full post-patch Repair screen (Compatibility, Conflicts & Review, Folder Health & Backups).
+pub fn draw_repair(
+    s: RepairState,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<RepairMsg>,
+) {
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.all(20.0) })
+    let fixable = repair_fixable_count(s)
+    let sub = match s.game_build {
+        .Some(b) => tr_1(lang, "repair.subtitle_build", "build", "$b")
+        .None => tr(lang, "repair.subtitle")
+    }
+    let busy = s.phase is .Scanning || s.phase is .Applying || s.phase is .Restoring
+    let locked = s.game_running || busy
+
+    v.stack("repair-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("repair-main", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: bg_st }, |mut v| {
+            scr_page_header(mut v, "hdr", tr(lang, "repair.title"), sub, p, |mut v| {
+                scr_switch(mut v, "autofix", tr(lang, "repair.auto_fix_toggle"), s.auto_fix_before_launch, p, .ToggleAutoFix)
+                scr_btn(mut v, "diag", tr(lang, "repair.copy_diagnostics"), p, .Ghost, s.mods.is_empty(), .CopyDiagnostics)
+                if !(s.overlay_state is .Absent) {
+                    scr_btn(mut v, "rm-pkg", tr(lang, "repair.remove_package"), p, .Ghost, locked, .RequestRemovePackage)
+                }
+                scr_btn(mut v, "undo", tr(lang, "repair.undo_last"), p, .Neutral, locked || !s.can_undo, .RequestRestoreLast)
+                scr_btn(mut v, "scan", if s.phase is .Scanning { tr(lang, "repair.scanning") } else { tr(lang, "repair.rescan") }, p, .Neutral, busy, .RunScan)
+                scr_btn(mut v, "preview", "Preview diff", p, .Ghost, s.mods.is_empty(), .OpenPreviewDiff)
+                let apply_lbl = if fixable > 0u64 {
+                    tr_plural(lang, "repair.repair_n_mods", fixable)
+                } else {
+                    tr(lang, "repair.repair_mods")
+                }
+                scr_btn(mut v, "apply", apply_lbl, p, .Primary, locked || fixable == 0u64, .RequestApplyFixes)
+            })
+
+            // Game-running lock banner
+            if s.game_running {
+                scr_notice(mut v, "game-lock", tr(lang, "repair.game_running_locked"), p, 2u8)
+            }
+            // Stale overlay banner
+            if s.overlay_state is .Stale {
+                scr_notice(mut v, "stale", "${tr(lang, "repair.stale_title")} ${tr(lang, "repair.stale_body")}", p, 2u8)
+            }
+            if s.notice is .Some(msg) {
+                scr_notice(mut v, "notice", msg, p, 1u8)
+            }
+
+            // 3 top-level tabs: Compatibility, Conflicts & Review, Folder Health & Backups
+            v.row("repair-tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                scr_btn(mut v, "tab-compat", tr_1(lang, "repair.tab.compat", "count", "${s.mods.len()}"), p, if s.tab is .Compat { .Selected } else { .Neutral }, false, .SetTab { tab: .Compat })
+                scr_btn(mut v, "tab-conf", tr_1(lang, "repair.tab.conflicts", "count", "${s.overlaps.len()}"), p, if s.tab is .Conflicts { .Selected } else { .Neutral }, false, .SetTab { tab: .Conflicts })
+                scr_btn(mut v, "tab-health", tr_1(lang, "repair.tab.health", "count", "${s.health_issues.len() + s.backups.len()}"), p, if s.tab is .Health { .Selected } else { .Neutral }, false, .SetTab { tab: .Health })
+            })
+
+            v.scroll("repair-scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }, |mut v| {
+                    match s.tab {
+                        .Compat => draw_repair_compat_tab(s, p, lang, mut v)
+                        .Conflicts => draw_repair_conflicts_tab(s, p, lang, mut v)
+                        .Health => draw_repair_health_tab(s, p, lang, mut v)
+                    }
+                })
+            })
+        })
+        if s.phase is .Previewing {
+            draw_repair_preview_modal(s, p, lang, mut v)
+        }
+        if s.confirm is .Some(c) {
+            draw_repair_confirm_modal(c, p, lang, mut v)
+        }
+    })
+}

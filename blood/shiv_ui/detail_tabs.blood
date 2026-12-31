@@ -1,0 +1,940 @@
+/// Mod detail modal (`DialogSize.XLarge`: 5 lazy tabs — Description, Files, Changelog,
+/// Comments, PakContents; gallery with Prev/Next + thumbnails), multi-file `DownloadPickerState`,
+/// and `dmm-source` Component Picker modal (`shiv_api.ComponentPlan`).
+namespace shiv_ui
+
+/// Tabs inside the mod detail modal.
+@derive(Copy, Eq, Show)
+pub enum DetailTab {
+    Description
+    Files
+    Changelog
+    Comments
+    PakContents
+}
+
+pub fn DetailTab.index(t: DetailTab) -> u64 {
+    match t {
+        .Description => 0u64
+        .Files => 1u64
+        .Changelog => 2u64
+        .Comments => 3u64
+        .PakContents => 4u64
+    }
+}
+
+pub fn DetailTab.from_index(i: u64) -> DetailTab {
+    match i {
+        1u64 => .Files
+        2u64 => .Changelog
+        3u64 => .Comments
+        4u64 => .PakContents
+        _ => .Description
+    }
+}
+
+/// Async load state for lazy detail tabs.
+@derive(Eq, Show)
+pub enum DetailLoadStatus {
+    Idle
+    Loading
+    Ready
+    Error { detail: str }
+}
+
+/// Downloadable file summary displayed inside the Files tab.
+@derive(Eq, Show)
+pub struct DetailFileRow {
+    pub name: str
+    pub url: str = ""
+    pub size_bytes: Option<u64> = .None
+    pub checksum: Option<str> = .None
+    pub downloads: Option<u64> = .None
+}
+
+/// One changelog release entry displayed inside the Changelog tab.
+@derive(Eq, Show)
+pub struct DetailChangeEntry {
+    pub version: str
+    pub date: str
+    pub body: str
+}
+
+/// One community comment displayed inside the Comments tab.
+@derive(Eq, Show)
+pub struct DetailCommentEntry {
+    pub author: str
+    pub date: str
+    pub body: str
+}
+
+/// State of an open mod detail modal (zero fake data in live mode).
+pub struct ModDetailState {
+    pub mod_dto: shiv_api.ModDto
+    pub active_tab: DetailTab = .Description
+    pub gallery: Vec<str> = []
+    pub gallery_idx: u64 = 0u64
+    pub files_status: DetailLoadStatus = .Idle
+    pub files: Vec<DetailFileRow> = []
+    pub changes_status: DetailLoadStatus = .Idle
+    pub changes: Vec<DetailChangeEntry> = []
+    pub changes_page: u32 = 1u32
+    pub comments_status: DetailLoadStatus = .Idle
+    pub comments: Vec<DetailCommentEntry> = []
+    pub comments_hidden: bool = false
+    pub comments_page: u32 = 1u32
+    pub pak_status: DetailLoadStatus = .Idle
+    pub paks: Vec<str> = []
+    pub pak_filter: str = ""
+    pub installed: bool = false
+    pub has_update: bool = false
+    pub nsfw_revealed: bool = false
+    pub is_fav: bool = false
+    pub busy: bool = false
+    pub copied_link: bool = false
+    pub has_component_plan: bool = false
+}
+
+/// Effective remote profile URL, synthesizing GameBanana URLs omitted on slim browse rows.
+pub fn detail_effective_remote_url(dto: shiv_api.ModDto) -> Option<str> {
+    if dto.remote_url is .Some(ru) && !ru.trim().is_empty() {
+        return .Some(ru.trim().clone())
+    }
+    if !dto.remote_id.trim().is_empty() && !dto.id.starts_with(shiv_core.REGISTRY_ID_PREFIX) {
+        let kind: shiv_api.SubmissionKind = if dto.is_wip { .Wip } else if dto.is_audio { .Sound } else { .Mod }
+        return .Some(shiv_app.canonical_gamebanana_url(dto.remote_id.trim(), kind))
+    }
+    .None
+}
+
+/// Build a `ModDetailState`. In live mode (`is_sample == false`), tabs start empty/loading
+/// with zero hardcoded fake files, sizes, hashes, or changelogs.
+pub fn mod_detail_open(
+    dto: shiv_api.ModDto,
+    flags: ModStatusFlags,
+    is_sample: bool = false,
+) -> ModDetailState {
+    let resolved_dto = dto.clone()
+    if resolved_dto.remote_url.is_none() {
+        resolved_dto.remote_url = detail_effective_remote_url(dto)
+    }
+    let gallery: Vec<str> = []
+    for i in 0u64..resolved_dto.images.len() {
+        let u = resolved_dto.images[i].trim()
+        if !u.is_empty() && gallery.len() < 24u64 {
+            gallery.push(u)
+        }
+    }
+    if gallery.is_empty() {
+        if resolved_dto.thumbnail_url is .Some(t) && !t.trim().is_empty() {
+            gallery.push(t.trim())
+        }
+    }
+    if is_sample {
+        return ModDetailState {
+            mod_dto: resolved_dto
+            active_tab: .Description
+            gallery
+            gallery_idx: 0u64
+            files_status: .Ready
+            files: sample_detail_files(dto.id)
+            changes_status: .Ready
+            changes: sample_detail_changelog()
+            comments_status: .Ready
+            comments: sample_detail_comments()
+            pak_status: .Ready
+            paks: sample_detail_paks()
+            installed: flags.installed
+            has_update: flags.has_update
+            nsfw_revealed: flags.nsfw_revealed
+            is_fav: flags.is_fav
+            busy: flags.is_busy
+            has_component_plan: false
+        }
+    }
+    ModDetailState {
+        mod_dto: resolved_dto
+        active_tab: .Description
+        gallery
+        gallery_idx: 0u64
+        files_status: .Loading
+        files: []
+        changes_status: .Idle
+        changes: []
+        comments_status: .Idle
+        comments: []
+        pak_status: .Idle
+        paks: []
+        installed: flags.installed
+        has_update: flags.has_update
+        nsfw_revealed: flags.nsfw_revealed
+        is_fav: flags.is_fav
+        busy: flags.is_busy
+        has_component_plan: false
+    }
+}
+
+/// Multi-file Download Picker modal state for mods exposing > 1 archive or Add/Replace flows.
+pub struct DownloadPickerState {
+    pub mod_id: str
+    pub mod_name: str
+    pub files: Vec<shiv_api.DownloadFile> = []
+    pub selected: Set<u64> = Set.new()
+    pub installed_names: Set<str> = Set.new()
+    pub already_installed: bool = false
+    pub replace_existing: bool = false
+}
+
+/// Open a `DownloadPickerState` pre-selecting the first file when non-empty.
+pub fn download_picker_open(
+    mod_id: str,
+    mod_name: str,
+    files: Vec<shiv_api.DownloadFile>,
+    installed_names: Set<str>,
+    already_installed: bool,
+) -> DownloadPickerState {
+    let sel: Set<u64> = Set.new()
+    if !files.is_empty() {
+        let _ = sel.insert(0u64)
+    }
+    DownloadPickerState {
+        mod_id: mod_id.clone()
+        mod_name: mod_name.clone()
+        files: files.clone()
+        selected: sel
+        installed_names: installed_names.clone()
+        already_installed
+        replace_existing: !already_installed
+    }
+}
+
+/// Toggle file index `idx` inside `picker`.
+pub fn download_picker_toggle(mut picker: DownloadPickerState, idx: u64) {
+    if idx >= picker.files.len() { return }
+    if picker.selected.contains(idx) {
+        let _ = picker.selected.remove(idx)
+    } else {
+        let _ = picker.selected.insert(idx)
+    }
+}
+
+/// Select all files (or clear all when every file is already selected).
+pub fn download_picker_select_all(mut picker: DownloadPickerState) {
+    if picker.selected.len() == picker.files.len() {
+        picker.selected = Set.new()
+    } else {
+        let sel: Set<u64> = Set.new()
+        for i in 0u64..picker.files.len() {
+            sel.insert(i)
+        }
+        picker.selected = sel
+    }
+}
+
+/// Sum known byte sizes of all selected files in `picker`.
+pub fn download_picker_total_bytes(picker: DownloadPickerState) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..picker.files.len() {
+        if picker.selected.contains(i) {
+            sum += picker.files[i].size ?? 0u64
+        }
+    }
+    sum
+}
+
+/// Collect selected `(url, name)` pairs ready for `WorkerCmd.InstallSelectedFiles`.
+pub fn download_picker_selected_pairs(picker: DownloadPickerState) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0u64..picker.files.len() {
+        if picker.selected.contains(i) {
+            let f = picker.files[i]
+            out.push((f.url.clone(), f.name.clone()))
+        }
+    }
+    out
+}
+
+/// State of the `dmm-source` Component Picker modal backed by `shiv_api.ComponentPlan`.
+pub struct ComponentPickerState {
+    pub mod_id: str
+    pub mod_name: str
+    pub plan: shiv_api.ComponentPlan
+    pub selected_ids: Vec<str> = []
+    pub error: Option<str> = .None
+}
+
+/// Open a component picker initialized to `plan.default_selection()`.
+pub fn component_picker_open(
+    mod_id: str,
+    mod_name: str,
+    plan: shiv_api.ComponentPlan,
+) -> ComponentPickerState {
+    let selected = plan.default_selection()
+    ComponentPickerState {
+        mod_id: mod_id.clone()
+        mod_name: mod_name.clone()
+        plan: plan.clone()
+        selected_ids: selected
+        error: .None
+    }
+}
+
+/// Toggle a component inside `picker`, respecting required components and choice-group bounds.
+pub fn component_picker_toggle(mut picker: ComponentPickerState, component_id: str) {
+    if picker.plan.required_components.contains(component_id) {
+        picker.error = .Some("browse.err.no_artifacts")
+        return
+    }
+    let next: Vec<str> = []
+    let was_selected = false
+    for id in picker.selected_ids {
+        if id == component_id {
+            was_selected = true
+        } else {
+            next.push(id.clone())
+        }
+    }
+    if !was_selected {
+        for g in picker.plan.choice_groups {
+            if g.component_ids.contains(component_id) && g.max_selections == 1u64 {
+                let filtered: Vec<str> = []
+                for cid in next {
+                    if !g.component_ids.contains(cid) {
+                        filtered.push(cid.clone())
+                    }
+                }
+                next = filtered
+            }
+        }
+        next.push(component_id.clone())
+    }
+    if picker.plan.validate_saved_selection(next.view_of()) is .Some(valid) {
+        picker.selected_ids = valid
+        picker.error = .None
+    } else {
+        picker.error = .Some("browse.err.no_artifacts")
+    }
+}
+
+/// Callbacks bundle for `draw_detail_modal`.
+pub struct DetailModalActions<Msg> {
+    pub on_close: Msg
+    pub on_install: Msg
+    pub on_toggle_nsfw: Msg
+    pub on_open_components: Msg
+    pub on_toggle_fav: Msg
+    pub on_filter_author: Msg
+    pub on_open_online: Msg
+    pub on_copy_link: Msg
+    pub on_open_donate: Msg
+    pub on_gallery_prev: Msg
+    pub on_gallery_next: Msg
+    pub on_load_more_changes: Msg
+    pub on_load_more_comments: Msg
+}
+
+/// Format a detail version string cleanly, omitting redundant raw ISO-8601 timestamps
+/// that are already displayed via `format_short_date`.
+pub fn format_detail_version_clean(raw: Option<str>, updated_label: str) -> str {
+    let .Some(vstr) = raw else { return "" }
+    let t = vstr.trim()
+    if t.is_empty() { return "" }
+    let is_iso_ts = t.len() >= 19u64
+        && t.byte(4u64) == 45u8
+        && t.byte(7u64) == 45u8
+        && t.byte(10u64) == 84u8
+    if is_iso_ts {
+        if !updated_label.is_empty() { return "" }
+        return t[0u64..10u64].clone()
+    }
+    scr_utf8_truncate(t, 24u64)
+}
+
+priv fn detail_lookup_gallery_id(
+    url: str,
+    obscured: bool,
+    thumb_slots: Map<str, ui.ImageId>,
+    obscured_thumb_slots: Map<str, ui.ImageId>,
+    gallery_slots: Map<str, ui.ImageId>,
+) -> Option<ui.ImageId> {
+    if obscured {
+        return obscured_thumb_slots.lookup(url)
+    }
+    if gallery_slots.lookup(url) is .Some(id) {
+        return .Some(id)
+    }
+    thumb_slots.lookup(url)
+}
+
+priv fn detail_active_image_id(
+    detail: ModDetailState,
+    thumb_slots: Map<str, ui.ImageId>,
+    obscured_thumb_slots: Map<str, ui.ImageId>,
+    gallery_slots: Map<str, ui.ImageId>,
+) -> Option<ui.ImageId> {
+    let obscured = detail.mod_dto.is_nsfw && !detail.nsfw_revealed
+    let tkey = browse_thumb_key(detail.mod_dto)
+    if obscured {
+        return resolve_thumb_slot(tkey, true, thumb_slots, obscured_thumb_slots)
+    }
+    if detail.gallery_idx < detail.gallery.len() {
+        let u = detail.gallery[detail.gallery_idx]
+        if detail_lookup_gallery_id(u, false, thumb_slots, obscured_thumb_slots, gallery_slots) is .Some(id) {
+            return .Some(id)
+        }
+    }
+    resolve_thumb_slot(tkey, false, thumb_slots, obscured_thumb_slots)
+}
+
+priv fn dt_draw_top_bar<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    detail: ModDetailState,
+    has_remote_url: bool,
+    lang: Locale,
+    p: Palette,
+    acts: DetailModalActions<Msg>,
+) {
+    v.row("top-bar", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        scr_btn(mut v, "back", "← ${tr(lang, "browse.title")}", p, .Neutral, false, acts.on_close.clone())
+        v.row("ar", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let star_ic: IconKind = if detail.is_fav { .StarFilled } else { .Star }
+            let star_ink = if detail.is_fav { p.accent } else { p.text_muted }
+            scr_icon_btn(mut v, "fav-btn", star_ic, star_ink, detail.is_fav, p, acts.on_toggle_fav.clone(), tr(lang, "browse.favorites"))
+            if has_remote_url {
+                let cp_lbl = if detail.copied_link { tr(lang, "settings.rpc.copied") } else { tr(lang, "settings.rpc.copy") }
+                scr_btn(mut v, "copy-link", cp_lbl, p, .Neutral, false, acts.on_copy_link.clone())
+                scr_btn(mut v, "open-online", tr(lang, "browse.detail.open_source"), p, .Neutral, false, acts.on_open_online.clone())
+            }
+        })
+    })
+}
+
+priv fn dt_draw_gallery_thumb<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    gi: u64,
+    is_cur: bool,
+    obscured: bool,
+    img_id: Option<ui.ImageId>,
+    p: Palette,
+    on_select: Msg,
+) {
+    let th_st = v.style(ui.Style {
+        bg: .Some(if is_cur { ui.Color.over_srgb(p.surface, p.accent, 0.14) } else { p.sunken })
+        border: .Some(if is_cur { p.accent } else { p.border })
+        border_w: 1.0
+        radius: 6.0
+        clip_children: true
+    })
+    v.row("gt-$gi", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: th_st }) { mut v =>
+        v.on_click(on_select.clone())
+        if obscured {
+            let ns = scr_mono_style(mut v, 10.0, p.warn)
+            v.text("n", "!", ns)
+        } else if img_id is .Some(tid) {
+            v.image("im", ui.Size { w: 64.0, h: 36.0 }, tid)
+        } else {
+            let ns = scr_mono_style(mut v, 10.0, p.text_subtle)
+            v.text("n", "${gi + 1u64}", ns)
+        }
+    }
+}
+
+priv fn dt_draw_gallery_col<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    detail: ModDetailState,
+    card: ModCardData,
+    active_thumb: Option<ui.ImageId>,
+    obscured: bool,
+    thumb_slots: Map<str, ui.ImageId>,
+    obscured_thumb_slots: Map<str, ui.ImageId>,
+    gallery_slots: Map<str, ui.ImageId>,
+    lang: Locale,
+    p: Palette,
+    acts: DetailModalActions<Msg>,
+    on_gallery_select: |u64| -> Msg,
+) {
+    v.col("gal-col", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 8.0 }, |mut v| {
+        card_draw_thumb(mut v, "thumb", card, active_thumb, .Fixed { pt: 480.0 }, 270.0, p, lang)
+        if detail.gallery.len() <= 1u64 { return }
+        v.row("gal-nav", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            scr_btn(mut v, "gprev", tr(lang, "common.previous"), p, .Ghost, false, acts.on_gallery_prev.clone())
+            let idx_st = scr_mono_style(mut v, 11.0, p.text_subtle)
+            v.text("gidx", "${detail.gallery_idx + 1u64} / ${detail.gallery.len()}", idx_st)
+            scr_btn(mut v, "gnext", tr(lang, "common.next"), p, .Ghost, false, acts.on_gallery_next.clone())
+        })
+        let strip_n = std.num.min<u64>(detail.gallery.len(), 6u64)
+        v.row("gal-thumbs", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            for gi in 0u64..strip_n {
+                let tid = if obscured {
+                    Option<ui.ImageId>.None
+                } else {
+                    detail_lookup_gallery_id(detail.gallery[gi], false, thumb_slots, obscured_thumb_slots, gallery_slots)
+                }
+                dt_draw_gallery_thumb(mut v, gi, gi == detail.gallery_idx, obscured, tid, p, on_gallery_select(gi))
+            }
+        })
+    })
+}
+
+priv fn dt_draw_meta_badges<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    detail: ModDetailState,
+    card: ModCardData,
+    lang: Locale,
+    p: Palette,
+) {
+    v.row("badges", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        if !card.hero.is_empty() { scr_pill_accent(mut v, "hero", card.hero, p) }
+        scr_pill_neutral(mut v, "cat", card.category, p)
+        if card.is_audio { scr_pill_neutral(mut v, "audio", tr(lang, "browse.cat.sounds"), p) }
+        if card.is_map { scr_pill_accent(mut v, "map", tr(lang, "browse.map_badge"), p) }
+        if card.is_wip { scr_pill_warn(mut v, "wip", tr(lang, "browse.wip_badge"), p) }
+        if card.is_nsfw { scr_pill_danger(mut v, "nsfw", tr(lang, "common.nsfw"), p) }
+        if detail.has_update {
+            scr_pill_warn(mut v, "upd", tr(lang, "installed.badge.update_available"), p)
+        } else if detail.installed {
+            scr_pill_ok(mut v, "inst", tr(lang, "common.installed"), p)
+        }
+    })
+}
+
+priv fn dt_primary_action_label(detail: ModDetailState, dto: shiv_api.ModDto, lang: Locale) -> str {
+    if detail.busy {
+        return if detail.has_update { tr(lang, "common.updating_ellipsis") } else { tr(lang, "common.installing_ellipsis") }
+    }
+    if !dto.downloadable && !detail.installed { return tr(lang, "browse.no_download") }
+    if detail.has_update { return tr(lang, "common.update") }
+    if detail.installed { return tr(lang, "browse.picker.mode_add") }
+    tr(lang, "common.install")
+}
+
+priv fn dt_draw_meta_col<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    detail: ModDetailState,
+    dto: shiv_api.ModDto,
+    card: ModCardData,
+    hero_icon: Option<ui.ImageId>,
+    game_running: bool,
+    donate: Option<(str, str)>,
+    lang: Locale,
+    p: Palette,
+    acts: DetailModalActions<Msg>,
+) {
+    let card_st = scr_card_style(mut v, p, 18.0, 16.0)
+    let title_st = scr_text_style(mut v, 20.0, ui.FACE_SEMIBOLD, p.text)
+    let meta_st = scr_text_style(mut v, 12.5, ui.FACE_REGULAR, p.text_muted)
+    let stat_st = scr_mono_style(mut v, 12.0, p.text_subtle)
+    v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }, |mut v| {
+        v.text("title", dto.name, title_st)
+        v.row("author-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            if hero_icon is .Some(hid) { v.image("hic", ui.Size { w: 20.0, h: 20.0 }, hid) }
+            let auth_lbl = tr_1(lang, "browse.by_author", "author", card.author)
+            scr_btn(mut v, "author-btn", auth_lbl, p, .Ghost, false, acts.on_filter_author.clone())
+        })
+        dt_draw_meta_badges(mut v, detail, card, lang, p)
+        scr_divider_h(mut v, "meta-div", p)
+        let updated = format_short_date(dto.last_updated())
+        let ver_clean = format_detail_version_clean(dto.version(), updated)
+        if !ver_clean.is_empty() {
+            v.text("ver", "${tr(lang, "browse.detail.version")}: $ver_clean", meta_st)
+        }
+        let date_part = if updated.is_empty() { "" } else { "  ·  $updated" }
+        let stats_line = "${shiv_app.fmt_count(dto.download_count)} ${tr(lang, "browse.downloads")}  ·  ${shiv_app.fmt_count(dto.likes)} ${tr(lang, "browse.likes")}$date_part"
+        v.text("stats", stats_line, stat_st)
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let act_lbl = dt_primary_action_label(detail, dto, lang)
+            let act_disabled = detail.busy || game_running || (!dto.downloadable && !detail.installed)
+            scr_btn(mut v, "install", act_lbl, p, .Primary, act_disabled, acts.on_install.clone())
+            if detail.has_component_plan {
+                scr_btn(mut v, "components", tr(lang, "browse.files"), p, .Neutral, game_running, acts.on_open_components.clone())
+            }
+            if donate is .Some((platform, _)) {
+                scr_btn(mut v, "donate", tr_1(lang, "browse.detail.support_on", "platform", platform), p, .Neutral, false, acts.on_open_donate.clone())
+            }
+            if dto.is_nsfw {
+                let nsfw_lbl = if detail.nsfw_revealed { tr(lang, "common.nsfw") } else { tr(lang, "common.show_nsfw") }
+                scr_btn(mut v, "nsfw-toggle", nsfw_lbl, p, .Ghost, false, acts.on_toggle_nsfw.clone())
+            }
+        })
+    })
+}
+
+priv fn dt_draw_files_tab<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    detail: ModDetailState,
+    lang: Locale,
+    p: Palette,
+    muted_st: ui.StyleId,
+    mono_st: ui.StyleId,
+) {
+    match detail.files_status {
+        .Loading => v.text("fl_ld", tr(lang, "detail_tabs.loading_files"), muted_st)
+        .Error { detail: err } => scr_notice(mut v, "fl_err", err, p, 3u8)
+        _ => {
+            if detail.files.is_empty() {
+                v.text("fl_empty", tr(lang, "detail_tabs.no_files"), muted_st)
+                return
+            }
+            v.col("files-list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                for i in 0u64..detail.files.len() {
+                    let f = detail.files[i]
+                    v.row("file-$i", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                        v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                            v.text("fname", f.name, mono_st)
+                            if f.checksum is .Some(cs) && !cs.is_empty() { v.text("hash", cs, muted_st) }
+                        })
+                        v.row("right", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                            if f.downloads is .Some(dl) {
+                                v.text("fdl", tr_1(lang, "detail_tabs.downloads_short", "count", shiv_app.fmt_count(dl)), muted_st)
+                            }
+                            v.text("sz", shiv_app.fmt_size(f.size_bytes), muted_st)
+                        })
+                    })
+                    if i + 1u64 < detail.files.len() { scr_divider_h(mut v, "fdiv-$i", p) }
+                }
+            })
+        }
+    }
+}
+
+priv fn dt_draw_feed_entry<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    heading: str,
+    date: str,
+    body: str,
+    title_sm: ui.StyleId,
+    mono_st: ui.StyleId,
+    body_st: ui.StyleId,
+) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("t", heading, title_sm)
+            if !date.is_empty() { v.text("d", date, mono_st) }
+        })
+        v.text("b", body, body_st)
+    })
+}
+
+priv struct DtFeedRow {
+    heading: str
+    date: str
+    body: str
+}
+
+priv fn dt_draw_feed_list<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    prefix: str,
+    status: DetailLoadStatus,
+    rows: [DtFeedRow],
+    loading_key: str,
+    empty_key: str,
+    lang: Locale,
+    p: Palette,
+    muted_st: ui.StyleId,
+    title_sm: ui.StyleId,
+    mono_st: ui.StyleId,
+    body_st: ui.StyleId,
+    on_load_more: Msg,
+) {
+    match status {
+        .Loading => v.text("${prefix}_ld", tr(lang, loading_key), muted_st)
+        .Error { detail: err } => scr_notice(mut v, "${prefix}_err", err, p, 3u8)
+        _ => {
+            if rows.is_empty() {
+                v.text("${prefix}_empty", tr(lang, empty_key), muted_st)
+                return
+            }
+            v.col("${prefix}-list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+                for i in 0u64..rows.len() {
+                    let row = rows[i]
+                    dt_draw_feed_entry(mut v, "$prefix-$i", row.heading, row.date, row.body, title_sm, mono_st, body_st)
+                    if i + 1u64 < rows.len() { scr_divider_h(mut v, "${prefix}div-$i", p) }
+                }
+                scr_btn(mut v, "$prefix-more", tr(lang, "common.load_more"), p, .Ghost, false, on_load_more.clone())
+            })
+        }
+    }
+}
+
+priv fn dt_draw_feed_tab<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    detail: ModDetailState,
+    is_comments: bool,
+    lang: Locale,
+    p: Palette,
+    muted_st: ui.StyleId,
+    title_sm: ui.StyleId,
+    mono_st: ui.StyleId,
+    body_st: ui.StyleId,
+    on_load_more: Msg,
+) {
+    if is_comments && detail.comments_hidden {
+        v.text("cm_hid", tr(lang, "detail_tabs.comments_hidden"), muted_st)
+        return
+    }
+    let rows: Vec<DtFeedRow> = []
+    if is_comments {
+        for i in 0u64..detail.comments.len() {
+            let cm = detail.comments[i]
+            rows.push(DtFeedRow { heading: cm.author.clone(), date: cm.date.clone(), body: cm.body.clone() })
+        }
+        dt_draw_feed_list(mut v, "cm", detail.comments_status, rows.view_of(), "detail_tabs.loading_comments", "detail_tabs.no_comments", lang, p, muted_st, title_sm, mono_st, body_st, on_load_more)
+    } else {
+        for i in 0u64..detail.changes.len() {
+            let c = detail.changes[i]
+            rows.push(DtFeedRow { heading: c.version.clone(), date: c.date.clone(), body: c.body.clone() })
+        }
+        dt_draw_feed_list(mut v, "cl", detail.changes_status, rows.view_of(), "detail_tabs.loading_changelog", "detail_tabs.no_changelog", lang, p, muted_st, title_sm, mono_st, body_st, on_load_more)
+    }
+}
+
+priv fn dt_draw_pak_contents_tab<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    detail: ModDetailState,
+    lang: Locale,
+    p: Palette,
+    muted_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    on_pak_filter: |move str| -> Msg,
+) {
+    if !detail.installed {
+        v.text("pk_ni", tr(lang, "detail_tabs.not_installed"), muted_st)
+        return
+    }
+    match detail.pak_status {
+        .Loading => v.text("pk_ld", tr(lang, "detail_tabs.inspecting_vpks"), muted_st)
+        .Error { detail: err } => scr_notice(mut v, "pk_err", err, p, 3u8)
+        _ => {
+            v.col("pk-wrap", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                scr_field(mut v, "pk-flt", tr(lang, "detail_tabs.filter_placeholder"), detail.pak_filter, p, .Fill, on_pak_filter)
+                let q = detail.pak_filter.trim()
+                let shown: u64 = 0u64
+                for i in 0u64..detail.paks.len() {
+                    let entry = detail.paks[i]
+                    if !q.is_empty() && !ascii_contains_ci(entry, q) { continue }
+                    if shown < 120u64 { v.text("pe-$i", entry, mono_st) }
+                    shown += 1u64
+                }
+                v.text("pk-cnt", tr_plural(lang, "detail_tabs.files_count", shown), muted_st)
+            })
+        }
+    }
+}
+
+/// Draw the full-page Browse mod detail view (`← Back`, wide 16:9 gallery, clean version/date metadata, 5 tabs).
+pub fn draw_detail_page<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    detail: ModDetailState,
+    thumb_slots: Map<str, ui.ImageId>,
+    obscured_thumb_slots: Map<str, ui.ImageId>,
+    gallery_slots: Map<str, ui.ImageId>,
+    hero_icon: Option<ui.ImageId>,
+    game_running: bool,
+    lang: Locale,
+    p: Palette,
+    acts: DetailModalActions<Msg>,
+    on_tab: |DetailTab| -> Msg,
+    on_gallery_select: |u64| -> Msg,
+    on_pak_filter: |move str| -> Msg,
+) {
+    let dto = detail.mod_dto
+    let card = mod_card_from_dto(dto, ModStatusFlags {
+        installed: detail.installed
+        has_update: detail.has_update
+        nsfw_revealed: detail.nsfw_revealed
+        is_fav: detail.is_fav
+        is_busy: detail.busy
+        game_running
+    }, lang)
+    let obscured = dto.is_nsfw && !detail.nsfw_revealed
+    let active_thumb = detail_active_image_id(detail, thumb_slots, obscured_thumb_slots, gallery_slots)
+    let close_msg = acts.on_close.clone()
+    let donate = dto.donation_link()
+    let has_remote_url = detail_effective_remote_url(dto).is_some()
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.all(20.0) })
+
+    v.col("detail-page", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: bg_st }, |mut v| {
+        v.key(.Escape, ui.Mods {}, close_msg.clone())
+        dt_draw_top_bar(mut v, detail, has_remote_url, lang, p, acts)
+        v.row("hero-strip", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }, |mut v| {
+            dt_draw_gallery_col(mut v, detail, card, active_thumb, obscured, thumb_slots, obscured_thumb_slots, gallery_slots, lang, p, acts, on_gallery_select)
+            dt_draw_meta_col(mut v, detail, dto, card, hero_icon, game_running, donate, lang, p, acts)
+        })
+        let tab_labels: [str; 5] = [
+            tr(lang, "detail_tabs.tab.description"),
+            tr(lang, "detail_tabs.tab.files"),
+            tr(lang, "detail_tabs.tab.changelog"),
+            tr(lang, "detail_tabs.tab.comments"),
+            tr(lang, "detail_tabs.tab.pak_contents"),
+        ]
+        scr_tabs(mut v, "detail-tabs", tab_labels, detail.active_tab.index(), p, |idx| on_tab(DetailTab.from_index(idx)))
+
+        let body_st = scr_text_style(mut v, 13.0, ui.FACE_REGULAR, p.text)
+        let title_sm = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.text)
+        let muted_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+        let mono_st = scr_mono_style(mut v, 11.5, p.text_muted)
+        let panel_st = scr_card_style(mut v, p, 18.0, 16.0)
+        v.scroll("detail-body", ui.Box { w: .Fill, h: .Fill, style: panel_st }, |mut v| {
+            match detail.active_tab {
+                .Description => {
+                    let plain = match dto.description {
+                        .Some(raw) => {
+                            let cleaned = shiv_app.to_plain_text_limited(raw, 4000u64)
+                            if cleaned.trim().is_empty() { tr(lang, "browse.no_description") } else { cleaned }
+                        }
+                        .None => tr(lang, "browse.no_description")
+                    }
+                    v.text("desc", plain, body_st)
+                }
+                .Files => dt_draw_files_tab(mut v, detail, lang, p, muted_st, mono_st)
+                .Changelog => dt_draw_feed_tab(mut v, detail, false, lang, p, muted_st, title_sm, mono_st, body_st, acts.on_load_more_changes.clone())
+                .Comments => dt_draw_feed_tab(mut v, detail, true, lang, p, muted_st, title_sm, mono_st, body_st, acts.on_load_more_comments.clone())
+                .PakContents => dt_draw_pak_contents_tab(mut v, detail, lang, p, muted_st, mono_st, on_pak_filter)
+            }
+        })
+    })
+}
+
+/// Draw the multi-file `DownloadPickerState` modal (`DialogSize.Large`).
+pub fn draw_download_picker_modal(
+    mut v: ui.View<BrowseMsg>,
+    picker: DownloadPickerState,
+    lang: Locale,
+    p: Palette,
+    move on_close: BrowseMsg,
+    on_toggle_file: |u64| -> BrowseMsg,
+    move on_select_all: BrowseMsg,
+    on_set_replace: |bool| -> BrowseMsg,
+    move on_confirm: BrowseMsg,
+) {
+    let close_msg = on_close.clone()
+    let muted_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+    let mono_st = scr_mono_style(mut v, 12.0, p.text)
+    let title = "${tr(lang, "browse.detail.choose_file")} — ${picker.mod_name}"
+    scr_modal_tr(mut v, "download-picker", .Large, title, tr(lang, "common.close"), p, move on_close, |mut v| {
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("avail", tr_plural(lang, "browse.picker.available", picker.files.len()), muted_st)
+            v.row("top-r", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                if picker.already_installed {
+                    let mode_labels: [str; 2] = [tr(lang, "browse.picker.mode_add"), tr(lang, "browse.picker.mode_replace")]
+                    let mode_idx: u64 = if picker.replace_existing { 1u64 } else { 0u64 }
+                    scr_tabs(mut v, "dp-mode", mode_labels, mode_idx, p, |idx| on_set_replace(idx == 1u64))
+                }
+                scr_btn(mut v, "sel-all", tr(lang, "browse.picker.select_all"), p, .Ghost, false, on_select_all.clone())
+            })
+        })
+        let panel_st = v.style(ui.Style {
+            bg: .Some(p.sunken)
+            radius: 10.0
+            pad: ui.Insets.all(12.0)
+        })
+        v.scroll("dp-list", ui.Box { w: .Fill, h: .Fixed { pt: 280.0 }, style: panel_st }, |mut v| {
+            v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                for i in 0u64..picker.files.len() {
+                    let f = picker.files[i]
+                    let checked = picker.selected.contains(i)
+                    let is_inst = picker.installed_names.contains(f.name)
+                    v.row("df-$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                        v.row("l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            scr_switch(mut v, "sw", "", checked, p, on_toggle_file(i))
+                            v.text("nm", f.name, mono_st)
+                            if is_inst {
+                                scr_pill_ok(mut v, "in", tr(lang, "common.installed"), p)
+                            }
+                        })
+                        v.text("sz", shiv_app.fmt_size(f.size), muted_st)
+                    })
+                    if i + 1u64 < picker.files.len() {
+                        scr_divider_h(mut v, "ddiv-$i", p)
+                    }
+                }
+            })
+        })
+        let sel_count = picker.selected.len()
+        let total_b = download_picker_total_bytes(picker)
+        let summary_base = tr_plural(lang, "browse.picker.selected", sel_count)
+        let summary = if total_b > 0u64 { "$summary_base · ${shiv_app.fmt_bytes(total_b)}" } else { summary_base }
+        let confirm_key = if picker.already_installed && !picker.replace_existing { "browse.picker.add" } else { "browse.picker.install" }
+        let confirm_lbl = tr_plural(lang, confirm_key, sel_count)
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("sum", summary, muted_st)
+            v.row("btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }, |mut v| {
+                scr_btn(mut v, "cancel", tr(lang, "common.cancel"), p, .Neutral, false, close_msg.clone())
+                scr_btn(mut v, "confirm", confirm_lbl, p, .Primary, sel_count == 0u64, on_confirm.clone())
+            })
+        })
+    }, 720.0)
+}
+
+/// Draw the `dmm-source` Component Picker modal (`DialogSize.Large`).
+pub fn draw_component_picker_modal(
+    mut v: ui.View<BrowseMsg>,
+    picker: ComponentPickerState,
+    p: Palette,
+    move on_close: BrowseMsg,
+    on_toggle: |str| -> BrowseMsg,
+    move on_confirm: BrowseMsg,
+    lang: Locale = .En,
+) {
+    let close_msg = on_close.clone()
+    let title = "${tr(lang, "browse.detail.choose_file")} — ${picker.mod_name}"
+    scr_modal_tr(mut v, "component-picker", .Large, title, tr(lang, "common.close"), p, move on_close, |mut v| {
+        if picker.error is .Some(err_key) {
+            scr_notice(mut v, "err", tr(lang, err_key), p, 3u8)
+        }
+        let muted_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+        let grp_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.text)
+        let panel_st = v.style(ui.Style {
+            bg: .Some(p.sunken)
+            radius: 10.0
+            pad: ui.Insets.all(12.0)
+        })
+        v.scroll("groups", ui.Box { w: .Fill, h: .Fixed { pt: 280.0 }, style: panel_st }, |mut v| {
+            v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+                for gi in 0u64..picker.plan.choice_groups.len() {
+                    let g = picker.plan.choice_groups[gi]
+                    v.col("grp-$gi", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        v.row("ghdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.text("gtitle", g.label, grp_st)
+                            v.text("bounds", "(${g.min_selections}–${g.max_selections})", muted_st)
+                        })
+                        for ci in 0u64..g.component_ids.len() {
+                            let cid = g.component_ids[ci]
+                            let label = cid.clone()
+                            let file_count: u64 = 0u64
+                            for comp in picker.plan.components {
+                                if comp.id == cid {
+                                    label = comp.label.clone()
+                                    file_count = comp.files.len()
+                                }
+                            }
+                            let selected = picker.selected_ids.contains(cid)
+                            let req = picker.plan.required_components.contains(cid)
+                            v.row("comp-$gi-$ci", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                                scr_switch(mut v, "sw", label, selected, p, on_toggle(cid.clone()))
+                                v.row("meta", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                    if req {
+                                        scr_pill_accent(mut v, "req", tr(lang, "common.active"), p)
+                                    }
+                                    v.text("fc", tr_plural(lang, "detail_tabs.files_count", file_count), muted_st)
+                                })
+                            })
+                        }
+                    })
+                    if gi + 1u64 < picker.plan.choice_groups.len() {
+                        scr_divider_h(mut v, "gdiv-$gi", p)
+                    }
+                }
+            })
+        })
+        let chosen = picker.plan.selected_files(picker.selected_ids.view_of())
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("summary", tr_plural(lang, "browse.picker.selected", chosen.len()), muted_st)
+            v.row("btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }, |mut v| {
+                scr_btn(mut v, "cancel", tr(lang, "common.cancel"), p, .Neutral, false, close_msg.clone())
+                scr_btn(mut v, "install", tr_plural(lang, "browse.picker.install", chosen.len()), p, .Primary, chosen.is_empty(), on_confirm.clone())
+            })
+        })
+    }, 720.0)
+}

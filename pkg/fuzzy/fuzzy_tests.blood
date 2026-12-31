@@ -1,0 +1,233 @@
+namespace fuzzy
+
+priv const MODES: [CaseMode; 3] = [.Smart, .Sensitive, .Insensitive]
+priv const FOLDS: [CaseFold; 2] = [.Fold, .Sensitive]
+
+/// Inclusive bounds for the scalar reference checks.
+priv fn between(value: u64, lo: u64, hi: u64) -> bool {
+    !(value < lo || value > hi)
+}
+
+priv fn expected_bonus(prev: u32, cur: u32) -> i64 {
+    if prev == '/' || prev == '\\' { return 10 }
+    if prev == '_' || prev == '-' || prev == '.' || prev == ':' ||
+        prev == ' ' || prev == '\t' { return 8 }
+    if prev > 0x10ffff || cur > 0x10ffff { return 0 }
+    let left = std.text.Char(prev)
+    let right = std.text.Char(cur)
+    let lower = std.text.upper_char(left) != prev || prev == 0xdf
+    if !lower || std.text.lower_char(right) == cur { 0 } else { 9 }
+}
+
+test "ASCII boundary bonuses cover every previous and current byte" {
+    for p in 0..128 {
+        let cls: u8 = if between(p, 97, 122) { 1 } else { expected_bonus(p.to_u32(), 0).to_u8() }
+        assert PREV_BON[p] == cls
+        for c in 0..128 {
+            let want = expected_bonus(p.to_u32(), c.to_u32())
+            assert boundary_after(p.to_u8(), c.to_u8()) == want
+            assert boundary_after_u8(p.to_u8(), c.to_u8()) == want.to_u8()
+        }
+    }
+    let m = Matcher.new(.Smart)
+    for line in ["_a", "-a", ".a", ":a", " a", "\ta"] {
+        assert m.score_only("a", line) is .Some(24)
+    }
+    for line in ["\na", "\ra", "\u{00a0}a"] {
+        assert m.score_only("a", line) is .Some(16)
+    }
+}
+
+test "case resolution and skip ranks distinguish letters from invalid scalar tags" {
+    assert fold_of(.Sensitive, "a") is .Sensitive
+    assert fold_of(.Insensitive, "A") is .Fold
+    assert fold_of(.Smart, "aé") is .Fold
+    assert fold_of(.Smart, "aÉ") is .Sensitive
+    assert fold_of(.Smart, "aB") is .Sensitive
+    assert byte_skip_rank('A', .Sensitive) == 4
+    assert byte_skip_rank('a', .Sensitive) == 40
+    assert byte_skip_rank('A', .Fold) == 45
+    assert byte_skip_rank('a', .Fold) == 45
+    for fold in FOLDS {
+        assert byte_skip_rank('0', fold) == 36
+        assert byte_skip_rank(0xc3, fold) == 2
+    }
+    assert parse_terms("foo", .Fuzzy)[0].kind is .Fuzzy
+    assert parse_terms("foo", .Exact)[0].kind is .Exact
+    let malformed: [[u8; 4]; 4] = [
+        [0xe0, 0x80, 0xaf, 0],
+        [0xed, 0xa0, 0x80, 0],
+        [0xf0, 0x80, 0x80, 0xaf],
+        [0xf4, 0x90, 0x80, 0x80],
+    ]
+    for bytes in malformed {
+        let end: u64 = if bytes[0] < 0xf0 { 3 } else { 4 }
+        let unit = decode_utf8_non_ascii(bytes[..end], 0, bytes[0])
+        assert unit.len == 1
+        assert unit.code == (RAW_BYTE_TAG | bytes[0].to_u32())
+    }
+}
+
+/// The two halves of the alphabet encode final and continuing digits respectively.
+priv fn table_number(data: str, mut at: u64) -> u64 needs { std.test.Asserts } {
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVabcdefghijklmnopqrstuvwxyzWXYZ+/"
+    let value: u64 = 0
+    let place: u64 = 1
+    loop {
+        assert at < data.len()
+        let index = std.bytes.find_byte(digits, 0, 64, data.byte(at))
+        assert index < 64
+        at += 1
+        value += (index % 32) * place
+        if index < 32 { break }
+        place *= 32
+    }
+    value
+}
+
+priv fn check_table(
+    data: str, cp: [u32; 16], off: [u16; 16], ranges: u64, count: u64,
+) needs { std.test.Asserts } {
+    let at: u64 = 0
+    let prev: u64 = 0
+    let slot: u64 = 0
+    let total: u64 = 0
+    let probes: Vec<u32> = [0, 0xd7ff, 0xe000, 0x10ffff]
+    let members: Vec<bool> = Vec.filled(0x110000, false)
+    for i in 0..ranges {
+        if i == slot * ranges / 16 {
+            assert cp[slot].to_u64() == prev
+            assert off[slot].to_u64() == at
+            probes.push(cp[slot])
+            slot += 1
+        }
+        let lo = prev + table_number(data, mut at)
+        let hi = lo + table_number(data, mut at)
+        if i > 0 { assert lo > prev }
+        assert hi < 0x110000
+        assert hi < 0xd800 || lo > 0xdfff
+        for j in lo..(hi + 1) { members[j] = true }
+        if lo > 0 { probes.push((lo - 1).to_u32()) }
+        probes.push(lo.to_u32())
+        probes.push(hi.to_u32())
+        if hi + 1 < 0x110000 { probes.push((hi + 1).to_u32()) }
+        total += hi - lo + 1
+        prev = hi + 1
+    }
+    assert at == data.len()
+    assert slot == 16
+    assert total == count
+    for i in 0..256 { probes.push(i.to_u32()) }
+    let lower = data == FZ_UCD_LOWERCASE
+    let upper = data == FZ_UCD_UPPERCASE
+    for probe in probes {
+        let expected = members[probe.to_u64()]
+        assert fz_ucd_contains(data, cp, off, probe) == expected
+        if lower { assert is_lower_unit(probe) == expected }
+        else if upper { assert is_upper_unit(probe) == expected }
+        else { assert is_alnum_unit(probe) == expected }
+    }
+}
+
+test "Unicode 18 tables preserve ranges, checkpoints and membership at both edges" {
+    assert std.text.unicode_version() == "18.0.0"
+    assert FZ_UCD_LOWERCASE.len() == 1460
+    assert FZ_UCD_UPPERCASE.len() == 1415
+    assert FZ_UCD_ALNUM.len() == 1883
+    assert std.hash.fnv1a(FZ_UCD_LOWERCASE) == 0x407a1527ced825ca
+    assert std.hash.fnv1a(FZ_UCD_UPPERCASE) == 0x02c210b3162cad67
+    assert std.hash.fnv1a(FZ_UCD_ALNUM) == 0xd897523aeb873629
+    check_table(FZ_UCD_LOWERCASE, FZ_UCD_LOWER_CHK_CP, FZ_UCD_LOWER_CHK_OFF, 696, 2740)
+    check_table(FZ_UCD_UPPERCASE, FZ_UCD_UPPER_CHK_CP, FZ_UCD_UPPER_CHK_OFF, 678, 2026)
+    check_table(FZ_UCD_ALNUM, FZ_UCD_ALNUM_CHK_CP, FZ_UCD_ALNUM_CHK_OFF, 789, 160419)
+}
+
+priv fn greek_title(u: u32) -> bool {
+    let code = u.to_u64()
+    between(code, 0x1f88, 0x1f8f) || between(code, 0x1f98, 0x1f9f) ||
+        between(code, 0x1fa8, 0x1faf) || u == 0x1fbc || u == 0x1fcc || u == 0x1ffc
+}
+
+test "simple mappings agree with case properties and inverse fold membership" {
+    // Mark both endpoints of each non-identity fold, including inverse-only targets.
+    let targets: Vec<bool> = Vec.filled(0x110000, false)
+    for i in 0..0x110000 {
+        if between(i, 0xd800, 0xdfff) { continue }
+        let fc = std.text.fold_char(std.text.Char(i.to_u32())).to_u64()
+        if fc != i {
+            targets[fc] = true
+            targets[i] = true
+        }
+    }
+    assert targets[0xdf]
+    let bytes: Vec<u8> = Vec.with_capacity(4)
+    let scanned: u64 = 0
+    for i in 0..0x110000 {
+        if between(i, 0xd800, 0xdfff) { continue }
+        let u = i.to_u32()
+        let c = std.text.Char(u)
+        let lower = std.text.lower_char(c)
+        let upper = std.text.upper_char(c)
+        if lower != u || upper != u {
+            assert is_lower_unit(u) == (lower == u)
+            let capital = !(upper != u || greek_title(u))
+            assert is_upper_unit(u) == capital
+        }
+        if i < 128 { continue }
+        scanned += 1
+        if targets[i] || lower != u || upper != u || fz_is_inverse_only_fold_target(u) {
+            bytes.clear()
+            bytes.push_scalar(u)
+            let got = non_ascii_folds(bytes, 0)
+            if got != targets[i] { assert got == targets[i] }
+        }
+    }
+    assert scanned == 0x110000 - 0x800 - 128
+}
+
+test "fold probes distinguish inverse targets, unmapped letters and bad offsets" {
+    for s in ["", "S", "İ", "ı", "日", "🦀"] {
+        assert !non_ascii_folds(s, 0)
+    }
+    for s in ["ß", "ſ", "\u{212a}", "é", "ΐ", "ΰ", "ﬆ"] {
+        assert non_ascii_folds(s, 0)
+        assert non_ascii_folds("x$s", 1)
+        assert !non_ascii_folds(s, 1)
+        assert !non_ascii_folds(s, 99)
+    }
+    assert !non_ascii_folds("abc", 3)
+    assert !non_ascii_folds([0xc3], 0)
+}
+
+test "alphanumeric boundaries include uncased letters and numbers but exclude raw bytes" {
+    let letters: [u32; 25] = [
+        48, 65, 122, 0xaa, 0xb2, 0xba, 0xdf, 0xe9, 0x295, 0x3b1, 0x416, 0x660,
+        0x915, 0x1f88, 0x2165, 0x3042, 0x65e5, 0x10400, 0x16ebb, 0x1df1f,
+        0x1d7ce, 0x20000, 0x1df40, 0x3d000, 0x3fc3f,
+    ]
+    let others: [u32; 22] = [
+        0, 9, 32, 45, 47, 58, 95, 0xa0, 0xd7, 0x301, 0x200d, 0x2019, 0x3001,
+        0x345, 0x24b6, 0x24d0, 0x3fc40, 0xfe0f, 0x1f980, 0x10ffff,
+        RAW_BYTE_TAG | 65, RAW_BYTE_TAG | 255,
+    ]
+    for c in letters { assert is_alnum_unit(c) }
+    for c in others { assert !is_alnum_unit(c) }
+    assert !is_lower_unit(0x295)
+    assert is_lower_unit(0x1df1f)
+    assert !is_upper_unit(0x295)
+    assert !is_upper_unit(0x1df1f)
+    assert !is_upper_unit(0x1f88)
+}
+
+test "newer uppercase needles stay sensitive while lowercase prefixes earn camel bonus" {
+    let m = Matcher.new(.Smart)
+    let pairs: [[u32; 2]; 3] = [[0x16ea0, 0x16ebb], [0xa7ce, 0xa7cf], [0x1df40, 0x1df41]]
+    for pair in pairs {
+        let needle = std.text.from_scalar(pair[0])
+        let line = std.text.from_scalar(pair[1])
+        assert m.score_only(needle, line) is .None
+    }
+    let sensitive = Matcher.new(.Sensitive)
+    let prefix = std.text.from_scalar(0x16ebb)
+    assert sensitive.score_only("B", "${prefix}B") is .Some(25)
+}

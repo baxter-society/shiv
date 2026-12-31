@@ -1,0 +1,546 @@
+/// Pure-Blood animated WebP (`VP8X` + `ANIM` + `ANMF`) decoder and CompLock damage preview player.
+/// Decodes individual sub-frames via `pkg/image.decode`, composites alpha-blended/disposed frames
+/// onto the animation canvas, and paces playback with integer modulo timing (zero float drift).
+namespace shiv_ui
+
+pub const DAMAGE_ANIM_DEFAULT_DELAY_MS: u32 = 67u32
+pub const DAMAGE_ANIM_MIN_DELAY_MS: u32 = 33u32
+pub const DAMAGE_ANIM_MAX_DELAY_MS: u32 = 250u32
+pub const DAMAGE_ANIM_MAX_FRAMES: u64 = 240u64
+
+/// One composited RGBA8 animation frame and its clamped display duration in milliseconds.
+pub struct WebpAnimFrame {
+    pub rgba: Vec<u8>
+    pub delay_ms: u32
+}
+
+/// Decoded animated WebP clip with pre-composited full-canvas RGBA8 frames.
+pub struct WebpAnim {
+    pub width: u32
+    pub height: u32
+    pub loop_count: u16
+    pub frames: Vec<WebpAnimFrame>
+    pub total_duration_ms: u64
+}
+
+/// Return the active frame index at `elapsed_ms` using exact integer modulo timing.
+pub fn WebpAnim.frame_index_at(anim: WebpAnim, elapsed_ms: u64) -> u64 {
+    if anim.frames.is_empty() { return 0u64 }
+    if anim.total_duration_ms == 0u64 { return 0u64 }
+    let t = elapsed_ms % anim.total_duration_ms
+    let acc = 0u64
+    for i in 0u64..anim.frames.len() {
+        let d = anim.frames[i].delay_ms.to_u64()
+        let next = acc + (if d == 0u64 { DAMAGE_ANIM_DEFAULT_DELAY_MS.to_u64() } else { d })
+        if t < next { return i }
+        acc = next
+    }
+    anim.frames.len() - 1u64
+}
+
+/// Return milliseconds remaining until the next frame transition after `elapsed_ms`.
+pub fn WebpAnim.ms_until_next_frame(anim: WebpAnim, elapsed_ms: u64) -> u64 {
+    if anim.frames.len() <= 1u64 || anim.total_duration_ms == 0u64 { return 250u64 }
+    let t = elapsed_ms % anim.total_duration_ms
+    let acc = 0u64
+    for i in 0u64..anim.frames.len() {
+        let d = anim.frames[i].delay_ms.to_u64()
+        let next = acc + (if d == 0u64 { DAMAGE_ANIM_DEFAULT_DELAY_MS.to_u64() } else { d })
+        if t < next {
+            let rem = next - t
+            return if rem == 0u64 { 1u64 } else { rem }
+        }
+        acc = next
+    }
+    16u64
+}
+
+priv fn push_fourcc(mut dst: Vec<u8>, tag: [u8]) {
+    dst.push_bytes(tag)
+}
+
+priv fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xffu32).to_u8())
+    dst.push(((v >> 8u32) & 0xffu32).to_u8())
+    dst.push(((v >> 16u32) & 0xffu32).to_u8())
+    dst.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_u24_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xffu32).to_u8())
+    dst.push(((v >> 8u32) & 0xffu32).to_u8())
+    dst.push(((v >> 16u32) & 0xffu32).to_u8())
+}
+
+priv fn eq_fourcc(data: [u8], at: u64, tag: [u8]) -> bool {
+    if at > data.len() || data.len() - at < 4u64 || tag.len() != 4u64 { return false }
+    std.bytes.eq(data[at..at + 4u64], tag)
+}
+
+priv fn clamp_frame_delay_ms(raw_ms: u32) -> u32 {
+    if raw_ms == 0u32 {
+        DAMAGE_ANIM_DEFAULT_DELAY_MS
+    } else if raw_ms < DAMAGE_ANIM_MIN_DELAY_MS {
+        DAMAGE_ANIM_MIN_DELAY_MS
+    } else if raw_ms > DAMAGE_ANIM_MAX_DELAY_MS {
+        DAMAGE_ANIM_MAX_DELAY_MS
+    } else {
+        raw_ms
+    }
+}
+
+priv fn wrap_single_frame_webp(
+    data: [u8],
+    frame_w: u32,
+    frame_h: u32,
+    alph_slice: Option<(u64, u64)>,
+    img_is_vp8l: bool,
+    img_at: u64,
+    img_len: u64,
+) -> Vec<u8> {
+    let img_pad = img_len & 1u64
+    let alph_chunk_total = match alph_slice {
+        .Some((_, alen)) => 8u64 + alen + (alen & 1u64)
+        .None => 0u64
+    }
+    let need_vp8x = alph_slice.is_some()
+    let vp8x_total = if need_vp8x { 18u64 } else { 0u64 }
+    let img_total = 8u64 + img_len + img_pad
+    let riff_size = 4u64 + vp8x_total + alph_chunk_total + img_total
+
+    let out = Vec.with_capacity_u8(8u64 + riff_size)
+    push_fourcc(mut out, b"RIFF")
+    push_u32_le(mut out, riff_size.to_u32())
+    push_fourcc(mut out, b"WEBP")
+    if need_vp8x {
+        // Minimal VP8X header marking alpha present (0x10) for ALPH + VP8 frames.
+        push_fourcc(mut out, b"VP8X")
+        push_u32_le(mut out, 10u32)
+        out.push(0x10u8)
+        out.push(0u8)
+        out.push(0u8)
+        out.push(0u8)
+        push_u24_le(mut out, if frame_w > 0u32 { frame_w - 1u32 } else { 0u32 })
+        push_u24_le(mut out, if frame_h > 0u32 { frame_h - 1u32 } else { 0u32 })
+    }
+    if alph_slice is .Some((aat, alen)) {
+        push_fourcc(mut out, b"ALPH")
+        push_u32_le(mut out, alen.to_u32())
+        out.push_bytes(data[aat..aat + alen])
+        if (alen & 1u64) != 0u64 { out.push(0u8) }
+    }
+    if img_is_vp8l {
+        push_fourcc(mut out, b"VP8L")
+    } else {
+        push_fourcc(mut out, b"VP8 ")
+    }
+    push_u32_le(mut out, img_len.to_u32())
+    out.push_bytes(data[img_at..img_at + img_len])
+    if img_pad != 0u64 { out.push(0u8) }
+    out
+}
+
+priv fn fill_canvas_rect(
+    mut canvas: Vec<u8>,
+    canvas_w: u32,
+    canvas_h: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let end_x = std.num.min<u32>(x + w, canvas_w)
+    let end_y = std.num.min<u32>(y + h, canvas_h)
+    let cw = canvas_w.to_u64()
+    for py in y..end_y {
+        let row = py.to_u64() * cw * 4u64
+        for px in x..end_x {
+            let off = row + px.to_u64() * 4u64
+            canvas[off] = r
+            canvas[off + 1u64] = g
+            canvas[off + 2u64] = b
+            canvas[off + 3u64] = a
+        }
+    }
+}
+
+priv fn composite_frame_onto_canvas(
+    mut canvas: Vec<u8>,
+    canvas_w: u32,
+    canvas_h: u32,
+    src: [u8],
+    fx: u32,
+    fy: u32,
+    fw: u32,
+    fh: u32,
+    blend: bool,
+) {
+    let copy_w = if fx >= canvas_w { 0u32 } else { std.num.min<u32>(fw, canvas_w - fx) }
+    let copy_h = if fy >= canvas_h { 0u32 } else { std.num.min<u32>(fh, canvas_h - fy) }
+    let cw = canvas_w.to_u64()
+    let sw = fw.to_u64()
+    for sy in 0u32..copy_h {
+        let dst_row = (fy + sy).to_u64() * cw * 4u64
+        let src_row = sy.to_u64() * sw * 4u64
+        for sx in 0u32..copy_w {
+            let s_off = src_row + sx.to_u64() * 4u64
+            let d_off = dst_row + (fx + sx).to_u64() * 4u64
+            let sr = src[s_off]
+            let sg = src[s_off + 1u64]
+            let sb = src[s_off + 2u64]
+            let sa = src[s_off + 3u64]
+            if !blend || sa == 255u8 {
+                canvas[d_off] = sr
+                canvas[d_off + 1u64] = sg
+                canvas[d_off + 2u64] = sb
+                canvas[d_off + 3u64] = sa
+            } else if sa > 0u8 {
+                let da = canvas[d_off + 3u64].to_u32()
+                let sa_u = sa.to_u32()
+                let inv_sa = 255u32 - sa_u
+                let out_a = sa_u + (da * inv_sa + 127u32) / 255u32
+                if out_a == 0u32 {
+                    canvas[d_off] = 0u8
+                    canvas[d_off + 1u64] = 0u8
+                    canvas[d_off + 2u64] = 0u8
+                    canvas[d_off + 3u64] = 0u8
+                } else {
+                    let dr = canvas[d_off].to_u32()
+                    let dg = canvas[d_off + 1u64].to_u32()
+                    let db = canvas[d_off + 2u64].to_u32()
+                    let sr_u = sr.to_u32()
+                    let sg_u = sg.to_u32()
+                    let sb_u = sb.to_u32()
+                    let premul_da = (da * inv_sa + 127u32) / 255u32
+                    let rr = (sr_u * sa_u + dr * premul_da + out_a / 2u32) / out_a
+                    let gg = (sg_u * sa_u + dg * premul_da + out_a / 2u32) / out_a
+                    let bb = (sb_u * sa_u + db * premul_da + out_a / 2u32) / out_a
+                    canvas[d_off] = std.num.min<u32>(rr, 255u32).to_u8()
+                    canvas[d_off + 1u64] = std.num.min<u32>(gg, 255u32).to_u8()
+                    canvas[d_off + 2u64] = std.num.min<u32>(bb, 255u32).to_u8()
+                    canvas[d_off + 3u64] = std.num.min<u32>(out_a, 255u32).to_u8()
+                }
+            }
+        }
+    }
+}
+
+priv struct WebpAnmfHeader {
+    fx: u32
+    fy: u32
+    fw: u32
+    fh: u32
+    raw_dur: u32
+    blend: bool
+    dispose: bool
+}
+
+priv struct WebpAnmfSlices {
+    alph: Option<(u64, u64)>
+    is_vp8l: bool
+    img_at: u64
+    img_len: u64
+}
+
+priv fn md_parse_vp8x(data: [u8], payload: u64, len: u64, has_vp8x: bool, caps: image.Caps) -> Option<(u32, u32)> {
+    if len != 10u64 || has_vp8x { return .None }
+    if (data[payload] & 0x02u8) == 0u8 { return .None }
+    let w = std.bytes.load_u24_le(data, payload + 4u64) + 1u32
+    let h = std.bytes.load_u24_le(data, payload + 7u64) + 1u32
+    if w == 0u32 || h == 0u32 { return .None }
+    if w.to_u64() > caps.max_pixels / h.to_u64() { return .None }
+    .Some((w, h))
+}
+
+priv fn md_parse_anmf_header(data: [u8], payload: u64, canvas_w: u32, canvas_h: u32) -> Option<WebpAnmfHeader> {
+    let fx = std.bytes.load_u24_le(data, payload) * 2u32
+    let fy = std.bytes.load_u24_le(data, payload + 3u64) * 2u32
+    let fw = std.bytes.load_u24_le(data, payload + 6u64) + 1u32
+    let fh = std.bytes.load_u24_le(data, payload + 9u64) + 1u32
+    let raw_dur = std.bytes.load_u24_le(data, payload + 12u64)
+    let flags = data[payload + 15u64]
+    if fx > canvas_w || fy > canvas_h || fw > canvas_w - fx || fh > canvas_h - fy {
+        return .None
+    }
+    .Some(WebpAnmfHeader {
+        fx, fy, fw, fh, raw_dur,
+        blend: (flags & 0x02u8) == 0u8,
+        dispose: (flags & 0x01u8) != 0u8,
+    })
+}
+
+priv fn md_scan_anmf_slices(data: [u8], payload: u64, len: u64) -> Option<WebpAnmfSlices> {
+    let frame_end = payload + len
+    let fat = payload + 16u64
+    let alph_slice: Option<(u64, u64)> = .None
+    let img_slice: Option<(bool, u64, u64)> = .None
+    while fat < frame_end {
+        if frame_end - fat < 8u64 { return .None }
+        let clen = std.bytes.load_u32_le(data, fat + 4u64).to_u64()
+        let cpay = fat + 8u64
+        let cpad = clen + (clen & 1u64)
+        if cpad > frame_end - cpay { return .None }
+        if eq_fourcc(data, fat, b"ALPH") {
+            if clen == 0u64 || alph_slice.is_some() { return .None }
+            alph_slice = .Some((cpay, clen))
+        } else if eq_fourcc(data, fat, b"VP8 ") {
+            if img_slice.is_some() { return .None }
+            img_slice = .Some((false, cpay, clen))
+        } else if eq_fourcc(data, fat, b"VP8L") {
+            if img_slice.is_some() { return .None }
+            img_slice = .Some((true, cpay, clen))
+        }
+        fat = cpay + cpad
+    }
+    let .Some((is_vp8l, img_at, img_len)) = img_slice else { return .None }
+    .Some(WebpAnmfSlices { alph: alph_slice, is_vp8l, img_at, img_len })
+}
+
+priv fn md_decode_anmf_frame(
+    data: [u8],
+    payload: u64,
+    len: u64,
+    canvas_w: u32,
+    canvas_h: u32,
+    caps: image.Caps,
+    bg_r: u8,
+    bg_g: u8,
+    bg_b: u8,
+    bg_a: u8,
+    mut canvas: Vec<u8>,
+    prev_dispose: bool,
+    prev_x: u32,
+    prev_y: u32,
+    prev_w: u32,
+    prev_h: u32,
+) -> Option<(WebpAnimFrame, WebpAnmfHeader)> {
+    let .Some(hdr) = md_parse_anmf_header(data, payload, canvas_w, canvas_h) else { return .None }
+    let .Some(sl) = md_scan_anmf_slices(data, payload, len) else { return .None }
+    let alph: Option<(u64, u64)> = if sl.is_vp8l { .None } else { sl.alph }
+    let single = wrap_single_frame_webp(data, hdr.fw, hdr.fh, alph, sl.is_vp8l, sl.img_at, sl.img_len)
+    let decoded = image.decode(single.view_of(), caps) catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None
+    }
+    if decoded.w != hdr.fw || decoded.h != hdr.fh { return .None }
+    if prev_dispose {
+        fill_canvas_rect(mut canvas, canvas_w, canvas_h, prev_x, prev_y, prev_w, prev_h, bg_r, bg_g, bg_b, bg_a)
+    }
+    composite_frame_onto_canvas(mut canvas, canvas_w, canvas_h, decoded.pixels.view_of(), hdr.fx, hdr.fy, hdr.fw, hdr.fh, hdr.blend)
+    let delay_ms = clamp_frame_delay_ms(hdr.raw_dur)
+    .Some((WebpAnimFrame { rgba: canvas.clone(), delay_ms }, hdr))
+}
+
+priv fn md_parse_anim(
+    data: [u8],
+    payload: u64,
+    len: u64,
+    has_vp8x: bool,
+    has_anim: bool,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Option<(u8, u8, u8, u8, u16, Vec<u8>)> {
+    if !has_vp8x || len != 6u64 || has_anim { return .None }
+    // ANIM background color is stored in BGRA byte order.
+    let bg_b = data[payload]
+    let bg_g = data[payload + 1u64]
+    let bg_r = data[payload + 2u64]
+    let bg_a = data[payload + 3u64]
+    let loop_count = std.bytes.load_u16_le(data, payload + 4u64)
+    let canvas_len = canvas_w.to_u64() * canvas_h.to_u64() * 4u64
+    let canvas = Vec.filled<u8>(canvas_len, 0u8)
+    fill_canvas_rect(mut canvas, canvas_w, canvas_h, 0u32, 0u32, canvas_w, canvas_h, bg_r, bg_g, bg_b, bg_a)
+    .Some((bg_r, bg_g, bg_b, bg_a, loop_count, canvas))
+}
+
+/// Parse and decode an animated WebP container into composited full-canvas RGBA8 frames.
+/// Returns `.None` on malformed headers, non-animated inputs, or decode errors.
+pub fn decode_webp_anim(data: [u8], max_frames: u64 = DAMAGE_ANIM_MAX_FRAMES) -> Option<WebpAnim> {
+    if data.len() < 20u64 || !eq_fourcc(data, 0u64, b"RIFF") || !eq_fourcc(data, 8u64, b"WEBP") {
+        return .None
+    }
+    let riff_size = std.bytes.load_u32_le(data, 4u64).to_u64()
+    if riff_size < 12u64 || riff_size > data.len() - 8u64 { return .None }
+    let riff_end = 8u64 + riff_size
+    let caps = image.Caps.default()
+
+    let canvas_w: u32 = 0u32
+    let canvas_h: u32 = 0u32
+    let has_vp8x = false
+    let has_anim = false
+    let bg_r: u8 = 0u8
+    let bg_g: u8 = 0u8
+    let bg_b: u8 = 0u8
+    let bg_a: u8 = 0u8
+    let loop_count: u16 = 0u16
+    let canvas: Vec<u8> = []
+    let frames: Vec<WebpAnimFrame> = []
+    let total_duration_ms: u64 = 0u64
+    let prev_dispose = false
+    let prev_x: u32 = 0u32
+    let prev_y: u32 = 0u32
+    let prev_w: u32 = 0u32
+    let prev_h: u32 = 0u32
+
+    let at: u64 = 12u64
+    while at < riff_end {
+        if riff_end - at < 8u64 { return .None }
+        let len = std.bytes.load_u32_le(data, at + 4u64).to_u64()
+        let payload = at + 8u64
+        let padded = len + (len & 1u64)
+        if padded > riff_end - payload { return .None }
+
+        if eq_fourcc(data, at, b"VP8X") {
+            let .Some((w, h)) = md_parse_vp8x(data, payload, len, has_vp8x, caps) else { return .None }
+            canvas_w = w
+            canvas_h = h
+            has_vp8x = true
+        } else if eq_fourcc(data, at, b"ANIM") {
+            let .Some((r, g, b, a, lc, cv)) = md_parse_anim(data, payload, len, has_vp8x, has_anim, canvas_w, canvas_h) else { return .None }
+            bg_r = r; bg_g = g; bg_b = b; bg_a = a; loop_count = lc; canvas = cv; has_anim = true
+        } else if eq_fourcc(data, at, b"ANMF") {
+            if !has_vp8x || !has_anim || len <= 16u64 { return .None }
+            if frames.len() >= max_frames { break }
+            let .Some((frame, hdr)) = md_decode_anmf_frame(
+                data, payload, len, canvas_w, canvas_h, caps,
+                bg_r, bg_g, bg_b, bg_a, mut canvas,
+                prev_dispose, prev_x, prev_y, prev_w, prev_h,
+            ) else { return .None }
+            total_duration_ms += frame.delay_ms.to_u64()
+            frames.push(frame)
+            prev_dispose = hdr.dispose
+            prev_x = hdr.fx
+            prev_y = hdr.fy
+            prev_w = hdr.fw
+            prev_h = hdr.fh
+        }
+        at = payload + padded
+    }
+    if frames.is_empty() { return .None }
+    .Some(WebpAnim { width: canvas_w, height: canvas_h, loop_count, frames, total_duration_ms })
+}
+
+priv fn damage_clip_rel_path(slot: u64) -> str {
+    match slot {
+        0u64 => "complock/damage-vanilla.webp"
+        1u64 => "complock/damage-cumulative.webp"
+        _ => "complock/damage-hidden.webp"
+    }
+}
+
+/// Lazily decoded animated WebP player for the 3 bundled CompLock damage preview clips.
+/// Keeps zero decoded animation frames resident when CompLock HUD++ is inactive or the game runs.
+pub struct DamageAnimPlayer {
+    active: bool = false
+    start_ns: u64 = 0u64
+    vanilla: Option<WebpAnim> = .None
+    cumulative: Option<WebpAnim> = .None
+    hidden: Option<WebpAnim> = .None
+    last_vanilla_idx: u64 = std.u64.MAX
+    last_cumulative_idx: u64 = std.u64.MAX
+    last_hidden_idx: u64 = std.u64.MAX
+}
+
+/// Construct an idle `DamageAnimPlayer` with no allocated frame buffers.
+pub fn DamageAnimPlayer.new() -> DamageAnimPlayer {
+    DamageAnimPlayer {}
+}
+
+/// True while the 3 damage clips are decoded and animating.
+pub fn DamageAnimPlayer.is_active(p: DamageAnimPlayer) -> bool {
+    p.active
+}
+
+/// True when decoded frame buffers are currently held in memory.
+pub fn DamageAnimPlayer.has_decoded_frames(p: DamageAnimPlayer) -> bool {
+    p.vanilla.is_some() || p.cumulative.is_some() || p.hidden.is_some()
+}
+
+/// Activate (lazily decoding all 3 bundled clips) or pause and release decoded frame buffers.
+pub fn DamageAnimPlayer.set_active(
+    mut p: DamageAnimPlayer,
+    active: bool,
+    now_ns: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if active == p.active { return }
+    if !active {
+        p.active = false
+        p.start_ns = 0u64
+        p.vanilla = .None
+        p.cumulative = .None
+        p.hidden = .None
+        p.last_vanilla_idx = std.u64.MAX
+        p.last_cumulative_idx = std.u64.MAX
+        p.last_hidden_idx = std.u64.MAX
+        return
+    }
+    p.vanilla = match read_ui_asset(damage_clip_rel_path(0u64)) {
+        .Some(b) => decode_webp_anim(b.view_of())
+        .None => .None
+    }
+    p.cumulative = match read_ui_asset(damage_clip_rel_path(1u64)) {
+        .Some(b) => decode_webp_anim(b.view_of())
+        .None => .None
+    }
+    p.hidden = match read_ui_asset(damage_clip_rel_path(2u64)) {
+        .Some(b) => decode_webp_anim(b.view_of())
+        .None => .None
+    }
+    p.start_ns = now_ns
+    p.last_vanilla_idx = std.u64.MAX
+    p.last_cumulative_idx = std.u64.MAX
+    p.last_hidden_idx = std.u64.MAX
+    p.active = p.has_decoded_frames()
+}
+
+priv fn step_one_damage_slot(
+    anim_opt: Option<WebpAnim>,
+    elapsed_ms: u64,
+    mut last_idx: u64,
+    mut tex_slot: Option<ui.ImageId>,
+    mut sh: ui.Window,
+) -> bool needs { ui.WindowHost } {
+    let .Some(anim) = anim_opt else { return false }
+    if anim.frames.is_empty() { return false }
+    let idx = anim.frame_index_at(elapsed_ms)
+    if idx == last_idx { return false }
+    let frame = anim.frames[idx]
+    let cur_id = tex_slot ?? ui.ImageId.none()
+    let next_id = sh.replace_image(cur_id, frame.rgba.view_of(), anim.width.to_u64(), anim.height.to_u64())
+    if !next_id.is_none() {
+        tex_slot = .Some(next_id)
+        last_idx = idx
+        return true
+    }
+    false
+}
+
+/// Upload changed animation frames into `s.textures.complock_damage_{vanilla,cumulative,hidden}`.
+/// Returns `true` when at least one texture was replaced.
+pub fn DamageAnimPlayer.step_uploads(
+    mut p: DamageAnimPlayer,
+    now_ns: u64,
+    mut sh: ui.Window,
+    mut s: ShellState,
+) -> bool needs { ui.WindowHost } {
+    if !p.active { return false }
+    let elapsed_ms = if now_ns >= p.start_ns { (now_ns - p.start_ns) / 1_000_000u64 } else { 0u64 }
+    let c0 = step_one_damage_slot(p.vanilla, elapsed_ms, mut p.last_vanilla_idx, mut s.textures.complock_damage_vanilla, mut sh)
+    let c1 = step_one_damage_slot(p.cumulative, elapsed_ms, mut p.last_cumulative_idx, mut s.textures.complock_damage_cumulative, mut sh)
+    let c2 = step_one_damage_slot(p.hidden, elapsed_ms, mut p.last_hidden_idx, mut s.textures.complock_damage_hidden, mut sh)
+    c0 || c1 || c2
+}
+
+/// Milliseconds until the next damage-animation frame boundary (clamped to `16..=250` ms).
+pub fn DamageAnimPlayer.next_frame_wait_ms(p: DamageAnimPlayer, now_ns: u64) -> u64 {
+    if !p.active { return 250u64 }
+    let elapsed_ms = if now_ns >= p.start_ns { (now_ns - p.start_ns) / 1_000_000u64 } else { 0u64 }
+    let wait = 250u64
+    if p.vanilla is .Some(a) { wait = std.num.min<u64>(wait, a.ms_until_next_frame(elapsed_ms)) }
+    if p.cumulative is .Some(a) { wait = std.num.min<u64>(wait, a.ms_until_next_frame(elapsed_ms)) }
+    if p.hidden is .Some(a) { wait = std.num.min<u64>(wait, a.ms_until_next_frame(elapsed_ms)) }
+    std.num.clamp<u64>(wait, 16u64, 250u64)
+}

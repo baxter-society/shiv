@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Additional Rust-parity tests for `shiv_repair`:
+/// - `overlay_state` stale detection when `gameinfo.gi` omits the mount
+/// - `restore_last` sequential undo stepping (`restored-*` marking)
+/// - `remove_package` symlink refusal, conditional-mount refusal, and clean unmount
+/// - `scan_file_overlaps` metadata/OS-junk ignoring and multi-VPK same-mod dedup
+/// - Corrupt VPK reporting, empty apply unmounting, unknown/disabled mod skipping
+/// - `repair_backup` same-second collision safety, symlink ignoring, `saved_file`, `restore_backup_set_except`
+/// - `mod_health` per-profile cache isolation, corrupt JSON fallback, `previous_build`, `standalone` vs `launch`
+/// - `vdata_history` malformed header rejection, LZMA2 header rejection, signed sync check
+/// - `gameinfo` trailing comment and conditional mount edge cases
+namespace shiv_repair
+
+priv const PARITY_LOC_PATH: str = "resource/localization/citadel_heroes/citadel_heroes_english.txt"
+priv const PARITY_BASE_LOC: str = "\"lang\"\n{\n\t\"Language\"\t\"English\"\n\t\"Tokens\"\n\t{\n\t\t\"Hero_One\"\t\t\"One\"\n\t\t\"Hero_Two\"\t\t\"Two\"\n\t}\n}\n"
+priv const PARITY_MOD_LOC_A: str = "\"lang\"\n{\n\t\"Language\"\t\"English\"\n\t\"Tokens\"\n\t{\n\t\t\"Hero_One\"\t\t\"Custom A\"\n\t}\n}\n"
+priv const PARITY_MOD_LOC_B: str = "\"lang\"\n{\n\t\"Language\"\t\"English\"\n\t\"Tokens\"\n\t{\n\t\t\"Hero_One\"\t\t\"Custom B\"\n\t}\n}\n"
+
+priv fn setup_repair_fixture(root: str) -> RepairContext needs { std.sys.Fs } fails { RepairError, source2.VpkManagerError, std.sys.IoError } {
+    let ctx = RepairContext.from_game_root(root)
+    let citadel = ctx.citadel_dir()
+    std.sys.Fs.make_dir_all(citadel)?
+    std.sys.Fs.make_dir_all(ctx.addons_dir)?
+    write_atomic_text(std.path.join(citadel, "steam.inf"), "ClientVersion=6000\n")?
+    write_atomic_text(ctx.gameinfo_path, STOCK_GAMEINFO)?
+    let _ = make_synthetic_vpk(citadel, "pak01", [(PARITY_LOC_PATH.clone(), std.bytes.of_str(PARITY_BASE_LOC))])?
+    ctx
+}
+
+test "overlay_state is stale when gameinfo does not mount overlay" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-rep-stale-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let ctx = setup_repair_fixture(tmp.path())?
+        let _ = make_synthetic_vpk(ctx.addons_dir, "pak01", [(PARITY_LOC_PATH.clone(), std.bytes.of_str(PARITY_MOD_LOC_A))])?
+
+        let applied = apply(ctx)?
+        assert applied.status is .Applied
+        assert overlay_state(ctx) is .Current
+
+        // Simulate a game update overwriting gameinfo.gi without the overlay mount.
+        write_atomic_text(ctx.gameinfo_path, STOCK_GAMEINFO)?
+        assert has_package(ctx)
+        assert overlay_state(ctx) is .Stale
+    }
+}
+
+test "restore_last steps back one apply at a time and empty apply unmounts stale overlay" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-rep-step-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let ctx = setup_repair_fixture(tmp.path())?
+        let _ = make_synthetic_vpk(ctx.addons_dir, "pak01", [(PARITY_LOC_PATH.clone(), std.bytes.of_str(PARITY_MOD_LOC_A))])?
+
+        let _ = apply(ctx)?
+        assert has_package(ctx)
+        let _ = make_synthetic_vpk(ctx.addons_dir, "pak01", [(PARITY_LOC_PATH.clone(), std.bytes.of_str(PARITY_MOD_LOC_B))])?
+        let _ = apply(ctx)?
+        assert list_backups(ctx)?.len() == 2u64
+
+        // First undo reverts to the first apply (overlay still present) and marks newest restored-*.
+        let u1 = restore_last(ctx)?
+        assert u1.backup.contains("restored-")
+        assert list_backups(ctx)?.len() == 1u64
+        assert has_package(ctx)
+
+        // Second undo removes overlay and restores stock gameinfo.gi.
+        let u2 = restore_last(ctx)?
+        assert u2.backup.contains("restored-")
+        assert list_backups(ctx)?.is_empty()
+        assert !has_package(ctx)
+        assert std.sys.Fs.read_text(ctx.gameinfo_path)? == STOCK_GAMEINFO
+
+        // Applying with no selected mods unmounts any existing overlay cleanly.
+        let _ = apply(ctx)?
+        assert has_package(ctx)
+        let cleared = apply_with(ctx, [])?
+        assert cleared.status is .Applied
+        assert cleared.overlay is .None
+        assert cleared.gameinfo_changed
+        assert !has_package(ctx)
+        assert !(mounts_overlay(std.sys.Fs.read_text(ctx.gameinfo_path)?)?)
+    }
+}
+
+test "remove_package unmounts cleanly and refuses symlinked overlay dir and conditional shared line" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-rep-rm-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let ctx = setup_repair_fixture(tmp.path())?
+        let _ = make_synthetic_vpk(ctx.addons_dir, "pak01", [(PARITY_LOC_PATH.clone(), std.bytes.of_str(PARITY_MOD_LOC_A))])?
+        let _ = apply(ctx)?
+        let stray = std.path.join(ctx.overlay_dir(), "keep-user-file.txt")
+        write_atomic_text(stray, "user data")?
+
+        let rm = remove_package(ctx)?
+        assert rm.removed_overlay
+        assert rm.gameinfo_changed
+        assert !has_package(ctx)
+        assert std.sys.Fs.exists(stray)?
+        assert !(mounts_overlay(std.sys.Fs.read_text(ctx.gameinfo_path)?)?)
+
+        // Symlinked overlay dir must be refused.
+        let other = std.path.join(tmp.path(), "other_dir")
+        std.sys.Fs.make_dir_all(other)?
+        let link_ctx = RepairContext.from_game_root(std.path.join(tmp.path(), "symgame"))
+        std.sys.Fs.make_dir_all(link_ctx.citadel_dir())?
+        std.sys.Fs.make_dir_all(link_ctx.addons_dir)?
+        std.sys.Fs.symlink(other, link_ctx.overlay_dir())?
+        let sym_res = try remove_package(link_ctx)
+        assert sym_res is .Err(.InvalidInput(_))
+
+        // Shared-line conditional mount must fail before removing the VPK.
+        let cond_ctx = setup_repair_fixture(std.path.join(tmp.path(), "condgame"))?
+        std.sys.Fs.make_dir_all(cond_ctx.overlay_dir())?
+        write_atomic_text(overlay_vpk_path(cond_ctx), "fake-vpk")?
+        let bad_gi = "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame citadel/shiv_repair [$$WIN32] Game citadel/addons\n\t\t}\n\t}\n}\n"
+        write_atomic_text(cond_ctx.gameinfo_path, bad_gi)?
+        let cond_res = try remove_package(cond_ctx)
+        assert cond_res is .Err(.Gameinfo(_))
+        assert has_package(cond_ctx)
+    }
+}
+
+test "scan_file_overlaps ignores vpk metadata and os junk while catching real conflicts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-rep-ov-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let ctx = setup_repair_fixture(tmp.path())?
+
+        let _ = make_synthetic_vpk(ctx.addons_dir, "pak01", [
+            ("addoninfo.txt", std.bytes.of_str("a")),
+            ("modinfo.json", std.bytes.of_str("{}")),
+            ("readme.md", std.bytes.of_str("hi")),
+            ("materials/Thumbs.db", std.bytes.of_str("junk")),
+            ("__MACOSX/foo.txt", std.bytes.of_str("mac")),
+            ("models/shared.txt", std.bytes.of_str("winner")),
+        ])?
+        let _ = make_synthetic_vpk(ctx.addons_dir, "pak02", [
+            ("addoninfo.txt", std.bytes.of_str("b")),
+            ("modinfo.json", std.bytes.of_str("{}")),
+            ("materials/Thumbs.db", std.bytes.of_str("junk2")),
+            ("models/shared.txt", std.bytes.of_str("loser")),
+        ])?
+
+        let overlaps = scan_file_overlaps(ctx)?
+        assert overlaps.len() == 1u64
+        assert overlaps[0].path == "models/shared.txt"
+        assert overlaps[0].winner_pak == 1u32
+        assert overlaps[0].shadowed.len() == 1u64
+        assert overlaps[0].shadowed[0].pak == 2u32
+    }
+}
+
+test "scan reports corrupt vpk as notChecked and skips disabled mods during apply" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-rep-corrupt-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let ctx = setup_repair_fixture(tmp.path())?
+        write_atomic_bytes(std.path.join(ctx.addons_dir, "pak05_dir.vpk"), std.bytes.of_str("corrupt-bytes").view_of())?
+        let _ = make_synthetic_vpk(ctx.addons_dir, "pak06", [(PARITY_LOC_PATH.clone(), std.bytes.of_str(PARITY_MOD_LOC_A))])?
+        std.sys.Fs.rename(
+            std.path.join(ctx.addons_dir, "pak06_dir.vpk"),
+            std.path.join(ctx.addons_dir, "pak06_dir.vpk.disabled"),
+        )?
+
+        let rep = scan(ctx)?
+        assert rep.mods.len() == 2u64
+        let bad = rep.mods[0]
+        assert bad.status == "notChecked"
+        assert bad.error.is_some()
+
+        let mod_ids: Vec<str> = ["unknown-id", rep.mods[1].mod_id.clone()]
+        let applied = apply_with(ctx, mod_ids.view_of())?
+        assert applied.status is .Applied
+        assert applied.fixed.is_empty()
+    }
+}
+
+@derive(Eq, Show)
+priv struct SavedFile {
+    path: str
+    bytes: Option<Vec<u8>>
+    modified_ns: Option<i64>
+}
+
+priv fn test_same_file_path(folder: str, name: str, path: str) -> bool {
+    let .Some(file) = path_file_name(path) else { return false }
+    if file != name { return false }
+    let parent = path_parent_opt(path) ?? ""
+    std.path.normalize(folder) == std.path.normalize(parent)
+}
+
+priv fn saved_file(backup: str, path: str) -> Option<SavedFile> needs { std.sys.Fs } fails { RepairError } {
+    let index_path = std.path.join(backup, "repair.json")
+    let raw = read_regular_bytes_limited(index_path, 16u64 * 1024u64 * 1024u64) catch {
+        e => fail .BackupRestoreFailed(RepairError.message(e))
+    }
+    let text = std.text.from_utf8(raw) catch {
+        _ => fail .BackupRestoreFailed("Backup index is not valid UTF-8")
+    }
+    let index = std.json.decode<RepairBackupIndex>(text) catch {
+        e => fail .BackupRestoreFailed("Invalid backup index: $e")
+    }
+    for entry in index.entries {
+        let name = bare_file_name(entry.name)?
+        if !test_same_file_path(entry.target, name, path) { continue }
+        let bytes: Option<Vec<u8>> = if entry.existed {
+            let src = std.path.join(std.path.join(backup, "files"), name)
+            let data = std.sys.Fs.read(src) catch {
+                e => fail .Io("Failed to read backed-up file $src: $e")
+            }
+            .Some(data)
+        } else {
+            .None
+        }
+        return .Some(SavedFile {
+            path: std.path.join(entry.target, name),
+            bytes,
+            modified_ns: entry.modified_ns,
+        })
+    }
+    .None
+}
+
+priv fn profile_health_file_name(profile: str) -> str {
+    let trimmed = profile.trim()
+    if trimmed.is_empty() || trimmed == "default" {
+        return "mod-health.json"
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 16u64)
+    out.push_str("mod-health-")
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    out.push_str(".json")
+    out.to_str() catch { std.Malformed { .. } => "mod-health.json" }
+}
+
+priv fn save_profile_health_for(app_data: str, profile: str, ph: ProfileHealth) -> () needs { std.sys.Fs } fails { RepairError } {
+    let path = std.path.join(app_data, profile_health_file_name(profile))
+    let text = std.json.encode(ph)
+    write_atomic_text(path, text)?
+}
+
+priv fn load_profile_health(app_data: str, profile: str) -> ProfileHealth needs { std.sys.Fs } {
+    let path = std.path.join(app_data, profile_health_file_name(profile))
+    let .Ok(raw) = (try read_regular_bytes_limited(path, 8u64 * 1024u64 * 1024u64)) else { return ProfileHealth.empty() }
+    let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => return ProfileHealth.empty() }
+    std.json.decode<ProfileHealth>(text) catch { std.json.Bad { .. } => ProfileHealth.empty() }
+}
+
+test "repair_backup avoids same-second staging collision, ignores symlinks, and supports skip/saved_file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-rep-bkp-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let addons = std.path.join(tmp.path(), "addons")
+        let bkps = std.path.join(tmp.path(), "backups")
+        std.sys.Fs.make_dir_all(addons)?
+        let f1 = std.path.join(addons, "a.txt")
+        let f2 = std.path.join(addons, "b.txt")
+        write_atomic_text(f1, "v1-a")?
+        write_atomic_text(f2, "v1-b")?
+
+        let targets: Vec<BackupTarget> = [
+            BackupTarget { dir: addons.clone(), file: "a.txt" },
+            BackupTarget { dir: addons.clone(), file: "b.txt" },
+        ]
+        let b1 = create_backup_set(bkps, targets.view_of(), [])?
+        let b2 = create_backup_set(bkps, targets.view_of(), [])?
+        assert b1 != b2
+        assert list_backup_sets(bkps)?.len() == 2u64
+
+        // Symlinked backup dir must be ignored by list/latest/prune.
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let sym_bkp = std.path.join(bkps, "addons-backup-repair-99999999T999999")
+        std.sys.Fs.symlink(outside, sym_bkp)?
+        let listed = list_backup_sets(bkps)?
+        assert listed.len() == 2u64
+        assert (try latest_backup_set(bkps)) != .Ok(.Some(sym_bkp))
+
+        let .Some(saved) = saved_file(b1, f1)? else { assert false; return }
+        assert std.text.from_utf8(saved.bytes ?? [])? == "v1-a"
+
+        write_atomic_text(f1, "v2-a")?
+        write_atomic_text(f2, "v2-b")?
+        let outcome = restore_backup_set_except(b1, [f2.clone()])?
+        assert outcome.restored.len() == 1u64
+        assert std.sys.Fs.read_text(f1)? == "v1-a"
+        assert std.sys.Fs.read_text(f2)? == "v2-b"
+
+        assert (try validate_backup_name("../escape")).is_err()
+        assert (try validate_backup_name("not-a-repair-dir")).is_err()
+    }
+}
+
+test "mod_health isolates cache per profile, survives corruption, tracks previous_build, and keeps launch results" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("shiv-rep-mh-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let key = HealthKey { files: [FileStamp { length: 10u64, modified_ns: .Some(100i64) }], game_build: .Some(100u32), revision: REPAIR_REVISION, rules: 11u32 }
+        let launch_entry = CachedModHealth {
+            key: key.clone(),
+            findings: ModFindings { repairs: 1u32, warnings: 0u32, needs_update: false, fix_symptoms: ["model"], remaining_symptoms: [], covered: true, scope_incomplete: false },
+            checked_at: "2026-01-01T00:00:00Z",
+            source: "launch",
+        }
+        let standalone_entry = CachedModHealth {
+            key: key.clone(),
+            findings: ModFindings { repairs: 0u32, warnings: 0u32, needs_update: false, fix_symptoms: [], remaining_symptoms: [], covered: true, scope_incomplete: false },
+            checked_at: "2026-01-01T00:01:00Z",
+            source: "standalone",
+        }
+
+        let ph_a = ProfileHealth.empty()
+        ph_a.record(.Some(100u32), "m1", launch_entry)
+        // Standalone check with matching key must NOT overwrite launch result.
+        ph_a.record(.Some(100u32), "m1", standalone_entry)
+        assert ph_a.entries[0].entry.source == "launch"
+        ph_a.record(.Some(101u32), "m2", standalone_entry)
+        assert ph_a.previous_build == .Some(100u32)
+        assert ph_a.checked_build == .Some(101u32)
+
+        save_profile_health_for(tmp.path(), "comp", ph_a)?
+        let ph_b = ProfileHealth.empty()
+        ph_b.record(.Some(200u32), "m9", standalone_entry)
+        save_profile_health_for(tmp.path(), "casual", ph_b)?
+
+        let loaded_a = load_profile_health(tmp.path(), "comp")
+        let loaded_b = load_profile_health(tmp.path(), "casual")
+        assert loaded_a.checked_build == .Some(101u32)
+        assert loaded_b.checked_build == .Some(200u32)
+        assert loaded_a.entries.len() == 2u64
+        assert loaded_b.entries.len() == 1u64
+
+        write_atomic_text(std.path.join(tmp.path(), "mod-health-corrupt.json"), "{bad json")?
+        assert load_profile_health(tmp.path(), "corrupt").entries.is_empty()
+    }
+}
+
+test "vdata_history rejects malformed headers and corrupt lzma2 streams, and gameinfo handles comments/conditions" {
+    let empty_idx = VdataHistoryIndex.empty()
+    assert empty_idx.is_empty()
+    let encoded = empty_idx.to_bytes()?
+    let decoded = VdataHistoryIndex.from_bytes(encoded.view_of())?
+    assert decoded.is_empty()
+
+    assert (try VdataHistoryIndex.from_bytes(std.bytes.of_str("BAD!").view_of())).is_err()
+    assert (try decode_packed_lzma2(std.bytes.of_str("NOT_LZMA2").view_of())).is_err()
+
+    let with_comment = "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame citadel/shiv_repair // keep note\n\t\t\tGame citadel/addons\n\t\t}\n\t}\n}\n"
+    let .Some(unmounted) = without_overlay(with_comment)? else { assert false; return }
+    assert !(mounts_overlay(unmounted)?)
+
+    let commented_out = "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\t// Game citadel/shiv_repair\n\t\t\tGame citadel/addons\n\t\t}\n\t}\n}\n"
+    assert !(mounts_overlay(commented_out)?)
+}

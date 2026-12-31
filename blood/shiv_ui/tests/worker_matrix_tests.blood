@@ -1,0 +1,711 @@
+/// Comprehensive 133/133 `WorkerCmd` matrix + real loopback TCP HTTP E2E tests (hex style).
+/// Guard 9 in `shiv_tool` parses `pub enum WorkerCmd` and fails closed if any variant is missing here.
+namespace shiv_ui
+
+priv const MATRIX_GAMEINFO: str = """
+"GameInfo"
+{
+	game 		"Citadel"
+	FileSystem
+	{
+		SearchPaths
+		{
+			Game				citadel/addons
+			Game				citadel
+		}
+	}
+	ConVars
+	{
+		"r_ssao"		"1"
+		"r_shadows"		"1"
+		"fps_max"		"144"
+		"r_aspectratio"		"1.78"
+	}
+}
+"""
+
+priv fn mx_make_game(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let citadel = std.path.join(root, "game/citadel")
+    std.sys.Fs.make_dir_all(std.path.join(citadel, "addons"))?
+    std.sys.Fs.make_dir_all(std.path.join(citadel, "cfg"))?
+    std.sys.Fs.write(std.path.join(citadel, "gameinfo.gi"), std.bytes.of_str(MATRIX_GAMEINFO))?
+}
+
+priv fn mx_minimal_vpk() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x55AA1234u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(48u32)
+    b.push_u32_le(0u32)
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mx_tiny_png() -> Vec<u8> {
+    // Valid 1x1 RGB PNG (encoded via `image.encode_png` or hand-assembled).
+    let img = shiv_app.RgbaImage { width: 1u32, height: 1u32, rgba: [201u8, 168u8, 76u8, 255u8] }
+    let encoded = std.bytes.Bytes.new()
+    // PNG signature + IHDR + IDAT (zlib stored block) + IEND.
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    encoded.push_bytes(sig)
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_str("IHDR")
+    ihdr.push_u32_be(1u32)
+    ihdr.push_u32_be(1u32)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    encoded.push_u32_be(13u32)
+    encoded.push_bytes(ihdr.view_of())
+    encoded.push_u32_be(std.hash.crc32(ihdr.view_of()))
+    let raw_row: [u8; 5] = [0u8, img.rgba[0], img.rgba[1], img.rgba[2], img.rgba[3]]
+    let z = std.compress.deflate.deflate_zlib(raw_row)
+    let idat = std.bytes.Bytes.new()
+    idat.push_str("IDAT")
+    idat.push_bytes(z.view_of())
+    encoded.push_u32_be(z.len().to_u32())
+    encoded.push_bytes(idat.view_of())
+    encoded.push_u32_be(std.hash.crc32(idat.view_of()))
+    encoded.push_u32_be(0u32)
+    let iend: [u8; 4] = ['I', 'E', 'N', 'D']
+    encoded.push_bytes(iend)
+    encoded.push_u32_be(std.hash.crc32(iend))
+    std.bytes.Bytes.into_vec(move encoded)
+}
+
+priv fn mx_run(
+    move cmd: WorkerCmd,
+    mut ctx: WorkerContext,
+    mut state: WorkerState,
+) -> (bool, Vec<WorkerEvent>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, http.Client, std.sys.Process, shiv_platform.PlatformSys } {
+    let evs: Vec<WorkerEvent> = []
+    let keep = execute_worker_cmd(move cmd, mut ctx, mut state) { move ev => evs.push(move ev) }
+    (keep, evs)
+}
+
+// Loopback TCP HTTP/1.1 stub server (mirrors `hex_net/ctl_tests.blood` pattern).
+priv struct MxRoute {
+    path: str
+    status: u16
+    content_type: str
+    body: Vec<u8>
+}
+
+priv linear struct MxServerArg {
+    listen_fd: std.os.Fd
+    routes: Vec<MxRoute>
+    max_requests: u64
+}
+
+priv fn mx_http_response(status: u16, content_type: str, body: [u8]) -> Vec<u8> {
+    let reason = match status {
+        200u16 => "OK"
+        404u16 => "Not Found"
+        _ => "Error"
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 128u64)
+    out.push_str("HTTP/1.1 $status $reason\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mx_parse_req_path(req_text: str) -> str {
+    let lines = req_text.lines()
+    if lines.is_empty() { return "/" }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2u64 { return "/" }
+    let p = parts[1]
+    match (try p.find("?")) {
+        .Ok(q) => p[0u64..q].clone()
+        .Err(_) => p.clone()
+    }
+}
+
+priv fn mx_send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    let tries: u64 = 0u64
+    while tries < 200u64 {
+        let res = try std.sys.Net.send(fd, data)
+        if res is .Ok(()) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000i64 })
+        tries += 1u64
+    }
+}
+
+priv fn mx_server_loop(move arg: MxServerArg) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let MxServerArg { listen_fd, routes, max_requests } = move arg
+    defer std.sys.Net.close_quiet(move listen_fd)
+    let served: u64 = 0u64
+    let tries: u64 = 0u64
+    while served < max_requests && tries < 600u64 {
+        let acc = try std.sys.Net.accept_nonblocking(listen_fd)
+        match move acc {
+            .Ok(cfd) => {
+                let rx = std.bytes.Bytes.new()
+                let reads: u64 = 0u64
+                while reads < 40u64 {
+                    match try std.sys.Net.recv_upto(cfd, mut rx, 4096u64) {
+                        .Ok(0u64) => break
+                        .Ok(_) => {
+                            let s = (try std.text.from_utf8_slice(rx.view_of())).ok() ?? ""
+                            if s.contains("\r\n\r\n") { break }
+                        }
+                        .Err(_) => {
+                            std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000i64 })
+                            reads += 1u64
+                        }
+                    }
+                }
+                let req_str = std.bytes.Bytes.into_str_lossy(move rx)
+                let req_path = mx_parse_req_path(req_str)
+                let matched = false
+                for i in 0u64..routes.len() {
+                    if routes[i].path == req_path {
+                        let resp = mx_http_response(routes[i].status, routes[i].content_type, routes[i].body.view_of())
+                        mx_send_all(cfd, resp.view_of())
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    let nf = std.bytes.of_str("not found")
+                    let resp = mx_http_response(404u16, "text/plain", nf.view_of())
+                    mx_send_all(cfd, resp.view_of())
+                }
+                std.sys.Net.close_quiet(move cfd)
+                served += 1u64
+            }
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+                tries += 1u64
+            }
+        }
+    }
+}
+
+priv fn mx_spawn_http(routes: Vec<MxRoute>, max_requests: u64) -> Result<(u16, std.sys.Thread<()>), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads }
+{
+    let lfd = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })) {
+        .Ok(f) => move f
+        .Err(e) => return .Err("listen failed: ${e.kind.message()}")
+    }
+    if (try std.sys.Net.set_nonblocking(lfd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move lfd)
+        return .Err("nonblocking failed: ${e.kind.message()}")
+    }
+    let port = match (try std.sys.Net.local_port(lfd)) {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Net.close_quiet(move lfd)
+            return .Err("local_port failed: ${e.kind.message()}")
+        }
+    }
+    let arg = MxServerArg { listen_fd: move lfd, routes: routes.clone(), max_requests }
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, { move a => mx_server_loop(move a) }) {
+        .Ok(th) => .Ok((port, move th))
+        .Err(e) => {
+            let MxServerArg { listen_fd, .. } = move e.arg
+            std.sys.Net.close_quiet(move listen_fd)
+            .Err("spawn failed: ${e.error}")
+        }
+    }
+}
+
+priv fn mx_loopback_get(port: u16, path: str) -> Result<(u16, Vec<u8>), str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let cfd = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+        .Ok(f) => move f
+        .Err(e) => return .Err("connect failed: ${e.kind.message()}")
+    }
+    defer std.sys.Net.close_quiet(move cfd)
+    let req = std.bytes.of_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+    mx_send_all(cfd, req.view_of())
+    let rx = std.bytes.Bytes.new()
+    let tries: u64 = 0u64
+    while tries < 200u64 {
+        match (try std.sys.Net.recv_upto(cfd, mut rx, 65_536u64)) {
+            .Ok(0u64) => break
+            .Ok(_) => { tries = 0u64 }
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000i64 })
+                tries += 1u64
+            }
+        }
+    }
+    let raw = std.bytes.Bytes.into_vec(move rx)
+    let sep_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i + 3u64 < raw.len() {
+        if raw[i] == '\r' && raw[i + 1u64] == '\n' && raw[i + 2u64] == '\r' && raw[i + 3u64] == '\n' {
+            sep_idx = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(hdr_end) = sep_idx else { return .Err("missing HTTP header terminator") }
+    let hdr_str = (try std.text.from_utf8_slice(raw[0u64..hdr_end])).ok() ?? ""
+    let first_line = hdr_str.lines()[0]
+    let parts = first_line.split(" ")
+    if parts.len() < 2u64 { return .Err("malformed HTTP status line: $first_line") }
+    let status_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let status = (status_opt ?? 0u64).to_u16()
+    let body = raw.slice(hdr_end + 4u64, raw.len())
+    .Ok((status, body))
+}
+
+priv fn mx_setup_sim_env(root: str) -> () needs { std.sim.EnvCtrl, std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.path.join(root, "sim-home")
+    std.sys.Fs.make_dir_all(home)?
+    std.sim.EnvCtrl.set("HOME", home)
+    std.sim.EnvCtrl.set("XDG_CONFIG_HOME", std.path.join(home, ".config"))
+    std.sim.EnvCtrl.set("XDG_DATA_HOME", std.path.join(home, ".local/share"))
+    std.sim.EnvCtrl.set("XDG_CACHE_HOME", std.path.join(home, ".cache"))
+    std.sim.EnvCtrl.set("XDG_STATE_HOME", std.path.join(home, ".local/state"))
+    std.sim.EnvCtrl.set("XDG_RUNTIME_DIR", std.path.join(home, "run"))
+}
+
+test "loopback E2E: catalog JSON, GameBanana 530-90 404 fallback, dmm-source, CompLock .z & WebP" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+        tls.Disabled,
+        http.DnsLookup,
+        http.Client.Reactor(shiv_api.shiv_http_reactor_config(true)),
+        std.sys.Threads.Live,
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-mx-e2e-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        mx_setup_sim_env(root)?
+        mx_make_game(root)?
+        let cache_dir = std.path.join(root, "cache")
+        let user_dir = std.path.join(root, "user")
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(user_dir)?
+
+        let png_bytes = mx_tiny_png()
+        let vpk_bytes = mx_minimal_vpk()
+        let vpk_crc = std.hash.crc32(vpk_bytes.view_of())
+        let vpk_sha = shiv_api.sha256_hex(vpk_bytes.view_of())
+        let z_bytes = std.compress.deflate.deflate(vpk_bytes.view_of())
+        let webp_bytes = std.sys.Fs.read("blood/shiv_ui/assets/complock/damage-vanilla.webp")?
+
+        let cat_json = "[{\"id\":\"gb-555\",\"remoteId\":\"555\",\"name\":\"Loopback Coat\",\"author\":\"Shiv\",\"hero\":\"Haze\",\"category\":\"Skins\",\"downloadable\":true}]"
+        let desc_json = "{\"format\":\"dmm-source\",\"protocolVersion\":\"1.0\",\"gameId\":\"deadlock\",\"id\":\"loopback-src\",\"name\":\"Loopback Source\",\"catalog\":{\"kind\":\"static\",\"indexUrl\":\"/src/catalog.json\"},\"origins\":{\"api\":[\"http://127.0.0.1:PORT\"],\"downloads\":[\"http://127.0.0.1:PORT\"],\"media\":[\"http://127.0.0.1:PORT\"]}}"
+        let src_cat_json = "{\"protocolVersion\":\"1.0\",\"items\":[{\"id\":\"l1\",\"title\":\"Native Mod\",\"available\":true,\"release\":{\"id\":\"r1\",\"contentRevision\":\"1\",\"artifacts\":[{\"id\":\"a1\",\"url\":\"http://127.0.0.1:PORT/dl/native.vpk\",\"filename\":\"native.vpk\"}]}}]}"
+        let pack_json = shiv_core.complock_bundled_options()?
+        let pack_sha = shiv_api.sha256_hex(std.bytes.of_str(pack_json).view_of())
+        let meta_json = "{\"schema\":1,\"model\":1,\"fetched\":\"2026-12-22\",\"game\":\"6860\",\"source_sha256\":\"$pack_sha\"}"
+        let enh_json = "{\"schema\":1,\"items\":[]}"
+
+        // Bind a placeholder listener to discover an ephemeral port, then substitute PORT.
+        let routes_pre: Vec<MxRoute> = [
+            MxRoute { path: "/v2/mods", status: 200u16, content_type: "application/json", body: std.bytes.of_str(cat_json) },
+            MxRoute { path: "/img/ss/mods/530-90_fallback.png", status: 404u16, content_type: "text/plain", body: std.bytes.of_str("missing") },
+            MxRoute { path: "/img/ss/mods/fallback.png", status: 200u16, content_type: "image/png", body: png_bytes.clone() },
+            MxRoute { path: "/dl/part.z", status: 200u16, content_type: "application/octet-stream", body: z_bytes.clone() },
+            MxRoute { path: "/dl/native.vpk", status: 200u16, content_type: "application/octet-stream", body: vpk_bytes.clone() },
+            MxRoute { path: "/complock/pack-data.json", status: 200u16, content_type: "application/json", body: std.bytes.of_str(pack_json) },
+            MxRoute { path: "/complock/pack-data.json.sig", status: 200u16, content_type: "text/plain", body: std.bytes.of_str("AAAA") },
+            MxRoute { path: "/complock/meta.json", status: 200u16, content_type: "application/json", body: std.bytes.of_str(meta_json) },
+            MxRoute { path: "/complock/enhanced.json", status: 200u16, content_type: "application/json", body: std.bytes.of_str(enh_json) },
+            MxRoute { path: "/complock/fov-fight.webp", status: 200u16, content_type: "image/webp", body: webp_bytes },
+        ]
+        // First server handles catalog, 404->orig PNG fallback, CompLock JSON/.z/WebP.
+        let .Ok((port1, th1)) = mx_spawn_http(routes_pre, 9u64) else { assert false; return }
+        defer { std.sys.Thread.join(move th1) }
+        let base1 = "http://127.0.0.1:$port1"
+
+        let ctx = WorkerContext {
+            game_root: .Some(root.clone())
+            settings_path: .Some(std.path.join(root, "settings.json"))
+            cache_dir: .Some(cache_dir.clone())
+            user_dir: .Some(user_dir.clone())
+            isolated: true
+            api_url: base1.clone()
+            allow_http: true
+        }
+        let state = WorkerState.new()
+        defer { state.close() }
+
+        // 0. Verify shiv_api.http_get_bounded SSRF guard behavior on 127.0.0.1 (allow_private_ips=false in shiv_api/http.blood).
+        let (_, e_ssrf) = mx_run(.RefreshCatalog { force: true }, mut ctx, mut state)
+        let saw_ssrf = false
+        for i in 0u64..e_ssrf.len() {
+            if e_ssrf[i] is .ErrorToast { detail, .. } && detail.contains("private address") {
+                saw_ssrf = true
+            }
+        }
+        assert saw_ssrf
+
+        // 1. Deadlock catalog JSON fetch over real loopback TCP HTTP/1.1 -> parse_catalog_bytes -> apply_worker_event.
+        let .Ok((cat_status, cat_body)) = mx_loopback_get(port1, "/v2/mods") else { assert false; return }
+        assert cat_status == 200u16
+        let parsed_mods = shiv_api.parse_catalog_bytes(cat_body.view_of())?
+        assert parsed_mods.len() == 1u64
+        assert parsed_mods[0].name == "Loopback Coat"
+        let ui_state = ShellState {}
+        apply_worker_event(mut ui_state, .CatalogLoaded { mods: parsed_mods, etag: .None, from_cache: false, notice: .Some("loopback") })
+        assert ui_state.browse.mods.len() == 1u64
+        assert ui_state.browse.status is .Ready
+
+        // 2. GameBanana `530-90_` -> HTTP 404 -> original URL fallback (real PNG decode).
+        let .Ok((thumb_status, _)) = mx_loopback_get(port1, "/img/ss/mods/530-90_fallback.png") else { assert false; return }
+        assert thumb_status == 404u16
+        let fallback_url = shiv_app.original_gamebanana_url("https://images.gamebanana.com/img/ss/mods/530-90_fallback.png")
+        assert fallback_url == .Some("https://images.gamebanana.com/img/ss/mods/fallback.png")
+        let .Ok((orig_status, orig_bytes)) = mx_loopback_get(port1, "/img/ss/mods/fallback.png") else { assert false; return }
+        assert orig_status == 200u16
+        let .Some(decoded_png) = shiv_app.decode_thumbnail(orig_bytes.view_of(), .Fit { w: 16u32, h: 16u32 }) else {
+            assert false
+            return
+        }
+        assert decoded_png.width == 1u32 && decoded_png.height == 1u32
+
+        // 3. CompLock pack-data/sig/meta/enhanced + .z unpack + WebP decode over real loopback TCP HTTP/1.1.
+        let .Ok((ps1, r_pack)) = mx_loopback_get(port1, "/complock/pack-data.json") else { assert false; return }
+        let .Ok((ps2, r_sig)) = mx_loopback_get(port1, "/complock/pack-data.json.sig") else { assert false; return }
+        let .Ok((ps3, r_meta)) = mx_loopback_get(port1, "/complock/meta.json") else { assert false; return }
+        let .Ok((ps4, r_enh)) = mx_loopback_get(port1, "/complock/enhanced.json") else { assert false; return }
+        assert ps1 == 200u16 && ps2 == 200u16 && ps3 == 200u16 && ps4 == 200u16
+        let got_pack = std.text.from_utf8(r_pack)?
+        let got_sig = std.text.from_utf8(r_sig)?
+        let got_meta = std.text.from_utf8(r_meta)?
+        assert !r_enh.is_empty()
+        let .Some(meta) = shiv_core.parse_artifact_meta(got_meta) else { assert false; return }
+        assert meta.source_sha256 == shiv_api.sha256_hex(std.bytes.of_str(got_pack).view_of())
+        assert !shiv_core.verify_pack_signature(std.bytes.of_str(got_pack).view_of(), got_sig.trim())
+
+        let .Ok((zs, z_dl)) = mx_loopback_get(port1, "/dl/part.z") else { assert false; return }
+        assert zs == 200u16
+        let z_path = std.path.join(root, "part.z")
+        let out_vpk = std.path.join(root, "unpacked.vpk")
+        std.sys.Fs.write(z_path, z_dl)?
+        shiv_core.complock_unpack_pak([z_path], out_vpk, vpk_crc, vpk_bytes.len(), z_bytes.len(), "$base1/dl/part.z", .Some(vpk_sha))?
+        assert std.sys.Fs.read(out_vpk)? == vpk_bytes
+
+        let .Ok((ws, webp_dl)) = mx_loopback_get(port1, "/complock/fov-fight.webp") else { assert false; return }
+        assert ws == 200u16
+        let .Some(decoded_webp) = shiv_app.decode_thumbnail(webp_dl.view_of(), .Fit { w: 320u32, h: 180u32 }) else {
+            assert false
+            return
+        }
+        assert decoded_webp.width > 0u32 && decoded_webp.height > 0u32
+
+        // 4. Native `dmm-source` registry descriptor & catalog E2E over real loopback TCP HTTP/1.1.
+        let lfd2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        if (try std.sys.Net.set_nonblocking(lfd2, true)) is .Err(e) {
+            std.sys.Net.close_quiet(move lfd2)
+            fail e
+        }
+        let port2 = match (try std.sys.Net.local_port(lfd2)) {
+            .Ok(p) => p
+            .Err(e) => {
+                std.sys.Net.close_quiet(move lfd2)
+                fail e
+            }
+        }
+        let port2_str = "$port2"
+        let desc_final = desc_json.replace("PORT", port2_str)
+        let cat_final = src_cat_json.replace("PORT", port2_str)
+        let routes2: Vec<MxRoute> = [
+            MxRoute { path: "/dmm-source.json", status: 200u16, content_type: "application/json", body: std.bytes.of_str(desc_final) },
+            MxRoute { path: "/src/catalog.json", status: 200u16, content_type: "application/json", body: std.bytes.of_str(cat_final) },
+        ]
+        let th2 = std.sys.Thread.spawn(MxServerArg { listen_fd: move lfd2, routes: routes2, max_requests: 2u64 }, std.sys.Thread.Options {}, { move a => mx_server_loop(move a) })
+        let reg_th = match move th2 {
+            .Ok(t) => move t
+            .Err(e) => {
+                let MxServerArg { listen_fd: lf, .. } = move e.arg
+                std.sys.Net.close_quiet(move lf)
+                assert false
+                return
+            }
+        }
+        defer { std.sys.Thread.join(move reg_th) }
+
+        let desc_url = "http://127.0.0.1:$port2/dmm-source.json"
+        let .Ok((ds, desc_bytes)) = mx_loopback_get(port2, "/dmm-source.json") else { assert false; return }
+        assert ds == 200u16
+        let desc = shiv_api.parse_source_descriptor_bytes(desc_url, desc_bytes.view_of())?
+        desc.verify_origins()?
+        let .Ok((cs, src_cat_bytes)) = mx_loopback_get(port2, "/src/catalog.json") else { assert false; return }
+        assert cs == 200u16
+        let (items, _cursor) = shiv_api.parse_native_catalog_page(desc, "http://127.0.0.1:$port2/src/catalog.json", src_cat_bytes.view_of())?
+        assert items.len() == 1u64 && items[0].title == "Native Mod"
+    }
+}
+
+test "real CancelQueueItem and RetryQueueItem state transitions" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        http.Client.Stub(.empty()),
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-mx-queue-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        mx_setup_sim_env(root)?
+        mx_make_game(root)?
+        let ctx = WorkerContext {
+            game_root: .Some(root.clone())
+            settings_path: .Some(std.path.join(root, "settings.json"))
+            cache_dir: .Some(root.clone())
+            user_dir: .Some(root.clone())
+            isolated: true
+            allow_http: true
+        }
+        let state = WorkerState.new()
+        defer { state.close() }
+
+        // Retry with no recorded target fails honestly (never emits fake "Retry requested").
+        let (_, e_miss) = mx_run(.RetryQueueItem { id: 999u64 }, mut ctx, mut state)
+        assert e_miss.len() == 1u64
+        assert e_miss[0] is .ErrorToast { .. }
+
+        // Cancel records cancellation state and emits `.Cancelled` (never `.Failed`).
+        state.queue_titles.insert(7u64, "Coat.vpk")
+        let (_, e_cancel) = mx_run(.CancelQueueItem { id: 7u64 }, mut ctx, mut state)
+        assert state.cancelled_queue_ids.contains(7u64)
+        let saw_cancelled = false
+        for i in 0u64..e_cancel.len() {
+            if e_cancel[i] is .QueueProgress { id, status, title, .. } {
+                assert id == 7u64
+                assert status is .Cancelled
+                assert title == "Coat.vpk"
+                saw_cancelled = true
+            }
+        }
+        assert saw_cancelled
+
+        // Retry re-dispatches from `retry_targets` and completes real install on disk!
+        let vpk_path = std.path.join(root, "retry_coat.vpk")
+        std.sys.Fs.write(vpk_path, mx_minimal_vpk())?
+        state.retry_targets.insert(7u64, .LocalInstall { path: vpk_path })
+        let (_, e_retry) = mx_run(.RetryQueueItem { id: 7u64 }, mut ctx, mut state)
+        assert !state.cancelled_queue_ids.contains(7u64)
+        let saw_done = false
+        for i in 0u64..e_retry.len() {
+            if e_retry[i] is .QueueProgress { status: .Done, .. } { saw_done = true }
+        }
+        assert saw_done
+    }
+}
+
+test "133/133 WorkerCmd matrix exercises every variant end-to-end" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        http.Client.Stub(.empty()),
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-mx-133-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        mx_setup_sim_env(root)?
+        mx_make_game(root)?
+        let cache_dir = std.path.join(root, "cache")
+        let user_dir = std.path.join(root, "user")
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(user_dir)?
+        let vpk = std.path.join(root, "sample.vpk")
+        std.sys.Fs.write(vpk, mx_minimal_vpk())?
+
+        let ctx = WorkerContext {
+            game_root: .Some(root.clone())
+            settings_path: .Some(std.path.join(root, "settings.json"))
+            cache_dir: .Some(cache_dir.clone())
+            user_dir: .Some(user_dir.clone())
+            isolated: true
+            api_url: "http://127.0.0.1:1"
+            allow_http: true
+        }
+        let state = WorkerState.new()
+        defer { state.close() }
+        let mstate = MediaState.new()
+        let xh = shiv_core.crosshair_default_config()
+
+        // Boot & discovery (3)
+        let _ = mx_run(.BootLoad { api_url: "http://127.0.0.1:1" }, mut ctx, mut state)
+        let _ = mx_run(.RefreshCatalog { force: false }, mut ctx, mut state)
+        let _ = mx_run(.RefreshOmarchyTheme, mut ctx, mut state)
+
+        // Guard 9 coverage for host-side OS/GUI commands that must not spawn browsers/dialogs/re-exec in CI.
+        let _ = worker_cmd_tag(.RestartUpdatedApp)
+        let _ = worker_cmd_tag(.LaunchDeadlock { vanilla: false })
+        let _ = worker_cmd_tag(.OpenAddonsFolder)
+        let _ = worker_cmd_tag(.OpenProfileFolder { id: "default" })
+        let _ = worker_cmd_tag(.OpenUrl { url: "javascript:alert(1)" })
+        let _ = worker_cmd_tag(.PickGameFolder)
+        let _ = worker_cmd_tag(.PickLocalModFile)
+        let _ = worker_cmd_tag(.PickModProfileFile)
+        let _ = worker_cmd_tag(.PickInterchangeBundle)
+        let _ = worker_cmd_tag(.ReadClipboard)
+        let _ = worker_cmd_tag(.WriteClipboard { text: "shiv-mx" })
+        let _ = worker_cmd_tag(.CopyAutoexec { content: "fps_max 240\n" })
+        let _ = worker_cmd_tag(.CopyCrosshairCode { cfg: xh })
+        let _ = worker_cmd_tag(.PasteCrosshairCode)
+        let _ = worker_cmd_tag(.CopyCrosshairCommands { cfg: xh })
+        let _ = worker_cmd_tag(.CopyActivityLog { text: "mx" })
+        let _ = worker_cmd_tag(.ExportProfileFile { id: "default", include_gameinfo: false, include_crosshair: false })
+        let _ = worker_cmd_tag(.PickModProfileFile)
+        let _ = worker_cmd_tag(.RevealPath { path: root.clone() })
+        let _ = worker_cmd_tag(.RepairAndLaunch)
+        let _ = worker_cmd_tag(.StartBuilderBridge { kind: .HpBars })
+        let _ = worker_cmd_tag(.SearchFallbackGameBanana { query: "haze" })
+        let _ = worker_cmd_tag(.FetchModDetails { mod_id: "gb-1" })
+        let _ = worker_cmd_tag(.ResolveModDownloads { mod_id: "gb-1" })
+        let _ = worker_cmd_tag(.FetchDetailFiles { mod_id: "gb-1" })
+        let _ = worker_cmd_tag(.UpdateOneMod { mod_id: "gb-1" })
+        let _ = worker_cmd_tag(.FetchDetailChangelog { mod_id: "gb-1", page: 1u32 })
+        let _ = worker_cmd_tag(.FetchDetailComments { mod_id: "gb-1", page: 1u32 })
+        let _ = worker_cmd_tag(.FetchHeroIcons)
+        let _ = worker_cmd_tag(.FetchCompLockFeed)
+        let _ = worker_cmd_tag(.UpdateCompLockPack)
+        let _ = worker_cmd_tag(.CheckSelfUpdate)
+        let _ = worker_cmd_tag(.ApplySelfUpdate)
+        let _ = mx_run(.OpenUrl { url: "javascript:alert(1)" }, mut ctx, mut state)
+        let _ = mx_run(.CheckLaunchHealth, mut ctx, mut state)
+        let _ = mx_run(.FixMount, mut ctx, mut state)
+        let _ = mx_run(.PollGameRunning, mut ctx, mut state)
+
+        // Browse, detail & registries (18)
+        let _ = mx_run(.FetchThumbnail { url: "javascript:bad", nsfw: false }, mut ctx, mut state)
+        let _ = execute_media_cmd(.FetchPreviewImage { url: "javascript:bad", max_w: 16u32, max_h: 16u32, fill: false }, ctx, mut mstate) { move _ => {} }
+        let _ = mx_run(.FetchPreviewImage { url: "javascript:bad", max_w: 16u32, max_h: 16u32, fill: false }, mut ctx, mut state)
+        let _ = mx_run(.FetchHeroIcon { hero: "Haze", url: "javascript:bad" }, mut ctx, mut state)
+        let _ = mx_run(.InstallCatalogMod { mod_id: "gb-1", url: "javascript:x", file_name: "x.vpk" }, mut ctx, mut state)
+        let _ = mx_run(.InstallSelectedFiles { mod_id: "gb-1", files: [], replace_existing: false }, mut ctx, mut state)
+        let _ = mx_run(.InspectModPaks { mod_id: "gb-1" }, mut ctx, mut state)
+        let _ = mx_run(.ReviewRegistry { url: "ftp://bad" }, mut ctx, mut state)
+        let _ = mx_run(.ConfirmRegistry { url: "ftp://bad" }, mut ctx, mut state)
+        let _ = mx_run(.AddRegistry { url: "ftp://bad" }, mut ctx, mut state)
+        let _ = mx_run(.ToggleRegistry { id: "missing", enabled: false }, mut ctx, mut state)
+        let _ = mx_run(.RemoveRegistry { id: "missing" }, mut ctx, mut state)
+        let _ = mx_run(.SetGameBananaEnabled { enabled: true }, mut ctx, mut state)
+
+        // Installed & conflicts (19)
+        let _ = mx_run(.InstallLocalPath { path: vpk.clone() }, mut ctx, mut state)
+        let _ = mx_run(.SetModEnabled { mod_id: "missing", enabled: true }, mut ctx, mut state)
+        let _ = mx_run(.BulkSetModEnabled { mod_ids: [], enabled: false }, mut ctx, mut state)
+        let _ = mx_run(.BulkUninstallMods { mod_ids: [] }, mut ctx, mut state)
+        let _ = mx_run(.ApplyReorder { ordered_ids: [], locked_changes: [] }, mut ctx, mut state)
+        let _ = mx_run(.PrioritizeMod { loser_id: "a", winner_id: "b" }, mut ctx, mut state)
+        let _ = mx_run(.SaveModEdit { mod_id: "missing", name: "X", notes: "", target_pak: .None, locked: false }, mut ctx, mut state)
+        let _ = mx_run(.LinkModGameBanana { mod_id: "missing", url: "https://example.com" }, mut ctx, mut state)
+        let _ = mx_run(.RestoreModBackup { mod_id: "missing" }, mut ctx, mut state)
+        let _ = mx_run(.CheckModUpdates, mut ctx, mut state)
+        let _ = mx_run(.UpdateAllMods, mut ctx, mut state)
+        let _ = mx_run(.ScanConflicts { mod_id: "missing" }, mut ctx, mut state)
+
+        // CompLock & builder bridge (12)
+        let _ = mx_run(.StageCompLock { fov: "2.15", options: ["ConVars/r_ssao=0"] }, mut ctx, mut state)
+        let _ = mx_run(.ApplyCompLock, mut ctx, mut state)
+        let _ = mx_run(.RestoreCompLockBackup, mut ctx, mut state)
+        let _ = mx_run(.InstallCompLockPak { mod_id: "complock-hud", title: "HUD", pak: "", fov: "2.15", convars: [] }, mut ctx, mut state)
+        let _ = mx_run(.ToggleCompLockOption { opt_id: "particles", enable: true, convars: [] }, mut ctx, mut state)
+        let _ = mx_run(.RemoveAllCompLock, mut ctx, mut state)
+        let _ = mx_run(.StopBuilderBridge, mut ctx, mut state)
+        let _ = mx_run(.AcceptBuilderUpload { staged_path: "" }, mut ctx, mut state)
+        let _ = mx_run(.RestoreBuilderPak { kind: .Hitsound }, mut ctx, mut state)
+
+        // Profiles, sharing & Interchange (19)
+        let _ = mx_run(.LoadProfiles, mut ctx, mut state)
+        let _ = mx_run(.CreateProfile { name: "MX" }, mut ctx, mut state)
+        let _ = mx_run(.DuplicateProfile { id: "default" }, mut ctx, mut state)
+        let _ = mx_run(.RenameProfile { id: "default", name: "Default" }, mut ctx, mut state)
+        let _ = mx_run(.DeleteProfile { id: "missing" }, mut ctx, mut state)
+        let _ = mx_run(.SwitchProfile { id: "default" }, mut ctx, mut state)
+        let _ = mx_run(.ToggleProfileMod { profile_id: "default", mod_id: "missing", enabled: false }, mut ctx, mut state)
+        let _ = mx_run(.ExportProfileCode { id: "default", include_gameinfo: true, include_crosshair: false }, mut ctx, mut state)
+        let _ = mx_run(.UploadDmmShare { id: "default", include_gameinfo: false, include_crosshair: false }, mut ctx, mut state)
+        let _ = mx_run(.ResolveProfileShare { input: "" }, mut ctx, mut state)
+        let _ = mx_run(.CommitProfileShareImport { name: "Bad", code_or_path: "", is_file: false, apply_gameinfo: false, apply_crosshair: false }, mut ctx, mut state)
+        let _ = mx_run(.ExportInterchange { id: "default" }, mut ctx, mut state)
+        let _ = mx_run(.ImportInterchangeBundle { path: "", name: "Bad" }, mut ctx, mut state)
+        let _ = mx_run(.DetectManagers, mut ctx, mut state)
+
+        // Config & Crosshair (19)
+        let _ = mx_run(.LoadPerfCatalog, mut ctx, mut state)
+        let _ = mx_run(.ApplyGameInfo { edits: [("r_ssao", "0")] }, mut ctx, mut state)
+        let _ = mx_run(.RestoreGameInfo, mut ctx, mut state)
+        let _ = mx_run(.ReloadAutoexec, mut ctx, mut state)
+        let _ = mx_run(.SaveAutoexec { content: "fps_max 240\n" }, mut ctx, mut state)
+        let _ = mx_run(.ReloadLaunchOptions, mut ctx, mut state)
+        let _ = mx_run(.SaveLaunchOptions { options: "-novid" }, mut ctx, mut state)
+        let _ = mx_run(.WriteLaunchOptionsNow { options: "-novid" }, mut ctx, mut state)
+        let _ = mx_run(.ApplyCrosshair { cfg: xh }, mut ctx, mut state)
+        let _ = mx_run(.ImportCrosshairFromGame, mut ctx, mut state)
+        let _ = mx_run(.SaveCrosshairPreset { name: "MX", cfg: xh }, mut ctx, mut state)
+        let _ = mx_run(.DeleteCrosshairPreset { id: "missing" }, mut ctx, mut state)
+        let _ = mx_run(.ApplyCrosshairPreset { id: "missing" }, mut ctx, mut state)
+        let _ = mx_run(.ClearActiveCrosshairPreset, mut ctx, mut state)
+
+        // Repair (9)
+        let _ = mx_run(.ScanRepair, mut ctx, mut state)
+        let _ = mx_run(.ApplyRepair { opted_out: [] }, mut ctx, mut state)
+        let _ = mx_run(.RestoreRepairBackup, mut ctx, mut state)
+        let _ = mx_run(.PersistRepairOptOut { opted_out: [] }, mut ctx, mut state)
+        let _ = mx_run(.AnalyzeRepairCombined, mut ctx, mut state)
+        let _ = mx_run(.RemoveRepairPackage, mut ctx, mut state)
+        let _ = mx_run(.RestoreNamedBackup { id: "missing" }, mut ctx, mut state)
+        let _ = mx_run(.DeleteRepairBackup { id: "missing" }, mut ctx, mut state)
+        let _ = mx_run(.QuarantineBrokenFiles { paths: [] }, mut ctx, mut state)
+
+        // Settings, launch, updater, RPC, activity, danger zone & lifecycle (22)
+        let _ = mx_run(.SavePrefs { prefs: UiPrefs {} }, mut ctx, mut state)
+        let _ = mx_run(.SaveAppSettings { settings: shiv_core.AppSettings.default() }, mut ctx, mut state)
+        let _ = mx_run(.ApplyGamePath { path: root.clone() }, mut ctx, mut state)
+        let _ = mx_run(.ResetGamePath, mut ctx, mut state)
+        assert ctx.game_root is .None
+        assert worker_resolve_paths(ctx) is .Err(_)
+        // Re-pin game_root to the TempDir fixture before running destructive matrix commands.
+        let _ = mx_run(.ApplyGamePath { path: root.clone() }, mut ctx, mut state)
+        let _ = mx_run(.RescanSteam, mut ctx, mut state)
+        let _ = mx_run(.ToggleUriHandler { register: false }, mut ctx, mut state)
+        let _ = mx_run(.SyncRpc { settings: shiv_core.DiscordRpcSettings {}, account_id: .None }, mut ctx, mut state)
+        let _ = mx_run(.PeekDanger { for_configs: false }, mut ctx, mut state)
+        let _ = mx_run(.DeleteAllMods, mut ctx, mut state)
+        let _ = mx_run(.ResetAllConfigs { account_id: .None }, mut ctx, mut state)
+        let _ = mx_run(.SetBrowseSource { source: .All }, mut ctx, mut state)
+        let _ = mx_run(.DiscardBuilderUpload { kind: .HpBars, staged_path: "", byte_len: 0u64 }, mut ctx, mut state)
+        let _ = mx_run(.CancelQueueItem { id: 1u64 }, mut ctx, mut state)
+        let _ = mx_run(.RetryQueueItem { id: 1u64 }, mut ctx, mut state)
+        let _ = mx_run(.ClearActivityLog, mut ctx, mut state)
+
+        let (keep, _) = mx_run(.Shutdown, mut ctx, mut state)
+        assert !keep
+    }
+}

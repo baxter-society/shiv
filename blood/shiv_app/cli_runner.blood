@@ -1,0 +1,308 @@
+/// Headless CLI command formatting & dispatch seam.
+///
+/// Decoupled from `shiv_core` and `shiv_repair` via clean data snapshots (`CliStatusSnapshot`,
+/// `CliModInfo`, `CliProfileInfo`, etc.) so backend implementations plug straight in
+/// without modifying CLI parsing or output formatting.
+namespace shiv_app
+
+/// Installed mod row displayed by `shiv list` / targeted by `enable`/`disable`/`remove`.
+@derive(std.Eq, std.Show)
+pub struct CliModInfo {
+    pub mod_id: Option<str> = .None,
+    pub name: str,
+    pub version: Option<str> = .None,
+    pub enabled: bool = false,
+    pub slots: Vec<u32> = [],
+    pub file_names: Vec<str> = [],
+    pub load_position: u64 = 0u64,
+}
+
+/// File conflict pair displayed by `shiv list --conflicts`.
+@derive(std.Eq, std.Show)
+pub struct CliConflictPair {
+    pub winner_name: str,
+    pub winner_pak: Option<u32> = .None,
+    pub loser_name: str,
+    pub loser_pak: Option<u32> = .None,
+    pub file_count: u64 = 0u64,
+    pub sample_paths: Vec<str> = [],
+}
+
+/// Local profile row displayed by `shiv profiles list`.
+@derive(std.Eq, std.Show)
+pub struct CliProfileInfo {
+    pub id: str,
+    pub name: str,
+    pub active: bool = false,
+}
+
+/// Health finding summary printed by `shiv status`.
+@derive(std.Eq, std.Show)
+pub struct CliHealthFinding {
+    pub detail: str,
+}
+
+/// Mod repair status entry printed by `shiv repair`.
+@derive(std.Eq, std.Show)
+pub struct CliRepairItem {
+    pub mod_id: str,
+    pub name: str,
+    pub tag: str,
+    pub summary: str,
+    pub fixable: bool = false,
+}
+
+/// Installed CompLock pack status row printed by `shiv complock status`.
+@derive(std.Eq, std.Show)
+pub struct CliComplockItem {
+    pub mod_id: str,
+    pub name: str,
+    pub version: str,
+    pub status: str,
+}
+
+/// Full snapshot printed by `shiv status`.
+@derive(std.Eq, std.Show)
+pub struct CliStatusSnapshot {
+    pub game_root: str,
+    pub running: bool,
+    pub profile_name: Option<str> = .None,
+    pub profile_id: Option<str> = .None,
+    pub total_mods: u64,
+    pub enabled_mods: u64,
+    pub conflict_pairs: u64,
+    pub findings: Vec<CliHealthFinding> = [],
+}
+
+/// Formatted outcome produced by a CLI runner handler.
+@derive(std.Eq, std.Show)
+pub struct CliOutcome {
+    pub exit_code: u8 = 0u8,
+    pub stdout: str = "",
+    pub stderr: str = "",
+}
+
+/// Successful outcome with optional stdout text.
+pub fn CliOutcome.ok(stdout: str = "") -> CliOutcome {
+    CliOutcome { exit_code: 0u8, stdout: stdout.clone(), stderr: "" }
+}
+
+/// Failing outcome with exit status 1 and stderr message.
+pub fn CliOutcome.err(stderr: str, code: u8 = 1u8) -> CliOutcome {
+    CliOutcome { exit_code: code, stdout: "", stderr: stderr.clone() }
+}
+
+priv fn format_pak_slot(n: u32) -> str {
+    if n < 10u32 { "pak0$n" } else { "pak$n" }
+}
+
+priv fn format_slots(slots: [u32]) -> str {
+    if slots.is_empty() { return "-" }
+    let parts: Vec<str> = []
+    for i in 0u64..slots.len() {
+        let s: str = format_pak_slot(slots[i])
+        if !parts.contains(s) {
+            parts.push(s)
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+/// Format `shiv status` output text.
+pub fn format_status_output(snap: CliStatusSnapshot) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let run_s: str = if snap.running { "yes" } else { "no" }
+    out.push_str("Game root: ${snap.game_root}\n")
+    out.push_str("Running:   $run_s\n")
+    match (snap.profile_name, snap.profile_id) {
+        (.Some(pname), .Some(pid)) => out.push_str("Profile:   $pname ($pid)\n"),
+        _ => (),
+    }
+    out.push_str("Mods:      ${snap.total_mods} total, ${snap.enabled_mods} enabled, ${snap.conflict_pairs} file conflict pair(s)\n")
+    out.push_str("Health:    ${snap.findings.len()} finding(s)\n")
+    for i in 0u64..snap.findings.len() {
+        out.push_str("  - ${snap.findings[i].detail}\n")
+    }
+    std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "Output formatting error.\n" }
+}
+
+priv fn format_opt_pak_slot(pak: Option<u32>) -> str {
+    match pak { .Some(n) => format_pak_slot(n), .None => "?" }
+}
+
+priv fn append_conflicts_output(mut out: std.bytes.Bytes, conflicts: [CliConflictPair]) {
+    if conflicts.is_empty() {
+        out.push_str("No file conflicts detected.\n")
+        return
+    }
+    out.push_str("\nConflicts (${conflicts.len()} pair(s)):\n")
+    for i in 0u64..conflicts.len() {
+        let p: CliConflictPair = conflicts[i]
+        let win_s: str = format_opt_pak_slot(p.winner_pak)
+        let lose_s: str = format_opt_pak_slot(p.loser_pak)
+        out.push_str("  - ${p.winner_name} ($win_s) overrides ${p.loser_name} ($lose_s) — ${p.file_count} file(s)\n")
+        for j in 0u64..p.sample_paths.len() {
+            out.push_str("      ${p.sample_paths[j]}\n")
+        }
+    }
+}
+
+/// Format `shiv list [--conflicts]` output text.
+pub fn format_mod_list_output(mods: [CliModInfo], conflicts: [CliConflictPair], show_conflicts: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if mods.is_empty() {
+        out.push_str("No mods installed.\n")
+    } else {
+        for i in 0u64..mods.len() {
+            let m: CliModInfo = mods[i]
+            let state: str = if m.enabled { "on " } else { "off" }
+            let slots: str = format_slots(m.slots.view_of())
+            let ver: str = m.version ?? "-"
+            let id: str = m.mod_id ?? "unmanaged"
+            out.push_str("[$state] $slots  ${m.name}  (v:$ver, id:$id)\n")
+        }
+        out.push_str("${mods.len()} mod(s) total.\n")
+    }
+    if show_conflicts {
+        append_conflicts_output(mut out, conflicts)
+    }
+    std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "Output formatting error.\n" }
+}
+
+/// Format `shiv profiles list` output text.
+pub fn format_profiles_output(profiles: [CliProfileInfo]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..profiles.len() {
+        let p: CliProfileInfo = profiles[i]
+        let marker: str = if p.active { "*" } else { " " }
+        out.push_str("$marker ${p.name} (${p.id})\n")
+    }
+    std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "Output formatting error.\n" }
+}
+
+/// Format `shiv repair [--apply]` output text.
+pub fn format_repair_output(build: u64, scanned: u64, items: [CliRepairItem], applied: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fixable: u64 = 0u64
+    for i in 0u64..items.len() {
+        if items[i].fixable { fixable += 1u64 }
+    }
+    out.push_str("Scanned $scanned mod(s) for build $build: $fixable fixable.\n")
+    for i in 0u64..items.len() {
+        let it: CliRepairItem = items[i]
+        if it.tag != "OK" {
+            out.push_str("  [${it.tag}] ${it.name}: ${it.summary}\n")
+        }
+    }
+    if applied > 0u64 {
+        out.push_str("Applied repairs to $applied mod(s).\n")
+    }
+    std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "Output formatting error.\n" }
+}
+
+/// Format `shiv complock status` output text.
+pub fn format_complock_status_output(header: str, gameinfo_state: str, items: [CliComplockItem]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("CompLock pack: $header\n")
+    out.push_str("gameinfo.gi:   $gameinfo_state\n")
+    if items.is_empty() {
+        out.push_str("Installed CompLock packs: none\n")
+    } else {
+        for i in 0u64..items.len() {
+            let it: CliComplockItem = items[i]
+            out.push_str("  - ${it.name} (${it.mod_id}, ${it.version}): ${it.status}\n")
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "Output formatting error.\n" }
+}
+
+priv fn format_ambiguous_mods(needle: str, matches: [CliModInfo]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("ambiguous mod `$needle`; matches:\n")
+    for i in 0u64..matches.len() {
+        let m: CliModInfo = matches[i]
+        match m.mod_id {
+            .Some(id) => out.push_str("  - ${m.name} ($id)\n"),
+            .None => out.push_str("  - ${m.name}\n"),
+        }
+    }
+    out.push_str("Specify the exact mod id or full name.")
+    std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "ambiguous mod" }
+}
+
+priv fn mod_matches_exact(m: CliModInfo, needle: str) -> bool {
+    if eq_ascii_ci(m.name, needle) { return true }
+    for j in 0u64..m.file_names.len() {
+        if eq_ascii_ci(m.file_names[j], needle) { return true }
+    }
+    false
+}
+
+priv fn mod_matches_partial(m: CliModInfo, lower: str) -> bool {
+    if find_ascii_ci(m.name, lower).is_some() { return true }
+    match m.mod_id {
+        .Some(id) => find_ascii_ci(id, lower).is_some(),
+        .None => false,
+    }
+}
+
+/// Resolve a user query to one installed mod (exact id, exact name/file, or unique substring).
+pub fn find_installed_mod(mods: [CliModInfo], query: str) -> Result<u64, str> {
+    let needle: str = query.trim()
+    if needle.is_empty() {
+        return .Err("mod name or id cannot be empty")
+    }
+    for i in 0u64..mods.len() {
+        if mods[i].mod_id == .Some(needle.clone()) {
+            return .Ok(i)
+        }
+    }
+    let exact_idx: Vec<u64> = []
+    let exact_mods: Vec<CliModInfo> = []
+    for i in 0u64..mods.len() {
+        if mod_matches_exact(mods[i], needle) {
+            exact_idx.push(i)
+            exact_mods.push(mods[i].clone())
+        }
+    }
+    if exact_idx.len() == 1u64 { return .Ok(exact_idx[0u64]) }
+    if exact_idx.len() > 1u64 { return .Err(format_ambiguous_mods(needle, exact_mods.view_of())) }
+
+    let lower: str = ascii_lower_str(needle)
+    let partial_idx: Vec<u64> = []
+    let partial_mods: Vec<CliModInfo> = []
+    for i in 0u64..mods.len() {
+        if mod_matches_partial(mods[i], lower) {
+            partial_idx.push(i)
+            partial_mods.push(mods[i].clone())
+        }
+    }
+    if partial_idx.len() == 1u64 { return .Ok(partial_idx[0u64]) }
+    if partial_idx.is_empty() { return .Err("mod not found: $needle") }
+    .Err(format_ambiguous_mods(needle, partial_mods.view_of()))
+}
+
+/// Resolve a profile name or id to its canonical profile id.
+pub fn find_profile_id(profiles: [CliProfileInfo], target: str) -> Result<str, str> {
+    let needle: str = target.trim()
+    for i in 0u64..profiles.len() {
+        let p: CliProfileInfo = profiles[i]
+        if p.id == needle || eq_ascii_ci(p.name, needle) {
+            return .Ok(p.id.clone())
+        }
+    }
+    .Err("profile not found: $needle")
+}
+
+/// True when `raw` looks like a `.modprofile` / `.json` file path rather than a share code or URL.
+pub fn looks_like_profile_path(raw: str) -> bool {
+    let t: str = raw.trim()
+    if starts_with_ci(t, "mp1:") || t.starts_with("{") || starts_with_ci(t, "http://") || starts_with_ci(t, "https://") {
+        return false
+    }
+    if t.contains("/") || t.contains("\\") { return true }
+    match path_extension(t) {
+        .Some(ext) => eq_ascii_ci(ext, "modprofile") || eq_ascii_ci(ext, "json"),
+        .None => false,
+    }
+}

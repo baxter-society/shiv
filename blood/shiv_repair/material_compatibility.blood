@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Material shader interface inspection and RERL dependency validation.
+namespace shiv_repair
+
+/// Compare two decoded material KV3 trees and return human-readable shader/parameter differences.
+pub fn material_interface_differences(
+    source: source2.Kv3Value,
+    current: source2.Kv3Value,
+) -> Vec<str> {
+    let diffs: Vec<str> = []
+    let src_shader = kv3_value_get_str_ci(source, "m_shaderName") ?? ""
+    let cur_shader = kv3_value_get_str_ci(current, "m_shaderName") ?? ""
+    if !src_shader.is_empty() && !cur_shader.is_empty() && !eq_ascii_ci(src_shader, cur_shader) {
+        diffs.push("Shader changed from $src_shader to $cur_shader")
+    }
+    check_param_array_diff(source, current, "m_intParams", mut diffs)
+    check_param_array_diff(source, current, "m_floatParams", mut diffs)
+    check_param_array_diff(source, current, "m_vectorParams", mut diffs)
+    check_param_array_diff(source, current, "m_textureParams", mut diffs)
+    diffs
+}
+
+priv fn check_param_array_diff(
+    source: source2.Kv3Value,
+    current: source2.Kv3Value,
+    field: str,
+    mut diffs: Vec<str>,
+) {
+    let src_names: Set<str> = collect_param_names(source, field)
+    let cur_names: Set<str> = collect_param_names(current, field)
+    for name in cur_names.items_view() {
+        if !src_names.contains(name) {
+            diffs.push("Missing $field parameter: $name")
+        }
+    }
+}
+
+priv fn collect_param_names(mat: source2.Kv3Value, field: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if kv3_value_get_ci(mat, field) is .Some(.Array(items)) {
+        for item in items {
+            if kv3_value_get_str_ci(item, "m_name") is .Some(n) {
+                let _ = out.insert(n)
+            }
+        }
+    }
+    out
+}
+
+priv fn append_material_warning(
+    mut warnings: Vec<AssetWarning>,
+    mod_id: str,
+    source_vpk: str,
+    file_path: str,
+    kind: AssetWarningKind,
+    detail: str,
+) {
+    warnings.push(AssetWarning {
+        mod_id: mod_id.clone(),
+        source_vpk: source_vpk.clone(),
+        file_path: file_path.clone(),
+        kind: kind.as_str(),
+        detail: detail.clone(),
+    })
+}
+
+priv fn compare_material_with_current(
+    src_val: source2.Kv3Value,
+    cur_bytes: [u8],
+    mod_id: str,
+    source_vpk: str,
+    path: str,
+    mut warnings: Vec<AssetWarning>,
+) {
+    let cur_res = try source2.mr_decode(cur_bytes)
+    let .Ok((cur_val, _, _)) = cur_res else {
+        let msg = match cur_res {
+            .Err(e) => source2.RepairError.message(e)
+            .Ok(_) => "Unreadable material"
+        }
+        append_material_warning(
+            mut warnings,
+            mod_id,
+            source_vpk,
+            path,
+            .MaterialInterface,
+            "Current material interface could not be decoded: $msg",
+        )
+        return
+    }
+    let diffs = material_interface_differences(src_val, cur_val)
+    if (try material_interface_diff_strict(src_val, cur_val)) is .Ok(strict_diffs) {
+        for sd in strict_diffs {
+            if !vec_contains_str(diffs.view_of(), sd) {
+                diffs.push(sd.clone())
+            }
+        }
+    }
+    for d in diffs {
+        append_material_warning(mut warnings, mod_id, source_vpk, path, .MaterialInterface, d)
+    }
+}
+
+priv fn inspect_legacy_minion_glow(
+    src_val: source2.Kv3Value,
+    mod_id: str,
+    source_vpk: str,
+    path: str,
+    mut warnings: Vec<AssetWarning>,
+) {
+    let .Some(role) = minion_glow_source_role(path) else { return }
+    // Legacy candle-wax trooper material whose target model moved to Amber/Sapphire variants.
+    let targets = minion_glow_targets()
+    let detail = if material_drives_dynamic_emission(src_val) {
+        "Legacy trooper material ($role) uses dynamic emission and cannot use $MINION_GLOW_RECIPE (${targets.len()} targets)"
+    } else {
+        "Legacy trooper material ($role) maps to current Amber/Sapphire trooper shaders ($MINION_GLOW_RECIPE)"
+    }
+    append_material_warning(mut warnings, mod_id, source_vpk, path, .MaterialMapping, detail)
+}
+
+priv fn inspect_material_references(
+    mut resources: ResourceSnapshot,
+    bytes: [u8],
+    mod_id: str,
+    source_vpk: str,
+    path: str,
+    mut warnings: Vec<AssetWarning>,
+) needs { std.sys.Fs } fails { RepairError } {
+    let .Ok(refs) = (try source2.mr_references(bytes)) else { return }
+    for r in refs {
+        if resources.resolve(r.path)?.is_none() {
+            append_material_warning(mut warnings, mod_id, source_vpk, path, .MissingResource, r.path)
+        }
+    }
+}
+
+/// Inspect all mod-provided `.vmat_c` materials inside `scope` and append interface/dependency warnings.
+pub fn inspect_materials(
+    mut resources: ResourceSnapshot,
+    scope: RepairScope,
+    mut warnings: Vec<AssetWarning>,
+) -> () needs { std.sys.Fs } fails { RepairError } {
+    for path in resources.mod_paths() {
+        if !path.ends_with(".vmat_c") { continue }
+        let .Some(prov) = resources.provider(path) else { continue }
+        let .Some(mid) = prov.mod_id else { continue }
+        if !scope.includes_mod(mid) || scope.protects(path) { continue }
+        let .Some((resolved_prov, bytes)) = resources.resolve(path)? else { continue }
+        let mod_id = resolved_prov.mod_id ?? mid
+        let source_vpk = path_file_name(resolved_prov.archive) ?? resolved_prov.archive.clone()
+        let src_res = try source2.mr_decode(bytes.view_of())
+        let .Ok((src_val, _, _)) = src_res else {
+            let err_msg = match src_res {
+                .Err(e) => source2.RepairError.message(e)
+                .Ok(_) => "Unreadable material"
+            }
+            append_material_warning(mut warnings, mod_id, source_vpk, path, .UnreadableResource, err_msg)
+            continue
+        }
+        match resources.game_bytes(path)? {
+            .Some(cur_bytes) => compare_material_with_current(src_val, cur_bytes.view_of(), mod_id, source_vpk, path, mut warnings)
+            .None => inspect_legacy_minion_glow(src_val, mod_id, source_vpk, path, mut warnings)
+        }
+        inspect_material_references(mut resources, bytes.view_of(), mod_id, source_vpk, path, mut warnings)?
+    }
+}

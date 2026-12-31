@@ -1,0 +1,959 @@
+/// Profiles screen: Vault-backed profile cards, ProfilesAvailability setup card,
+/// search + logical-vs-Vault disk savings toolbar, active-floated cards with diff-vs-active pill,
+/// expandable `Mods (N)` | `Diff vs active (N)` drawer with per-mod enable switches,
+/// Create/Edit/Delete modals, unified Share modal (`mp1:` / `.modprofile.json` / `DMM` + Discord badge),
+/// and unified 3-tab Import modal (`Code / .modprofile` | `Interchange bundle` | `Detect Managers`).
+/// 100% localized via `tr(lang, ...)`; zero fake optimistic IDs or stub mutations.
+namespace shiv_ui
+
+/// Availability state of the Vault-backed profile system.
+@derive(Copy, Eq, Show)
+pub enum ProfilesAvailability {
+    Ready
+    NotSetUp
+    Unsupported
+}
+
+/// Active tab inside an expanded profile card drawer.
+@derive(Copy, Eq, Show)
+pub enum ProfileDrawerTab {
+    Mods
+    Diff
+}
+
+/// Selected export format inside the unified Share modal.
+@derive(Copy, Eq, Show)
+pub enum ShareFormat {
+    Mp1
+    File
+    Dmm
+}
+
+/// Active tab inside the unified 3-tab Import modal.
+@derive(Copy, Eq, Show)
+pub enum ImportTab {
+    Share
+    Bundle
+    Detect
+}
+
+/// Resolution status badge for a single mod in an import preview.
+@derive(Copy, Eq, Show)
+pub enum ImportModStatus {
+    Exact
+    Upgraded
+    InVault
+    Unresolvable
+}
+
+/// One mod entry inside a profile's expandable drawer.
+@derive(Eq, Show)
+pub struct ProfileModItem {
+    pub mod_id: str
+    pub name: str
+    pub version: str = ""
+    pub enabled: bool = true
+    pub pak_numbers: Vec<u32> = []
+    pub size_bytes: u64 = 0u64
+    pub source_name: str = ""
+    pub is_audio: bool = false
+}
+
+/// One profile summary card shown on the Profiles screen.
+@derive(Eq, Show)
+pub struct ProfileCard {
+    pub id: str
+    pub name: str
+    pub active: bool = false
+    pub mod_count: u32 = 0u32
+    pub enabled_count: u32 = 0u32
+    pub vault_disk_label: str = "0 MB"
+    pub description: str = ""
+    pub created_date: str = ""
+    pub last_used_date: str = ""
+    pub is_default: bool = false
+    pub total_bytes: u64 = 0u64
+    pub gameinfo_preset: Option<str> = .None
+    pub mods: Vec<ProfileModItem> = []
+}
+
+/// One resolved mod row in the Import modal preview.
+@derive(Eq, Show)
+pub struct ImportPreviewRow {
+    pub name: str
+    pub status: ImportModStatus
+    pub detail: str = ""
+}
+
+/// Resolved import preview state before confirmation.
+@derive(Eq, Show)
+pub struct ImportPreviewState {
+    pub schema: str = "mp1"
+    pub target_name: str = ""
+    pub rows: Vec<ImportPreviewRow> = []
+    pub download_count: u64 = 0u64
+    pub vault_count: u64 = 0u64
+    pub unresolvable_count: u64 = 0u64
+    pub gameinfo_preset: Option<str> = .None
+    pub has_crosshair: bool = false
+    pub autoexec_commands: Vec<str> = []
+    pub apply_gameinfo: bool = true
+    pub apply_crosshair: bool = false
+    pub apply_autoexec: bool = false
+}
+
+/// One detected external mod manager installation (DMM / Grimoire).
+@derive(Eq, Show)
+pub struct DetectedManagerRow {
+    pub manager_name: str
+    pub root: str
+    pub bundles: u64 = 0u64
+    pub profiles: u64 = 0u64
+    pub vpks: u64 = 0u64
+    pub profile_names: Vec<str> = []
+}
+
+/// Active portable share / management modal state machine.
+/// Existing variant shapes remain compatible with `worker_apply.blood` and `shell_tests.blood`.
+@derive(Eq, Show)
+pub enum ProfileModalPhase {
+    Closed
+    CreateNew { name: str }
+    Rename { id: str, name: str }
+    ConfirmDelete { id: str, name: str }
+    ExportCode { id: str, name: str, include_gameinfo: bool, include_crosshair: bool, code: str }
+    ExportFile { id: str, name: str, path: str, include_gameinfo: bool, include_crosshair: bool }
+    ImportCode { input: str, target_name: str }
+    ImportFile { path: str, target_name: str }
+    DmmShareId { id: str, share_id: str }
+    InterchangeV1 { id: str, json_preview: str }
+    ShareUnified { id: str, name: str, include_gameinfo: bool, include_crosshair: bool, code: str }
+    ImportUnified { input: str, target_name: str, bundle_path: str }
+}
+
+/// Mutable state for the Profiles screen.
+@derive(Eq, Show)
+pub struct ProfilesState {
+    pub profiles: Vec<ProfileCard> = []
+    pub modal: ProfileModalPhase = .Closed
+    pub copied_code: bool = false
+    pub status_banner: str = ""
+    pub banner_tone: Tone = .Ok
+    pub availability: ProfilesAvailability = .Ready
+    pub search: str = ""
+    pub vault_bytes: u64 = 0u64
+    pub game_running: bool = false
+    pub switching_to: Option<str> = .None
+    pub expanded_ids: Set<str> = Set.new()
+    pub drawer_tabs: Map<str, ProfileDrawerTab> = Map.new()
+    pub create_desc: str = ""
+    pub create_clone_from: Option<str> = .None
+    pub create_switch_after: bool = true
+    pub edit_desc: str = ""
+    pub share_format: ShareFormat = .Mp1
+    pub share_selected_mods: Set<str> = Set.new()
+    pub share_excluded_names: Vec<str> = []
+    pub share_uploading: bool = false
+    pub share_dmm_id: Option<str> = .None
+    pub share_saved_path: Option<str> = .None
+    pub import_tab: ImportTab = .Share
+    pub import_preview: Option<ImportPreviewState> = .None
+    pub import_resolving: bool = false
+    pub import_error: Option<str> = .None
+    pub bundle_dest_new: bool = true
+    pub bundle_apply_crosshair: bool = false
+    pub bundle_summary: Option<str> = .None
+    pub detected_managers: Vec<DetectedManagerRow> = []
+    pub detecting_managers: bool = false
+}
+
+/// Messages handled by `update_profiles`.
+@derive(Eq, Show)
+pub enum ProfilesMsg {
+    Switch { id: str }
+    Clone { id: str }
+    OpenCreate
+    OpenRename { id: str, name: str }
+    OpenDelete { id: str, name: str }
+    OpenInterchange { id: str }
+    CloseModal
+    ToggleIncludeGameinfo
+    ToggleIncludeCrosshair
+    ModalTextChanged { text: str }
+    ConfirmCreate
+    ConfirmRename
+    ConfirmDelete
+    CopyExportCode
+    TurnOnProfiles
+    SetSearch { text: str }
+    DismissBanner
+    ToggleExpand { id: str }
+    SetDrawerTab { id: str, tab: ProfileDrawerTab }
+    OpenDiffDrawer { id: str }
+    ToggleProfileMod { profile_id: str, mod_id: str, enabled: bool }
+    ManageMods
+    OpenProfileFolder { id: str }
+    SetCreateDescription { text: str }
+    SetCreateCloneSource { id: Option<str> }
+    ToggleCreateSwitchAfter
+    SetEditDescription { text: str }
+    OpenShareModal { id: str, name: str }
+    SetShareFormat { format: ShareFormat }
+    ToggleShareMod { mod_id: str }
+    SaveShareFile
+    UploadDmmShare
+    OpenImportModal { tab: ImportTab }
+    SetImportTab { tab: ImportTab }
+    SetImportTargetName { text: str }
+    PickImportFile
+    ResolveImportShare
+    ToggleImportApplyGameinfo
+    ToggleImportApplyCrosshair
+    ToggleImportApplyAutoexec
+    ConfirmImportShare
+    PickInterchangeBundle
+    ToggleBundleDestNew
+    ToggleBundleApplyCrosshair
+    ConfirmImportBundle
+    DetectManagers
+    LoadDetectedProfile { root: str, name: str }
+    ImportDetectedBundle { root: str }
+}
+
+/// Default initial Profiles state with one active `Default` profile.
+pub fn default_profiles_state() -> ProfilesState {
+    ProfilesState {
+        profiles: [
+            ProfileCard { id: "default", name: "Default", active: true, is_default: true, mod_count: 0u32, enabled_count: 0u32, vault_disk_label: "0 B" }
+        ]
+        modal: .Closed
+        copied_code: false
+        status_banner: ""
+    }
+}
+
+priv fn find_profile_card(profiles: [ProfileCard], id: str) -> Option<ProfileCard> {
+    for i in 0u64..profiles.len() {
+        if profiles[i].id == id {
+            return .Some(profiles[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn active_profile_card(profiles: [ProfileCard]) -> Option<ProfileCard> {
+    for i in 0u64..profiles.len() {
+        if profiles[i].active {
+            return .Some(profiles[i].clone())
+        }
+    }
+    .None
+}
+
+priv struct CardDiffSummary {
+    pub added: Vec<ProfileModItem>
+    pub removed: Vec<ProfileModItem>
+    pub toggled: Vec<ProfileModItem>
+    pub gameinfo_differs: bool
+}
+
+priv fn compute_card_diff(card: ProfileCard, active: ProfileCard) -> CardDiffSummary {
+    let added: Vec<ProfileModItem> = []
+    let removed: Vec<ProfileModItem> = []
+    let toggled: Vec<ProfileModItem> = []
+    for i in 0u64..card.mods.len() {
+        let cm = card.mods[i]
+        let found: Option<bool> = .None
+        for j in 0u64..active.mods.len() {
+            if active.mods[j].mod_id == cm.mod_id {
+                found = .Some(active.mods[j].enabled)
+                break
+            }
+        }
+        match found {
+            .None => added.push(cm.clone())
+            .Some(act_en) => {
+                if act_en != cm.enabled {
+                    toggled.push(cm.clone())
+                }
+            }
+        }
+    }
+    for i in 0u64..active.mods.len() {
+        let am = active.mods[i]
+        let present = for j in 0u64..card.mods.len() {
+            if card.mods[j].mod_id == am.mod_id { break true }
+        } else {
+            false
+        }
+        if !present {
+            removed.push(am.clone())
+        }
+    }
+    let gi_diff = card.gameinfo_preset != active.gameinfo_preset
+    CardDiffSummary { added, removed, toggled, gameinfo_differs: gi_diff }
+}
+
+priv fn init_share_selection(mut s: ProfilesState, id: str) {
+    s.share_selected_mods = Set.new()
+    s.share_excluded_names = []
+    s.share_dmm_id = .None
+    s.share_saved_path = .None
+    s.share_uploading = false
+    s.copied_code = false
+    if find_profile_card(s.profiles.view_of(), id) is .Some(card) {
+        for i in 0u64..card.mods.len() {
+            let m = card.mods[i]
+            if m.enabled && !shiv_core.is_local_mod_id(m.mod_id) && !m.mod_id.starts_with("file:") {
+                let _ = s.share_selected_mods.insert(m.mod_id.clone())
+            } else {
+                s.share_excluded_names.push(m.name.clone())
+            }
+        }
+    }
+}
+
+priv fn pv_toggle_export_flag(modal: ProfileModalPhase, is_gameinfo: bool) -> ProfileModalPhase {
+    match modal {
+        .ExportCode { id, name, include_gameinfo, include_crosshair, code } => .ExportCode {
+            id: id.clone(), name: name.clone(),
+            include_gameinfo: if is_gameinfo { !include_gameinfo } else { include_gameinfo },
+            include_crosshair: if is_gameinfo { include_crosshair } else { !include_crosshair },
+            code: code.clone(),
+        }
+        .ExportFile { id, name, path, include_gameinfo, include_crosshair } => .ExportFile {
+            id: id.clone(), name: name.clone(), path: path.clone(),
+            include_gameinfo: if is_gameinfo { !include_gameinfo } else { include_gameinfo },
+            include_crosshair: if is_gameinfo { include_crosshair } else { !include_crosshair },
+        }
+        .ShareUnified { id, name, include_gameinfo, include_crosshair, code } => .ShareUnified {
+            id: id.clone(), name: name.clone(),
+            include_gameinfo: if is_gameinfo { !include_gameinfo } else { include_gameinfo },
+            include_crosshair: if is_gameinfo { include_crosshair } else { !include_crosshair },
+            code: code.clone(),
+        }
+        _ => modal.clone()
+    }
+}
+
+priv fn pv_apply_modal_text(modal: ProfileModalPhase, text: str) -> ProfileModalPhase {
+    match modal {
+        .CreateNew { .. } => .CreateNew { name: text.clone() }
+        .Rename { id, .. } => .Rename { id: id.clone(), name: text.clone() }
+        .ExportFile { id, name, include_gameinfo, include_crosshair, .. } => {
+            .ExportFile { id: id.clone(), name: name.clone(), path: text.clone(), include_gameinfo, include_crosshair }
+        }
+        .ImportCode { target_name, .. } => .ImportCode { input: text.clone(), target_name: target_name.clone() }
+        .ImportFile { target_name, .. } => .ImportFile { path: text.clone(), target_name: target_name.clone() }
+        .ImportUnified { target_name, bundle_path, .. } => {
+            .ImportUnified { input: text.clone(), target_name: target_name.clone(), bundle_path: bundle_path.clone() }
+        }
+        _ => modal.clone()
+    }
+}
+
+priv fn pv_handle_import_flag(mut s: ProfilesState, flag: u8) {
+    let .Some(pv) = s.import_preview else { return }
+    let next_pv = pv.clone()
+    if flag == 0u8 { next_pv.apply_gameinfo = !next_pv.apply_gameinfo }
+    else if flag == 1u8 { next_pv.apply_crosshair = !next_pv.apply_crosshair }
+    else { next_pv.apply_autoexec = !next_pv.apply_autoexec }
+    s.import_preview = .Some(next_pv)
+}
+
+/// Update `ProfilesState` in response to `msg` (zero fake optimistic profile IDs or stub exports).
+pub fn update_profiles(mut s: ProfilesState, msg: ProfilesMsg) {
+    match msg {
+        .Switch { id } => { if !s.game_running { s.switching_to = .Some(id.clone()) } }
+        .OpenCreate => { s.modal = .CreateNew { name: "" }; s.create_desc = ""; s.create_clone_from = .None; s.create_switch_after = true; s.copied_code = false }
+        .OpenRename { id, name } => {
+            s.edit_desc = match find_profile_card(s.profiles.view_of(), id) { .Some(c) => c.description, .None => "" }
+            s.modal = .Rename { id: id.clone(), name: name.clone() }
+        }
+        .OpenDelete { id, name } => { s.modal = .ConfirmDelete { id: id.clone(), name: name.clone() } }
+        .OpenShareModal { id, name } => {
+            init_share_selection(mut s, id)
+            s.share_format = .Mp1
+            s.modal = .ShareUnified { id: id.clone(), name: name.clone(), include_gameinfo: true, include_crosshair: false, code: "" }
+        }
+        .OpenImportModal { tab } => {
+            s.import_tab = tab; s.import_preview = .None; s.import_error = .None; s.import_resolving = false; s.bundle_summary = .None
+            s.modal = .ImportUnified { input: "", target_name: "", bundle_path: "" }
+        }
+        .OpenInterchange { id } => { s.modal = .InterchangeV1 { id: id.clone(), json_preview: "" } }
+        .CloseModal => { s.modal = .Closed; s.copied_code = false; s.share_uploading = false; s.import_resolving = false; s.import_error = .None }
+        .ToggleIncludeGameinfo => { s.modal = pv_toggle_export_flag(s.modal, true) }
+        .ToggleIncludeCrosshair => { s.modal = pv_toggle_export_flag(s.modal, false) }
+        .ModalTextChanged { text } => { s.modal = pv_apply_modal_text(s.modal, text) }
+        .ConfirmCreate => { if s.modal is .CreateNew { name } && !name.trim().is_empty() { s.modal = .Closed } }
+        .ConfirmRename => { if s.modal is .Rename { name, .. } && !name.trim().is_empty() { s.modal = .Closed } }
+        .ConfirmDelete => { s.modal = .Closed }
+        .CopyExportCode => { s.copied_code = true }
+        .SetSearch { text } => { s.search = text.clone() }
+        .DismissBanner => { s.status_banner = "" }
+        .ToggleExpand { id } => {
+            if s.expanded_ids.contains(id) { let _ = s.expanded_ids.remove(id) } else { let _ = s.expanded_ids.insert(id.clone()) }
+        }
+        .SetDrawerTab { id, tab } => { s.drawer_tabs.insert(id.clone(), tab) }
+        .OpenDiffDrawer { id } => { let _ = s.expanded_ids.insert(id.clone()); s.drawer_tabs.insert(id.clone(), .Diff) }
+        .SetCreateDescription { text } => { s.create_desc = text.clone() }
+        .SetCreateCloneSource { id } => { s.create_clone_from = id.clone() }
+        .ToggleCreateSwitchAfter => { s.create_switch_after = !s.create_switch_after }
+        .SetEditDescription { text } => { s.edit_desc = text.clone() }
+        .SetShareFormat { format } => { s.share_format = format; s.copied_code = false }
+        .ToggleShareMod { mod_id } => {
+            if s.share_selected_mods.contains(mod_id) { let _ = s.share_selected_mods.remove(mod_id) } else { let _ = s.share_selected_mods.insert(mod_id.clone()) }
+        }
+        .SaveShareFile | .UploadDmmShare => { s.share_uploading = true }
+        .SetImportTab { tab } => { s.import_tab = tab; s.import_error = .None }
+        .SetImportTargetName { text } => {
+            if s.modal is .ImportUnified { input, bundle_path, .. } {
+                s.modal = .ImportUnified { input: input.clone(), target_name: text.clone(), bundle_path: bundle_path.clone() }
+            }
+        }
+        .ResolveImportShare => { s.import_resolving = true; s.import_error = .None }
+        .ToggleImportApplyGameinfo => pv_handle_import_flag(mut s, 0u8)
+        .ToggleImportApplyCrosshair => pv_handle_import_flag(mut s, 1u8)
+        .ToggleImportApplyAutoexec => pv_handle_import_flag(mut s, 2u8)
+        .ConfirmImportShare | .ConfirmImportBundle | .LoadDetectedProfile { .. } | .ImportDetectedBundle { .. } => { s.import_resolving = true }
+        .ToggleBundleDestNew => { s.bundle_dest_new = !s.bundle_dest_new }
+        .ToggleBundleApplyCrosshair => { s.bundle_apply_crosshair = !s.bundle_apply_crosshair }
+        .DetectManagers => { s.detecting_managers = true }
+        .Clone { .. } | .TurnOnProfiles | .ToggleProfileMod { .. } | .ManageMods | .OpenProfileFolder { .. } | .PickImportFile | .PickInterchangeBundle => {}
+    }
+}
+
+priv fn draw_profile_modal_shell(
+    mut v: ui.View<ProfilesMsg>,
+    key: str,
+    title: str,
+    size: DialogSize,
+    p: Palette,
+    lang: Locale,
+    body: |mut ui.View<ProfilesMsg>| -> (),
+) {
+    draw_modal_frame(mut v, key, size, 720.0, ui.Insets.all(20.0), .IconClose { title: title.clone() }, p, .CloseModal, body)
+    let _ = lang
+}
+
+priv fn pv_draw_share_mod_row(m: ProfileModItem, i: u64, on: bool, p: Palette, mut v: ui.View<ProfilesMsg>) {
+    let row_st = v.style(ui.Style { bg: .Some(if on { soft_over(p.surface_raised, p.accent, if p.is_dark { 0.14 } else { 0.11 }) } else { p.sunken }), border: .Some(if on { soft_over(p.border, p.accent, 0.55) } else { p.border }), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 8.0) })
+    let chk_st = v.style(ui.Style { bg: .Some(if on { p.accent } else { ui.Color.clear() }), border: .Some(if on { p.accent } else { p.border_strong }), border_w: 1.5, radius: 4.0 })
+    let nm_st = text_style(mut v, p.text, 12.5, ui.FACE_MEDIUM)
+    v.row("sm-$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(.ToggleShareMod { mod_id: m.mod_id.clone() })
+        v.row("chk", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: chk_st }) { mut v =>
+            if on { draw_icon(mut v, "ic", .Check, 11.0, p.accent_fg) }
+        }
+        v.text("nm", m.name, nm_st)
+    }
+}
+
+priv fn pv_draw_share_mods(s: ProfilesState, id: str, muted_st: ui.StyleId, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    let .Some(card) = find_profile_card(s.profiles.view_of(), id) else { return }
+    let shareable: Vec<ProfileModItem> = []
+    for i in 0u64..card.mods.len() {
+        let m = card.mods[i]
+        if m.enabled && !shiv_core.is_local_mod_id(m.mod_id) && !m.mod_id.starts_with("file:") {
+            shareable.push(m.clone())
+        }
+    }
+    if shareable.is_empty() {
+        callout_banner(mut v, "no-el", tr(lang, "profiles.share_none_eligible"), "", .Warn, p)
+    } else {
+        let sel_st = text_style(mut v, p.accent, 11.5, ui.FACE_SEMIBOLD)
+        v.text("sel-cnt", tr_2(lang, "profiles.share.selected_count", "selected", "${s.share_selected_mods.len()}", "total", "${shareable.len()}"), sel_st)
+        v.scroll("sh-mods", ui.Box { w: .Fill, h: .Hug, max_h: 150.0 }) { mut v =>
+            v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                for i in 0u64..shareable.len() {
+                    let m = shareable[i]
+                    pv_draw_share_mod_row(m, i, s.share_selected_mods.contains(m.mod_id), p, mut v)
+                }
+            }
+        }
+    }
+    if !s.share_excluded_names.is_empty() {
+        let ex_st = v.style(ui.Style { bg: .Some(soft_over(p.surface_raised, p.warn, if p.is_dark { 0.12 } else { 0.10 })), border: .Some(soft_over(p.border, p.warn, 0.40)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 8.0) })
+        let ex_t = text_style(mut v, p.warn, 11.5, ui.FACE_SEMIBOLD)
+        v.col("ex-box", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: ex_st }) { mut v =>
+            v.text("ex-hdr", tr_plural(lang, "profiles.share_excluded", s.share_excluded_names.len()), ex_t)
+            v.text("ex-nms", std.text.join(s.share_excluded_names, ", "), muted_st)
+        }
+    }
+}
+
+priv fn pv_draw_share_mp1_section(s: ProfilesState, code: str, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    if !code.is_empty() {
+        let chars = code.len()
+        let is_ok = chars <= 2000u64
+        let rim = if is_ok { p.ok } else { p.warn }
+        let code_card_st = v.style(ui.Style { bg: .Some(soft_over(p.sunken, rim, if p.is_dark { 0.10 } else { 0.08 })), border: .Some(soft_over(p.border, rim, 0.55)), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0) })
+        let code_txt_st = scr_mono_style(mut v, 11.5, p.text)
+        v.col("code-box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: code_card_st }) { mut v =>
+            v.row("code-hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                if is_ok { status_chip(mut v, "disc-ok", tr_1(lang, "profiles.share.discord_ready", "chars", "$chars"), .Ok, p) }
+                else { status_chip(mut v, "disc-ov", tr_1(lang, "profiles.share.discord_over", "chars", "$chars"), .Warn, p) }
+                scr_btn(mut v, "cp", if s.copied_code { tr(lang, "profiles.share_copied") } else { tr(lang, "profiles.share_copy") }, p, .Neutral, code.is_empty(), .CopyExportCode)
+            }
+            v.text("code", scr_utf8_truncate(code, 220u64), code_txt_st)
+        }
+    }
+    v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v => neutral_button(mut v, "done", tr(lang, "common.close"), p, .CloseModal) }
+}
+
+priv fn draw_share_modal_body(s: ProfilesState, id: str, include_gameinfo: bool, include_crosshair: bool, code: str, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    let muted_st = text_style(mut v, p.text_muted, 12.0, ui.FACE_REGULAR)
+    let fmt_labels: [str] = [tr(lang, "profiles.share.format_mp1"), tr(lang, "profiles.share.format_file"), tr(lang, "profiles.share.format_dmm")]
+    let fmt_idx: u64 = match s.share_format { .Mp1 => 0u64, .File => 1u64, .Dmm => 2u64 }
+    scr_tabs(mut v, "sh-fmt", fmt_labels, fmt_idx, p, |idx| match idx { 1u64 => .SetShareFormat { format: .File }, 2u64 => .SetShareFormat { format: .Dmm }, _ => .SetShareFormat { format: .Mp1 } })
+    pv_draw_share_mods(s, id, muted_st, p, lang, mut v)
+    let opt_lbl_st = text_style(mut v, p.text, 12.5, ui.FACE_REGULAR)
+    v.col("opts", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("opt-gi", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("l", tr(lang, "profiles.share.include_gameinfo"), opt_lbl_st)
+            scr_switch(mut v, "gi", "", include_gameinfo, p, .ToggleIncludeGameinfo)
+        }
+        v.row("opt-xh", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("l", tr(lang, "profiles.share.include_crosshair"), opt_lbl_st)
+            scr_switch(mut v, "xh", "", include_crosshair, p, .ToggleIncludeCrosshair)
+        }
+    }
+    let mono_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0), color: .Some(p.text), font: ui.Font.sized(11.5, ui.FACE_MONO) })
+    match s.share_format {
+        .Mp1 => pv_draw_share_mp1_section(s, code, p, lang, mut v)
+        .File => {
+            if s.share_saved_path is .Some(sp) { callout_banner(mut v, "saved", tr_1(lang, "profiles.share.file_saved", "path", sp), "", .Ok, p) }
+            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                neutral_button(mut v, "c", tr(lang, "common.cancel"), p, .CloseModal)
+                scr_btn(mut v, "sv", if s.share_uploading { tr(lang, "profiles.share.saving") } else { tr(lang, "profiles.share.save_file") }, p, .Primary, s.share_uploading, .SaveShareFile)
+            }
+        }
+        .Dmm => {
+            if s.share_dmm_id is .Some(sid) && !sid.is_empty() { v.text("sid", tr_1(lang, "profiles.share_code_ready", "code", sid), mono_st) }
+            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                if s.share_dmm_id is .Some(sid) && !sid.is_empty() {
+                    neutral_button(mut v, "cp", if s.copied_code { tr(lang, "profiles.share_copied") } else { tr(lang, "profiles.share_copy") }, p, .CopyExportCode)
+                }
+                scr_btn(mut v, "up", if s.share_uploading { tr(lang, "profiles.share.generating") } else { tr(lang, "profiles.share.upload_dmm") }, p, .Primary, s.share_uploading, .UploadDmmShare)
+            }
+        }
+    }
+}
+
+priv fn pv_draw_import_share_tab(s: ProfilesState, input: str, target_name: str, title_st: ui.StyleId, muted_st: ui.StyleId, mono_st: ui.StyleId, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    v.row("src-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        scr_field(mut v, "imp-in", tr(lang, "profiles.share_code_placeholder"), input, p, .Fill, { move text => .ModalTextChanged { text } })
+        scr_btn(mut v, "pick", tr(lang, "profiles.import.choose_file"), p, .Neutral, s.import_resolving, .PickImportFile)
+    }
+    let .Some(pv) = s.import_preview else {
+        v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            neutral_button(mut v, "c", tr(lang, "common.cancel"), p, .CloseModal)
+            scr_btn(mut v, "fetch", if s.import_resolving { tr(lang, "profiles.share_fetching") } else { tr(lang, "profiles.share_fetch") }, p, .Primary, s.import_resolving || input.trim().is_empty(), .ResolveImportShare)
+        }
+        return
+    }
+    scr_field(mut v, "imp-nm", tr(lang, "profiles.name_placeholder"), if target_name.is_empty() { pv.target_name } else { target_name }, p, .Fill, { move text => .SetImportTargetName { text } })
+    let summary = tr_fmt(lang, "profiles.import.preview_counts", [("schema", pv.schema.clone()), ("download", "${pv.download_count}"), ("vault", "${pv.vault_count}"), ("unresolvable", "${pv.unresolvable_count}")])
+    v.text("pv-sum", summary, muted_st)
+    let box_st = v.style(ui.Style { bg: .Some(p.sunken), radius: 8.0, pad: ui.Insets.all(10.0) })
+    v.scroll("pv-list", ui.Box { w: .Fill, h: .Hug, max_h: 180.0, style: box_st }) { mut v =>
+        v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            for i in 0u64..pv.rows.len() {
+                let r = pv.rows[i]
+                v.row("pr-$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("nm", r.name, title_st)
+                    match r.status {
+                        .Exact => status_chip(mut v, "st", tr(lang, "profiles.import.status_exact"), .Ok, p)
+                        .Upgraded => status_chip(mut v, "st", tr(lang, "profiles.import.status_upgraded"), .Accent, p)
+                        .InVault => status_chip(mut v, "st", tr(lang, "profiles.import.status_vault"), .Ok, p)
+                        .Unresolvable => status_chip(mut v, "st", tr(lang, "profiles.import.status_unresolvable"), .Danger, p)
+                    }
+                }
+            }
+        }
+    }
+    if pv.gameinfo_preset is .Some(gi) { scr_switch(mut v, "ap-gi", tr_1(lang, "profiles.import.apply_gameinfo", "preset", gi), pv.apply_gameinfo, p, .ToggleImportApplyGameinfo) }
+    if pv.has_crosshair { scr_switch(mut v, "ap-xh", tr(lang, "profiles.import.apply_crosshair"), pv.apply_crosshair, p, .ToggleImportApplyCrosshair) }
+    if !pv.autoexec_commands.is_empty() {
+        scr_switch(mut v, "ap-ae", tr_1(lang, "profiles.import.apply_autoexec", "count", "${pv.autoexec_commands.len()}"), pv.apply_autoexec, p, .ToggleImportApplyAutoexec)
+        v.text("ae-hdr", tr(lang, "profiles.import.autoexec_title"), muted_st)
+        for i in 0u64..std.num.min<u64>(pv.autoexec_commands.len(), 4u64) { v.text("ae-$i", pv.autoexec_commands[i], mono_st) }
+    }
+    v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+        neutral_button(mut v, "c", tr(lang, "common.cancel"), p, .CloseModal)
+        scr_btn(mut v, "go", tr(lang, "profiles.import.submit"), p, .Primary, s.import_resolving, .ConfirmImportShare)
+    }
+}
+
+priv fn pv_draw_import_detect_tab(s: ProfilesState, title_st: ui.StyleId, muted_st: ui.StyleId, mono_st: ui.StyleId, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    v.row("d-top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+        scr_btn(mut v, "rescan", if s.detecting_managers { tr(lang, "profiles.detect.scanning") } else { tr(lang, "profiles.detect.rescan") }, p, .Neutral, s.detecting_managers, .DetectManagers)
+    }
+    if s.detected_managers.is_empty() {
+        v.text("d-empty", tr(lang, "profiles.detect.empty"), muted_st)
+    } else {
+        v.col("d-list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            for i in 0u64..s.detected_managers.len() {
+                let m = s.detected_managers[i]
+                let cst = card_style(mut v, p, 12.0)
+                let sum = tr_fmt(lang, "profiles.detect.summary", [("bundles", "${m.bundles}"), ("profiles", "${m.profiles}"), ("vpks", "${m.vpks}")])
+                v.col("dm-$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: cst }) { mut v =>
+                    v.text("nm", m.manager_name, title_st)
+                    v.text("rt", m.root, mono_st)
+                    v.text("sm", sum, muted_st)
+                    v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        if m.bundles > 0u64 { scr_btn(mut v, "ib", tr(lang, "profiles.detect.import_bundle"), p, .Neutral, s.import_resolving, .ImportDetectedBundle { root: m.root.clone() }) }
+                        for j in 0u64..std.num.min<u64>(m.profile_names.len(), 3u64) {
+                            let pn = m.profile_names[j]
+                            scr_btn(mut v, "lp-$j", tr_1(lang, "profiles.detect.load_profile", "name", pn), p, .Ghost, s.import_resolving, .LoadDetectedProfile { root: m.root.clone(), name: pn.clone() })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.row("btns", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v => neutral_button(mut v, "c", tr(lang, "common.close"), p, .CloseModal) }
+}
+
+priv fn draw_import_modal_body(s: ProfilesState, input: str, target_name: str, bundle_path: str, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    let muted_st = text_style(mut v, p.text_muted, 12.0, ui.FACE_REGULAR)
+    let title_st = text_style(mut v, p.text, 13.0, ui.FACE_SEMIBOLD)
+    let mono_st = scr_mono_style(mut v, 11.0, p.text_muted)
+    let tabs: [str] = [tr(lang, "profiles.import_tab_share"), tr(lang, "profiles.import_tab_bundle"), tr(lang, "profiles.import.tab.detect")]
+    let t_idx: u64 = match s.import_tab { .Share => 0u64, .Bundle => 1u64, .Detect => 2u64 }
+    scr_tabs(mut v, "imp-tabs", tabs, t_idx, p, |idx| match idx { 1u64 => .SetImportTab { tab: .Bundle }, 2u64 => .SetImportTab { tab: .Detect }, _ => .SetImportTab { tab: .Share } })
+    if s.import_error is .Some(err) { callout_banner(mut v, "imp-err", err, "", .Danger, p) }
+    match s.import_tab {
+        .Share => pv_draw_import_share_tab(s, input, target_name, title_st, muted_st, mono_st, p, lang, mut v)
+        .Bundle => {
+            v.row("b-pick", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                scr_btn(mut v, "choose", tr(lang, "profiles.import_choose_folder"), p, .Neutral, s.import_resolving, .PickInterchangeBundle)
+                if !bundle_path.is_empty() { v.text("bp", bundle_path, mono_st) }
+            }
+            if s.bundle_summary is .Some(bs) { callout_banner(mut v, "bsum", bs, "", .Accent, p) }
+            let dest_labels: [str] = [tr(lang, "profiles.import_dest_new"), tr(lang, "profiles.import_dest_active")]
+            scr_tabs(mut v, "b-dest", dest_labels, if s.bundle_dest_new { 0u64 } else { 1u64 }, p, |_| .ToggleBundleDestNew)
+            scr_switch(mut v, "b-xh", tr(lang, "profiles.import.bundle.apply_crosshair"), s.bundle_apply_crosshair, p, .ToggleBundleApplyCrosshair)
+            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                neutral_button(mut v, "c", tr(lang, "common.cancel"), p, .CloseModal)
+                scr_btn(mut v, "run", tr(lang, "profiles.import_run"), p, .Primary, s.import_resolving || bundle_path.is_empty(), .ConfirmImportBundle)
+            }
+        }
+        .Detect => pv_draw_import_detect_tab(s, title_st, muted_st, mono_st, p, lang, mut v)
+    }
+}
+
+priv fn pv_draw_create_modal_body(s: ProfilesState, name: str, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    scr_field(mut v, "pm_in", tr(lang, "profiles.name_placeholder"), name, p, .Fill, { move t => .ModalTextChanged { text: t } })
+    scr_field(mut v, "pm_desc", tr(lang, "profiles.description_placeholder"), s.create_desc, p, .Fill, { move t => .SetCreateDescription { text: t } })
+    let mode_labels: [str] = [tr(lang, "profiles.create.mode_empty"), tr(lang, "profiles.create.mode_clone")]
+    let is_clone = s.create_clone_from.is_some()
+    scr_tabs(mut v, "cr-mode", mode_labels, if is_clone { 1u64 } else { 0u64 }, p, |idx| {
+        if idx == 1u64 && !s.profiles.is_empty() { .SetCreateCloneSource { id: .Some(s.profiles[0u64].id.clone()) } } else { .SetCreateCloneSource { id: .None } }
+    })
+    if is_clone && !s.profiles.is_empty() {
+        let lbl_st = text_style(mut v, p.text_muted, 11.0, ui.FACE_SEMIBOLD)
+        v.text("cl-lbl", tr(lang, "profiles.create.clone_source"), lbl_st)
+        v.row("cl-opts", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            for i in 0u64..std.num.min<u64>(s.profiles.len(), 5u64) {
+                let pc = s.profiles[i]
+                scr_btn(mut v, "cs-$i", pc.name, p, if s.create_clone_from == .Some(pc.id.clone()) { .Selected } else { .Neutral }, false, .SetCreateCloneSource { id: .Some(pc.id.clone()) })
+            }
+        }
+    }
+    scr_switch(mut v, "sw-after", tr(lang, "profiles.create.switch_after"), s.create_switch_after, p, .ToggleCreateSwitchAfter)
+    v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+        neutral_button(mut v, "c", tr(lang, "common.cancel"), p, .CloseModal)
+        scr_btn(mut v, "ok", tr(lang, "profiles.create"), p, .Primary, name.trim().is_empty(), .ConfirmCreate)
+    }
+}
+
+priv fn draw_profile_modal(s: ProfilesState, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    match s.modal {
+        .Closed => {}
+        .CreateNew { name } => draw_profile_modal_shell(mut v, "pm_create", tr(lang, "profiles.edit_modal_create"), .Normal, p, lang) { mut v =>
+            pv_draw_create_modal_body(s, name, p, lang, mut v)
+        }
+        .Rename { name, .. } => draw_profile_modal_shell(mut v, "pm_ren", tr(lang, "profiles.edit_modal_edit"), .Normal, p, lang) { mut v =>
+            scr_field(mut v, "pm_in", tr(lang, "profiles.name_placeholder"), name, p, .Fill, { move t => .ModalTextChanged { text: t } })
+            scr_field(mut v, "pm_desc", tr(lang, "profiles.description_placeholder"), s.edit_desc, p, .Fill, { move t => .SetEditDescription { text: t } })
+            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                neutral_button(mut v, "c", tr(lang, "common.cancel"), p, .CloseModal)
+                scr_btn(mut v, "ok", tr(lang, "common.save"), p, .Primary, name.trim().is_empty(), .ConfirmRename)
+            }
+        }
+        .ConfirmDelete { id, name } => draw_profile_modal_shell(mut v, "pm_del", tr(lang, "profiles.delete.modal_title"), .Normal, p, lang) { mut v =>
+            let st = text_style(mut v, p.text_muted, 13.0, ui.FACE_REGULAR)
+            v.text("msg", tr_1(lang, "profiles.delete_confirm", "name", name), st)
+            if find_profile_card(s.profiles.view_of(), id) is .Some(card) {
+                v.text("meta", tr_2(lang, "profiles.delete.modal_meta", "mods", "${card.mod_count}", "size", shiv_app.fmt_bytes(card.total_bytes)), st)
+            }
+            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                neutral_button(mut v, "c", tr(lang, "common.keep"), p, .CloseModal)
+                danger_button(mut v, "ok", tr(lang, "common.delete"), p, .ConfirmDelete)
+            }
+        }
+        .ExportCode { id, name, include_gameinfo, include_crosshair, code } => draw_profile_modal_shell(mut v, "pm_exp_code", "${tr(lang, "profiles.share_modal_title")} — $name", .Large, p, lang) { mut v => draw_share_modal_body(s, id, include_gameinfo, include_crosshair, code, p, lang, mut v) }
+        .ExportFile { id, name, include_gameinfo, include_crosshair, .. } => draw_profile_modal_shell(mut v, "pm_exp_file", "${tr(lang, "profiles.share_modal_title")} — $name", .Large, p, lang) { mut v => draw_share_modal_body(s, id, include_gameinfo, include_crosshair, "", p, lang, mut v) }
+        .ShareUnified { id, name, include_gameinfo, include_crosshair, code } => draw_profile_modal_shell(mut v, "pm_share", "${tr(lang, "profiles.share_modal_title")} — $name", .Large, p, lang) { mut v => draw_share_modal_body(s, id, include_gameinfo, include_crosshair, code, p, lang, mut v) }
+        .ImportCode { input, target_name } => draw_profile_modal_shell(mut v, "pm_imp_code", tr(lang, "profiles.import_title"), .Large, p, lang) { mut v => draw_import_modal_body(s, input, target_name, "", p, lang, mut v) }
+        .ImportFile { path, target_name } => draw_profile_modal_shell(mut v, "pm_imp_file", tr(lang, "profiles.import_title"), .Large, p, lang) { mut v => draw_import_modal_body(s, path, target_name, "", p, lang, mut v) }
+        .ImportUnified { input, target_name, bundle_path } => draw_profile_modal_shell(mut v, "pm_imp", tr(lang, "profiles.import_title"), .Large, p, lang) { mut v => draw_import_modal_body(s, input, target_name, bundle_path, p, lang, mut v) }
+        .DmmShareId { id, share_id } => draw_profile_modal_shell(mut v, "pm_dmm", tr(lang, "profiles.share.format_dmm"), .Normal, p, lang) { mut v =>
+            let st = text_style(mut v, p.text, 13.0, ui.FACE_MONO)
+            let shown = if !share_id.is_empty() { share_id } else { s.share_dmm_id ?? "" }
+            v.text("sid", if shown.is_empty() { tr(lang, "profiles.share_generating") } else { tr_1(lang, "profiles.share_code_ready", "code", shown) }, st)
+            let _ = id
+            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                if !shown.is_empty() { neutral_button(mut v, "cp", if s.copied_code { tr(lang, "profiles.share_copied") } else { tr(lang, "profiles.share_copy") }, p, .CopyExportCode) }
+                primary_button(mut v, "done", tr(lang, "common.close"), p, .CloseModal)
+            }
+        }
+        .InterchangeV1 { json_preview, .. } => draw_profile_modal_shell(mut v, "pm_ic", tr(lang, "profiles.export"), .Large, p, lang) { mut v =>
+            if !json_preview.is_empty() { v.text("json", json_preview, scr_mono_style(mut v, 11.5, p.text_muted)) }
+            v.row("btns", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v => primary_button(mut v, "done", tr(lang, "common.close"), p, .CloseModal) }
+        }
+    }
+}
+
+priv fn pv_draw_drawer_diff(card: ProfileCard, active_opt: Option<ProfileCard>, title_st: ui.StyleId, meta_st: ui.StyleId, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    let .Some(act) = active_opt else { return }
+    let d = compute_card_diff(card, act)
+    if d.added.is_empty() && d.removed.is_empty() && d.toggled.is_empty() && !d.gameinfo_differs {
+        v.text("de", tr(lang, "profiles.diff.empty"), meta_st)
+        return
+    }
+    if d.gameinfo_differs { status_chip(mut v, "gid", tr(lang, "profiles.gameinfo_differs"), .Warn, p) }
+    for i in 0u64..d.added.len() {
+        v.row("da-$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("nm", d.added[i].name, title_st); status_chip(mut v, "b", tr(lang, "profiles.diff.added_badge"), .Ok, p)
+        }
+    }
+    for i in 0u64..d.removed.len() {
+        v.row("dr-$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("nm", d.removed[i].name, title_st); status_chip(mut v, "b", tr(lang, "profiles.diff.removed_badge"), .Danger, p)
+        }
+    }
+    for i in 0u64..d.toggled.len() {
+        let tm = d.toggled[i]
+        v.row("dt-$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("nm", tm.name, title_st)
+            status_chip(mut v, "b", if tm.enabled { tr(lang, "profiles.diff.toggled_enabled") } else { tr(lang, "profiles.diff.toggled_disabled") }, .Warn, p)
+        }
+    }
+}
+
+priv fn pv_draw_drawer_mods(card: ProfileCard, game_running: bool, title_st: ui.StyleId, meta_st: ui.StyleId, mono_st: ui.StyleId, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    if card.mods.is_empty() {
+        v.text("nm-empty", tr(lang, "profiles.no_mods"), meta_st)
+        return
+    }
+    for i in 0u64..card.mods.len() {
+        let m = card.mods[i]
+        let pak_lbl = if !m.pak_numbers.is_empty() {
+            let p0 = m.pak_numbers[0u64]
+            tr_1(lang, "profiles.mod_pak", "pak", if p0 < 10u32 { "0$p0" } else { "$p0" })
+        } else { "" }
+        v.row("pm-$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("lhs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("rk", "#${i + 1u64}", meta_st)
+                if !game_running {
+                    scr_switch(mut v, "sw", "", m.enabled, p, .ToggleProfileMod { profile_id: card.id.clone(), mod_id: m.mod_id.clone(), enabled: !m.enabled })
+                } else {
+                    status_chip(mut v, "st", if m.enabled { tr(lang, "profiles.mod_enabled") } else { tr(lang, "profiles.mod_disabled") }, if m.enabled { .Ok } else { .Neutral }, p)
+                }
+                v.text("nm", m.name, title_st)
+                if !pak_lbl.is_empty() { v.text("pk", pak_lbl, mono_st) }
+            }
+            v.text("sz", shiv_app.fmt_bytes(m.size_bytes), meta_st)
+        }
+    }
+}
+
+priv fn draw_profile_drawer(card: ProfileCard, active_opt: Option<ProfileCard>, tab: ProfileDrawerTab, game_running: bool, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    let box_st = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(12.0) })
+    let title_st = text_style(mut v, p.text, 12.5, ui.FACE_MEDIUM)
+    let meta_st = text_style(mut v, p.text_muted, 11.5, ui.FACE_REGULAR)
+    let mono_st = scr_mono_style(mut v, 11.0, p.accent)
+    let diff_count: u64 = if !card.active && active_opt is .Some(act) {
+        let d = compute_card_diff(card, act)
+        d.added.len() + d.removed.len() + d.toggled.len() + if d.gameinfo_differs { 1u64 } else { 0u64 }
+    } else { 0u64 }
+    v.col("drawer", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: box_st }) { mut v =>
+        if !card.active {
+            let t_labels: [str] = [tr_1(lang, "profiles.drawer.tab_mods", "count", "${card.mods.len()}"), tr_1(lang, "profiles.drawer.tab_diff", "count", "$diff_count")]
+            scr_tabs(mut v, "dtabs", t_labels, if tab is .Diff { 1u64 } else { 0u64 }, p, |i| .SetDrawerTab { id: card.id.clone(), tab: if i == 1u64 { .Diff } else { .Mods } })
+        }
+        if !card.active && (tab is .Diff) {
+            pv_draw_drawer_diff(card, active_opt, title_st, meta_st, p, lang, mut v)
+        } else {
+            pv_draw_drawer_mods(card, game_running, title_st, meta_st, mono_st, p, lang, mut v)
+        }
+    }
+}
+
+priv fn profile_matches_search(card: ProfileCard, low_q: str) -> bool {
+    if low_q.is_empty() { return true }
+    if shiv_core.ascii_lower(card.name).contains(low_q) || shiv_core.ascii_lower(card.description).contains(low_q) { return true }
+    for i in 0u64..card.mods.len() {
+        if shiv_core.ascii_lower(card.mods[i].name).contains(low_q) { return true }
+    }
+    false
+}
+
+priv fn pv_draw_card_badges(card: ProfileCard, active_opt: Option<ProfileCard>, nm_st: ui.StyleId, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    v.row("id_row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("nm", card.name, nm_st)
+        if card.active { status_chip(mut v, "act", tr(lang, "profiles.active_badge"), .Ok, p) }
+        if card.is_default || card.id == "default" { status_chip(mut v, "def", tr(lang, "profiles.default_badge"), .Neutral, p) }
+        if card.gameinfo_preset is .Some(gi) {
+            status_chip(mut v, "gi", tr_1(lang, "profiles.gameinfo_badge", "preset", if gi.is_empty() { tr(lang, "profiles.gameinfo_custom") } else { gi }), .Accent, p)
+        }
+        if !card.active && active_opt is .Some(act) {
+            let d = compute_card_diff(card, act)
+            let empty_d = d.added.is_empty() && d.removed.is_empty() && d.toggled.is_empty()
+            let diff_lbl = if empty_d { tr(lang, "profiles.diff.matches_active") }
+                else if d.toggled.is_empty() { tr_2(lang, "profiles.diff.summary", "added", "${d.added.len()}", "removed", "${d.removed.len()}") }
+                else { tr_fmt(lang, "profiles.diff.summary_toggled", [("added", "${d.added.len()}"), ("removed", "${d.removed.len()}"), ("toggled", "${d.toggled.len()}")]) }
+            v.row("diff-wrap", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                v.on_click(.OpenDiffDrawer { id: card.id.clone() })
+                status_chip(mut v, "diff-pill", diff_lbl, if empty_d { .Neutral } else { .Warn }, p)
+            }
+        }
+    }
+}
+
+priv fn pv_draw_card_actions(card: ProfileCard, game_running: bool, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        if !card.active { scr_btn(mut v, "sw", tr(lang, "profiles.switch"), p, .Neutral, game_running, .Switch { id: card.id.clone() }) }
+        else { scr_btn(mut v, "mg", tr(lang, "profiles.manage_mods"), p, .Neutral, false, .ManageMods) }
+        let ib_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(p, 0.08)), radius: 6.0, opacity: if game_running { 0.45 } else { 1.0 } })
+        let ib_always = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(p, 0.08)), radius: 6.0 })
+        v.row("ren", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: ib_st }) { mut v =>
+            if !game_running { v.on_click(.OpenRename { id: card.id.clone(), name: card.name.clone() }) }
+            draw_icon(mut v, "ic", .Config, 13.0, p.text_muted)
+        }
+        v.row("cln", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: ib_st }) { mut v =>
+            if !game_running { v.on_click(.Clone { id: card.id.clone() }) }
+            draw_icon(mut v, "ic", .Copy, 13.0, p.text_muted)
+        }
+        v.row("sh", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: ib_always }) { mut v =>
+            v.on_click(.OpenShareModal { id: card.id.clone(), name: card.name.clone() }); draw_icon(mut v, "ic", .Export, 13.0, p.text_muted)
+        }
+        v.row("ic", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: ib_always }) { mut v =>
+            v.on_click(.OpenInterchange { id: card.id.clone() }); draw_icon(mut v, "ic", .Download, 13.0, p.text_muted)
+        }
+        v.row("dir", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: ib_always }) { mut v =>
+            v.on_click(.OpenProfileFolder { id: card.id.clone() }); draw_icon(mut v, "ic", .Folder, 13.0, p.text_muted)
+        }
+        if !card.active {
+            v.row("del", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: ib_st }) { mut v =>
+                if !game_running { v.on_click(.OpenDelete { id: card.id.clone(), name: card.name.clone() }) }
+                draw_icon(mut v, "ic", .Trash, 13.0, p.text_muted)
+            }
+        }
+    }
+}
+
+priv fn pv_draw_profile_card(s: ProfilesState, i: u64, active_opt: Option<ProfileCard>, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    let card = s.profiles[i]
+    let expanded = s.expanded_ids.contains(card.id)
+    let cst = if card.active { v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.accent), border_w: 1.0, radius: 12.0, squircle: true, pad: ui.Insets.all(16.0) }) } else { card_style(mut v, p, 16.0) }
+    let nm_st = text_style(mut v, p.text, 14.5, ui.FACE_SEMIBOLD)
+    let meta_st = text_style(mut v, p.text_muted, 12.0, ui.FACE_REGULAR)
+    let size_lbl = if card.total_bytes > 0u64 { shiv_app.fmt_bytes(card.total_bytes) } else { card.vault_disk_label.clone() }
+    let counts_lbl = tr_fmt(lang, "profiles.enabled_of_total", [("enabled", "${card.enabled_count}"), ("total", "${card.mod_count}"), ("size", size_lbl)])
+    v.col("pc_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: cst }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            pv_draw_card_badges(card, active_opt, nm_st, p, lang, mut v)
+            pv_draw_card_actions(card, s.game_running, p, lang, mut v)
+        }
+        if !card.description.is_empty() { v.text("desc", card.description, meta_st) }
+        v.row("meta_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("meta", counts_lbl, meta_st)
+            if !card.last_used_date.is_empty() || !card.created_date.is_empty() {
+                let date_str = if !card.last_used_date.is_empty() { tr_1(lang, "profiles.last_used_date", "date", card.last_used_date) } else { tr_1(lang, "profiles.created_date", "date", card.created_date) }
+                v.text("dt", "·  $date_str", meta_st)
+            }
+        }
+        let exp_lbl = if expanded { tr(lang, "profiles.hide_mods") } else { tr_plural(lang, "profiles.show_mods", card.mod_count.to_u64()) }
+        let exp_st = text_style(mut v, p.text_muted, 12.0, ui.FACE_MEDIUM)
+        v.row("exp", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.on_click(.ToggleExpand { id: card.id.clone() })
+            draw_icon(mut v, "ec", if expanded { .ChevronUpDown } else { .ChevronRight }, 12.0, p.text_subtle)
+            v.text("el", exp_lbl, exp_st)
+        }
+        if expanded {
+            draw_profile_drawer(card, active_opt, s.drawer_tabs.lookup(card.id) ?? .Mods, s.game_running, p, lang, mut v)
+        }
+    }
+}
+
+priv fn pv_draw_profiles_ready(s: ProfilesState, ordered: [u64], logical_bytes: u64, active_opt: Option<ProfileCard>, p: Palette, lang: Locale, mut v: ui.View<ProfilesMsg>) {
+    v.row("p-toolbar", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        scr_field(mut v, "p-search", tr(lang, "profiles.search_placeholder"), s.search, p, .Fill, { move text => .SetSearch { text } })
+        status_chip(mut v, "tot", tr_plural_fmt(lang, "profiles.total_summary", s.profiles.len(), [("size", shiv_app.fmt_bytes(logical_bytes))]), .Neutral, p)
+        if s.vault_bytes > 0u64 {
+            status_chip(mut v, "vd", tr_1(lang, "profiles.vault_disk", "size", shiv_app.fmt_bytes(s.vault_bytes)), if logical_bytes > s.vault_bytes { .Ok } else { .Neutral }, p)
+        }
+    }
+    if s.profiles.is_empty() {
+        empty_state(mut v, "p_empty", .Profiles, tr(lang, "profiles.title"), tr(lang, "profiles.no_mods"), p)
+    } else if ordered.is_empty() {
+        empty_state(mut v, "p_empty_f", .Profiles, tr(lang, "profiles.title"), tr(lang, "profiles.empty_filtered"), p)
+    } else {
+        for oi in 0u64..ordered.len() { pv_draw_profile_card(s, ordered[oi], active_opt, p, lang, mut v) }
+    }
+}
+
+/// Draw the Vault-backed Profiles screen (`100%` localized via `tr(lang, ...)`).
+pub fn draw_profiles(s: ProfilesState, lang: Locale, p: Palette, mut v: ui.View<ProfilesMsg>) {
+    let pad_st = v.style(ui.Style { pad: ui.Insets.all(24.0) })
+    let low_q = shiv_core.ascii_lower(s.search.trim())
+    let ordered: Vec<u64> = []
+    let logical_bytes: u64 = 0u64
+    for i in 0u64..s.profiles.len() {
+        logical_bytes += s.profiles[i].total_bytes
+        if s.profiles[i].active && profile_matches_search(s.profiles[i], low_q) { ordered.push(i) }
+    }
+    for i in 0u64..s.profiles.len() {
+        if !s.profiles[i].active && profile_matches_search(s.profiles[i], low_q) { ordered.push(i) }
+    }
+    let active_opt = active_profile_card(s.profiles.view_of())
+    v.stack("profiles_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scroll("profiles_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 16.0, style: pad_st }) { mut v =>
+                v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    section_header(mut v, "sh", tr(lang, "profiles.title"), tr(lang, "profiles.subtitle"), p)
+                    if s.availability is .Ready {
+                        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            neutral_button(mut v, "imp", tr(lang, "profiles.import_btn"), p, .OpenImportModal { tab: .Share })
+                            neutral_button(mut v, "det", tr(lang, "profiles.import.tab.detect"), p, .OpenImportModal { tab: .Detect })
+                            scr_btn(mut v, "new", tr(lang, "profiles.new_profile"), p, .Primary, s.game_running, .OpenCreate)
+                        }
+                    }
+                }
+                if s.game_running { callout_banner(mut v, "p_gr", tr(lang, "profiles.game_running_locked"), "", .Warn, p) }
+                if !s.status_banner.is_empty() {
+                    v.row("bn-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        callout_banner(mut v, "p_banner", s.status_banner, "", s.banner_tone, p)
+                        ghost_button(mut v, "bn-dis", tr(lang, "common.dismiss"), p, .DismissBanner)
+                    }
+                }
+                match s.availability {
+                    .NotSetUp => {
+                        let cst = card_style(mut v, p, 20.0)
+                        v.col("setup", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: cst }) { mut v =>
+                            v.text("k", tr(lang, "profiles.enable_kicker"), text_style(mut v, p.accent, 11.5, ui.FACE_SEMIBOLD))
+                            v.text("b", tr(lang, "profiles.enable_body"), text_style(mut v, p.text_muted, 13.0, ui.FACE_REGULAR))
+                            scr_btn(mut v, "turn-on", tr(lang, "profiles.turn_on"), p, .Primary, s.game_running, .TurnOnProfiles)
+                        }
+                    }
+                    .Unsupported => callout_banner(mut v, "unsup", tr(lang, "profiles.unsupported_title"), tr(lang, "profiles.unsupported_body"), .Warn, p)
+                    .Ready => pv_draw_profiles_ready(s, ordered.view_of(), logical_bytes, active_opt, p, lang, mut v)
+                }
+            }
+        }
+        draw_profile_modal(s, p, lang, mut v)
+    }
+}

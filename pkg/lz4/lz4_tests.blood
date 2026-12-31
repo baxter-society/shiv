@@ -1,0 +1,475 @@
+namespace lz4
+
+priv fn periodic(n: u64, period: u64) -> Vec<u8> {
+    Vec.from_fn<u8>(n) { i => (65 + i % period).to_u8() }
+}
+
+priv fn sample_text(n: u64) -> Vec<u8> {
+    let sentence = b"A swift fox jumps over two lazy dogs. "
+    Vec.from_fn<u8>(n) { i => sentence[i % sentence.len()] }
+}
+
+test "block limits and history distances match the format" {
+    assert DEFAULT_MAX_OUT == 67_108_864
+    assert MAX_BLOCK_INPUT == 0x7e00_0000
+    assert LINKED_HIST == 65_536
+    assert MINMATCH == 4
+    assert MFLIMIT == 12
+    assert LASTLITERALS == 5
+    assert MAX_DISTANCE == 65_535
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bounded(n: u64) -> u64 {
+    compress_bound(n)
+}
+
+test "compression bounds step at multiples of 255 and vanish above the input cap" (seed: u64) {
+    assert bounded(0) == 16
+    assert bounded(1) == 17
+    assert bounded(254) == 270
+    assert bounded(255) == 272
+    assert bounded(256) == 273
+    assert bounded(509) == 526
+    assert bounded(510) == 528
+    assert bounded(512) == 530
+    assert bounded(MAX_BLOCK_INPUT - 1) == 0x7e7e_7e8d
+    assert bounded(MAX_BLOCK_INPUT) == 0x7e7e_7e8e
+    assert bounded(MAX_BLOCK_INPUT + 1) == 0
+    assert bounded(std.u64.MAX - 1) == 0
+    assert bounded(std.u64.MAX) == 0
+    let r = std.rand.seeded(seed)
+    for i in 0..256 {
+        let x = r.below(MAX_BLOCK_INPUT)
+        let n = if i % 2 == 0 { x } else { (x / 255 + 1) * 255 - 1 }
+        if n < MAX_BLOCK_INPUT {
+            assert bounded(n) == n + n / 255 + 16
+            let step: u64 = if (n + 1) % 255 == 0 { 2 } else { 1 }
+            assert bounded(n + 1) - bounded(n) == step
+        }
+        assert bounded(r.range_u64(MAX_BLOCK_INPUT + 1, std.u64.MAX)) == 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_hot(src: [u8], mut dst: [u8], mut sc: CompressScratch) -> u64 fails { Error } {
+    compress_block_slice(src, mut sc, mut dst)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_dict_hot(src: [u8], mut dst: [u8], mut sc: CompressScratch) -> u64 fails { Error } {
+    compress_block_slice(src, mut sc, mut dst, dict: src, acceleration: 2)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_hot(wire: [u8], mut dst: [u8], base: u64) -> u64 fails { Error } {
+    decompress_block_slice(wire, mut dst, base)?
+}
+
+test "warmed slice codecs round-trip plain and dictionary blocks without allocating" {
+    let src = sample_text(512)
+    let wire = [0u8; 530]
+    let dst = [0u8; 512]
+    let sc = CompressScratch.new()
+    let warm = compress_block_slice(src, mut sc, mut wire)?
+    let n = encode_hot(src, mut wire, mut sc)?
+    assert n == warm
+    assert n > 0
+    assert n < 512
+    assert decode_hot(wire[..n], mut dst, 0)? == 512
+    assert std.bytes.eq(dst, src)
+    let dict = std.rand.stream_bytes(257, 256)
+    let d = encode_dict_hot(dict, mut wire, mut sc)?
+    assert d > 0
+    assert d < 32
+    assert std.slice.copy_bytes(mut dst[..256], dict) == 256
+    assert decode_hot(wire[..d], mut dst, 256)? == 256
+    assert std.bytes.eq(dst[..256], dict)
+    assert std.bytes.eq(dst[256..], dict)
+}
+
+test "short text blocks round-trip at every length below 64" {
+    let src = sample_text(63)
+    for n in 0..64 {
+        let data = src.view_of()[..n]
+        check_decoders(compress_block(data)?, data)?
+    }
+}
+
+test "long runs with periods one through seventeen compress below forty bytes" {
+    for period in 1..18 {
+        let data = periodic(2048, period)
+        let wire = compress_block(data)?
+        assert wire.len() < 40
+        check_decoders(wire, data)?
+    }
+}
+
+test "incompressible blocks round-trip across literal and distance limits" {
+    for n in [1000u64, 70_000] {
+        let data = std.rand.stream_bytes(99, n)
+        let wire = compress_block(data)?
+        assert wire.len() > n
+        check_decoders(wire, data)?
+    }
+}
+
+test "an oversized literal leaves the append prefix untouched" {
+    let out: Vec<u8> = [9, 8, 7]
+    assert (try decompress_block_into(b"\x40abcd", 2, mut out)) is .Err(.OutputTooLarge)
+    assert std.bytes.eq(out, [9, 8, 7])
+}
+
+test "empty block encoding writes only the zero token" {
+    assert std.bytes.eq(compress_block(b"")?, b"\x00")
+    let sc = CompressScratch.new()
+    let out: Vec<u8> = [17]
+    assert compress_block_into(b"", mut sc, mut out)? == 1
+    assert std.bytes.eq(out, [17, 0])
+    let dst = [13u8; 3]
+    assert (try compress_block_slice(b"", mut sc, mut dst[..0])) is .Err(.OutputTooLarge)
+    assert compress_block_slice(b"", mut sc, mut dst[..1])? == 1
+    assert dst[0] == 0
+    dst[0] = 13
+    let short = try compress_block_slice(b"", mut sc, mut dst[..0], acceleration: 4)
+    assert short is .Err(.OutputTooLarge)
+    assert compress_block_slice(b"", mut sc, mut dst, acceleration: 4)? == 1
+    assert std.bytes.eq(dst, [0, 13, 13])
+}
+
+test "empty wire and a zero token preserve history at zero output capacity" {
+    let wire = b"\x00"
+    for n in 0..2 {
+        let src = wire[..n]
+        assert decompress_block(src, 0)?.len() == 0
+        assert decompress_block(src, 64)?.len() == 0
+        let out: Vec<u8> = [1, 2]
+        assert decompress_block_into(src, 0, mut out)? == 0
+        assert std.bytes.eq(out, [1, 2])
+        assert decompress_block_into(src, std.u64.MAX, mut out)? == 0
+        assert std.bytes.eq(out, [1, 2])
+        let dst = [7u8, 8, 9]
+        assert decompress_block_slice(src, mut dst[..0])? == 0
+        assert decompress_block_slice(src, mut dst, 2)? == 0
+        assert decompress_block_slice(src, mut dst, 3)? == 0
+        assert std.bytes.eq(dst, [7, 8, 9])
+        assert (try decompress_block_slice(src, mut dst, 4)) is .Err(.OutputTooLarge)
+    }
+}
+
+test "the maximum u64 cap supports small appends, rollback and long expansions" {
+    let empty: Vec<u8> = []
+    assert decompress_block_into(b"", std.u64.MAX, mut empty)? == 0
+    assert empty.is_empty()
+    assert empty.cap() == 0
+    let out: Vec<u8> = [1, 2, 3]
+    assert decompress_block_into(b"\x30abc", std.u64.MAX, mut out)? == 3
+    assert std.bytes.eq(out, b"\x01\x02\x03abc")
+    assert decompress_block_into(b"", std.u64.MAX, mut out)? == 0
+    assert std.bytes.eq(out, b"\x01\x02\x03abc")
+    let marker: Vec<u8> = [9]
+    let bad = try decompress_block_into(b"\x10A\x00\x00", std.u64.MAX, mut marker)
+    assert bad is .Err(.Corrupt)
+    assert std.bytes.eq(marker, [9])
+    let text = std.text.repeat("x", 10_000)
+    let wire = compress_block(text)?
+    assert std.bytes.eq(decompress_block(wire, std.u64.MAX)?, text)
+}
+
+priv fn shaped(seed: u64, n: u64, kind: u64) -> Vec<u8> {
+    if kind == 0 { return Vec.filled(n, seed.to_u8()) }
+    if kind == 1 { return periodic(n, 2 + seed % 16) }
+    if kind == 2 { return sample_text(n) }
+    let data = std.rand.stream_bytes(seed, n)
+    if kind == 3 && n >= 36 { data.copy_within(n / 2, 0, 10) }
+    data
+}
+
+priv fn check_exact(src: [u8], expected: [u8], mut sc: CompressScratch)
+    needs { std.test.Asserts } fails { Error } {
+    let n = expected.len()
+    let dst = Vec.filled(n, 0xaau8)
+    assert compress_block_slice(src, mut sc, mut dst.view_of_mut())? == n
+    assert std.bytes.eq(dst, expected)
+    let poison = dst.view_of_mut()
+    poison.fill(0xcc)
+    let result = try compress_block_slice(src, mut sc, mut dst.slice_mut(0, n - 1))
+    assert result is .Err(.OutputTooLarge)
+}
+
+priv const SPEEDS: [u32; 6] = [0, 1, 2, 4, 16, 64]
+
+test "seeded block APIs agree on bytes, exact bounds and accelerated round trips" (seed: u64) {
+    let sizes: [u64; 17] = [64, 128, 256, 95, 96, 97, 0, 1, 2, 4, 11, 12, 15, 16, 31, 32, 33]
+    let r = std.rand.seeded(seed)
+    let sc = CompressScratch.new()
+    let out: Vec<u8> = []
+    let buf_out = Vec.zeroed_u8(compress_bound(2048))
+    for i in 0..32 {
+        let n = if i < sizes.len() { sizes[i] } else { r.below(2049) }
+        let src = shaped(r.next(), n, (i + seed % 5) % 5)
+        let wire = compress_block(src)?
+        assert wire.len() <= compress_bound(n)
+        out.clear()
+        out.push(93)
+        assert compress_block_into(src, mut sc, mut out)? == wire.len()
+        assert out[0] == 93
+        assert std.bytes.eq(out.view_of()[1..], wire)
+        let poison = buf_out.view_of_mut()
+        poison.fill(0xcc)
+        assert compress_block_slice(src, mut sc, mut buf_out.view_of_mut())? == wire.len()
+        assert std.bytes.eq(buf_out.view_of()[..wire.len()], wire)
+        check_exact(src, wire, mut sc)?
+        assert ref_decode_block(wire, b"", n)? == src
+        check_decoders(wire, src)?
+        if n > 0 { reject_block(wire, n - 1, .OutputTooLarge) }
+        for speed in SPEEDS {
+            let dst = buf_out.view_of_mut()
+            dst.fill(0xcc)
+            let size = compress_block_slice(src, mut sc, mut dst, acceleration: speed)?
+            if speed <= 1 { assert std.bytes.eq(dst[..size], wire) }
+            assert size <= compress_bound(n)
+            assert ref_decode_block(dst[..size], b"", n)? == src
+            check_decoders(dst[..size], src)?
+        }
+    }
+}
+
+test "acceleration saturates before a long period-two match is skipped" {
+    assert MAX_ACCELERATION == 65_537
+    let src = periodic(70_000, 2)
+    let sc = CompressScratch.new()
+    let dst = Vec.zeroed_u8(compress_bound(src.len()))
+    let n = compress_block_slice(src, mut sc, mut dst.view_of_mut(), acceleration: 65_537)?
+    assert n < 1000
+    let first = dst.slice(0, n)
+    let poison = dst.view_of_mut()
+    poison.fill(0xcc)
+    assert compress_block_slice(src, mut sc, mut dst.view_of_mut(), acceleration: 100_000)? == n
+    assert std.bytes.eq(first, dst.view_of()[..n])
+    check_decoders(first, src)?
+    let data: Vec<u8> = ['X']
+    data.resize_u8(135_000, 'A')
+    let buf = Vec.zeroed_u8(compress_bound(data.len()))
+    let target = buf.view_of_mut()
+    let size = compress_block_slice(
+        data, mut sc, mut target, dict: b"zzzz", acceleration: 65_537,
+    )?
+    assert size < 1000
+    let copy = target[..size].to_vec()
+    target.fill(0xcc)
+    let m = compress_block_slice(
+        data, mut sc, mut target, dict: b"zzzz", acceleration: 200_000,
+    )?
+    assert m == size
+    assert std.bytes.eq(target[..m], copy)
+    verify_dict(copy, data, b"zzzz")?
+}
+
+priv fn read_count(src: [u8], mut pos: u64, code: u64, base: u64) -> u64
+    fails { Error } {
+    let n = code + base
+    if code < 15 { return n }
+    while pos < src.len() {
+        let part = src[pos]
+        pos += 1
+        n += part.to_u64()
+        if n > MAX_RUN_LEN { fail .Corrupt }
+        if part < 255 { return n }
+    }
+    fail .Truncated
+}
+
+// Byte-at-a-time format model. History is read-only and does not count against the output cap.
+priv fn ref_decode_block(src: [u8], history: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    if src.len() == 0 { return out }
+    let pos: u64 = 0
+    while pos < src.len() {
+        let token = src[pos].to_u64()
+        pos += 1
+        let n = read_count(src, mut pos, token / 16, 0)?
+        if n > src.len() - pos { fail .Truncated }
+        if n > limit - out.len() { fail .OutputTooLarge }
+        out.push_bytes(src[pos..pos + n])
+        pos += n
+        if pos == src.len() { return out }
+        if pos + 2 > src.len() { fail .Truncated }
+        let distance = src[pos].to_u64() + 256 * src[pos + 1].to_u64()
+        pos += 2
+        if distance == 0 || distance > history.len() + out.len() { fail .Corrupt }
+        let count = read_count(src, mut pos, token % 16, 4)?
+        if count > limit - out.len() { fail .OutputTooLarge }
+        for i in 0..count {
+            let available = out.len()
+            let byte = if distance > available {
+                history[history.len() + available - distance]
+            } else {
+                out[available - distance]
+            }
+            out.push(byte)
+        }
+    }
+    fail .Truncated
+}
+
+test "block decoder matches ref_decode_block on slack and error edges" {
+    assert FAST_LITERAL_MAX == 64
+    assert DECODE_SLACK == 96
+    assert DECODE_SLACK == FAST_LITERAL_MAX + 32
+    for n in [95u64, 96, 97] {
+        let wire: Vec<u8> = []
+        sequence(mut wire, b"x", 1, 5)
+        tail(mut wire, n - 6)
+        assert wire.len() == n
+        let expected = ref_decode_block(wire, b"", n)?
+        assert expected.len() == n
+        check_decoders(wire, expected)?
+        wire[2] = 0
+        assert (try ref_decode_block(wire, b"", n)) is .Err(.Corrupt)
+        reject_block(wire, n, .Corrupt)
+    }
+}
+
+priv fn compare_mutation(wire: [u8]) needs { std.test.Asserts } fails { Error } {
+    match try ref_decode_block(wire, b"", 1024) {
+        .Err(reason) => reject_block(wire, 1024, reason)
+        .Ok(expected) => check_at_cap(wire, expected, 1024)?
+    }
+}
+
+test "strict block prefixes and single-bit mutations agree with the scalar decoder" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let sc = CompressScratch.new()
+    let wire = [0u8; 216]
+    let sizes = [0u64, 1, 15, 16, 31, 32, 36, 95, 96, 97, 200]
+    for i in 0..30 {
+        let n = if i < sizes.len() { sizes[i] } else { 1 + r.below(200) }
+        let src = shaped(r.next(), n, i % 5)
+        let size = compress_block_slice(src, mut sc, mut wire)?
+        for cut in 0..size { compare_mutation(wire[..cut])? }
+        for trial in 0..4 {
+            let index = r.below(size)
+            let mask: u8 = 1 << r.below(8).to_u8()
+            wire[index] ^= mask
+            compare_mutation(wire[..size])?
+            wire[index] ^= mask
+        }
+    }
+}
+
+@budget(max_heap_allocs: 1, runtime: true)
+priv fn one_shot_small(src: [u8]) -> Vec<u8> fails { Error } {
+    compress_block(src)?
+}
+
+@budget(max_heap_allocs: 2, runtime: true)
+priv fn one_shot_large(src: [u8]) -> Vec<u8> fails { Error } {
+    compress_block(src)?
+}
+
+@budget(max_heap_allocs: 1, runtime: true)
+priv fn one_shot_dict_small(src: [u8], dict: [u8]) -> Vec<u8> fails { Error } {
+    compress_block(src, dict: dict)?
+}
+
+@budget(max_heap_allocs: 2, runtime: true)
+priv fn one_shot_dict_large(src: [u8], dict: [u8]) -> Vec<u8> fails { Error } {
+    compress_block(src, dict: dict)?
+}
+
+priv fn assert_matches_into(
+    src: [u8], dict: [u8], got: [u8], mut sc: CompressScratch,
+) needs { std.test.Asserts } fails { Error } {
+    let want: Vec<u8> = []
+    let wrote = if dict.is_empty() {
+        compress_block_into(src, mut sc, mut want)?
+    } else {
+        compress_block_into(src, mut sc, mut want, dict: dict)?
+    }
+    assert wrote == got.len()
+    assert std.bytes.eq(got, want)
+}
+
+test "one-shot compress_block avoids scratch tmp and matches compress_block_into" {
+    let sc = CompressScratch.new()
+    let text = sample_text(4096)
+    let noise = std.rand.stream_bytes(77, 4096)
+    assert_matches_into(b"", b"", one_shot_small(b"")?, mut sc)?
+    assert_matches_into(text.view_of()[..31], b"", one_shot_small(text.view_of()[..31])?, mut sc)?
+    assert_matches_into(text, b"", one_shot_large(text)?, mut sc)?
+    assert_matches_into(noise, b"", one_shot_large(noise)?, mut sc)?
+}
+
+test "one-shot compress_block with dict avoids scratch tmp and matches into" {
+    let sc = CompressScratch.new()
+    let dict = sample_text(256)
+    let text = sample_text(4096)
+    let noise = std.rand.stream_bytes(78, 4096)
+    assert_matches_into(b"", dict, one_shot_dict_small(b"", dict)?, mut sc)?
+    let tiny = text.view_of()[..12]
+    assert_matches_into(tiny, dict, one_shot_dict_small(tiny, dict)?, mut sc)?
+    assert_matches_into(text, dict, one_shot_dict_large(text, dict)?, mut sc)?
+    assert_matches_into(noise, dict, one_shot_dict_large(noise, dict)?, mut sc)?
+}
+
+@budget(max_heap_allocs: 3, runtime: true)
+priv fn one_shot_shrunk(src: [u8]) -> Vec<u8> fails { Error } {
+    compress_block(src)?
+}
+
+test "one-shot compress_block shrinks large highly compressible output only" {
+    let sc = CompressScratch.new()
+    let zeros = Vec.zeroed_u8(65_536)
+    let bound = compress_bound(zeros.len())
+    let got = one_shot_shrunk(zeros)?
+    assert_matches_into(zeros, b"", got, mut sc)?
+    assert got.cap() <= bound / 4
+    let exact = zeros.view_of()[..65_265]
+    assert compress_bound(exact.len()) == 65_536
+    assert one_shot_shrunk(exact)?.cap() <= 65_536 / 4
+    let below = zeros.view_of()[..65_264]
+    assert compress_bound(below.len()) == 65_535
+    let kept = one_shot_large(below)?
+    assert_matches_into(below, b"", kept, mut sc)?
+    assert kept.cap() >= 65_535
+    let noise = std.rand.stream_bytes(79, 65_536)
+    let raw = one_shot_large(noise)?
+    assert_matches_into(noise, b"", raw, mut sc)?
+    assert raw.cap() >= bound
+}
+
+test "BlockOptions defaults, Eq, and defaulted block and frame options agree" {
+    let def = BlockOptions {}
+    assert def.dict.is_empty()
+    assert def.acceleration == 1
+    assert def == BlockOptions { dict: b"", acceleration: 1 }
+    assert def != BlockOptions { acceleration: 4 }
+    let dict = sample_text(256)
+    let src = sample_text(1024)
+    let sc = CompressScratch.new()
+    let dst = Vec.zeroed_u8(compress_bound(src.len()))
+    let fast = compress_block(src, acceleration: 64)?
+    assert fast != compress_block(src)?
+    let fast_into: Vec<u8> = []
+    assert compress_block_into(src, mut sc, mut fast_into, acceleration: 64)? == fast.len()
+    assert fast_into == fast
+    let n_fast = compress_block_slice(src, mut sc, mut dst.view_of_mut(), acceleration: 64)?
+    assert std.bytes.eq(dst.view_of()[..n_fast], fast)
+    let opts = BlockOptions { dict: dict.view_of(), acceleration: 4 }
+    let with_dict = compress_block(src, dict: dict.view_of(), acceleration: 4)?
+    let into_dict: Vec<u8> = []
+    let n_into = compress_block_into(src, mut sc, mut into_dict, dict: dict, acceleration: 4)?
+    assert n_into == with_dict.len() && into_dict == with_dict
+    let n_slice = compress_block_slice(src, mut sc, mut dst.view_of_mut(), opts)?
+    assert std.bytes.eq(dst.view_of()[..n_slice], with_dict)
+    let lit = BlockOptions { dict: b"abcd", acceleration: 2 }
+    assert compress_block_slice(b"abcdabcdabcdabcd", mut sc, mut dst.view_of_mut(), lit)? > 0
+    let fopts = FrameOptions { content_checksum: false }
+    let f_into: Vec<u8> = []
+    assert compress_frame_into(src, mut f_into, fopts) == f_into.len()
+    assert f_into == compress_frame(src, fopts)
+    let f_def: Vec<u8> = []
+    assert compress_frame_with_scratch_into(src, mut sc, mut f_def) == f_def.len()
+    assert f_def == compress_frame(src)
+}

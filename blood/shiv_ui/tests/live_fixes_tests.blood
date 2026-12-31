@@ -1,0 +1,1354 @@
+/// Regression tests covering all 12 live-app fixes:
+/// 1. Sharp 16:9 GameBanana thumbnails (`THUMB_DISPLAY_W/H` & `cover_16_9_size`)
+/// 2. Browse wheel scroll advancement + bounded LRU GPU texture eviction
+/// 3. Custom registry `<game_root>/shiv-sources.json` path & legacy fallback
+/// 4. Accurate TLS 1.2 error hint + CompLock GitHub Pages mirror media URLs
+/// 5. Immediate CompLock preview queueing on entry (FOV graphic)
+/// 6. Aspect-preserving HUD++ shot & compare preview sizing
+/// 7. Live Installed thumbnail hydration, key normalization, and queueing
+/// 8. Query-stripped `complock_preview_key` stability across feed reloads
+/// 9. Disk-diffed CompLock `gameinfo.gi` change counts (0 when already applied)
+/// 10. Auto-dismissing bottom-right overlay toasts (4 s Info/Ok, 6 s Warn/Danger)
+/// 11. Crosshair resolution switching (`1080p`/`1440p`/`4K`) click & raster diff
+/// 12. Circular crosshair dot geometry (corners transparent, center/cardinals filled)
+namespace shiv_ui
+
+test "Bug 1: THUMB_DISPLAY_W/H are sharp 16:9 and cover_16_9_size never stretches" {
+    assert shiv_app.THUMB_DISPLAY_W == 480u32
+    assert shiv_app.THUMB_DISPLAY_H == 270u32
+    assert shiv_app.THUMB_DISPLAY_W * 9u32 == shiv_app.THUMB_DISPLAY_H * 16u32
+
+    let widths: [f32; 5] = [180.0, 240.0, 286.0, 340.0, 420.0]
+    for i in 0u64..widths.len() {
+        let (cw, ch) = cover_16_9_size(widths[i], 152.0)
+        assert cw >= widths[i] - 0.01
+        assert ch >= 152.0 - 0.01
+        let ratio = cw / ch
+        let expected = 16.0 / 9.0
+        assert (ratio - expected) > -0.005 && (ratio - expected) < 0.005
+    }
+}
+
+priv fn lf_draw_browse(st: BrowseState, mut v: ui.View<BrowseMsg>) {
+    draw_browse(st, resolve_palette(.BrassNoir, .Dark, true, .None), .En, mut v, 1220.0, false)
+}
+
+priv fn lf_on_browse(mut st: BrowseState, move msg: BrowseMsg, move cmds: ui.Cmds<BrowseMsg>) -> ui.Cmds<BrowseMsg> {
+    update_browse(mut st, move msg, mut cmds)
+    move cmds
+}
+
+test "Bug 2: Browse wheel scroll advances rows and LRU eviction drops oldest keys" {
+    let s = browse_new()
+    s.status = .Ready
+    s.view_mode = .Grid
+    for i in 0u64..48u64 {
+        s.mods.push(shiv_api.ModDto {
+            remote_id: "$i"
+            id: "gb-$i"
+            name: "Mod $i"
+            thumbnail_url: .Some("https://example.com/m-$i.jpg")
+        })
+    }
+    browse_rebuild_index(mut s)
+    assert s.scroll_first == 0u64
+
+    let sc = ui.Scene.open<BrowseMsg>(64, 1280.0, 800.0)
+    sc.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_browse)
+    let _ = sc.input_with(
+        mut s,
+        ui.Input.Wheel { x: 640.0, y: 480.0, dx: 0.0, dy: 120.0, phase: .None, momentum_phase: .None, precise: false, notch: true },
+        lf_draw_browse,
+        lf_on_browse,
+    )
+    assert s.scroll_first == 1u64
+    let _ = sc.input_with(
+        mut s,
+        ui.Input.Wheel { x: 640.0, y: 480.0, dx: 0.0, dy: 240.0, phase: .None, momentum_phase: .None, precise: false, notch: true },
+        lf_draw_browse,
+        lf_on_browse,
+    )
+    assert s.scroll_first == 3u64
+    let _ = sc.input_with(
+        mut s,
+        ui.Input.Wheel { x: 640.0, y: 480.0, dx: 0.0, dy: 120.0, phase: .None, momentum_phase: .None, precise: true },
+        lf_draw_browse,
+        lf_on_browse,
+    )
+    assert s.scroll_first == 6u64
+
+    // Bounded LRU eviction clears both slot map and requested set so scrolled-back keys re-fetch.
+    let slots: Map<str, ui.ImageId> = Map.new()
+    let lru: Vec<str> = []
+    let requested: Set<str> = Set.new()
+    let protected: Set<str> = Set.new()
+    for i in 0u64..5u64 {
+        let k = "k-$i"
+        slots.insert(k.clone(), ui.ImageId { raw: (i + 1u64).to_u32() })
+        lru.push(k.clone())
+        let _ = requested.insert(k)
+    }
+    let _ = protected.insert("k-0")
+    let evicted = lru_evict_keys_pure(mut slots, mut lru, 3u64, protected, mut requested)
+    assert evicted.len() == 3u64
+    assert slots.contains_str("k-0")
+    assert !slots.contains_str("k-1")
+    assert !requested.contains("k-1")
+    assert slots.len() == 2u64
+}
+
+priv fn lf_draw_scroll_pane(_st: u64, mut v: ui.View<u64>) {
+    v.scroll("pane", ui.Box { w: .Fill, h: .Fixed { pt: 300.0 } }, |mut v| {
+        for i in 0u64..20u64 {
+            v.spacer("r-$i", .Fill, .Fixed { pt: 60.0 })
+        }
+    })
+}
+
+priv fn lf_on_scroll_pane(mut _st: u64, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    move cmds
+}
+
+test "v0.0.28: discrete wheel notch eases smoothly on v.scroll under MotionPref.Full" {
+    let sc = ui.Scene.open<u64>(64, 800.0, 400.0)
+    sc.prefer(.Full)
+    let st: u64 = 0u64
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(st, mut sh, ui.OutlineText {}, lf_draw_scroll_pane)
+    let .Some(sr) = sc.scroll_range(200.0, 150.0) else {
+        assert false
+        return
+    }
+    let id = ui.Id { bits: sr.key }
+
+    let _ = sc.input_with(
+        mut st,
+        ui.Input.Tick { now_ns: 1_000_000_000u64 },
+        lf_draw_scroll_pane,
+        lf_on_scroll_pane,
+    )
+    let _ = sc.step_with(st, mut sh, ui.OutlineText {}, lf_draw_scroll_pane)
+    let _ = sc.input_with(
+        mut st,
+        ui.Input.Wheel { x: 200.0, y: 150.0, dx: 0.0, dy: 120.0, phase: .None, momentum_phase: .None, precise: false, notch: true },
+        lf_draw_scroll_pane,
+        lf_on_scroll_pane,
+    )
+    assert sc.eph.scroll_busy(1_000_000_000u64)
+    let _ = sc.input_with(
+        mut st,
+        ui.Input.Tick { now_ns: 1_016_666_667u64 },
+        lf_draw_scroll_pane,
+        lf_on_scroll_pane,
+    )
+    let _ = sc.step_with(st, mut sh, ui.OutlineText {}, lf_draw_scroll_pane)
+    let _ = sc.input_with(
+        mut st,
+        ui.Input.Tick { now_ns: 1_066_666_667u64 },
+        lf_draw_scroll_pane,
+        lf_on_scroll_pane,
+    )
+    let _ = sc.step_with(st, mut sh, ui.OutlineText {}, lf_draw_scroll_pane)
+    let mid_y = sc.eph.scroll_at(id, 1_066_666_667u64).x
+    assert mid_y > 0.0 && mid_y < 120.0
+    assert sc.eph.scroll_busy(1_066_666_667u64)
+
+    let t: u64 = 1_066_666_667u64
+    for _ in 0u64..20u64 {
+        t = t + 16_666_667u64
+        let _ = sc.input_with(
+            mut st,
+            ui.Input.Tick { now_ns: t },
+            lf_draw_scroll_pane,
+            lf_on_scroll_pane,
+        )
+        let _ = sc.step_with(st, mut sh, ui.OutlineText {}, lf_draw_scroll_pane)
+    }
+    let end_y = sc.eph.scroll_at(id, t).x
+    assert end_y > 119.5 && end_y < 120.5
+    assert !sc.eph.scroll_busy(t)
+}
+
+test "Bug 3: Registry.load reads <game_root>/shiv-sources.json and falls back to legacy .shiv/sources.json" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-reg-path-")?
+        defer tmp.close_quiet()
+        let gp = shiv_core.GamePaths.from_root(tmp.path())
+        shiv_core.ensure_dir(gp.addons)?
+        assert shiv_core.registry_path_for(gp) == std.path.join(gp.root, "shiv-sources.json")
+
+        let legacy_dir = std.path.join(gp.addons, shiv_core.SIDECAR_DIR)
+        shiv_core.ensure_dir(legacy_dir)?
+        let legacy_json = "[{\"descriptor_url\":\"https://example.com/dmm-source.json\",\"origin\":\"https://example.com\",\"source_id\":\"legacy\",\"name\":\"Legacy Src\",\"api_origins\":[\"https://example.com\"],\"download_origins\":[\"https://example.com\"],\"enabled\":true}]"
+        shiv_core.write_atomic(std.path.join(legacy_dir, "sources.json"), std.bytes.of_str(legacy_json).view_of())?
+        let reg_legacy = shiv_core.Registry.load(gp)?
+        assert reg_legacy.path == std.path.join(gp.root, "shiv-sources.json")
+        assert reg_legacy.sources.len() == 1u64
+        assert reg_legacy.sources[0u64].source_id == "legacy"
+
+        // Saving migrates to <game_root>/shiv-sources.json.
+        reg_legacy.save()?
+        assert shiv_core.is_regular_file(std.path.join(gp.root, "shiv-sources.json"))
+    }
+}
+
+test "Bug 4: TLS error hint is specific and CompLock media maps to GitHub Pages mirror" {
+    let cert_msg = worker_format_api_error(.Network { detail: "TLS alert unknown_ca during handshake" })
+    assert !cert_msg.contains("TLS 1.2-only")
+
+    let ver_msg = worker_format_api_error(.Network { detail: "TLS alert protocol_version" })
+    assert ver_msg.contains("TLS 1.2-only")
+
+    assert shiv_core.complock_mirror_media_url("/docs/img/pack/fov-fight.webp?v=abc")
+        == .Some("https://baxter-society.github.io/complock/docs/img/pack/fov-fight.webp?v=abc")
+    assert shiv_core.complock_mirror_media_url("https://deadlockconfig.com/docs/img/hudpp/abilities.webp?v=123")
+        == .Some("https://baxter-society.github.io/complock/docs/img/hudpp/abilities.webp?v=123")
+    assert shiv_core.complock_mirror_media_url("https://images.gamebanana.com/img/ss/mods/foo.jpg") is .None
+    assert is_complock_preview_url("https://baxter-society.github.io/complock/docs/img/pack/fov-fight.webp")
+}
+
+test "Bug 5 & 8: CompLock FOV queues on entry and preview keys strip cache-buster queries" {
+    let s = ShellState { boot: .Live, screen: .CompLock }
+    seed_complock_sample(mut s.complock)
+    let req: Set<str> = Set.new()
+    let out: Vec<WorkerCmd> = []
+    queue_complock_previews(s, mut req, mut out)
+    assert !out.is_empty()
+    let saw_fov = false
+    for i in 0u64..out.len() {
+        if out[i] is .FetchPreviewImage { url, .. } {
+            if url.contains("fov-fight.webp") { saw_fov = true }
+        }
+    }
+    assert saw_fov
+
+    let k1 = complock_preview_key("/docs/img/pack/fov-fight.webp?v=1111")
+    let k2 = complock_preview_key("https://deadlockconfig.com/docs/img/pack/fov-fight.webp?v=2222")
+    assert k1 == k2
+    assert k1 == "https://deadlockconfig.com/docs/img/pack/fov-fight.webp"
+
+    let nav_out: Vec<WorkerCmd> = []
+    emit_effects_for_msg(s, .Navigate { screen: .CompLock }, mut nav_out)
+    assert !nav_out.is_empty()
+}
+
+test "Bug 6: HUD++ preview fit_dimensions preserves aspect ratio for wide and tall shots" {
+    let (tw, th) = shiv_app.fit_dimensions(988u32, 233u32, 320u32, 128u32)
+    let want_top = 988.0 / 233.0
+    let got_top = tw.to_f64() / th.to_f64()
+    assert (got_top - want_top).abs() / want_top < 0.03
+
+    let (mw, mh) = shiv_app.fit_dimensions(640u32, 710u32, 320u32, 128u32)
+    let want_map = 640.0 / 710.0
+    let got_map = mw.to_f64() / mh.to_f64()
+    assert (got_map - want_map).abs() / want_map < 0.03
+}
+
+test "Bug 7: Installed entries hydrate thumbnails from catalog, skip SVG, and queue fetches" {
+    let s = ShellState { boot: .Live, screen: .Installed }
+    s.browse.mods.push(shiv_api.ModDto {
+        remote_id: "555"
+        id: "gb-555"
+        name: "Cool Skin"
+        author: .Some("Artist")
+        hero: .Some("Haze")
+        images: ["https://images.gamebanana.com/img/ss/mods/6b2c5bd08de3b.jpg"]
+    })
+    s.installed.entries.push(InstalledEntry {
+        mod_id: "gb-555"
+        name: "Cool Skin"
+        version: "1.0"
+        pak_slot: 1u32
+        thumb_url: .None
+    })
+    s.installed.entries.push(InstalledEntry {
+        mod_id: "src-luxus-quickbuy"
+        name: "Quickbuy"
+        version: "1.0"
+        pak_slot: 2u32
+        thumb_url: .Some("https://luxus.github.io/deadlock-mods/images/improved-quickbuy.svg")
+    })
+    hydrate_installed_from_catalog(mut s)
+    assert s.installed.entries[0u64].thumb_url == .Some("https://images.gamebanana.com/img/ss/mods/530-90_6b2c5bd08de3b.jpg")
+    assert s.installed.entries[0u64].author == "Artist"
+    assert s.installed.entries[0u64].hero == "Haze"
+    assert installed_thumb_key(s.installed.entries[1u64], false) == ""
+
+    let req: Set<str> = Set.new()
+    let out: Vec<WorkerCmd> = []
+    queue_visible_installed_thumbs(s, mut req, mut out)
+    assert out.len() == 1u64
+}
+
+test "Bug 9: complock_rebuild_diff reports 0 pending changes when disk matches pack" {
+    let cs = complock_new()
+    seed_complock_sample(mut cs)
+    let full_count = cs.staged_diff.len()
+    assert full_count >= 5u64
+
+    let pref_opt = complock_pack_ref(cs)
+    assert pref_opt is .Some(_)
+    let .Some(pref) = pref_opt else { return }
+    let enabled = complock_enabled_set(cs)
+    let want = shiv_app.complock_profile_entries(pref, cs.hud_choice, cs.fov_value, enabled, cs.option_choices)
+    let disk: Vec<shiv_core.ConfigEntry> = []
+    for i in 0u64..want.len() {
+        disk.push(shiv_core.ConfigEntry { path: want[i].path.clone(), value: want[i].value.clone() })
+    }
+    complock_set_disk_convars(mut cs, disk)
+    assert cs.disk_loaded
+    assert cs.staged_diff.is_empty()
+    assert cs.stage_status is .Clean
+
+    // Also verify against the real bundled CompLock pack (~150+ entries).
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
+        let pack_opt = load_real_complock_pack()
+        assert pack_opt is .Some(_)
+        let .Some(pack) = pack_opt else { return }
+        let rcs = complock_new()
+        complock_apply_pack_load(mut rcs, pack, Map.new(), .None, .None)
+        let real_full = rcs.staged_diff.len()
+        assert real_full >= 100u64
+
+        let rpref_opt = complock_pack_ref(rcs)
+        assert rpref_opt is .Some(_)
+        let .Some(rpref) = rpref_opt else { return }
+        let renabled = complock_enabled_set(rcs)
+        let rwant = shiv_app.complock_profile_entries(rpref, rcs.hud_choice, rcs.fov_value, renabled, rcs.option_choices)
+        let rdisk: Vec<shiv_core.ConfigEntry> = []
+        for i in 0u64..rwant.len() {
+            rdisk.push(shiv_core.ConfigEntry { path: rwant[i].path.clone(), value: rwant[i].value.clone() })
+        }
+        complock_set_disk_convars(mut rcs, rdisk.clone())
+        assert rcs.disk_loaded
+        assert rcs.staged_diff.is_empty()
+        assert rcs.stage_status is .Clean
+
+        // Mutating 1 ConVar on disk surfaces exactly 1 pending diff entry.
+        rdisk[0u64].value = .Some("99999")
+        complock_set_disk_convars(mut rcs, rdisk)
+        assert rcs.staged_diff.len() == 1u64
+    }
+}
+
+test "Bug 10: ToastState auto-dismisses and CatalogLoaded routes sync notice to toast" {
+    let t = ToastState {}
+    t.show("Synced 15671 catalog mods.", .Ok)
+    assert t.visible
+    assert t.ttl_ms == 4000u32
+    assert !t.tick(1_000_000_000u64)
+    assert t.visible
+    assert !t.tick(4_500_000_000u64)
+    assert t.visible
+    assert t.tick(5_000_000_001u64)
+    assert !t.visible
+
+    t.show("Disk full", .Danger)
+    assert t.ttl_ms == 6000u32
+    assert !t.tick(10_000_000_000u64)
+    assert !t.tick(15_900_000_000u64)
+    assert t.tick(16_000_000_001u64)
+    assert !t.visible
+
+    let s = ShellState {}
+    apply_worker_event(mut s, .CatalogLoaded { mods: [], etag: .None, from_cache: false, notice: .Some("Synced 15671 mods.") })
+    assert s.browse.notice is .None
+    assert s.toast.visible
+    assert s.toast.message == "Synced 15671 mods."
+}
+
+priv fn lf_draw_crosshair(st: CrosshairState, mut v: ui.View<CrosshairMsg>) {
+    draw_crosshair(st, resolve_palette(.BrassNoir, .Dark, true, .None), .En, mut v)
+}
+
+priv fn lf_draw_crosshair_with_reticle(st: CrosshairState, mut v: ui.View<CrosshairMsg>) {
+    let tex = UiTextures {
+        crosshair_reticle: .Some(ui.ImageId { raw: 1u32 }),
+        crosshair_reticle_size: 120.0,
+    }
+    draw_crosshair(st, resolve_palette(.BrassNoir, .Dark, true, .None), .En, mut v, tex)
+}
+
+priv fn lf_on_crosshair(mut st: CrosshairState, move msg: CrosshairMsg, move cmds: ui.Cmds<CrosshairMsg>) -> ui.Cmds<CrosshairMsg> {
+    update_crosshair(mut st, move msg, mut cmds)
+    move cmds
+}
+
+test "Bug 11 & 12: Crosshair resolution updates layout/pixels and dot is circular, not square" {
+    let cfg = shiv_core.crosshair_default_config()
+    cfg.width = 0.0
+    cfg.height = 0.0
+    cfg.pip_opacity = 0.0
+    cfg.pip_outline_opacity = 0.0
+    cfg.dot_size = 16.0
+    cfg.dot_opacity = 1.0
+    cfg.dot_outline_opacity = 0.0
+
+    let img_1080 = shiv_core.crosshair_render_rgba(cfg, 64u32, CrosshairResolution.P1080.scale(), 1.0, 1.0)
+    let img_4k = shiv_core.crosshair_render_rgba(cfg, 64u32, CrosshairResolution.P2160.scale(), 1.0, 1.0)
+    assert img_1080.rgba != img_4k.rgba
+
+    // Center pixel is opaque, cardinal rim is filled, square bounding-box corner is transparent.
+    let stride = 64u64 * 4u64
+    let center_a = img_1080.rgba[32u64 * stride + 32u64 * 4u64 + 3u64]
+    let corner_a = img_1080.rgba[25u64 * stride + 25u64 * 4u64 + 3u64]
+    assert center_a == 255u8
+    assert corner_a == 0u8
+
+    let k1080 = crosshair_render_key(cfg, .P1080, 1.0)
+    let k1440 = crosshair_render_key(cfg, .P1440, 1.0)
+    let k4k = crosshair_render_key(cfg, .P2160, 1.0)
+    assert k1080 != k1440
+    assert k1440 != k4k
+
+    // Headless click test: r-4k, r-1080, r-1440 are clickable in the top pill bar and update resolution.
+    let xs = crosshair_new()
+    let sc = ui.Scene.open<CrosshairMsg>(256u64, 1280.0, 800.0)
+    sc.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(xs, mut sh, ui.OutlineText {}, lf_draw_crosshair)
+    let stage_id = ui.Id.root()
+        .child("crosshair-root")
+        .child("xh-scroll")
+        .child("xh-body")
+        .child("workspace")
+        .child("xh-stage")
+    let ctrl_id = stage_id
+        .child("xh-ov-root")
+        .child("xh-top-pills")
+        .child("xh-stage-controls")
+    let r1080_id = ctrl_id.child("r-1080")
+    let r1440_id = ctrl_id.child("r-1440")
+    let r4k_id = ctrl_id.child("r-4k")
+
+    let st_idx = sc.slab.shown.find(stage_id) ?? 999999u64
+    assert st_idx < sc.slab.shown.presented.len()
+    let st_r = sc.slab.shown.presented[st_idx]
+
+    let idx4k = sc.slab.shown.find(r4k_id) ?? 999999u64
+    assert idx4k < sc.slab.shown.presented.len()
+    let r4 = sc.slab.shown.presented[idx4k]
+    // Top pills must stay pinned near the top edge of xh-stage (not centered vertically).
+    assert r4.y - st_r.y < 40.0
+
+    let _ = sc.input_with(mut xs, ui.Input.Down { x: r4.x + r4.w * 0.5, y: r4.y + r4.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    let _ = sc.input_with(mut xs, ui.Input.Up { x: r4.x + r4.w * 0.5, y: r4.y + r4.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    assert xs.resolution is .P2160
+
+    let idx1080 = sc.slab.shown.find(r1080_id) ?? 999999u64
+    assert idx1080 < sc.slab.shown.presented.len()
+    let r1 = sc.slab.shown.presented[idx1080]
+    let _ = sc.input_with(mut xs, ui.Input.Down { x: r1.x + r1.w * 0.5, y: r1.y + r1.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    let _ = sc.input_with(mut xs, ui.Input.Up { x: r1.x + r1.w * 0.5, y: r1.y + r1.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    assert xs.resolution is .P1080
+
+    let idx1440 = sc.slab.shown.find(r1440_id) ?? 999999u64
+    assert idx1440 < sc.slab.shown.presented.len()
+    let r2 = sc.slab.shown.presented[idx1440]
+    let _ = sc.input_with(mut xs, ui.Input.Down { x: r2.x + r2.w * 0.5, y: r2.y + r2.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    let _ = sc.input_with(mut xs, ui.Input.Up { x: r2.x + r2.w * 0.5, y: r2.y + r2.h * 0.5 }, lf_draw_crosshair, lf_on_crosshair)
+    assert xs.resolution is .P1440
+
+    // Reticle image must stay centered inside xh-stage (Kind.Stack places direct children top-left).
+    let sc_ret = ui.Scene.open<CrosshairMsg>(256u64, 1280.0, 800.0)
+    sc_ret.prefer(.Instant)
+    let _ = sc_ret.step_with(xs, mut sh, ui.OutlineText {}, lf_draw_crosshair_with_reticle)
+    let st_i2 = sc_ret.slab.shown.find(stage_id) ?? 999999u64
+    assert st_i2 < sc_ret.slab.shown.presented.len()
+    let st_r2 = sc_ret.slab.shown.presented[st_i2]
+    let ret_id = stage_id.child("ret-wrap").child("xh-ret-img")
+    let ret_i = sc_ret.slab.shown.find(ret_id) ?? 999999u64
+    assert ret_i < sc_ret.slab.shown.presented.len()
+    let ret_r = sc_ret.slab.shown.presented[ret_i]
+    let dx = (ret_r.x + ret_r.w * 0.5) - (st_r2.x + st_r2.w * 0.5)
+    let dy = (ret_r.y + ret_r.h * 0.5) - (st_r2.y + st_r2.h * 0.5)
+    assert dx.abs() < 1.0 && dy.abs() < 1.0
+}
+
+test "Hermetic safety: isolated WorkerContext never touches decoy HOME Steam or Deadlock" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        http.Client.Stub(.empty()),
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-hermetic-decoy-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        let decoy_home = std.path.join(root, "decoy-home")
+        let decoy_data = std.path.join(decoy_home, ".local/share")
+        let decoy_steam = std.path.join(decoy_data, "Steam")
+        let decoy_dl = std.path.join(decoy_steam, "steamapps/common/Deadlock")
+        let decoy_citadel = std.path.join(decoy_dl, "game/citadel")
+        let decoy_addons = std.path.join(decoy_citadel, "addons")
+        let decoy_steam_cfg = std.path.join(decoy_steam, "config")
+        let decoy_ud_cfg = std.path.join(decoy_steam, "userdata/64826869/config")
+        let decoy_xh_cfg = std.path.join(decoy_steam, "userdata/64826869/1422450/remote/cfg")
+        let decoy_apps = std.path.join(decoy_data, "applications")
+
+        std.sys.Fs.make_dir_all(decoy_addons)?
+        std.sys.Fs.make_dir_all(decoy_steam_cfg)?
+        std.sys.Fs.make_dir_all(decoy_ud_cfg)?
+        std.sys.Fs.make_dir_all(decoy_xh_cfg)?
+        std.sys.Fs.make_dir_all(decoy_apps)?
+
+        let gi_path = std.path.join(decoy_citadel, "gameinfo.gi")
+        let vpk_path = std.path.join(decoy_addons, "pak01_dir.vpk")
+        let lu_path = std.path.join(decoy_steam_cfg, "loginusers.vdf")
+        let lc_path = std.path.join(decoy_ud_cfg, "localconfig.vdf")
+        let xh_path = std.path.join(decoy_xh_cfg, "citadel_hero_settings.lst")
+        let desktop_path = std.path.join(decoy_apps, "shiv-uri.desktop")
+
+        let gi_sentinel = "\"GameInfo\" { \"CompLockSentinel\" \"1\" }\n"
+        let vpk_sentinel = "SENTINEL_VPK_DO_NOT_DELETE"
+        let lu_sentinel = "\"users\"\n{\n\t\"76561198025092597\"\n\t{\n\t\t\"AccountName\"\t\t\"decoy\"\n\t\t\"PersonaName\"\t\t\"Decoy\"\n\t\t\"MostRecent\"\t\t\"1\"\n\t}\n}\n"
+        let lc_sentinel = "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"1422450\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"-keep-me\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n"
+        let xh_sentinel = "{ base = { crosshair_color_r = \"123\" } heroes = {} }\n"
+        let desktop_sentinel = "[Desktop Entry]\nName=DecoyShiv\n"
+
+        std.sys.Fs.write(gi_path, std.bytes.of_str(gi_sentinel))?
+        std.sys.Fs.write(vpk_path, std.bytes.of_str(vpk_sentinel))?
+        std.sys.Fs.write(lu_path, std.bytes.of_str(lu_sentinel))?
+        std.sys.Fs.write(lc_path, std.bytes.of_str(lc_sentinel))?
+        std.sys.Fs.write(xh_path, std.bytes.of_str(xh_sentinel))?
+        std.sys.Fs.write(desktop_path, std.bytes.of_str(desktop_sentinel))?
+
+        std.sim.EnvCtrl.set("HOME", decoy_home)
+        std.sim.EnvCtrl.set("XDG_CONFIG_HOME", std.path.join(decoy_home, ".config"))
+        std.sim.EnvCtrl.set("XDG_DATA_HOME", decoy_data)
+        std.sim.EnvCtrl.set("XDG_CACHE_HOME", std.path.join(decoy_home, ".cache"))
+        std.sim.EnvCtrl.set("XDG_STATE_HOME", std.path.join(decoy_home, ".local/state"))
+        std.sim.EnvCtrl.set("XDG_RUNTIME_DIR", std.path.join(decoy_home, "run"))
+
+        let work_root = std.path.join(root, "work")
+        std.sys.Fs.make_dir_all(std.path.join(work_root, "game/citadel/addons"))?
+        std.sys.Fs.make_dir_all(std.path.join(work_root, "game/citadel/cfg"))?
+        std.sys.Fs.write(std.path.join(work_root, "game/citadel/gameinfo.gi"), std.bytes.of_str("\"GameInfo\" {}\n"))?
+        let work_settings = std.path.join(root, "settings.json")
+        let work_cache = std.path.join(root, "cache")
+        let work_user = std.path.join(root, "user")
+        std.sys.Fs.make_dir_all(work_cache)?
+        std.sys.Fs.make_dir_all(work_user)?
+
+        let ctx = WorkerContext {
+            game_root: .Some(work_root)
+            settings_path: .Some(work_settings)
+            cache_dir: .Some(work_cache)
+            user_dir: .Some(work_user)
+            isolated: true
+            allow_http: true
+        }
+        let state = WorkerState.new()
+        defer { state.close() }
+
+        let _ = execute_worker_cmd(.ResetGamePath, mut ctx, mut state) { move _ => {} }
+        assert ctx.game_root is .None
+        assert worker_resolve_paths(ctx) is .Err(_)
+        let _ = execute_worker_cmd(.RescanSteam, mut ctx, mut state) { move _ => {} }
+        let _ = execute_worker_cmd(.ToggleUriHandler { register: false }, mut ctx, mut state) { move _ => {} }
+        let _ = execute_worker_cmd(.DeleteAllMods, mut ctx, mut state) { move _ => {} }
+        let _ = execute_worker_cmd(.ResetAllConfigs { account_id: .None }, mut ctx, mut state) { move _ => {} }
+        let _ = execute_worker_cmd(.ApplyCrosshair { cfg: shiv_core.crosshair_default_config() }, mut ctx, mut state) { move _ => {} }
+        let _ = execute_worker_cmd(.WriteLaunchOptionsNow { options: "-overwrite" }, mut ctx, mut state) { move _ => {} }
+
+        assert std.sys.Fs.exists(gi_path)?
+        assert std.sys.Fs.read_text(gi_path)? == gi_sentinel
+        assert std.sys.Fs.exists(vpk_path)?
+        assert std.sys.Fs.read_text(vpk_path)? == vpk_sentinel
+        assert std.sys.Fs.exists(lu_path)?
+        assert std.sys.Fs.read_text(lu_path)? == lu_sentinel
+        assert std.sys.Fs.exists(lc_path)?
+        assert std.sys.Fs.read_text(lc_path)? == lc_sentinel
+        assert std.sys.Fs.exists(xh_path)?
+        assert std.sys.Fs.read_text(xh_path)? == xh_sentinel
+        assert std.sys.Fs.exists(desktop_path)?
+        assert std.sys.Fs.read_text(desktop_path)? == desktop_sentinel
+    }
+}
+
+priv fn lf_draw_shell(st: ShellState, mut v: ui.View<ShellMsg>) {
+    draw_shell(st, mut v)
+}
+
+priv fn lf_on_shell(mut st: ShellState, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -> ui.Cmds<ShellMsg> {
+    update_shell(mut st, move msg)
+    move cmds
+}
+
+priv fn lf_png_bytes(tag: u8) -> Vec<u8> {
+    [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, tag, 0x01u8]
+}
+
+test "Bug A: media disk cache round-trip, corrupt rejection, prune, and viewport ordering" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs, std.sys.Clock.Live, shiv_platform.PlatformSys } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-media-cache-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let cdir = tmp.path()
+
+        let url = "https://images.gamebanana.com/img/ss/mods/test-a.png"
+        let png = lf_png_bytes(0x42u8)
+        assert media_has_valid_image_magic(png.view_of())
+        assert media_disk_cache_write(cdir, url, png.view_of())
+        let hit = media_disk_cache_read(cdir, url)
+        assert hit is .Some(bytes) && bytes.len() == png.len() && bytes[8u64] == 0x42u8
+
+        // Corrupt bytes must be rejected on both write and read.
+        let bad: Vec<u8> = [0x48u8, 0x54u8, 0x4Du8, 0x4Cu8, 0x20u8, 0x62u8, 0x61u8, 0x64u8]
+        assert !media_has_valid_image_magic(bad.view_of())
+        assert !media_disk_cache_write(cdir, "https://example.com/bad.png", bad.view_of())
+        let corrupt_url = "https://example.com/corrupt.png"
+        let corrupt_path = media_disk_cache_path(cdir, corrupt_url)
+        let .Some(parent) = shiv_core.path_parent(corrupt_path) else { assert false }
+        let _ = try shiv_platform.ensure_dir(parent)
+        std.sys.Fs.write(corrupt_path, bad)?
+        assert media_disk_cache_read(cdir, corrupt_url).is_none()
+
+        // Prune trims older entries down to <= 80% of (max_bytes, max_files).
+        let pdir = std.path.join(cdir, "prune")
+        std.sys.Fs.make_dir_all(pdir)?
+        for i in 0u64..5u64 {
+            let pu = "https://example.com/p-$i.png"
+            let pb = lf_png_bytes(i.to_u8())
+            assert media_disk_cache_write(pdir, pu, pb.view_of())
+        }
+        media_disk_cache_prune(pdir, 40u64, 3u64)
+        let kept: u64 = 0u64
+        for i in 0u64..5u64 {
+            if media_disk_cache_read(pdir, "https://example.com/p-$i.png").is_some() {
+                kept += 1u64
+            }
+        }
+        assert kept <= 2u64
+
+        // Viewport thumb collector tracks scroll_first and drops earlier scrolled-past rows.
+        let s = state_for_scene(.None, 1280.0, 800.0)
+        s.boot = .Live
+        s.screen = .Browse
+        s.browse.status = .Ready
+        s.browse.view_mode = .List
+        s.browse.mods = []
+        for i in 0u64..40u64 {
+            s.browse.mods.push(shiv_api.ModDto {
+                remote_id: "$i"
+                id: "gb-$i"
+                name: "Mod $i"
+                thumbnail_url: .Some("https://example.com/v-$i.png")
+            })
+        }
+        browse_rebuild_index(mut s.browse)
+        s.browse.scroll_first = 0u64
+        let top_req = collect_visible_thumb_requests(s)
+        assert !top_req.is_empty() && top_req[0].0 == "https://example.com/v-0.png"
+        s.browse.scroll_first = 20u64
+        let mid_req = collect_visible_thumb_requests(s)
+        assert !mid_req.is_empty() && mid_req[0].0 == "https://example.com/v-20.png"
+    }
+}
+
+test "Bug B: keyboard Down/Up/PageDown/PageUp/Home/End scroll Browse List, Grid, and Installed panes" {
+    // 1. Browse List mode via full draw_shell + v.key routing.
+    let s = state_for_scene(.None, 1280.0, 800.0)
+    s.boot = .Live
+    s.screen = .Browse
+    s.browse.status = .Ready
+    s.browse.view_mode = .List
+    s.browse.detail = .None
+    s.browse.mods = []
+    for i in 0u64..48u64 {
+        s.browse.mods.push(shiv_api.ModDto {
+            remote_id: "$i"
+            id: "gb-$i"
+            name: "Mod $i"
+            thumbnail_url: .Some("https://example.com/k-$i.png")
+        })
+    }
+    browse_rebuild_index(mut s.browse)
+
+    let sc = ui.Scene.open<ShellMsg>(256u64, 1280.0, 800.0)
+    sc.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Down, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first == 1u64
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Up, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first == 0u64
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .PageDown, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first > 1u64
+    let pd_pos = s.browse.scroll_first
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .PageUp, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first < pd_pos
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .End, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first > 0u64
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Home, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first == 0u64
+
+    // 2. Browse Grid mode.
+    s.browse.view_mode = .Grid
+    sc.invalidate()
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Down, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first == 1u64
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .PageDown, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first > 1u64
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .End, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first > 0u64
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Home, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.browse.scroll_first == 0u64
+
+    // 3. Installed pane routes Down/PageDown into pending_pane_scroll and scrolls the active v.scroll.
+    s.screen = .Installed
+    s.pending_pane_scroll = .None
+    sc.invalidate()
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, lf_draw_shell)
+    let _ = sc.input_with(mut s, ui.Input.Key { key: .Down, mods: ui.Mods {} }, lf_draw_shell, lf_on_shell)
+    assert s.pending_pane_scroll is .Some((delta, false, false)) && delta > 0.0
+    let _ = apply_pending_pane_scroll(mut sc, mut s, 1_000_000u64)
+    assert s.pending_pane_scroll is .None
+}
+
+test "Bug C: download resolution prefers remote_id, native registry cache, and opens picker" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        http.Client.Stub(.empty()),
+        shiv_platform.PlatformSys,
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-dl-res-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+
+        let state = WorkerState.new()
+        defer { state.close() }
+        let ulid = "mod_01majnhxwff6assgrfwz6dbhgy"
+        let dto = shiv_api.ModDto {
+            id: ulid.clone()
+            remote_id: "762317"
+            name: "Spectator HUD"
+            is_audio: false
+            is_wip: false
+        }
+        let sound_dto = shiv_api.ModDto { id: "s1", remote_id: "111", name: "Sound", is_audio: true }
+        let wip_dto = shiv_api.ModDto { id: "w1", remote_id: "222", name: "Wip", is_wip: true }
+        assert worker_kind_tag(dto) == 0u8
+        assert worker_kind_tag(sound_dto) == 1u8
+        assert worker_kind_tag(wip_dto) == 2u8
+        assert worker_submission_kind(0u8) is .Mod
+        assert worker_submission_kind(1u8) is .Sound
+        assert worker_submission_kind(2u8) is .Wip
+
+        let catalog: Vec<shiv_api.ModDto> = [dto]
+        worker_index_catalog(mut state, catalog.view_of())
+
+        let (k1, r1) = worker_resolve_target(ulid, "", 0u8, state)
+        assert (k1 is .Mod) && r1 == "762317"
+        let (k2, r2) = worker_resolve_target(ulid, "999888", 1u8, state)
+        assert (k2 is .Sound) && r2 == "999888"
+
+        // Native registry download cache must resolve without hitting the network.
+        let ctx = WorkerContext {
+            game_root: .None
+            settings_path: .Some(std.path.join(root, "settings.json"))
+            cache_dir: .Some(std.path.join(root, "cache"))
+            user_dir: .Some(root.clone())
+            isolated: true
+            api_url: "http://127.0.0.1:1"
+            allow_http: true
+        }
+        state.native_downloads.insert("reg:foo", [
+            shiv_api.DownloadFile { url: "https://example.com/a.zip", name: "a.zip", size: .Some(123u64), md5_checksum: .None }
+        ])
+        let res = worker_resolve_mod_downloads("reg:foo", "", 0u8, ctx, mut state)
+        assert res is .Ok(fs) && fs.len() == 1u64 && fs[0].name == "a.zip"
+
+        // DownloadPickerReady opens s.browse.download_picker with all files.
+        let s = state_for_scene(.None, 1280.0, 800.0)
+        apply_worker_event(mut s, .DownloadPickerReady {
+            mod_id: ulid
+            mod_name: "Spectator HUD"
+            files: [
+                shiv_api.DownloadFile { url: "https://example.com/1.7z", name: "1.7z", size: .Some(10u64), md5_checksum: .None },
+                shiv_api.DownloadFile { url: "https://example.com/2.7z", name: "2.7z", size: .Some(20u64), md5_checksum: .None },
+            ]
+        })
+        assert s.browse.download_picker is .Some(dp) && dp.files.len() == 2u64
+    }
+}
+
+test "Bug D: WorkerRuntime request_stop sets stopping flag and closes promptly" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+        std.sys.Threads.Live,
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-stop-rt-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        let ctx = WorkerContext {
+            game_root: .None
+            settings_path: .Some(std.path.join(root, "settings.json"))
+            cache_dir: .Some(std.path.join(root, "cache"))
+            user_dir: .Some(root.clone())
+            isolated: true
+            api_url: "http://127.0.0.1:1"
+            allow_http: true
+        }
+        let core_env = std.sys.EnvMap.empty()
+        core_env = (try std.sys.EnvMap.set(move core_env, "HOME", root)).ok() ?? std.sys.EnvMap.empty()
+        let media_env = std.sys.EnvMap.empty()
+        media_env = (try std.sys.EnvMap.set(move media_env, "HOME", root)).ok() ?? std.sys.EnvMap.empty()
+
+        let rt_res = spawn_worker_runtime(ctx, move core_env, move media_env)
+        assert rt_res is .Ok(_)
+        let .Ok(rt) = move rt_res else { return }
+        assert !rt.is_stopping()
+        rt.set_visible_thumbs([("https://example.com/never-fetched.png", false)])
+        rt.request_stop()
+        assert rt.is_stopping()
+        rt.close()
+    }
+}
+
+test "Bug E: CompLock Installed thumbnails hydrate and position_locked defaults true" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-complock-meta-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        std.sim.EnvCtrl.set("HOME", root)
+        std.sim.EnvCtrl.set("XDG_CACHE_HOME", std.path.join(root, "cache"))
+
+        // 1. Verify bundled CompLock pack resolves thumbnails and audio flags.
+        let pk_opt = load_complock_pack_for_installed()
+        let .Some(pk) = pk_opt else {
+            assert false
+            return
+        }
+        let (hud_t, hud_a) = complock_installed_meta_for(pk, "complock-hud", "CompLock HUD++")
+        assert hud_t is .Some(hu) && !hu.is_empty() && !hud_a
+        let (part_t, part_a) = complock_installed_meta_for(pk, "complock-particles", "CompLock Particles")
+        assert part_t is .Some(pu) && !pu.is_empty() && !part_a
+        let (hp_t, hp_a) = complock_installed_meta_for(pk, "complock-hpbars", "CompLock HP Bars")
+        assert hp_t is .Some(hpu) && !hpu.is_empty() && !hp_a
+        let (hs_t, hs_a) = complock_installed_meta_for(pk, "complock-hitsound", "CompLock Hitsound")
+        assert hs_t.is_none() && hs_a
+
+        // 2. Verify worker_collect_installed_entries defaults CompLock sidecars without position_locked to true,
+        //    honors explicit position_locked: false, and leaves normal mods unlocked.
+        let addons = std.path.join(root, "addons")
+        let shiv_dir = std.path.join(addons, ".shiv")
+        std.sys.Fs.make_dir_all(shiv_dir)?
+        let vpk_stub: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8]
+        std.sys.Fs.write(std.path.join(addons, "pak01_dir.vpk"), vpk_stub.clone())?
+        std.sys.Fs.write(std.path.join(addons, "pak02_dir.vpk"), vpk_stub.clone())?
+        std.sys.Fs.write(std.path.join(addons, "pak03_dir.vpk"), vpk_stub)?
+        let _ = try shiv_core.sidecar_write(addons, shiv_core.Sidecar {
+            mod_id: "complock-hud"
+            name: "CompLock HUD++"
+            vpks: ["pak01_dir.vpk"]
+            category: .Some("CompLock")
+            source: .Some("complock")
+        })
+        let _ = try shiv_core.sidecar_write(addons, shiv_core.Sidecar {
+            mod_id: "complock-particles"
+            name: "CompLock Particles"
+            vpks: ["pak02_dir.vpk"]
+            category: .Some("CompLock")
+            source: .Some("complock")
+            position_locked: .Some(false)
+        })
+        let _ = try shiv_core.sidecar_write(addons, shiv_core.Sidecar {
+            mod_id: "gb-123"
+            name: "Normal Mod"
+            vpks: ["pak03_dir.vpk"]
+            category: .Some("Skins")
+            source: .Some("gamebanana")
+        })
+
+        let entries: Vec<InstalledEntry> = match worker_collect_installed_entries(addons) {
+            .Ok(es) => es
+            .Err(_) => {
+                assert false
+                []
+            }
+        }
+        assert entries.len() == 3u64
+        let saw_hud = false
+        let saw_part = false
+        let saw_norm = false
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if e.mod_id == "complock-hud" {
+                assert e.is_complock && e.position_locked
+                saw_hud = true
+            } else if e.mod_id == "complock-particles" {
+                assert e.is_complock && !e.position_locked
+                saw_part = true
+            } else if e.mod_id == "gb-123" {
+                assert !e.is_complock && !e.position_locked
+                saw_norm = true
+            }
+        }
+        assert saw_hud && saw_part && saw_norm
+    }
+}
+
+priv fn lf_draw_installed(st: InstalledState, mut v: ui.View<InstalledMsg>) {
+    draw_installed(st, resolve_palette(.BrassNoir, .Dark, true, .None), .En, mut v, Map.new(), Map.new(), Map.new(), true, 1220.0)
+}
+
+priv fn lf_on_installed(mut st: InstalledState, move msg: InstalledMsg, move cmds: ui.Cmds<InstalledMsg>) -> ui.Cmds<InstalledMsg> {
+    update_installed(mut st, move msg, mut cmds)
+    move cmds
+}
+
+priv fn lf_draw_complock(st: CompLockState, mut v: ui.View<CompLockMsg>) {
+    draw_complock(st, resolve_palette(.BrassNoir, .Dark, true, .None), .En, mut v, UiTextures {})
+}
+
+test "Browse grid thumb collector uses content_w columns and revealed NSFW fetches clear" {
+    let s = state_for_scene(.None, 1280.0, 800.0)
+    s.boot = .Live
+    s.screen = .Browse
+    s.settings.nav_layout = .Sidebar
+    s.prefs.sidebar_collapsed = false
+    s.browse.status = .Ready
+    s.browse.view_mode = .Grid
+    s.browse.hide_nsfw = false
+    s.browse.mods = []
+    for i in 0u64..40u64 {
+        s.browse.mods.push(shiv_api.ModDto {
+            remote_id: "$i"
+            id: "gb-$i"
+            name: "Mod $i"
+            thumbnail_url: .Some("https://example.com/g-$i.png")
+            is_nsfw: i == 15u64
+        })
+    }
+    browse_rebuild_index(mut s.browse)
+    // At stage_w=1280 with sidebar open, content_w=1060 -> 3 columns, so row 5 starts at flat index 15 (not 20).
+    let cw = shell_content_width(s)
+    assert browse_grid_columns(cw) == 3u64
+    s.browse.scroll_first = 5u64
+    let req_obsc = collect_visible_thumb_requests(s)
+    assert !req_obsc.is_empty()
+    assert req_obsc[0].0 == "https://example.com/g-15.png"
+    assert req_obsc[0].1
+
+    // Once revealed, the same NSFW mod requests un-obscured pixels into thumb_slots.
+    let _ = s.browse.revealed_nsfw.insert("gb-15")
+    let req_clear = collect_visible_thumb_requests(s)
+    assert !req_clear.is_empty()
+    assert req_clear[0].0 == "https://example.com/g-15.png"
+    assert !req_clear[0].1
+}
+
+test "Reorder modal supports drag-and-drop while keeping locked CompLock rows pinned" {
+    let r0 = ReorderRow { mod_id: "gb-a", name: "Alpha", shard: 1u32, pak_numbers: [1u32], enabled: true, locked: false, initial_locked: false, file_name: "pak01_dir.vpk" }
+    let r1 = ReorderRow { mod_id: "cl-hp", name: "CompLock HP Bars", shard: 1u32, pak_numbers: [2u32], enabled: true, locked: true, initial_locked: true, file_name: "pak02_dir.vpk" }
+    let r2 = ReorderRow { mod_id: "gb-b", name: "Beta", shard: 1u32, pak_numbers: [3u32], enabled: true, locked: false, initial_locked: false, file_name: "pak03_dir.vpk" }
+    let rows: Vec<ReorderRow> = [r0, r1, r2]
+
+    // Pure helper keeps locked row pinned at index 1 while moving unlocked gb-b above it.
+    let moved = move_reorder_row_preserving_locked(rows.view_of(), 2u64, 0u64)
+    assert moved[0].mod_id == "gb-b"
+    assert moved[1].mod_id == "cl-hp" && moved[1].locked
+    assert moved[2].mod_id == "gb-a"
+
+    // Headless ui.Scene drag gesture over the row's left body ("lhs").
+    let ins = InstalledState {}
+    ins.modal = .Reorder {
+        state: ReorderModalState {
+            rows: rows.clone()
+            initial_rows: rows
+            previews: []
+        }
+    }
+    let sc = ui.Scene.open<InstalledMsg>(256u64, 1440.0, 900.0)
+    sc.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(ins, mut sh, ui.OutlineText {}, lf_draw_installed)
+    let root_id = ui.Id.root().child("installed-root").child("reorder-modal").child("center").child("sheet").child("panes").child("left-scroll").child("rows")
+    let beta_lhs_id = root_id.child("rr-gb-b").child("lhs")
+    let bi = sc.slab.shown.find(beta_lhs_id) ?? 999999u64
+    assert bi < sc.slab.shown.presented.len()
+    let br = sc.slab.shown.presented[bi]
+    let bx = br.x + br.w * 0.5
+    let by = br.y + br.h * 0.5
+
+    let _ = sc.input_with(mut ins, ui.Input.Down { x: bx, y: by }, lf_draw_installed, lf_on_installed)
+    let _ = sc.input_with(mut ins, ui.Input.Move { x: bx, y: by - (br.h + 6.0) * 2.0 }, lf_draw_installed, lf_on_installed)
+    let _ = sc.input_with(mut ins, ui.Input.Up { x: bx, y: by - (br.h + 6.0) * 2.0 }, lf_draw_installed, lf_on_installed)
+
+    if ins.modal is .Reorder { state: rm } {
+        assert rm.rows[0].mod_id == "gb-b"
+        assert rm.rows[1].mod_id == "cl-hp" && rm.rows[1].locked
+        assert rm.rows[2].mod_id == "gb-a"
+        assert !rm.previews.is_empty()
+        assert rm.dragging_mod_id is .None
+    } else {
+        assert false
+    }
+
+    // Locked row refuses drag start and stays fixed.
+    let hp_lhs_id = root_id.child("rr-cl-hp").child("lhs")
+    let hi = sc.slab.shown.find(hp_lhs_id) ?? 999999u64
+    assert hi < sc.slab.shown.presented.len()
+    let hr = sc.slab.shown.presented[hi]
+    let _ = sc.input_with(mut ins, ui.Input.Down { x: hr.x + hr.w * 0.5, y: hr.y + hr.h * 0.5 }, lf_draw_installed, lf_on_installed)
+    if ins.modal is .Reorder { state: rm2 } {
+        assert rm2.dragging_mod_id is .None
+    }
+}
+
+test "CompLock configurators point to baxter-society mirror and never duplicate HP Bars" {
+    assert shiv_app.MIRROR_ORIGIN == "https://baxter-society.github.io"
+    assert shiv_app.BuilderKind.HpBars.base_url() == "https://baxter-society.github.io/complock/hpbars/"
+    assert shiv_app.BuilderKind.Hitsound.base_url() == "https://baxter-society.github.io/complock/hitsound/"
+
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let pk_opt = load_complock_pack_for_installed()
+        let .Some(pk) = pk_opt else {
+            assert false
+            return
+        }
+        let cs = complock_new()
+        complock_apply_pack_load(mut cs, pk, Map.new(), .None, .None)
+        cs.section = .All
+
+        let sc = ui.Scene.open<CompLockMsg>(512u64, 1440.0, 900.0)
+        sc.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(cs, mut sh, ui.OutlineText {}, lf_draw_complock)
+
+        // Duplicate top HP Bars card ("b-hp") must be gone; Hitsound card ("b-hs") stays inside sec-sound.
+        let body = ui.Id.root().child("complock-root").child("complock-main").child("body").child("content")
+        let dup_hp = body.child("builders-card").child("bgrid").child("b-hp")
+        assert sc.slab.shown.find(dup_hp).is_none()
+        let hs_card = body.child("sec-sound").child("band").child("card-col").child("builders-card").child("b-hs")
+        assert sc.slab.shown.find(hs_card).is_some()
+
+        // Inline HP Bars configurator button exists inside the single hpbars option row.
+        let groups: Vec<shiv_core.ComplockGroup> = match cs.pack {
+            .Some(p) => p.data.groups.clone()
+            .None => []
+        }
+        let vis_gi: u64 = 0u64
+        let hp_oi: u64 = 0u64
+        let found_hp = false
+        for gi in 0u64..groups.len() {
+            let gid = groups[gi].id
+            if gid == "visibility" {
+                vis_gi = gi
+            }
+        }
+        for oi in 0u64..cs.options.len() {
+            if cs.options[oi].id == "hpbars" {
+                hp_oi = oi
+                found_hp = true
+                break
+            }
+        }
+        assert found_hp
+        let hp_btn = body.child("grp-$vis_gi").child("band").child("card-col").child("gcard").child("opt-$hp_oi").child("hpbar-cfg").child("hp-cfg-btn")
+        assert sc.slab.shown.find(hp_btn).is_some()
+    }
+}
+
+test "CompLock Details modal shows API benchmarks and dismisses via CloseDetail or Escape" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let pk_opt = load_complock_pack_for_installed()
+        let .Some(pk) = pk_opt else {
+            assert false
+            return
+        }
+        let cs = complock_new()
+        complock_apply_pack_load(mut cs, pk, Map.new(), .None, .None)
+        let cmds = ui.Cmds.new<CompLockMsg>()
+
+        let sc = ui.Scene.open<CompLockMsg>(512u64, 1440.0, 900.0)
+        sc.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let modal_id = ui.Id.root().child("complock-root").child("complock-detail-modal")
+        let bench_id = modal_id.child("center").child("sheet").child("detail-scroll").child("detail-body").child("bench-row")
+
+        // Closed by default: main page has no modal or benchmark rows.
+        let _ = sc.step_with(cs, mut sh, ui.OutlineText {}, lf_draw_complock)
+        assert sc.slab.shown.find(modal_id).is_none()
+
+        // HUD++, gameinfo.gi, and Particle Pruning each render API benchmarks inside Details modal.
+        let targets: [str; 3] = ["hud", "gameinfo", "particles"]
+        for i in 0u64..3u64 {
+            update_complock(mut cs, .OpenDetail { target: targets[i].clone() }, mut cmds)
+            sc.invalidate()
+            let _ = sc.step_with(cs, mut sh, ui.OutlineText {}, lf_draw_complock)
+            assert sc.slab.shown.find(modal_id).is_some()
+            assert sc.slab.shown.find(bench_id).is_some()
+            update_complock(mut cs, .CloseDetail, mut cmds)
+            assert cs.detail_target.is_none()
+        }
+
+        // Shell EscapePressed closes the CompLock Details modal cleanly.
+        let shell = state_for_scene(.None, 1440.0, 900.0)
+        shell.screen = .CompLock
+        shell.complock.detail_target = .Some("particles")
+        update_shell(mut shell, .EscapePressed)
+        assert shell.complock.detail_target.is_none()
+    }
+}
+
+priv fn lf_test_complock_pack(
+    sound_bytes: [u8],
+    stock_bytes: [u8],
+    reduced_bytes: [u8],
+    hp_bytes: [u8],
+) -> shiv_core.PackLoad {
+    let sound_pak = shiv_core.Pak {
+        title: "Sound stack update cap"
+        parts: [shiv_core.Part { name: "pak03_dir.vpk", size: sound_bytes.len(), crc: shiv_core.complock_crc32(sound_bytes), csize: sound_bytes.len() }]
+    }
+    let stock_pak = shiv_core.Pak {
+        title: "Particle Pruning"
+        parts: [shiv_core.Part { name: "pak02_dir.vpk", size: stock_bytes.len(), crc: shiv_core.complock_crc32(stock_bytes), csize: stock_bytes.len() }]
+    }
+    let reduced_pak = shiv_core.Pak {
+        title: "Particle Pruning (Reduced)"
+        parts: [shiv_core.Part { name: "pak02_dir.vpk", size: reduced_bytes.len(), crc: shiv_core.complock_crc32(reduced_bytes), csize: reduced_bytes.len() }]
+    }
+    let hp_pak = shiv_core.Pak {
+        title: "jcStani's HP Bars"
+        parts: [shiv_core.Part { name: "pak05_dir.vpk", size: hp_bytes.len(), crc: shiv_core.complock_crc32(hp_bytes), csize: hp_bytes.len() }]
+    }
+    shiv_core.PackLoad {
+        origin: .Live
+        compat: .Adopted
+        game: "6860"
+        fetched: "2026-12-22"
+        source_sha256: "test"
+        gameinfo_text: ""
+        data: shiv_core.PackData {
+            groups: [shiv_core.ComplockGroup { id: "engine", title: "Engine", text: "" }]
+            options: [
+                shiv_core.PackOption {
+                    id: "sound"
+                    group: .Some("engine")
+                    title: "Sound stack update cap"
+                    pak: .Some(sound_pak)
+                },
+                shiv_core.PackOption {
+                    id: "particles"
+                    group: .Some("engine")
+                    title: "Particle Pruning"
+                    choices: [
+                        shiv_core.Choice { id: "stock", title: "Stock tracers", is_default: true, pak: .Some(stock_pak) },
+                        shiv_core.Choice { id: "reduced", title: "Reduced tracers", is_default: false, pak: .Some(reduced_pak) },
+                    ]
+                },
+                shiv_core.PackOption {
+                    id: "hpbars"
+                    group: .Some("engine")
+                    title: "jcStani's HP Bars"
+                    pak: .Some(hp_pak)
+                },
+            ]
+        }
+        entries: []
+    }
+}
+
+priv fn lf_write_complock_mod(
+    addons: str,
+    mod_id: str,
+    name: str,
+    vpk_name: str,
+    bytes: [u8],
+    version: Option<str>,
+    with_stamp: bool,
+) needs { std.sys.Fs } fails { shiv_core.SidecarError, std.sys.IoError } {
+    let vpk_path = std.path.join(addons, vpk_name)
+    let copy: Vec<u8> = []
+    for i in 0u64..bytes.len() { copy.push(bytes[i]) }
+    std.sys.Fs.write(vpk_path, copy)?
+    let stamps: Option<Vec<shiv_core.Stamp>> = if with_stamp {
+        let paths: [str; 1] = [vpk_path.clone()]
+        .Some([shiv_core.Stamp.of_files(paths[0u64..1u64])?])
+    } else {
+        .None
+    }
+    shiv_core.sidecar_write(addons, shiv_core.Sidecar {
+        mod_id: mod_id.clone()
+        name: name.clone()
+        version: version.clone()
+        vpks: [vpk_name.clone()]
+        category: .Some("CompLock")
+        source: .Some("complock")
+        stamps
+    })?
+}
+
+test "CompLock pack status preserves real sidecar revisions and clears false Update buttons" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("shiv-complock-rev-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let game_root = std.path.join(root, "deadlock")
+        let addons = std.path.join(game_root, "game/citadel/addons")
+        std.sys.Fs.make_dir_all(std.path.join(addons, ".shiv"))?
+        std.sys.Fs.make_dir_all(std.path.join(game_root, "game/citadel/cfg"))?
+        std.sys.Fs.write(std.path.join(game_root, "game/citadel/gameinfo.gi"), std.bytes.of_str("\"GameInfo\" {}\n"))?
+        let cache = std.path.join(root, "cache")
+        let user = std.path.join(root, "user")
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.Fs.make_dir_all(user)?
+        let ctx = WorkerContext {
+            game_root: .Some(game_root)
+            settings_path: .Some(std.path.join(root, "settings.json"))
+            cache_dir: .Some(cache)
+            user_dir: .Some(user)
+            isolated: true
+            allow_http: true
+        }
+
+        let sound_vpk: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8, 1u8, 2u8, 3u8, 4u8]
+        let stock_vpk: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8, 10u8, 20u8, 30u8]
+        let reduced_vpk: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+        let hp_vpk: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8, 9u8, 9u8]
+        let pack = lf_test_complock_pack(sound_vpk.view_of(), stock_vpk.view_of(), reduced_vpk.view_of(), hp_vpk.view_of())
+        let sound_rev = match pack.data.options[0u64].pak { .Some(pk) => shiv_core.complock_revision(pk), .None => "" }
+        let stock_rev = match pack.data.options[1u64].choices[0u64].pak { .Some(pk) => shiv_core.complock_revision(pk), .None => "" }
+        let reduced_rev = match pack.data.options[1u64].choices[1u64].pak { .Some(pk) => shiv_core.complock_revision(pk), .None => "" }
+        let hp_rev = match pack.data.options[2u64].pak { .Some(pk) => shiv_core.complock_revision(pk), .None => "" }
+
+        // 1. Up-to-date sidecar keeps real crc32 revision (not pack.game) and reports 0 updates.
+        lf_write_complock_mod(addons, "complock-sound", "Sound stack update cap", "pak03_dir.vpk", sound_vpk.view_of(), .Some(sound_rev.clone()), true)?
+        let (inst1, hb1, _, _, upd1) = collect_complock_pack_status(ctx, pack.clone())
+        assert upd1 == 0u64 && !hb1
+        let s = state_for_scene(.None, 1280.0, 800.0)
+        apply_worker_event(mut s, .CompLockPackLoaded {
+            pack: pack.clone()
+            installed_packs: inst1
+            builder_hpbars: hb1
+            builder_hitsound: false
+            can_restore: false
+            outdated: upd1 > 0u64
+            notice: .None
+        })
+        assert s.complock.installed_packs.lookup("complock-sound") == .Some(sound_rev.clone())
+        assert !s.complock.outdated
+        assert !complock_pak_needs_update(s.complock, "sound", sound_rev)
+
+        // 2. Outdated sidecar with non-matching bytes still reports Update available.
+        let old_vpk: Vec<u8> = [0x34u8, 0x12u8, 0xAAu8, 0x55u8, 0xFFu8]
+        lf_write_complock_mod(addons, "complock-sound", "Sound stack update cap", "pak03_dir.vpk", old_vpk.view_of(), .Some("crc32:00000000"), true)?
+        let (inst2, _, _, _, upd2) = collect_complock_pack_status(ctx, pack.clone())
+        assert upd2 == 1u64
+        apply_worker_event(mut s, .CompLockPackLoaded {
+            pack: pack.clone()
+            installed_packs: inst2
+            builder_hpbars: false
+            builder_hitsound: false
+            can_restore: false
+            outdated: upd2 > 0u64
+            notice: .None
+        })
+        assert s.complock.outdated
+        assert complock_pak_needs_update(s.complock, "sound", sound_rev)
+
+        // 3. Multi-choice option (particles) auto-selects installed choice 1 and tracks switching.
+        lf_write_complock_mod(addons, "complock-sound", "Sound stack update cap", "pak03_dir.vpk", sound_vpk.view_of(), .Some(sound_rev.clone()), true)?
+        lf_write_complock_mod(addons, "complock-particles", "Particle Pruning", "pak02_dir.vpk", reduced_vpk.view_of(), .Some(reduced_rev.clone()), true)?
+        let (inst3, _, _, _, upd3) = collect_complock_pack_status(ctx, pack.clone())
+        assert upd3 == 0u64
+        let s3 = state_for_scene(.None, 1280.0, 800.0)
+        apply_worker_event(mut s3, .CompLockPackLoaded {
+            pack: pack.clone()
+            installed_packs: inst3
+            builder_hpbars: false
+            builder_hitsound: false
+            can_restore: false
+            outdated: upd3 > 0u64
+            notice: .None
+        })
+        assert s3.complock.options[1u64].selected_choice == 1u64
+        assert !complock_pak_needs_update(s3.complock, "particles", complock_option_wanted_rev(s3.complock, s3.complock.options[1u64]))
+        let cmds = ui.Cmds.new<CompLockMsg>()
+        update_complock(mut s3.complock, .SelectOptionChoice { opt_id: "particles", choice_id: "stock" }, mut cmds)
+        assert complock_option_wanted_rev(s3.complock, s3.complock.options[1u64]) == stock_rev
+        assert complock_pak_needs_update(s3.complock, "particles", complock_option_wanted_rev(s3.complock, s3.complock.options[1u64]))
+        update_complock(mut s3.complock, .SelectOptionChoice { opt_id: "particles", choice_id: "reduced" }, mut cmds)
+        assert !complock_pak_needs_update(s3.complock, "particles", complock_option_wanted_rev(s3.complock, s3.complock.options[1u64]))
+
+        // 4. Custom builder HP Bars never trigger Update against stock hpbars.vpk.
+        lf_write_complock_mod(addons, "complock-hpbars", "CompLock HP Bars", "pak05_dir.vpk", hp_vpk.view_of(), .Some("custom"), true)?
+        let (inst4, hb4, _, _, upd4) = collect_complock_pack_status(ctx, pack.clone())
+        assert hb4 && upd4 == 0u64
+        apply_worker_event(mut s3, .CompLockPackLoaded {
+            pack: pack.clone()
+            installed_packs: inst4
+            builder_hpbars: hb4
+            builder_hitsound: false
+            can_restore: false
+            outdated: upd4 > 0u64
+            notice: .None
+        })
+        assert s3.complock.builder_hpbars_installed.is_some()
+        assert !complock_pak_needs_update(s3.complock, "hpbars", hp_rev)
+
+        // 5. CRC-32 fallback recovers revision when sidecar has version: None and stamps: None.
+        lf_write_complock_mod(addons, "complock-sound", "Sound stack update cap", "pak03_dir.vpk", sound_vpk.view_of(), .None, false)?
+        let (inst5, _, _, _, upd5) = collect_complock_pack_status(ctx, pack.clone())
+        assert upd5 == 0u64
+        let matched_sound = ""
+        for i in 0u64..inst5.len() {
+            let (mid, rev) = inst5[i]
+            if mid == "complock-sound" { matched_sound = rev.clone() }
+        }
+        assert matched_sound == sound_rev
+
+        // 6. InstalledLoaded syncs installed_packs on update and clears removed entries.
+        apply_worker_event(mut s3, .InstalledLoaded {
+            entries: [
+                InstalledEntry { mod_id: "complock-sound", name: "Sound", version: sound_rev.clone(), pak_slot: 3u32, enabled: true, is_complock: true },
+                InstalledEntry { mod_id: "complock-hpbars", name: "HP Bars", version: "custom", pak_slot: 5u32, enabled: true, is_complock: true },
+            ]
+            notice: .None
+        })
+        assert s3.complock.installed_packs.lookup("complock-sound") == .Some(sound_rev.clone())
+        assert s3.complock.installed_packs.lookup("complock-particles").is_none()
+        assert s3.complock.builder_hpbars_installed.is_some()
+        assert !complock_pak_needs_update(s3.complock, "sound", sound_rev)
+        apply_worker_event(mut s3, .InstalledLoaded { entries: [], notice: .None })
+        assert s3.complock.installed_packs.is_empty()
+        assert s3.complock.builder_hpbars_installed.is_none()
+    }
+}

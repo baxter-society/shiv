@@ -1,0 +1,219 @@
+/// Hermetic tests for pure-Blood animated WebP decoding, `browse_thumb_key`, Grid scroll
+/// thumbnail math, gallery/hero-icon queueing, and `std.sys.Thread.spawn` + `Env.Fixed` workers.
+namespace shiv_ui
+
+priv fn frame_differs(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return true }
+    let step: u64 = 16u64
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return true }
+        i += step
+    }
+    false
+}
+
+test "all 3 bundled damage webp clips decode 60 frames with pixel variation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let paths: [str; 3] = [
+            "complock/damage-vanilla.webp",
+            "complock/damage-cumulative.webp",
+            "complock/damage-hidden.webp",
+        ]
+        for i in 0u64..paths.len() {
+            let raw_opt = read_ui_asset(paths[i])
+            assert raw_opt is .Some(_)
+            let .Some(raw) = raw_opt else { return }
+            let anim_opt = decode_webp_anim(raw.view_of())
+            assert anim_opt is .Some(_)
+            let .Some(anim) = anim_opt else { return }
+            assert anim.width == 320u32
+            assert anim.height == 180u32
+            assert anim.frames.len() == 60u64
+            assert anim.total_duration_ms > 0u64
+            let expected_len = 320u64 * 180u64 * 4u64
+            assert anim.frames[0u64].rgba.len() == expected_len
+            // Verify actual animation progress across frames (not 60 copies of frame 0).
+            let changed = false
+            let f0 = anim.frames[0u64].rgba.view_of()
+            for f in 1u64..anim.frames.len() {
+                if frame_differs(f0, anim.frames[f].rgba.view_of()) {
+                    changed = true
+                    break
+                }
+            }
+            assert changed
+            // Integer modulo timing wraps seamlessly across exact total_duration_ms multiples.
+            assert anim.frame_index_at(0u64) == 0u64
+            assert anim.frame_index_at(anim.total_duration_ms) == 0u64
+            assert anim.frame_index_at(anim.total_duration_ms * 1000u64) == 0u64
+        }
+    }
+}
+
+test "browse_thumb_key resolves images[0] with GameBanana 530-90_ rewrite" {
+    let dto = shiv_api.ModDto {
+        remote_id: "12345"
+        id: "gb-12345"
+        name: "Test Mod"
+        thumbnail_url: .None
+        images: ["https://images.gamebanana.com/img/ss/mods/67a1b2c3d4e5.jpg"]
+    }
+    let key = browse_thumb_key(dto)
+    assert key == "https://images.gamebanana.com/img/ss/mods/530-90_67a1b2c3d4e5.jpg"
+    assert shiv_app.original_gamebanana_url(key) == .Some("https://images.gamebanana.com/img/ss/mods/67a1b2c3d4e5.jpg")
+
+    let empty = shiv_api.ModDto {
+        remote_id: "99"
+        id: "gb-99"
+        name: "No Art"
+        thumbnail_url: .None
+        images: []
+    }
+    assert browse_thumb_key(empty) == ""
+}
+
+test "queue_visible_browse_thumbs_window multiplies grid row index by column count" {
+    let s = ShellState { stage_w: 1440.0, stage_h: 800.0, boot: .Live, screen: .Browse }
+    s.browse.view_mode = .Grid
+    let cols = browse_grid_columns(shell_content_width(s))
+    assert cols == 4u64
+    for i in 0u64..16u64 {
+        let dto = shiv_api.ModDto {
+            remote_id: "$i"
+            id: "gb-$i"
+            name: "Mod $i"
+            thumbnail_url: .Some("https://example.com/img-$i.png")
+        }
+        s.browse.mods.push(dto)
+        s.browse.filtered.push(i.to_u32())
+    }
+    // Row 2 in a 4-column grid starts at flat index 8.
+    s.browse.scroll_first = 2u64
+    let req: Set<str> = Set.new()
+    let out: Vec<WorkerCmd> = []
+    queue_visible_browse_thumbs_window(s, mut req, mut out)
+    assert out.len() == 8u64
+    let first_url = match out[0u64] {
+        .FetchThumbnail { url, .. } => url.clone()
+        _ => ""
+    }
+    assert first_url == "https://example.com/img-8.png"
+}
+
+test "OpenDetail queues gallery previews and hero icon queueing deduplicates" {
+    let s = ShellState { stage_w: 1280.0, stage_h: 800.0, boot: .Live, screen: .Browse }
+    s.browse.mods.push(shiv_api.ModDto {
+        remote_id: "7"
+        id: "gb-7"
+        name: "Gallery Mod"
+        thumbnail_url: .None
+        images: [
+            "https://example.com/g1.png",
+            "https://example.com/g2.png",
+            "https://example.com/skip.svg",
+        ]
+    })
+    let out: Vec<WorkerCmd> = []
+    emit_effects_browse(s, .OpenDetail { mod_id: "gb-7" }, mut out)
+    let preview_count: u64 = 0u64
+    for i in 0u64..out.len() {
+        if out[i] is .FetchPreviewImage { .. } { preview_count += 1u64 }
+    }
+    assert preview_count == 2u64
+
+    s.browse.hero_icon_urls.insert("Haze", "https://example.com/haze.png")
+    s.browse.hero_icon_urls.insert("Shiv", "https://example.com/shiv.png")
+    let req: Set<str> = Set.new()
+    let h_out: Vec<WorkerCmd> = []
+    queue_hero_icons_for_roster(s, mut req, mut h_out, 10u64)
+    assert h_out.len() == 2u64
+    queue_hero_icons_for_roster(s, mut req, mut h_out, 10u64)
+    assert h_out.len() == 2u64
+
+    assert is_complock_preview_url("https://deadlockconfig.com/docs/img/hud.webp")
+    assert !is_complock_preview_url("https://images.gamebanana.com/img/ss/mods/foo.jpg")
+}
+
+test "browse_visible_grid_rows scales with viewport height and caps visible thumbnail queue" {
+    assert browse_visible_grid_rows(800.0) == 3u64
+    assert browse_visible_grid_rows(958.0) == 3u64
+    assert browse_visible_grid_rows(1440.0) == 5u64
+    assert browse_visible_grid_rows(2160.0) == 6u64
+
+    let s = ShellState { stage_w: 1460.0, stage_h: 958.0, boot: .Live, screen: .Browse }
+    s.browse.view_mode = .Grid
+    for i in 0u64..40u64 {
+        s.browse.mods.push(shiv_api.ModDto {
+            remote_id: "$i"
+            id: "gb-$i"
+            name: "Mod $i"
+            thumbnail_url: .Some("https://example.com/v-$i.png")
+        })
+        s.browse.filtered.push(i.to_u32())
+    }
+    let req = collect_visible_thumb_requests(s)
+    // 4 columns at 1240 pt content width * (3 visible + 1 lookahead) rows = 16 tiles (1 atlas page).
+    assert req.len() == 16u64
+}
+
+test "std.sys.Thread.spawn worker runtime round-trip with Env.Fixed" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+        std.sys.Threads.Live,
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let td = std.r#test.TempDir.with_prefix("shiv-rt-worker-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let ctx = WorkerContext {
+            game_root: .None
+            settings_path: .Some(std.path.join(root, "settings.json"))
+            cache_dir: .Some(std.path.join(root, "cache"))
+            user_dir: .Some(root.clone())
+            isolated: true
+            api_url: "http://127.0.0.1:1"
+            allow_http: true
+        }
+        let core_env = std.sys.EnvMap.empty()
+        core_env = (try std.sys.EnvMap.set(move core_env, "HOME", root)).ok() ?? std.sys.EnvMap.empty()
+        core_env = (try std.sys.EnvMap.set(move core_env, "SHIV_DATA_DIR", root)).ok() ?? std.sys.EnvMap.empty()
+        let media_env = std.sys.EnvMap.empty()
+        media_env = (try std.sys.EnvMap.set(move media_env, "HOME", root)).ok() ?? std.sys.EnvMap.empty()
+
+        let rt_res = spawn_worker_runtime(ctx, move core_env, move media_env)
+        assert rt_res is .Ok(_)
+        let .Ok(rt) = move rt_res else { return }
+
+        // Dispatch one core command (SavePrefs) and one media command (unsafe URL rejected cleanly).
+        assert rt.dispatch(.SavePrefs { prefs: UiPrefs {} })
+        assert rt.dispatch(.FetchThumbnail { url: "file:///etc/passwd", nsfw: false })
+
+        let saw_prefs = false
+        let saw_thumb_err = false
+        let start_ns = std.sys.Clock.now()
+        while !(saw_prefs && saw_thumb_err) && (std.sys.Clock.now() - start_ns) < 5_000_000_000u64 {
+            if rt.try_recv_event() is .Some(ev) {
+                match ev {
+                    .PrefsSaved { ok, .. } => if ok { saw_prefs = true }
+                    .ErrorToast { context, .. } => if context == "Thumbnail" { saw_thumb_err = true }
+                    _ => {}
+                }
+            }
+        }
+        rt.close()
+        assert saw_prefs
+        assert saw_thumb_err
+    }
+}

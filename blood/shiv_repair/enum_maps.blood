@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Strips retired `m_mapStandardLevelUpUpgrades` modifier enum keys from `CitadelHeroData_t`.
+namespace shiv_repair
+
+priv const ENUM_MAP_FIELD: str = "m_mapStandardLevelUpUpgrades"
+priv const ENUM_MAP_CLASS: str = "CitadelHeroData_t"
+
+pub struct EnumMapCompatibility {
+    keys: Set<str>
+}
+
+pub fn EnumMapCompatibility.learn(rows: [source2.Kv3Pair]) -> EnumMapCompatibility {
+    let keys: Set<str> = Set.new()
+    for pair in rows {
+        if kv3_value_get_str_ci(pair.value, "_class") is .Some(cls) {
+            if cls != ENUM_MAP_CLASS { continue }
+            if kv3_value_get_ci(pair.value, ENUM_MAP_FIELD) is .Some(.Object(map_pairs)) {
+                for mp in map_pairs {
+                    let _ = keys.insert(mp.key.clone())
+                }
+            }
+        }
+    }
+    EnumMapCompatibility { keys }
+}
+
+priv fn find_kv3_field_index(fields: [source2.Kv3Pair], name: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if eq_ascii_ci(fields[i].key, name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn filter_enum_map_fields(
+    map_fields: [source2.Kv3Pair],
+    keys: Set<str>,
+) -> (Vec<source2.Kv3Pair>, Vec<str>) {
+    let kept: Vec<source2.Kv3Pair> = []
+    let removed: Vec<str> = []
+    for mp in map_fields {
+        if keys.contains(mp.key) {
+            kept.push(source2.Kv3Pair { key: mp.key.clone(), value: source2.kv3_value_clone(mp.value) })
+        } else {
+            removed.push(mp.key.clone())
+        }
+    }
+    (kept, removed)
+}
+
+priv fn rewrite_enum_map_encoding(
+    encoding: source2.Kv3Encoding,
+    keys: Set<str>,
+) -> Vec<source2.Kv3EncPair> fails { RepairError } {
+    let .Object(top_encs) = encoding.children else {
+        fail .ModInvalid("Enum map lacks object encoding metadata")
+    }
+    let new_top_encs: Vec<source2.Kv3EncPair> = []
+    for ep in top_encs {
+        if !eq_ascii_ci(ep.key, ENUM_MAP_FIELD) {
+            new_top_encs.push(source2.Kv3EncPair { key: ep.key.clone(), encoding: source2.kv3_encoding_clone(ep.encoding) })
+            continue
+        }
+        let .Object(map_encs) = ep.encoding.children else {
+            fail .ModInvalid("Enum map lacks object encoding metadata")
+        }
+        let kept_encs: Vec<source2.Kv3EncPair> = []
+        for me in map_encs {
+            if keys.contains(me.key) {
+                kept_encs.push(source2.Kv3EncPair { key: me.key.clone(), encoding: source2.kv3_encoding_clone(me.encoding) })
+            }
+        }
+        new_top_encs.push(source2.Kv3EncPair {
+            key: ep.key.clone(),
+            encoding: source2.Kv3Encoding {
+                datatype: ep.encoding.datatype,
+                flag: ep.encoding.flag,
+                children: .Object(kept_encs),
+            },
+        })
+    }
+    new_top_encs
+}
+
+/// Remove unsupported modifier keys from `m_mapStandardLevelUpUpgrades` and return removed keys.
+pub fn EnumMapCompatibility.normalize(
+    compat: EnumMapCompatibility,
+    mut value: source2.Kv3Value,
+    mut encoding: source2.Kv3Encoding,
+) -> Vec<str> fails { RepairError } {
+    if compat.keys.len() == 0u64 { return [] }
+    if kv3_value_get_str_ci(value, "_class") != .Some(ENUM_MAP_CLASS) { return [] }
+    let .Object(top_fields) = value else { return [] }
+    let .Some(fi) = find_kv3_field_index(top_fields.view_of(), ENUM_MAP_FIELD) else { return [] }
+    let .Object(map_fields) = top_fields[fi].value else { return [] }
+    let (kept_fields, removed) = filter_enum_map_fields(map_fields.view_of(), compat.keys)
+    if removed.is_empty() { return [] }
+    let new_top_encs = rewrite_enum_map_encoding(encoding, compat.keys)?
+    let new_top_fields: Vec<source2.Kv3Pair> = []
+    for i in 0..top_fields.len() {
+        let field_val = if i == fi { source2.Kv3Value.Object(kept_fields.clone()) } else { source2.kv3_value_clone(top_fields[i].value) }
+        new_top_fields.push(source2.Kv3Pair { key: top_fields[i].key.clone(), value: field_val })
+    }
+    value = .Object(new_top_fields)
+    encoding.children = .Object(new_top_encs)
+    removed
+}

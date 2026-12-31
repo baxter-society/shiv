@@ -1,0 +1,531 @@
+/// Pure UI-agnostic CompLock FPS estimation, FOV math, and manifest resolution.
+///
+/// Uses clean self-contained reference structs (`ConfigEntry`, `PackLoadRef`, etc.)
+/// so `shiv_app` compiles cleanly without waiting on `shiv_core` merge.
+namespace shiv_app
+
+pub const STOCK_ASPECT: f64 = 16.0 / 9.0
+
+/// One `gameinfo.gi` ConVar/key edit (`value == .None` comments the entry out).
+@derive(std.Eq, std.Show)
+pub struct ConfigEntry {
+    pub path: Vec<str>,
+    pub value: Option<str> = .None,
+}
+
+/// Downloadable VPK metadata summary referenced by a CompLock option or HUD variant.
+@derive(std.Eq, std.Show)
+pub struct PakRef {
+    pub title: str,
+    pub download_bytes: u64 = 0u64,
+}
+
+/// Performance estimate and optional VPK metadata shared by options and choices.
+@derive(std.Eq, std.Show)
+pub struct OptionStats {
+    pub avg: Option<str> = .None,
+    pub low: Option<str> = .None,
+    pub est_avg: Option<str> = .None,
+    pub est_low: Option<str> = .None,
+    pub pak: Option<PakRef> = .None,
+}
+
+/// One discrete choice inside a CompLock option or HUD card.
+pub struct ChoiceRef {
+    pub id: str,
+    pub title: str = "",
+    pub flag: Option<str> = .None,
+    pub is_default: bool = false,
+    pub stats: OptionStats = OptionStats {},
+    pub convars: Vec<ConfigEntry> = [],
+    pub off_convars: Vec<ConfigEntry> = [],
+}
+
+/// HUD option group inside a CompLock pack.
+pub struct HudRef {
+    pub avg: Option<str> = .None,
+    pub low: Option<str> = .None,
+    pub choices: Vec<ChoiceRef> = [],
+    pub base_pak: Option<PakRef> = .None,
+    pub enhanced_pak: Option<PakRef> = .None,
+}
+
+/// FOV slider specification (`from`..=`to` by `by`).
+@derive(std.Eq, std.Show)
+pub struct FovRef {
+    pub cvar: str = "r_aspectratio",
+    pub default_value: str = "0",
+    pub from: f64 = 1.85,
+    pub to: f64 = 2.60,
+    pub by: f64 = 0.05,
+}
+
+/// Diminishing-returns exponent scale for combining multiple FPS gains.
+@derive(std.Eq, std.Show, Copy)
+pub struct EstScaleRef {
+    pub n: f64 = 1.0,
+    pub avg: f64 = 1.0,
+    pub low: f64 = 1.0,
+}
+
+/// Single CompLock option entry.
+pub struct PackOptionRef {
+    pub id: str,
+    pub title: str = "",
+    pub flag: Option<str> = .None,
+    pub stats: OptionStats = OptionStats {},
+    pub choices: Vec<ChoiceRef> = [],
+    pub convars: Vec<ConfigEntry> = [],
+    pub off_convars: Vec<ConfigEntry> = [],
+    pub off_comment_convars: Vec<ConfigEntry> = [],
+}
+
+/// Snapshot view of a CompLock pack consumed by pure calculators.
+pub struct PackLoadRef {
+    pub baseline_entries: Vec<ConfigEntry> = [],
+    pub gameinfo_card_avg: Option<str> = .None,
+    pub gameinfo_card_low: Option<str> = .None,
+    pub gameinfo_card_convars: Vec<ConfigEntry> = [],
+    pub hud: Option<HudRef> = .None,
+    pub fov: Option<FovRef> = .None,
+    pub est_scale: Option<EstScaleRef> = .None,
+    pub options: Vec<PackOptionRef> = [],
+}
+
+/// Single VPK item resolved from selected CompLock pack options.
+@derive(std.Eq, std.Show)
+pub struct ManifestPak {
+    pub title: str,
+    pub detail: str,
+}
+
+/// Complete non-localized CompLock manifest summary.
+@derive(std.Eq, std.Show)
+pub struct ResolvedManifest {
+    pub paks: Vec<ManifestPak>,
+    pub convar_count: u64,
+    pub total_bytes: u64,
+}
+
+/// Ordered FOV discrete values (`["0", "1.85", ..., "2.60"]`).
+pub fn fov_stops(fov: FovRef) -> Vec<str> {
+    let values: Vec<str> = ["0"]
+    if fov.by <= 0.0 || fov.to < fov.from {
+        return values
+    }
+    let i: u64 = 0u64
+    loop {
+        let v: f64 = fov.from + i.to_f64() * fov.by
+        if v > fov.to + 0.000001 || i > 64u64 {
+            break
+        }
+        values.push(fmt_fixed2(v))
+        i += 1u64
+    }
+    values
+}
+
+/// Parse an FOV aspect-ratio override string, falling back to `16:9`.
+pub fn fov_ratio(value: str) -> f64 {
+    let v: f64 = std.num.parse_f64(value.trim()) catch { std.Malformed { .. } => return STOCK_ASPECT }
+    if v > 0.0 { v } else { STOCK_ASPECT }
+}
+
+/// Horizontal FOV in degrees given CompLock's 90 deg 4:3 base camera (`2 * atan(0.75 * ratio)`).
+pub fn fov_degrees(value: str) -> u32 {
+    let rad: f64 = std.f64.atan(0.75 * fov_ratio(value))
+    let deg: f64 = 2.0 * rad * (180.0 / 3.14159265358979323846)
+    let rounded: f64 = std.f64.round(deg)
+    let clamped: f64 = std.num.clamp(rounded, 60.0, 180.0)
+    clamped.to_u32()
+}
+
+/// Scale factor applied to the widest `src_at` preview image so it frames the picked FOV.
+pub fn fov_zoom_scale(value: str, src_at: f64) -> f64 {
+    std.num.clamp(src_at / fov_ratio(value), 1.0, 2.2)
+}
+
+/// Fraction of preview width/height corresponding to stock `16:9` inside the current FOV frame.
+pub fn fov_stock_box_ratio(value: str) -> f64 {
+    std.num.clamp(STOCK_ASPECT / fov_ratio(value), 0.45, 1.0)
+}
+
+priv fn parse_pct(raw: Option<str>) -> f64 {
+    let .Some(s_raw) = raw else { return 0.0 }
+    let s: str = s_raw.trim()
+    let (sign, rest): (f64, str) = if strip_prefix_str(s, "+") is .Some(r) {
+        (1.0, r)
+    } else if strip_prefix_str(s, "-") is .Some(r) {
+        (-1.0, r)
+    } else if strip_prefix_str(s, "\u{2212}") is .Some(r) {
+        (-1.0, r)
+    } else {
+        (1.0, s)
+    }
+    let num_str: str = (strip_suffix_str(rest, "%") ?? rest).trim()
+    let num: f64 = std.num.parse_f64(num_str) catch { std.Malformed { .. } => 0.0 }
+    sign * num / 100.0
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn opt_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(v) => .Some(v.clone()),
+        .None => b.clone(),
+    }
+}
+
+priv fn mul_factor(
+    avg: Option<str>,
+    low: Option<str>,
+    by_avg: Option<str>,
+    by_low: Option<str>,
+) -> (f64, f64, bool) {
+    let fa: f64 = (1.0 + parse_pct(avg)) / (1.0 + parse_pct(by_avg))
+    let fl: f64 = (1.0 + parse_pct(low)) / (1.0 + parse_pct(by_low))
+    let changed: bool = abs_f64(fa - 1.0) > 0.000000001 || abs_f64(fl - 1.0) > 0.000000001
+    (fa, fl, changed)
+}
+
+/// Format a fractional FPS delta (`0.123` -> `"+12.3%"`, negative uses Unicode minus `\u{2212}`).
+pub fn format_signed_pct(frac: f64) -> str {
+    let pct: f64 = abs_f64(frac) * 100.0
+    if frac < -0.0001 {
+        "\u{2212}${fmt_fixed1(pct)}%"
+    } else {
+        "+${fmt_fixed1(pct)}%"
+    }
+}
+
+priv fn default_hud_stats(hud: HudRef) -> (Option<str>, Option<str>) {
+    for i in 0u64..hud.choices.len() {
+        if hud.choices[i].is_default {
+            let st: OptionStats = hud.choices[i].stats
+            return (opt_or(st.est_avg, st.avg), opt_or(st.est_low, st.low))
+        }
+    }
+    if !hud.choices.is_empty() {
+        let st: OptionStats = hud.choices[0u64].stats
+        return (opt_or(st.est_avg, st.avg), opt_or(st.est_low, st.low))
+    }
+    (.None, .None)
+}
+
+priv fn option_effective_stats(opt: PackOptionRef, option_choices: Map<str, str>) -> (Option<str>, Option<str>) {
+    let cid_opt: Option<str> = option_choices.lookup(opt.id)
+    let picked_opt: Option<ChoiceRef> = match cid_opt {
+        .Some(cid) => find_choice(opt, cid),
+        .None => .None,
+    }
+    if picked_opt is .Some(c) {
+        if c.stats.avg.is_some() || c.stats.low.is_some() {
+            return (opt_or(c.stats.est_avg, c.stats.avg), opt_or(c.stats.est_low, c.stats.low))
+        }
+    }
+    (opt_or(opt.stats.est_avg, opt.stats.avg), opt_or(opt.stats.est_low, opt.stats.low))
+}
+
+priv fn apply_est_scale(scale: Option<EstScaleRef>, count: u64, more_a: f64, more_l: f64) -> (f64, f64) {
+    let pow_avg: f64 = 1.0
+    let pow_low: f64 = 1.0
+    if scale is .Some(s) {
+        if s.n > 1.0 {
+            let t: f64 = std.num.clamp((count.to_f64() - 1.0) / (s.n - 1.0), 0.0, 1.0)
+            pow_avg = 1.0 + (s.avg - 1.0) * t
+            pow_low = 1.0 + (s.low - 1.0) * t
+        }
+    }
+    (std.f64.pow(more_a, pow_avg), std.f64.pow(more_l, pow_low))
+}
+
+/// Estimate combined FPS gain `(avg_fraction, low_fraction)` matching deadlockconfig.com.
+pub fn estimate_fps_gain(
+    pack: PackLoadRef,
+    hud_choice: u64,
+    enabled: Set<str>,
+    option_choices: Map<str, str>,
+) -> (f64, f64) {
+    let (base_a, base_l, _) = mul_factor(pack.gameinfo_card_avg, pack.gameinfo_card_low, .None, .None)
+    let more_a: f64 = 1.0
+    let more_l: f64 = 1.0
+    let count: u64 = 0u64
+
+    if pack.hud is .Some(hud) {
+        let (fa, fl, _) = mul_factor(hud.avg, hud.low, .None, .None)
+        base_a *= fa
+        base_l *= fl
+        if hud.choices.get_view(hud_choice) is .Some(picked) {
+            let (def_avg, def_low) = default_hud_stats(hud)
+            let (ma, ml, changed) = mul_factor(
+                opt_or(picked.stats.est_avg, picked.stats.avg),
+                opt_or(picked.stats.est_low, picked.stats.low),
+                def_avg,
+                def_low,
+            )
+            more_a *= ma
+            more_l *= ml
+            if changed { count += 1u64 }
+        }
+    }
+
+    for i in 0u64..pack.options.len() {
+        let opt: PackOptionRef = pack.options[i]
+        if !enabled.contains(opt.id) { continue }
+        let (avg, low) = option_effective_stats(opt, option_choices)
+        let (ma, ml, changed) = mul_factor(avg, low, .None, .None)
+        more_a *= ma
+        more_l *= ml
+        if changed { count += 1u64 }
+    }
+
+    let (scaled_a, scaled_l) = apply_est_scale(pack.est_scale, count, more_a, more_l)
+    (base_a * scaled_a - 1.0, base_l * scaled_l - 1.0)
+}
+
+priv fn find_choice(opt: PackOptionRef, cid: str) -> Option<ChoiceRef> {
+    for i in 0u64..opt.choices.len() {
+        if opt.choices[i].id == cid {
+            return .Some(opt.choices[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn active_choice(opt: PackOptionRef, choice_id: Option<str>) -> Option<ChoiceRef> {
+    if choice_id is .Some(cid) {
+        if find_choice(opt, cid) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    for i in 0u64..opt.choices.len() {
+        if opt.choices[i].is_default {
+            return .Some(opt.choices[i].clone())
+        }
+    }
+    if !opt.choices.is_empty() {
+        return .Some(opt.choices[0u64].clone())
+    }
+    .None
+}
+
+priv fn entry_path_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !eq_ascii_ci(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn upsert_entry(mut out: Vec<ConfigEntry>, entry: ConfigEntry) {
+    for i in 0u64..out.len() {
+        if entry_path_eq(out[i].path.view_of(), entry.path.view_of()) {
+            out[i].value = entry.value.clone()
+            return
+        }
+    }
+    out.push(entry.clone())
+}
+
+priv fn resolve_hud_pak(hud: HudRef, hud_choice: u64, hud_enhanced: bool) -> Option<PakRef> {
+    if hud.choices.get_view(hud_choice) is .Some(c) {
+        if c.stats.pak is .Some(cp) {
+            return .Some(cp.clone())
+        }
+    }
+    if hud_enhanced {
+        if hud.enhanced_pak is .Some(ep) {
+            return .Some(ep.clone())
+        }
+    }
+    hud.base_pak.clone()
+}
+
+priv fn option_selected_pak(opt: PackOptionRef, picked: Option<ChoiceRef>) -> Option<PakRef> {
+    if opt.stats.pak is .Some(p) { return .Some(p.clone()) }
+    if picked is .Some(c) { return c.stats.pak.clone() }
+    .None
+}
+
+priv fn lookup_option_choice(opt: PackOptionRef, option_choices: Map<str, str>) -> Option<ChoiceRef> {
+    match option_choices.lookup(opt.id) {
+        .Some(cid) => find_choice(opt, cid),
+        .None => .None,
+    }
+}
+
+priv fn push_manifest_pak(mut paks: Vec<ManifestPak>, pk: Option<PakRef>) -> u64 {
+    let .Some(p) = pk else { return 0u64 }
+    paks.push(ManifestPak { title: p.title.clone(), detail: fmt_size(.Some(p.download_bytes)) })
+    p.download_bytes
+}
+
+/// Resolve active VPK manifest + `gameinfo.gi` ConVar count + total download bytes.
+pub fn resolve_manifest(
+    pack: PackLoadRef,
+    hud_choice: u64,
+    hud_enhanced: bool,
+    fov_value: str,
+    enabled: Set<str>,
+    option_choices: Map<str, str>,
+) -> ResolvedManifest {
+    let paks: Vec<ManifestPak> = []
+    let total_bytes: u64 = 0u64
+
+    if pack.hud is .Some(hud) {
+        total_bytes += push_manifest_pak(mut paks, resolve_hud_pak(hud, hud_choice, hud_enhanced))
+    }
+
+    let convar_count: u64 = pack.baseline_entries.len()
+    for i in 0u64..pack.options.len() {
+        let opt: PackOptionRef = pack.options[i]
+        let picked: Option<ChoiceRef> = lookup_option_choice(opt, option_choices)
+        if !enabled.contains(opt.id) {
+            convar_count += opt.off_convars.len() + opt.off_comment_convars.len()
+            if picked is .Some(c) { convar_count += c.off_convars.len() }
+            continue
+        }
+        total_bytes += push_manifest_pak(mut paks, option_selected_pak(opt, picked))
+        convar_count += opt.convars.len()
+        if picked is .Some(c) { convar_count += c.convars.len() }
+    }
+
+    if pack.fov is .Some(fov) {
+        if fov_value != fov.default_value { convar_count += 1u64 }
+    }
+
+    ResolvedManifest { paks: paks, convar_count: convar_count, total_bytes: total_bytes }
+}
+
+/// True when a CompLock option ships a downloadable VPK (directly or via any choice).
+pub fn option_has_pak(opt: PackOptionRef) -> bool {
+    if opt.stats.pak.is_some() { return true }
+    for i in 0u64..opt.choices.len() {
+        if opt.choices[i].stats.pak.is_some() { return true }
+    }
+    false
+}
+
+priv fn upsert_all(mut out: Vec<ConfigEntry>, entries: [ConfigEntry]) {
+    for i in 0u64..entries.len() {
+        upsert_entry(mut out, entries[i].clone())
+    }
+}
+
+priv fn upsert_comments(mut out: Vec<ConfigEntry>, entries: [ConfigEntry]) {
+    for i in 0u64..entries.len() {
+        upsert_entry(mut out, ConfigEntry { path: entries[i].path.clone(), value: .None })
+    }
+}
+
+priv fn push_comments_if_missing(mut out: Vec<ConfigEntry>, entries: [ConfigEntry]) {
+    for i in 0u64..entries.len() {
+        if !has_entry(out.view_of(), entries[i].path.view_of()) {
+            out.push(ConfigEntry { path: entries[i].path.clone(), value: .None })
+        }
+    }
+}
+
+/// Return the `gameinfo.gi` edits for turning `opt` on or off (`.None` comments the entry out).
+pub fn option_gameinfo_entries(opt: PackOptionRef, choice_id: Option<str>, enabled: bool) -> Vec<ConfigEntry> {
+    let out: Vec<ConfigEntry> = []
+    let choice: Option<ChoiceRef> = active_choice(opt, choice_id)
+    if enabled {
+        upsert_all(mut out, opt.convars.view_of())
+        if choice is .Some(c) {
+            upsert_all(mut out, c.convars.view_of())
+            upsert_comments(mut out, c.off_convars.view_of())
+        }
+        return out
+    }
+    upsert_all(mut out, opt.off_convars.view_of())
+    upsert_comments(mut out, opt.off_comment_convars.view_of())
+    push_comments_if_missing(mut out, opt.convars.view_of())
+    if choice is .Some(c) {
+        push_comments_if_missing(mut out, c.convars.view_of())
+    }
+    out
+}
+
+priv fn has_entry(list: [ConfigEntry], path: [str]) -> bool {
+    for i in 0u64..list.len() {
+        if entry_path_eq(list[i].path.view_of(), path) { return true }
+    }
+    false
+}
+
+priv fn upsert_comments_unless_base_or_off(
+    mut out: Vec<ConfigEntry>,
+    baseline: [ConfigEntry],
+    off_convars: [ConfigEntry],
+    entries: [ConfigEntry],
+) {
+    for j in 0u64..entries.len() {
+        let p: [str] = entries[j].path.view_of()
+        if !has_entry(baseline, p) && !has_entry(off_convars, p) {
+            upsert_entry(mut out, ConfigEntry { path: entries[j].path.clone(), value: .None })
+        }
+    }
+}
+
+priv fn append_profile_option(
+    mut out: Vec<ConfigEntry>,
+    baseline: [ConfigEntry],
+    opt: PackOptionRef,
+    cid: Option<str>,
+    is_enabled: bool,
+) {
+    if is_enabled {
+        upsert_all(mut out, option_gameinfo_entries(opt, cid, true).view_of())
+        return
+    }
+    upsert_all(mut out, opt.off_convars.view_of())
+    upsert_comments(mut out, opt.off_comment_convars.view_of())
+    upsert_comments_unless_base_or_off(mut out, baseline, opt.off_convars.view_of(), opt.convars.view_of())
+    if active_choice(opt, cid) is .Some(c) {
+        upsert_comments_unless_base_or_off(mut out, baseline, opt.off_convars.view_of(), c.convars.view_of())
+    }
+}
+
+/// Resolve the complete `gameinfo.gi` entry list for the current CompLock configuration.
+pub fn complock_profile_entries(
+    pack: PackLoadRef,
+    hud_choice: u64,
+    fov: str,
+    enabled: Set<str>,
+    option_choices: Map<str, str>,
+) -> Vec<ConfigEntry> {
+    let fov_cvar: str = match pack.fov {
+        .Some(f) => f.cvar,
+        .None => "r_aspectratio",
+    }
+    let out: Vec<ConfigEntry> = []
+    for i in 0u64..pack.baseline_entries.len() {
+        let entry: ConfigEntry = pack.baseline_entries[i].clone()
+        if entry.path.len() == 2u64
+            && eq_ascii_ci(entry.path[0u64], "ConVars")
+            && eq_ascii_ci(entry.path[1u64], fov_cvar)
+            && !fov.is_empty()
+        {
+            entry.value = .Some(fov.clone())
+        }
+        upsert_entry(mut out, entry)
+    }
+
+    upsert_all(mut out, pack.gameinfo_card_convars.view_of())
+
+    if pack.hud is .Some(hud) {
+        if hud.choices.get_view(hud_choice) is .Some(choice) {
+            upsert_all(mut out, choice.convars.view_of())
+            upsert_comments(mut out, choice.off_convars.view_of())
+        }
+    }
+
+    for i in 0u64..pack.options.len() {
+        let opt: PackOptionRef = pack.options[i]
+        append_profile_option(mut out, pack.baseline_entries.view_of(), opt, option_choices.lookup(opt.id), enabled.contains(opt.id))
+    }
+    out
+}

@@ -1,0 +1,82 @@
+/// Process memory release, coalesced background atomic disk writer (`SerialWriter`),
+/// and validated external link opening shared across Shiv frontends.
+namespace shiv_app
+
+/// Return freed heap pages back to the OS via `std.mem.trim_heap()`.
+pub fn release_freed_memory() -> bool {
+    shiv_platform.malloc_trim_zero()
+}
+
+/// Validate `url` as a safe web link and open it in the OS browser.
+/// Returns `Ok(false)` when a non-web URL is intentionally ignored.
+pub fn open_system_link(url: str) -> bool needs { shiv_platform.PlatformSys } fails { shiv_platform.Error } {
+    if !shiv_platform.validate_url(url) {
+        return false
+    }
+    shiv_platform.open_url(url)?
+    true
+}
+
+/// One queued write job for `SerialWriter`.
+@derive(std.Eq)
+pub struct SaveJob {
+    pub key: str,
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+/// Serialized, coalescing atomic disk writer.
+///
+/// Rapid saves targeting the same `key` overwrite the pending slot before the
+/// background worker executes them, so bursts of edits never spawn a thread per
+/// save or race older bytes over newer state. Zero polling: workers park on
+/// `std.sync.Channel.recv()`.
+pub struct SerialWriter {
+    pending: Map<str, SaveJob>,
+    order: Vec<str>,
+    writes_coalesced: u64 = 0u64,
+}
+
+/// Create an empty coalescing writer.
+pub fn SerialWriter.new() -> SerialWriter {
+    SerialWriter {
+        pending: Map.new<str, SaveJob>(),
+        order: [],
+        writes_coalesced: 0u64,
+    }
+}
+
+/// Queue a write under `key`, replacing any unstarted save with the same key.
+pub fn SerialWriter.enqueue(mut w: SerialWriter, key: str, path: str, move bytes: Vec<u8>) {
+    if w.pending.contains(key) {
+        w.writes_coalesced += 1u64
+    } else {
+        w.order.push(key.clone())
+    }
+    w.pending.insert(key.clone(), SaveJob { key: key.clone(), path: path.clone(), bytes: move bytes })
+}
+
+/// Event-loop-friendly background writer handle backed by a zero-poll MPMC channel.
+///
+/// Send jobs with `submit`, and call `close` on shutdown.
+pub linear struct AsyncSerialWriter {
+    tx: std.sync.Sink<SaveJob>,
+    stopped: std.sync.Atomic<bool>,
+}
+
+/// Queue a binary atomic write for the parked background writer worker.
+pub fn AsyncSerialWriter.submit(w: AsyncSerialWriter, key: str, path: str, move bytes: Vec<u8>) -> bool {
+    if w.stopped.load(.Acquire) { return false }
+    let job: SaveJob = SaveJob { key: key.clone(), path: path.clone(), bytes: move bytes }
+    match w.tx.try_send(move job) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Signal the background worker to drain queued items and exit.
+pub fn AsyncSerialWriter.close(move w: AsyncSerialWriter) {
+    let AsyncSerialWriter { tx, stopped } = move w
+    stopped.store(true, .Release)
+    std.sync.Sink.release(move tx)
+}

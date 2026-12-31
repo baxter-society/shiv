@@ -1,0 +1,87 @@
+/// Offline local crosshair share-code helpers.
+namespace shiv_api
+
+/// One key/value crosshair setting pair for encoding/decoding.
+@derive(std.Eq, std.Show)
+pub struct CrosshairParam {
+    pub key: str,
+    pub value: str,
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let out: str = s.clone()
+    while out.ends_with("/") {
+        out = out[0u64..(out.len() - 1u64)].clone()
+    }
+    out
+}
+
+/// Local URL-safe base64 share-code encoder for offline roundtrips / testing (`DL1.` prefix).
+pub fn encode_crosshair_local(params: [CrosshairParam]) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..params.len() {
+        if i > 0u64 { buf.push_byte(38u8) }
+        buf.push_str(encode_segment(params[i].key))
+        buf.push_byte(61u8)
+        buf.push_str(encode_segment(params[i].value))
+    }
+    let encoded: str = std.enc.base64_str(buf.view_of(), .UrlNoPad)
+    "DL1.$encoded"
+}
+
+priv fn percent_decode_strict(s: str) -> str fails { ApiError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= s.len() {
+                fail .Parse { detail: "truncated percent-escape in crosshair code" }
+            }
+            let .Some(hi) = std.enc.hex_nibble(s.byte(i + 1u64)) else {
+                fail .Parse { detail: "invalid percent-escape in crosshair code" }
+            }
+            let .Some(lo) = std.enc.hex_nibble(s.byte(i + 2u64)) else {
+                fail .Parse { detail: "invalid percent-escape in crosshair code" }
+            }
+            out.push_byte((hi << 4) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail .Parse { detail: "invalid UTF-8 in crosshair code" } }
+}
+
+/// Local URL-safe base64 share-code decoder for offline roundtrips / testing (`DL1.` prefix).
+pub fn decode_crosshair_local(code: str) -> Vec<CrosshairParam> fails { ApiError } {
+    let trimmed: str = code.trim()
+    if !trimmed.starts_with("DL1.") {
+        fail .Parse { detail: "unsupported local crosshair code prefix" }
+    }
+    let payload_b64: str = trimmed[4u64..trimmed.len()].clone()
+    let decoded: Vec<u8> = std.enc.base64_decode_vec_with(
+        std.bytes.of_str(payload_b64).view_of(),
+        .UrlNoPad,
+        .Strict,
+    ) catch {
+        std.Malformed { .. } => fail .Parse { detail: "malformed base64 in crosshair code" },
+    }
+    let text: str = std.text.from_utf8_slice(decoded.view_of()) catch {
+        std.Malformed { .. } => fail .Parse { detail: "invalid UTF-8 in crosshair code" },
+    }
+    let out: Vec<CrosshairParam> = []
+    if text.is_empty() { return out }
+    let parts: Vec<str> = text.split("&")
+    for i in 0u64..parts.len() {
+        let part: str = parts[i]
+        let eq: u64 = part.find("=") catch {
+            NotFound { .. } => fail .Parse { detail: "missing '=' in crosshair parameter" },
+        }
+        let k: str = percent_decode_strict(part[0u64..eq].clone())?
+        let v: str = percent_decode_strict(part[(eq + 1u64)..part.len()].clone())?
+        out.push(CrosshairParam { key: k, value: v })
+    }
+    out
+}

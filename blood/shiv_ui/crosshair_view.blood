@@ -1,0 +1,707 @@
+/// Crosshair Studio view: full-res 2560×1440 Panorama-matched stage with live pointer aim
+/// tracking and floating corner pills, quick-action toolbar, 4-tab controls (`Lines`/`Dot`/
+/// 2D HSV `Color`/`Game`), banners, and compact 96×96 square preset rail.
+namespace shiv_ui
+
+priv const STAGE_CAPTURE_W: f32 = 2560.0
+priv const STAGE_CAPTURE_H: f32 = 1440.0
+
+// 32-segment unit circle cos/sin tables for smooth round crosshair dots without transcendentals.
+priv const DISC_SEGMENTS: u64 = 32u64
+priv const DISC_COS: [f32; 32] = [
+    1.0, 0.9807853, 0.9238795, 0.8314696, 0.7071068, 0.5555702, 0.3826834, 0.1950903,
+    0.0, -0.1950903, -0.3826834, -0.5555702, -0.7071068, -0.8314696, -0.9238795, -0.9807853,
+    -1.0, -0.9807853, -0.9238795, -0.8314696, -0.7071068, -0.5555702, -0.3826834, -0.1950903,
+    0.0, 0.1950903, 0.3826834, 0.5555702, 0.7071068, 0.8314696, 0.9238795, 0.9807853,
+]
+priv const DISC_SIN: [f32; 32] = [
+    0.0, 0.1950903, 0.3826834, 0.5555702, 0.7071068, 0.8314696, 0.9238795, 0.9807853,
+    1.0, 0.9807853, 0.9238795, 0.8314696, 0.7071068, 0.5555702, 0.3826834, 0.1950903,
+    0.0, -0.1950903, -0.3826834, -0.5555702, -0.7071068, -0.8314696, -0.9238795, -0.9807853,
+    -1.0, -0.9807853, -0.9238795, -0.8314696, -0.7071068, -0.5555702, -0.3826834, -0.1950903,
+]
+
+priv fn xh_fill_rect(
+    mut ctx: ui.canvas.Ctx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ink: ui.Color,
+) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    ctx.tri_solid(p0, p1, p2, ink, 0u32)
+    ctx.tri_solid(p0, p2, p3, ink, 0u32)
+}
+
+/// Paint a crisp hollow rectangular frame matching `shiv_core.crosshair_render_rgba` outline geometry.
+priv fn xh_fill_frame(
+    mut ctx: ui.canvas.Ctx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    border: f32,
+    ink: ui.Color,
+) {
+    if w <= 0.0 || h <= 0.0 || border <= 0.0 { return }
+    if w <= 2.0 * border || h <= 2.0 * border {
+        xh_fill_rect(mut ctx, x, y, w, h, ink)
+        return
+    }
+    xh_fill_rect(mut ctx, x, y, w, border, ink)
+    xh_fill_rect(mut ctx, x, y + h - border, w, border, ink)
+    xh_fill_rect(mut ctx, x, y + border, border, h - 2.0 * border, ink)
+    xh_fill_rect(mut ctx, x + w - border, y + border, border, h - 2.0 * border, ink)
+}
+
+/// Paint a smooth circular disc centered at `(cx, cy)` with radius `r`.
+priv fn xh_fill_disc(
+    mut ctx: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    ink: ui.Color,
+) {
+    if r <= 0.0 { return }
+    let c = ui.canvas.Pt.new(cx, cy)
+    // Use 16 segments (stride 2) so worst-case reticle stays well below ui.canvas.CTX_TRIS (128).
+    let i: u64 = 0u64
+    while i < DISC_SEGMENTS {
+        let j = (i + 2u64) % DISC_SEGMENTS
+        let p0 = ui.canvas.Pt.new(cx + DISC_COS[i] * r, cy + DISC_SIN[i] * r)
+        let p1 = ui.canvas.Pt.new(cx + DISC_COS[j] * r, cy + DISC_SIN[j] * r)
+        ctx.tri_solid(c, p0, p1, ink, 0u32)
+        i += 2u64
+    }
+}
+
+/// Paint a smooth hollow circular ring centered at `(cx, cy)` between `r_in` and `r_out`.
+priv fn xh_fill_ring(
+    mut ctx: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    r_out: f32,
+    r_in: f32,
+    ink: ui.Color,
+) {
+    if r_out <= 0.0 { return }
+    if r_in <= 0.0 {
+        xh_fill_disc(mut ctx, cx, cy, r_out, ink)
+        return
+    }
+    let i: u64 = 0u64
+    while i < DISC_SEGMENTS {
+        let j = (i + 2u64) % DISC_SEGMENTS
+        let o0 = ui.canvas.Pt.new(cx + DISC_COS[i] * r_out, cy + DISC_SIN[i] * r_out)
+        let o1 = ui.canvas.Pt.new(cx + DISC_COS[j] * r_out, cy + DISC_SIN[j] * r_out)
+        let i0 = ui.canvas.Pt.new(cx + DISC_COS[i] * r_in, cy + DISC_SIN[i] * r_in)
+        let i1 = ui.canvas.Pt.new(cx + DISC_COS[j] * r_in, cy + DISC_SIN[j] * r_in)
+        ctx.tri_solid(o0, o1, i1, ink, 0u32)
+        ctx.tri_solid(o0, i1, i0, ink, 0u32)
+        i += 2u64
+    }
+}
+
+/// Compute a deterministic hash key for `(cfg, res, zoom)` to avoid redundant reticle rasterization.
+pub fn crosshair_render_key(
+    cfg: shiv_core.CrosshairConfig,
+    res: CrosshairResolution,
+    zoom: f32,
+) -> u64 {
+    let h: u64 = 0u64
+    let _ = h
+    let vals: [u64; 17] = [
+        res.index(),
+        (zoom * 100.0).to_u64(),
+        cfg.color.r.to_u64(),
+        cfg.color.g.to_u64(),
+        cfg.color.b.to_u64(),
+        cfg.outline_color.r.to_u64(),
+        cfg.outline_color.g.to_u64(),
+        cfg.outline_color.b.to_u64(),
+        ((cfg.gap + 100.0) * 10.0).to_u64(),
+        (cfg.width * 10.0).to_u64(),
+        (cfg.height * 10.0).to_u64(),
+        (cfg.pip_opacity * 1000.0).to_u64(),
+        (cfg.pip_outline_border * 10.0).to_u64(),
+        (cfg.pip_outline_gap * 10.0).to_u64(),
+        (cfg.pip_outline_opacity * 1000.0).to_u64(),
+        (cfg.dot_size * 10.0).to_u64(),
+        (cfg.dot_opacity * 1000.0).to_u64() + ((cfg.dot_outline_border * 10.0).to_u64() << 16u64) + ((cfg.dot_outline_gap * 10.0).to_u64() << 24u64) + ((cfg.dot_outline_opacity * 1000.0).to_u64() << 32u64),
+    ]
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..vals.len() {
+        buf.push_u64_le(vals[i])
+    }
+    let lo = std.hash.crc32(buf.view_of()).to_u64()
+    let rev = std.bytes.Bytes.new()
+    let n = buf.len()
+    for i in 0u64..n {
+        rev.push_byte(buf.byte(n - 1u64 - i))
+    }
+    let hi = std.hash.crc32(rev.view_of()).to_u64()
+    let h = (hi << 32u64) | lo
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Rasterize `s.crosshair.config` at simulated Panorama device resolution (`1080p`/`1440p`/`4K`)
+/// using `shiv_core.crosshair_render_rgba` (2× supersampled crisp edges & round dot) into a single GPU slot.
+pub fn sync_crosshair_reticle_texture(
+    mut sh: ui.Window,
+    mut s: ShellState,
+) -> bool needs { ui.WindowHost } {
+    let cfg = s.crosshair.config
+    let scale = s.crosshair.resolution.scale()
+    let zoom = s.crosshair.zoom
+    let device_to_css = (STAGE_CAPTURE_H * zoom) / (1080.0 * scale)
+    let reach = shiv_core.crosshair_reach(cfg)
+    let raw = (2.0 * (reach * scale * device_to_css).ceil()).to_u32()
+    let clamped = std.num.clamp<u32>(raw, 120u32, 400u32)
+    let canvas_size = ((clamped + 3u32) / 4u32) * 4u32
+    let img = shiv_core.crosshair_render_rgba(cfg, canvas_size, scale, device_to_css, 2.0)
+    let cur_id = s.textures.crosshair_reticle ?? ui.ImageId.none()
+    let next_id = sh.replace_image(cur_id, img.rgba.view_of(), img.width.to_u64(), img.height.to_u64())
+    if next_id.is_none() { return false }
+    s.textures.crosshair_reticle = .Some(next_id)
+    s.textures.crosshair_reticle_size = canvas_size.to_f32()
+    true
+}
+
+/// Crisp Panorama-matched crosshair painter with round dot & outline driven by `shiv_core.crosshair_compute_layout`.
+priv fn xh_paint_reticle(
+    mut ctx: ui.canvas.Ctx,
+    cfg: shiv_core.CrosshairConfig,
+    scale: f32,
+    mul: f32,
+    aim_dx: f32,
+    aim_dy: f32,
+    show_guides: bool,
+) {
+    let bw = ctx.bounds.w
+    let bh = ctx.bounds.h
+    let mid_x = bw * 0.5
+    let mid_y = bh * 0.5
+    let cx = mid_x + aim_dx
+    let cy = mid_y + aim_dy
+
+    if show_guides {
+        let ref_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(255u8, 255u8, 255u8, 0.08) }
+        ctx.line(ui.canvas.Pt.new(mid_x, 0.0), ui.canvas.Pt.new(mid_x, bh), ref_st)
+        ctx.line(ui.canvas.Pt.new(0.0, mid_y), ui.canvas.Pt.new(bw, mid_y), ref_st)
+    }
+
+    let layout = shiv_core.crosshair_compute_layout(cfg, scale)
+    let pip_col = ui.Color.srgb(cfg.color.r, cfg.color.g, cfg.color.b, cfg.pip_opacity)
+    let out_col = ui.Color.srgb(cfg.outline_color.r, cfg.outline_color.g, cfg.outline_color.b, cfg.pip_outline_opacity)
+    let dot_col = ui.Color.srgb(cfg.color.r, cfg.color.g, cfg.color.b, cfg.dot_opacity)
+    let dot_out_col = ui.Color.srgb(cfg.outline_color.r, cfg.outline_color.g, cfg.outline_color.b, cfg.dot_outline_opacity)
+
+    if layout.pip_outline_border > 0.0 && cfg.pip_outline_opacity > 0.0 {
+        let border = layout.pip_outline_border * mul
+        for r in layout.pip_outlines {
+            xh_fill_frame(mut ctx, cx + r.x * mul, cy + r.y * mul, r.w * mul, r.h * mul, border, out_col)
+        }
+    }
+    if layout.dot_outline_border > 0.0 && cfg.dot_outline_opacity > 0.0 && layout.dot_outline_size > 0.0 {
+        let r_out = layout.dot_outline_size * 0.5 * mul
+        let r_in = std.num.max(0.0, r_out - layout.dot_outline_border * mul)
+        xh_fill_ring(mut ctx, cx, cy, r_out, r_in, dot_out_col)
+    }
+    if cfg.pip_opacity > 0.0 {
+        for r in layout.pips {
+            xh_fill_rect(mut ctx, cx + r.x * mul, cy + r.y * mul, r.w * mul, r.h * mul, pip_col)
+        }
+    }
+    if cfg.dot_opacity > 0.0 && layout.dot_size > 0.0 {
+        let r_dot = layout.dot_size * 0.5 * mul
+        xh_fill_disc(mut ctx, cx, cy, r_dot, dot_col)
+    }
+}
+
+priv fn draw_xh_slider(
+    mut v: ui.View<CrosshairMsg>,
+    key: str,
+    label: str,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    step_v: f32,
+    pct_mode: bool,
+    p: Palette,
+    on_change: |f32| -> CrosshairMsg,
+) {
+    let lbl_st = scr_text_style(mut v, 12.0, ui.FACE_REGULAR, p.text_muted)
+    let val_st = scr_mono_style(mut v, 11.5, p.text)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.text("lbl", label, lbl_st)
+        v.row("ctrl", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            scr_slider(mut v, "sl", value, min_v, max_v, step_v, 160.0, p, on_change)
+            let txt = if pct_mode {
+                let pct = (value * 100.0 + 0.5).to_i64()
+                "$pct%"
+            } else {
+                let iv = value.to_i64()
+                "$iv"
+            }
+            v.text("val", txt, val_st)
+        })
+    })
+}
+
+priv fn draw_lines_tab(
+    cfg: shiv_core.CrosshairConfig,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<CrosshairMsg>,
+) {
+    let kicker_st = scr_mono_style(mut v, 10.5, p.text_subtle)
+    draw_xh_slider(mut v, "gap", tr(lang, "crosshair.gap"), cfg.gap, -10.0, 50.0, 1.0, false, p, |val| .SetGap { value: val })
+    draw_xh_slider(mut v, "len", tr(lang, "crosshair.height"), cfg.height, 0.0, 50.0, 1.0, false, p, |val| .SetHeight { value: val })
+    draw_xh_slider(mut v, "thk", tr(lang, "crosshair.width"), cfg.width, 0.0, 10.0, 1.0, false, p, |val| .SetWidth { value: val })
+    draw_xh_slider(mut v, "pop", tr(lang, "crosshair.opacity"), cfg.pip_opacity, 0.0, 1.0, 0.05, true, p, |val| .SetPipOpacity { value: val })
+    scr_divider_h(mut v, "odiv", p)
+    v.text("okick", tr(lang, "crosshair.section.outline"), kicker_st)
+    draw_xh_slider(mut v, "ob", tr(lang, "crosshair.outline_width"), cfg.pip_outline_border, 0.0, 5.0, 1.0, false, p, |val| .SetOutlineBorder { value: val })
+    draw_xh_slider(mut v, "og", tr(lang, "crosshair.outline_gap"), cfg.pip_outline_gap, 0.0, 10.0, 1.0, false, p, |val| .SetPipOutlineGap { value: val })
+    draw_xh_slider(mut v, "oo", tr(lang, "crosshair.outline_opacity"), cfg.pip_outline_opacity, 0.0, 1.0, 0.05, true, p, |val| .SetPipOutlineOpacity { value: val })
+}
+
+priv fn draw_dot_tab(
+    cfg: shiv_core.CrosshairConfig,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<CrosshairMsg>,
+) {
+    let kicker_st = scr_mono_style(mut v, 10.5, p.text_subtle)
+    draw_xh_slider(mut v, "dsz", tr(lang, "crosshair.dot_size"), cfg.dot_size, 0.0, 20.0, 1.0, false, p, |val| .SetDotSize { value: val })
+    draw_xh_slider(mut v, "dop", tr(lang, "crosshair.dot_opacity"), cfg.dot_opacity, 0.0, 1.0, 0.05, true, p, |val| .SetDotOpacity { value: val })
+    if cfg.dot_opacity <= 0.001 {
+        callout_banner(mut v, "dot-hint", tr(lang, "crosshair.dot_hidden_hint"), "", .Neutral, p)
+    }
+    scr_divider_h(mut v, "dodiv", p)
+    v.text("dokick", tr(lang, "crosshair.section.outline"), kicker_st)
+    draw_xh_slider(mut v, "dob", tr(lang, "crosshair.outline_width"), cfg.dot_outline_border, 0.0, 5.0, 1.0, false, p, |val| .SetDotOutlineBorder { value: val })
+    draw_xh_slider(mut v, "dog", tr(lang, "crosshair.outline_gap"), cfg.dot_outline_gap, 0.0, 10.0, 1.0, false, p, |val| .SetDotOutlineGap { value: val })
+    draw_xh_slider(mut v, "doo", tr(lang, "crosshair.outline_opacity"), cfg.dot_outline_opacity, 0.0, 1.0, 0.05, true, p, |val| .SetDotOutlineOpacity { value: val })
+}
+
+priv fn draw_game_tab(
+    s: CrosshairState,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<CrosshairMsg>,
+) {
+    let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+    let title_st = scr_text_style(mut v, 12.5, ui.FACE_MEDIUM, p.text)
+    v.col("sg-box", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+        v.row("r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("t", tr(lang, "crosshair.static_gap"), title_st)
+            scr_switch(mut v, "static-gap", "", s.config.pip_gap_static, p, .ToggleStaticGap)
+        })
+        v.text("d", tr(lang, "crosshair.static_gap_desc"), muted_st)
+    })
+    scr_divider_h(mut v, "gdiv1", p)
+    v.col("dh-box", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+        v.row("r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("t", tr(lang, "crosshair.disable_hero"), title_st)
+            scr_switch(mut v, "disable-hero", "", s.config.disable_hero_specific_crosshairs, p, .ToggleDisableHeroCrosshairs)
+        })
+        v.text("d", tr(lang, "crosshair.disable_hero_desc"), muted_st)
+    })
+    scr_divider_h(mut v, "gdiv2", p)
+    v.text("exp", tr(lang, "crosshair.game_explainer"), muted_st)
+    let mono_st = scr_mono_style(mut v, 11.0, p.accent)
+    let code_well = v.style(ui.Style { bg: .Some(p.sunken), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(8.0) })
+    v.row("code-out", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: code_well }, |mut v| {
+        v.text("out", scr_utf8_truncate(s.share_code_output, 44u64), mono_st)
+    })
+    v.row("imp-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        scr_field(mut v, "imp-in", "DL...", s.share_code_input, p, .Fill, { move text => .SetShareCodeInput { text } })
+        scr_btn(mut v, "imp-btn", tr(lang, "crosshair.paste_code"), p, .Selected, false, .ImportShareCode)
+    })
+    if s.share_error is .Some(err_key) {
+        scr_notice(mut v, "code-err", tr(lang, err_key), p, 3u8)
+    }
+}
+
+priv fn draw_backdrop_tile(
+    mut v: ui.View<CrosshairMsg>,
+    key: str,
+    bd: CrosshairBackdrop,
+    active: bool,
+    thumb: Option<ui.ImageId>,
+    lang: Locale,
+    p: Palette,
+) {
+    let tile_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x14171Eu32, 1.0))
+        border: .Some(if active { p.accent } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.22) })
+        border_w: if active { 2.0 } else { 1.0 }
+        radius: 4.0
+        clip_children: true
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: tile_st }, |mut v| {
+        v.on_click(.SetBackdrop { backdrop: bd })
+        if thumb is .Some(img_id) {
+            v.image("img", ui.Size { w: 48.0, h: 32.0 }, img_id)
+        } else {
+            let lbl_st = scr_mono_style(mut v, 9.0, ui.Color.srgb(255u8, 255u8, 255u8, 0.85))
+            v.text("lbl", bd.label(lang), lbl_st)
+        }
+    })
+}
+
+priv fn draw_stage_pill_btn(
+    mut v: ui.View<CrosshairMsg>,
+    key: str,
+    label: str,
+    active: bool,
+    enabled: bool,
+    min_w: f32,
+    p: Palette,
+    move msg: CrosshairMsg,
+) {
+    let bg = if active {
+        ui.Color.over_srgb(ui.Color.from_rgb(0x14171Eu32, 1.0), p.accent, 0.24)
+    } else {
+        ui.Color.clear()
+    }
+    let fg = if !enabled {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.30)
+    } else if active {
+        p.accent
+    } else {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.86)
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(if enabled { ui.Color.srgb(255u8, 255u8, 255u8, 0.14) } else { bg })
+        border: .Some(if active { ui.Color.with_alpha(p.accent, 0.55) } else { ui.Color.clear() })
+        border_w: if active { 1.0 } else { 0.0 }
+        radius: 4.0
+        color: .Some(fg)
+        pad: ui.Insets.xy(7.0, 4.0)
+        font: ui.Font.sized(11.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    })
+    v.row(key, ui.Box { w: if min_w > 0.0 { .Fixed { pt: min_w } } else { .Hug }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }, |mut v| {
+        if enabled { v.on_click(move msg) }
+        v.text("t", label, v.style(ui.Style { color: .Some(fg), font: ui.Font.sized(11.0, ui.FACE_MONO) }))
+    })
+}
+
+priv fn draw_stage_overlay_pills(
+    s: CrosshairState,
+    lang: Locale,
+    p: Palette,
+    textures: UiTextures,
+    mut v: ui.View<CrosshairMsg>,
+) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.60))
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(5.0)
+    })
+    let ctrl_pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.60))
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    let div_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.18)) })
+
+    // Pin top pills to the top edge and bottom status bar to the bottom edge inside the centered stage stack.
+    let res_badge_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.58))
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let res_scale_txt = match s.resolution {
+        .P1080 => "1080p \u{00b7} 1.00\u{00d7} Panorama"
+        .P1440 => "1440p \u{00b7} 1.33\u{00d7} Panorama"
+        .P2160 => "4K \u{00b7} 2.00\u{00d7} Panorama"
+    }
+    let res_lbl_st = scr_mono_style(mut v, 10.5, ui.Color.srgb(255u8, 255u8, 255u8, 0.80))
+    v.col("xh-ov-root", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, pad: ui.Insets.all(12.0) }, |mut v| {
+        v.row("xh-top-pills", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .SpaceBetween }, |mut v| {
+            v.row("xh-scene-picker", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: pill_st }, |mut v| {
+                draw_backdrop_tile(mut v, "bd-street", .Street, s.backdrop is .Street, textures.crosshair_street_thumb, lang, p)
+                draw_backdrop_tile(mut v, "bd-sandbox", .Sandbox, s.backdrop is .Sandbox, textures.crosshair_sandbox_thumb, lang, p)
+                draw_backdrop_tile(mut v, "bd-plain", .Plain, s.backdrop is .Plain, .None, lang, p)
+            })
+            v.row("xh-stage-controls", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: ctrl_pill_st }, |mut v| {
+                draw_stage_pill_btn(mut v, "r-1080", "1080p", s.resolution is .P1080, true, 0.0, p, .SetResolution { res: .P1080 })
+                draw_stage_pill_btn(mut v, "r-1440", "1440p", s.resolution is .P1440, true, 0.0, p, .SetResolution { res: .P1440 })
+                draw_stage_pill_btn(mut v, "r-4k", "4K", s.resolution is .P2160, true, 0.0, p, .SetResolution { res: .P2160 })
+                v.rect("sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: div_st })
+                draw_stage_pill_btn(mut v, "z-out", "-", false, s.zoom_step.step_down().is_some(), 24.0, p, .ZoomOut)
+                let zlbl = tr_1(lang, "crosshair.zoom_factor", "zoom", s.zoom_step.label())
+                draw_stage_pill_btn(mut v, "z-rst", zlbl, s.zoom_step is .Z100, true, 42.0, p, .ZoomReset)
+                draw_stage_pill_btn(mut v, "z-in", "+", false, s.zoom_step.step_up().is_some(), 24.0, p, .ZoomIn)
+            })
+        })
+        v.row("xh-bot-bar", ui.Box { w: .Fill, h: .Hug, align: .End, justify: .SpaceBetween }, |mut v| {
+            v.row("res-pill", ui.Box { w: .Hug, h: .Hug, style: res_badge_st }, |mut v| {
+                v.text("rt", res_scale_txt, res_lbl_st)
+            })
+            if s.aim is .Centered {
+                let hint_pill_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.62))
+                    border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+                    border_w: 1.0
+                    radius: 999.0
+                    pad: ui.Insets.xy(12.0, 5.0)
+                })
+                let hint_st = scr_text_style(mut v, 11.0, ui.FACE_MEDIUM, ui.Color.srgb(255u8, 255u8, 255u8, 0.84))
+                v.row("xh-follow-hint", ui.Box { w: .Hug, h: .Hug, style: hint_pill_st }, |mut v| {
+                    v.text("txt", tr(lang, "crosshair.follow_hint"), hint_st)
+                })
+            }
+        })
+    })
+}
+
+priv fn draw_preset_icon_btn(
+    mut v: ui.View<CrosshairMsg>,
+    key: str,
+    icon_kind: IconKind,
+    ink: ui.Color,
+    p: Palette,
+    move msg: CrosshairMsg,
+) {
+    let btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.68))
+        hover_bg: .Some(ui.Color.over_srgb(ui.Color.from_rgb(0x14171Eu32, 1.0), ink, 0.30))
+        border: .Some(ui.Color.with_alpha(ink, 0.50))
+        border_w: 1.0
+        radius: 4.0
+    })
+    let _ = p
+    v.row(key, ui.Box { w: .Fixed { pt: 19.0 }, h: .Fixed { pt: 19.0 }, align: .Center, justify: .Center, style: btn_st }, |mut v| {
+        v.on_click(move msg)
+        draw_icon(mut v, "ic", icon_kind, 9.5, ink)
+    })
+}
+
+priv fn draw_presets_rail(
+    s: CrosshairState,
+    lang: Locale,
+    p: Palette,
+    mut v: ui.View<CrosshairMsg>,
+) {
+    let card_st = scr_card_style(mut v, p, 12.0, 10.0)
+    let h_st = scr_text_style(mut v, 12.5, ui.FACE_SEMIBOLD, p.text)
+    let muted_st = scr_text_style(mut v, 11.5, ui.FACE_REGULAR, p.text_muted)
+    let tile_name_st = scr_text_style(mut v, 10.0, ui.FACE_SEMIBOLD, ui.Color.srgb(255u8, 255u8, 255u8, 0.92))
+
+    v.col("presets-card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }, |mut v| {
+        v.row("phdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("pt", tr_1(lang, "crosshair.presets.title", "count", "${s.presets.presets.len()}"), h_st)
+            v.row("save-bar", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                if s.active_preset_id is .Some(_) {
+                    scr_btn(mut v, "desel", tr(lang, "crosshair.presets.deselect"), p, .Ghost, false, .ClearActivePreset)
+                }
+                scr_field(mut v, "pname", tr(lang, "crosshair.presets.placeholder"), s.preset_name_input, p, .Fixed { pt: 160.0 }, { move text => .SetPresetName { text } })
+                scr_btn(mut v, "save", tr(lang, "crosshair.presets.save"), p, .Selected, s.preset_name_input.trim().is_empty(), .SavePreset)
+            })
+        })
+        v.row("rail", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+            for pi in 0u64..s.presets.presets.len() {
+                let pr = s.presets.presets[pi]
+                let active = s.active_preset_id is .Some(id) && id == pr.id
+                let pcfg = pr.config
+                let tile_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.from_rgb(0x1B2029u32, 1.0))
+                    border: .Some(if active { p.accent } else { p.border_strong })
+                    border_w: if active { 2.0 } else { 1.0 }
+                    radius: 8.0
+                    clip_children: true
+                })
+                let scrim_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.72))
+                    pad: ui.Insets.xy(6.0, 3.0)
+                })
+                v.stack("pr-$pi", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 96.0 }, align: .Center, justify: .Center, style: tile_st }, |mut v| {
+                    v.stack("load", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 96.0 }, align: .Center, justify: .Center }, |mut v| {
+                        v.on_click(.LoadPreset { id: pr.id.clone() })
+                        v.canvas_static("cvs", ui.Size { w: 96.0, h: 96.0 }, |mut ctx| {
+                            xh_paint_reticle(mut ctx, pcfg, 1.3333334, 0.85, 0.0, 2.0, false)
+                        })
+                        v.row("nm-wrap", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Center }, |mut v| {
+                            v.row("nm-scrim", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Start, style: scrim_st }, |mut v| {
+                                v.text("nm", scr_utf8_truncate(pr.name, 14u64), tile_name_st)
+                            })
+                        })
+                    })
+                    v.row("pacts", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets.all(3.0) }, |mut v| {
+                        v.row("btns", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }, |mut v| {
+                            draw_preset_icon_btn(mut v, "ap", .Play, p.accent, p, .ApplyPreset { id: pr.id.clone() })
+                            draw_preset_icon_btn(mut v, "del", .Trash, p.danger, p, .DeletePreset { id: pr.id.clone() })
+                        })
+                    })
+                })
+            }
+            let can_save = !s.preset_name_input.trim().is_empty()
+            let add_st = v.style(ui.Style {
+                bg: .Some(ui.Color.over_srgb(p.surface, p.sunken, 0.55))
+                hover_bg: .Some(ui.Color.over_srgb(p.surface, p.accent, 0.10))
+                border: .Some(if can_save { p.accent } else { p.border_strong })
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets.all(8.0)
+            })
+            let add_fg = if can_save { p.accent } else { p.text_muted }
+            v.col("pr-add", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 96.0 }, gap: 6.0, align: .Center, justify: .Center, style: add_st }, |mut v| {
+                if can_save { v.on_click(.SavePreset) }
+                draw_icon(mut v, "ic", .Plus, 18.0, add_fg)
+                v.text("lbl", tr(lang, "crosshair.presets.save_current"), scr_text_style(mut v, 10.5, ui.FACE_MEDIUM, add_fg))
+            })
+            if s.presets.presets.is_empty() {
+                v.text("empty", tr(lang, "crosshair.presets.empty"), muted_st)
+            }
+        })
+    })
+}
+
+/// Draw the Crosshair Studio screen.
+pub fn draw_crosshair(
+    s: CrosshairState,
+    p: Palette,
+    lang: Locale,
+    mut v: ui.View<CrosshairMsg>,
+    textures: UiTextures = UiTextures {},
+) {
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.all(16.0) })
+    let origin_str = s.origin.label(lang)
+    let base_sub = if s.dirty {
+        tr_1(lang, "crosshair.unsaved", "origin", origin_str)
+    } else {
+        origin_str
+    }
+    let sub = if s.steam_account_label is .Some(acct) {
+        let acc_lbl = tr_1(lang, "crosshair.steam_account", "id", acct)
+        "$base_sub  ·  $acc_lbl"
+    } else {
+        base_sub
+    }
+
+    v.col("crosshair-root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: bg_st }, |mut v| {
+        scr_page_header(mut v, "hdr", tr(lang, "crosshair.title"), sub, p, |mut v| {
+            scr_btn(mut v, "pin", if s.pinned { tr(lang, "crosshair.pinned") } else { tr(lang, "crosshair.pin_window") }, p, if s.pinned { .Selected } else { .Ghost }, false, .TogglePinWindow)
+            scr_btn(mut v, "write", tr(lang, "crosshair.apply"), p, .Primary, false, .WriteToConfig)
+        })
+        if s.game_running {
+            callout_banner(mut v, "b-run", tr(lang, "crosshair.banner.running_title"), tr(lang, "crosshair.banner.running_body"), .Warn, p)
+        }
+        if s.themed_warning {
+            callout_banner(mut v, "b-thm", tr(lang, "crosshair.banner.themed_title"), tr(lang, "crosshair.banner.themed_body"), .Warn, p)
+        }
+        if s.hud_installed {
+            callout_banner(mut v, "b-hud", tr(lang, "crosshair.banner.hud_title"), tr(lang, "crosshair.banner.hud_body"), .Neutral, p)
+        }
+        if s.notice is .Some(msg) {
+            scr_notice(mut v, "notice", msg, p, 1u8)
+        }
+        v.row("xh-toolbar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.row("left-acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                scr_btn(mut v, "imp-game", tr(lang, "crosshair.import_game"), p, .Neutral, false, .ImportFromGame)
+                scr_btn(mut v, "cp-cmd", if s.copied_commands { tr(lang, "crosshair.copied") } else { tr(lang, "crosshair.copy_commands") }, p, .Neutral, false, .CopyCommands)
+                scr_btn(mut v, "ps-code", tr(lang, "crosshair.paste_code"), p, .Neutral, false, .PasteShareCode)
+                scr_btn(mut v, "cp-code", if s.copied_code { tr(lang, "crosshair.copied") } else { tr(lang, "crosshair.copy_code") }, p, .Neutral, false, .CopyShareCode)
+            })
+            scr_btn(mut v, "reset", tr(lang, "crosshair.reset"), p, .Ghost, false, .ResetDefaults)
+        })
+        v.scroll("xh-scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.col("xh-body", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+                v.row("workspace", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
+                    let cfg = s.config
+                    let scale = s.resolution.scale()
+                    let zoom = s.zoom
+                    let bd = s.backdrop
+                    let device_to_css = (STAGE_CAPTURE_H * zoom) / (1080.0 * scale)
+                    let (aim_dx, aim_dy): (f32, f32) = match s.aim {
+                        .Centered => (0.0, 0.0)
+                        .Pointer { dx, dy } => (dx, dy)
+                    }
+                    let stage_w: f32 = 760.0
+                    let stage_h: f32 = 428.0
+                    let cvs_st = v.style(ui.Style {
+                        bg: .Some(bd.color())
+                        border: .Some(p.border_strong)
+                        border_w: 1.0
+                        radius: 10.0
+                        clip_children: true
+                    })
+                    let bg_img: Option<ui.ImageId> = match bd {
+                        .Street => textures.crosshair_street
+                        .Sandbox => textures.crosshair_sandbox
+                        .Plain => .None
+                    }
+                    v.stack("xh-stage", ui.Box { w: .Fixed { pt: stage_w }, h: .Fixed { pt: stage_h }, align: .Center, justify: .Center, style: cvs_st }, |mut v| {
+                        if bg_img is .Some(img_id) {
+                            let bg_w = STAGE_CAPTURE_W * zoom
+                            let bg_h = STAGE_CAPTURE_H * zoom
+                            v.col("bg-wrap-y", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                                v.row("bg-wrap-x", ui.Box { w: .Fill, h: .Fixed { pt: bg_h }, align: .Center, justify: .Center }, |mut v| {
+                                    v.image("xh-bg", ui.Size { w: bg_w, h: bg_h }, img_id)
+                                })
+                            })
+                        }
+                        if textures.crosshair_reticle is .Some(ret_id) && textures.crosshair_reticle_size > 0.0 && (s.aim is .Centered) {
+                            let rsz = textures.crosshair_reticle_size
+                            v.col("ret-wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                                v.image("xh-ret-img", ui.Size { w: rsz, h: rsz }, ret_id)
+                            })
+                        } else {
+                            v.canvas_static("xh-canvas", ui.Size { w: stage_w, h: stage_h }, |mut ctx| {
+                                xh_paint_reticle(mut ctx, cfg, scale, device_to_css, aim_dx, aim_dy, bd is .Plain)
+                            })
+                        }
+                        draw_stage_overlay_pills(s, lang, p, textures, mut v)
+                    })
+                    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<CrosshairMsg> {
+                        match ev.kind {
+                            .Move => {
+                                let hw = ev.rect.w * 0.5
+                                let hh = ev.rect.h * 0.5
+                                let dx = std.num.clamp(ev.x, 0.0, ev.rect.w) - hw
+                                let dy = std.num.clamp(ev.y, 0.0, ev.rect.h) - hh
+                                .Send(.SetAim { dx, dy })
+                            }
+                            .Leave | .Cancel => .Send(.ClearAim)
+                            _ => .Pass
+                        }
+                    })
+
+                    let card_st = scr_card_style(mut v, p, 12.0, 12.0)
+                    v.col("controls-card", ui.Box { w: .Fixed { pt: 400.0 }, h: .Fixed { pt: stage_h }, gap: 10.0, style: card_st }, |mut v| {
+                        let ctabs: [str; 4] = [
+                            CrosshairControlTab.Lines.label(lang),
+                            CrosshairControlTab.Dot.label(lang),
+                            CrosshairControlTab.Color.label(lang),
+                            CrosshairControlTab.Game.label(lang),
+                        ]
+                        scr_tabs(mut v, "ctrl-tabs", ctabs, s.control_tab.index(), p, |idx| .SetControlTab { tab: CrosshairControlTab.from_index(idx) })
+                        scr_divider_h(mut v, "ctdiv", p)
+                        match s.control_tab {
+                            .Lines => draw_lines_tab(s.config, lang, p, mut v)
+                            .Dot => draw_dot_tab(s.config, lang, p, mut v)
+                            .Color => draw_hsv_color_picker(s, lang, p, mut v)
+                            .Game => draw_game_tab(s, lang, p, mut v)
+                        }
+                    })
+                })
+                draw_presets_rail(s, lang, p, mut v)
+            })
+        })
+    })
+}

@@ -1,0 +1,263 @@
+/// CompLock part URL construction, raw-DEFLATE chunk assembly via `shiv_platform.inflate_raw`,
+/// CRC-32 / SHA-256 verification, and reusable pak claiming under `InstallPermit`.
+namespace shiv_core
+
+/// GitHub mirror repository publishing verified CompLock packs and releases.
+pub const COMPLOCK_MIRROR_REPO: str = "baxter-society/complock"
+
+/// Hard cap on any single CompLock part, compressed or decompressed (512 MiB).
+pub const COMPLOCK_MAX_PART_BYTES: u64 = 536_870_912u64
+
+priv const VPK_MAGIC_0: u8 = 0x34u8
+priv const VPK_MAGIC_1: u8 = 0x12u8
+priv const VPK_MAGIC_2: u8 = 0xAAu8
+priv const VPK_MAGIC_3: u8 = 0x55u8
+
+/// Resolve a part URL against `COMPLOCK_MIRROR_REPO`'s latest GitHub release.
+pub fn complock_part_url(url: str) -> Option<str> {
+    complock_part_url_for_tag(url, .None)
+}
+
+/// Resolve a part URL against a specific release tag (or latest when `.None`).
+/// Passes through `https://` and loopback `http://` URLs; rejects everything else.
+pub fn complock_part_url_for_tag(url: str, release_tag: Option<str>) -> Option<str> {
+    if url.is_empty() || url.contains("\\") {
+        return .None
+    }
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 { return .None }
+    }
+    if url.starts_with("https://") || complock_is_loopback_http(url) {
+        return .Some(url.clone())
+    }
+    if !url.starts_with("/dl/pack/") { return .None }
+    let name = url[9u64..url.len()].clone()
+    if name.is_empty() || name.contains("/") || name == "." || name == ".." {
+        return .None
+    }
+    match path_ext(name) {
+        .Some(ext) => if !eq_ascii_ci(ext.clone(), "z") { return .None }
+        .None => return .None
+    }
+    match release_tag {
+        .Some(tag) => {
+            if is_safe_release_tag(tag) {
+                .Some("https://github.com/$COMPLOCK_MIRROR_REPO/releases/download/$tag/$name")
+            } else {
+                .Some("https://github.com/$COMPLOCK_MIRROR_REPO/releases/latest/download/$name")
+            }
+        }
+        .None => .Some("https://github.com/$COMPLOCK_MIRROR_REPO/releases/latest/download/$name")
+    }
+}
+
+priv fn complock_is_loopback_http(url: str) -> bool {
+    if !url.starts_with("http://") { return false }
+    let rest = url[7u64..url.len()]
+    let authority: str = match (try rest.find("/")) {
+        .Ok(slash) => rest[0u64..slash].clone()
+        .Err(_) => rest.clone()
+    }
+    if authority.contains("@") { return false }
+    let host: str = if authority.starts_with("[") {
+        let inner = authority[1u64..authority.len()]
+        match (try inner.find("]")) {
+            .Ok(close) => inner[0u64..close].clone()
+            .Err(_) => ""
+        }
+    } else {
+        match (try authority.find(":")) {
+            .Ok(colon) => authority[0u64..colon].clone()
+            .Err(_) => authority.clone()
+        }
+    }
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+/// Inflate a raw-DEFLATE (`wbits = -15`) stream via `shiv_platform.inflate_raw`,
+/// bounded by `max_out` bytes; `max_out` must be in `1..=COMPLOCK_MAX_PART_BYTES`.
+/// Validate that an inflate/part byte bound is within `1..=COMPLOCK_MAX_PART_BYTES`.
+pub fn complock_validate_inflate_bound(max_out: u64) -> () fails { FsError } {
+    if max_out == 0u64 || max_out > COMPLOCK_MAX_PART_BYTES {
+        fail .InvalidInput {
+            path: "deflate-stream"
+            detail: "inflate bound $max_out outside 1..=$COMPLOCK_MAX_PART_BYTES"
+        }
+    }
+}
+
+pub fn complock_inflate(
+    stream: [u8],
+    max_out: u64,
+) -> Vec<u8> needs { shiv_platform.PlatformSys } fails { FsError } {
+    complock_validate_inflate_bound(max_out)?
+    shiv_platform.inflate_raw(stream, max_out) catch {
+        e => fail .InvalidInput { path: "deflate-stream", detail: std.text.show(e) },
+    }
+}
+
+/// IEEE CRC-32 of `bytes`.
+pub fn complock_crc32(bytes: [u8]) -> u32 {
+    std.hash.crc32(bytes)
+}
+
+/// IEEE CRC-32 of the regular non-symlink file at `path` (at most `COMPLOCK_MAX_PART_BYTES`).
+pub fn complock_crc32_file(path: str) -> u32 needs { std.sys.Fs } fails { FsError } {
+    let bytes = read_regular_bytes_limited(path, COMPLOCK_MAX_PART_BYTES)?
+    std.hash.crc32(bytes.view_of())
+}
+
+priv fn is_sha_prefix_10(hex: str) -> bool {
+    if hex.len() != 10u64 { return false }
+    for i in 0u64..10u64 {
+        let b = hex.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Extract the 10-hex SHA-256 prefix from `name.<10 hex>[.<digits>].z`.
+priv fn url_sha_prefix(url: str) -> Option<str> {
+    if !url.ends_with(".z") { return .None }
+    let stem = url[0u64..(url.len() - 2u64)]
+    let dot_pos: u64 = 0u64
+    let found = false
+    for i in 0u64..stem.len() {
+        if stem.byte(i) == 46u8 {
+            dot_pos = i
+            found = true
+        }
+    }
+    if !found { return .None }
+    let tail = stem[(dot_pos + 1u64)..stem.len()]
+    if is_sha_prefix_10(tail) {
+        return .Some(tail.clone())
+    }
+    if !is_all_ascii_digits(tail) { return .None }
+    let body = stem[0u64..dot_pos]
+    let dot2: u64 = 0u64
+    let found2 = false
+    for i in 0u64..body.len() {
+        if body.byte(i) == 46u8 {
+            dot2 = i
+            found2 = true
+        }
+    }
+    if !found2 { return .None }
+    let hex_part = body[(dot2 + 1u64)..body.len()]
+    if is_sha_prefix_10(hex_part) {
+        .Some(hex_part.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn has_vpk_signature(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64
+        && bytes[0u64] == VPK_MAGIC_0
+        && bytes[1u64] == VPK_MAGIC_1
+        && bytes[2u64] == VPK_MAGIC_2
+        && bytes[3u64] == VPK_MAGIC_3
+}
+
+priv fn validate_unpack_spec(dest: str, size: u64, csize: u64, expected_sha256: Option<str>) -> () fails { FsError } {
+    if size == 0u64 || size > COMPLOCK_MAX_PART_BYTES {
+        fail .InvalidInput {
+            path: dest.clone()
+            detail: "declared part size $size outside 1..=$COMPLOCK_MAX_PART_BYTES"
+        }
+    }
+    if csize == 0u64 || csize > COMPLOCK_MAX_PART_BYTES {
+        fail .InvalidInput {
+            path: dest.clone()
+            detail: "declared compressed size $csize outside 1..=$COMPLOCK_MAX_PART_BYTES"
+        }
+    }
+    if expected_sha256 is .Some(raw_sha) {
+        if !is_sha256_hex(raw_sha) {
+            fail .InvalidInput {
+                path: dest.clone()
+                detail: "invalid declared SHA-256 for part: $raw_sha"
+            }
+        }
+    }
+}
+
+priv fn read_compressed_pieces(pieces: [str], dest: str, csize: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { FsError } {
+    let total_compressed: u64 = 0u64
+    let piece_buf = std.bytes.Bytes.new()
+    for i in 0u64..pieces.len() {
+        let p = pieces[i]
+        let st = std.sys.Fs.stat(p) catch { e => fail fs_err_from_io(p, e) }
+        if st.len > csize || total_compressed > csize - st.len {
+            fail .InvalidInput {
+                path: dest.clone()
+                detail: "compressed part exceeds declared $csize bytes"
+            }
+        }
+        total_compressed += st.len
+        let data = read_regular_bytes_limited(p, st.len)?
+        piece_buf.push_bytes(data.view_of())
+    }
+    if total_compressed != csize {
+        fail .InvalidInput {
+            path: dest.clone()
+            detail: "compressed part is $total_compressed bytes, declared $csize"
+        }
+    }
+    piece_buf
+}
+
+priv fn fail_unpack_and_remove(dest: str, detail: str) -> () needs { std.sys.Fs } fails { FsError } {
+    let _ = remove_file_quiet(dest)
+    fail .InvalidInput { path: dest.clone(), detail: detail.clone() }
+}
+
+priv fn verify_unpacked_sha(dest: str, out: [u8], url: str, expected_sha256: Option<str>) -> () needs { std.sys.Fs } fails { FsError } {
+    let want_prefix = url_sha_prefix(url)
+    if expected_sha256.is_none() && want_prefix.is_none() { return () }
+    let hex = shiv_api.sha256_hex(out)
+    if expected_sha256 is .Some(exp) {
+        if !eq_ascii_ci(hex, exp) {
+            fail_unpack_and_remove(dest, "part SHA-256 ($hex) does not match declared SHA-256")?
+        }
+    }
+    if want_prefix is .Some(pref) {
+        if !hex.starts_with(pref) {
+            fail_unpack_and_remove(dest, "part SHA-256 does not start with $pref")?
+        }
+    }
+}
+
+/// Unpack a CompLock pak's downloaded piece files into `dest`, verifying:
+/// compressed total length (`csize`), raw-DEFLATE inflate bound (`size`), VPK signature,
+/// exact uncompressed length (`size`), IEEE CRC-32 (`crc_wanted`), optional full SHA-256
+/// (`expected_sha256`), and optional 10-hex SHA-256 prefix in `url`.
+/// On failure any partial `dest` is removed.
+pub fn complock_unpack_pak(
+    pieces: [str],
+    dest: str,
+    crc_wanted: u32,
+    size: u64,
+    csize: u64,
+    url: str,
+    expected_sha256: Option<str>,
+) -> () needs { shiv_platform.PlatformSys, std.sys.Fs } fails { FsError } {
+    validate_unpack_spec(dest, size, csize, expected_sha256)?
+    let piece_buf = read_compressed_pieces(pieces, dest, csize)?
+    let out = complock_inflate(piece_buf.view_of(), size)?
+    if !has_vpk_signature(out.view_of()) {
+        fail_unpack_and_remove(dest, "decompressed part is not a VPK")?
+    }
+    if out.len() != size {
+        fail_unpack_and_remove(dest, "part decompressed to ${out.len()} bytes, declared $size")?
+    }
+    let got_crc = std.hash.crc32(out.view_of())
+    if got_crc != crc_wanted {
+        fail_unpack_and_remove(dest, "part CRC mismatch: got $got_crc, declared $crc_wanted")?
+    }
+    verify_unpacked_sha(dest, out.view_of(), url, expected_sha256)?
+    write_atomic(dest, out.view_of())?
+}

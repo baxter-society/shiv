@@ -1,0 +1,168 @@
+/// Animation mask rebasing and reference-pose compatibility checks for rig migrations.
+namespace shiv_repair
+
+priv const POSE_POSITION_EPSILON: f64 = 0.001
+priv const POSE_SCALE_EPSILON: f64 = 0.001
+priv const POSE_ROTATION_EPSILON_RAD: f64 = 0.0002
+
+/// Measured difference between two 8-float bone poses `(px, py, pz, scale, qx, qy, qz, qw)`.
+@derive(Copy, Eq, Show)
+pub struct PoseDelta {
+    pub position: f64
+    pub scale: f64
+    pub rotation: f64
+}
+
+priv fn pose_numbers_8(pose: source2.Kv3Value) -> Option<Vec<f64>> {
+    let .Array(items) = pose else { return .None }
+    if items.len() != 8u64 { return .None }
+    let out: Vec<f64> = []
+    for i in 0u64..8u64 {
+        let .Some(x) = items[i].as_f64() else { return .None }
+        if x != x { return .None }
+        out.push(x)
+    }
+    .Some(out)
+}
+
+priv fn f64_abs(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn f64_sqrt_approx(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = if x > 1.0 { x } else { 1.0 }
+    for _ in 0u64..24u64 {
+        g = 0.5 * (g + x / g)
+    }
+    g
+}
+
+/// Compute position, scale, and quaternion-angle delta between two 8-float bone poses.
+pub fn compute_pose_delta(old_pose: source2.Kv3Value, cur_pose: source2.Kv3Value) -> Option<PoseDelta> {
+    let a = pose_numbers_8(old_pose)?
+    let b = pose_numbers_8(cur_pose)?
+    let qa_len = f64_sqrt_approx(a[4u64] * a[4u64] + a[5u64] * a[5u64] + a[6u64] * a[6u64] + a[7u64] * a[7u64])
+    let qb_len = f64_sqrt_approx(b[4u64] * b[4u64] + b[5u64] * b[5u64] + b[6u64] * b[6u64] + b[7u64] * b[7u64])
+    if f64_abs(qa_len - 1.0) > 0.001 || f64_abs(qb_len - 1.0) > 0.001 {
+        return .None
+    }
+    let dot = a[4u64] * b[4u64] + a[5u64] * b[5u64] + a[6u64] * b[6u64] + a[7u64] * b[7u64]
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+    let qdx = a[4u64] / qa_len - sign * b[4u64] / qb_len
+    let qdy = a[5u64] / qa_len - sign * b[5u64] / qb_len
+    let qdz = a[6u64] / qa_len - sign * b[6u64] / qb_len
+    let qdw = a[7u64] / qa_len - sign * b[7u64] / qb_len
+    let qdist = f64_sqrt_approx(qdx * qdx + qdy * qdy + qdz * qdz + qdw * qdw)
+    // Small-angle chord approximation: 2 * dist is accurate to < 1e-6 near epsilon.
+    let rot_rad = 2.0 * qdist
+    let px = a[0u64] - b[0u64]
+    let py = a[1u64] - b[1u64]
+    let pz = a[2u64] - b[2u64]
+    .Some(PoseDelta {
+        position: f64_sqrt_approx(px * px + py * py + pz * pz)
+        scale: f64_abs(a[3u64] - b[3u64])
+        rotation: rot_rad
+    })
+}
+
+/// True when two rig bone poses at `(old_index, current_index)` agree within tolerance.
+pub fn animation_poses_compatible(
+    old_rig: source2.Kv3Value,
+    cur_rig: source2.Kv3Value,
+    old_index: u64,
+    cur_index: u64,
+) -> bool {
+    let .Some(.Array(old_bones)) = old_rig.get_cloned("m_boneIDs") else { return false }
+    let .Some(.Array(cur_bones)) = cur_rig.get_cloned("m_boneIDs") else { return false }
+    let .Some(.Array(old_local)) = old_rig.get_cloned("m_parentSpaceReferencePose") else { return false }
+    let .Some(.Array(cur_local)) = cur_rig.get_cloned("m_parentSpaceReferencePose") else { return false }
+    if old_local.len() != old_bones.len() || cur_local.len() != cur_bones.len() {
+        return false
+    }
+    if old_index >= old_local.len() || cur_index >= cur_local.len() {
+        return false
+    }
+    let .Some(local_d) = compute_pose_delta(old_local[old_index], cur_local[cur_index]) else {
+        return false
+    }
+    if local_d.position > POSE_POSITION_EPSILON
+        || local_d.scale > POSE_SCALE_EPSILON
+        || local_d.rotation > POSE_ROTATION_EPSILON_RAD
+    {
+        return false
+    }
+    true
+}
+
+priv fn rig_bone_name_set(rig: source2.Kv3Value) -> Option<Set<str>> {
+    let .Some(.Array(bones)) = rig.get_cloned("m_boneIDs") else { return .None }
+    let out: Set<str> = Set.new()
+    for i in 0u64..bones.len() {
+        let .Some(name) = bones[i].as_str() else { return .None }
+        let _ = out.insert(name)
+    }
+    .Some(out)
+}
+
+/// Rebase `m_maskDefinitions` from `old_rig` onto `cur_rig`, preserving compatible mask
+/// entries and dropping obsolete bone weights absent from `cur_rig`.
+pub fn rebase_animation_masks(
+    old_rig: source2.Kv3Value,
+    cur_rig: source2.Kv3Value,
+) -> Option<Vec<source2.Kv3Value>> {
+    let _old_bones = rig_bone_name_set(old_rig)?
+    let cur_bones = rig_bone_name_set(cur_rig)?
+    let .Some(.Array(old_masks)) = old_rig.get_cloned("m_maskDefinitions") else { return .None }
+    let .Some(.Array(cur_masks)) = cur_rig.get_cloned("m_maskDefinitions") else { return .None }
+
+    let old_by_id: Map<str, u64> = Map.new()
+    for i in 0u64..old_masks.len() {
+        let .Some(id_v) = old_masks[i].get_cloned("m_ID") else { return .None }
+        let .Some(id) = id_v.as_str() else { return .None }
+        let key = shiv_core.ascii_lower(id)
+        if old_by_id.contains(key) { return .None }
+        old_by_id.insert(key, i)
+    }
+
+    let out: Vec<source2.Kv3Value> = []
+    for i in 0u64..cur_masks.len() {
+        let cur_m = cur_masks[i]
+        let .Some(id_v) = cur_m.get_cloned("m_ID") else { return .None }
+        let .Some(id) = id_v.as_str() else { return .None }
+        let key = shiv_core.ascii_lower(id)
+        match old_by_id.lookup(key) {
+            .None => out.push(cur_m.clone())
+            .Some(oi) => {
+                let src = old_masks[oi]
+                let .Some(.Array(src_sec)) = src.get_cloned("m_secondaryWeightLists") else { return .None }
+                let .Some(.Array(cur_sec)) = cur_m.get_cloned("m_secondaryWeightLists") else { return .None }
+                if !src_sec.is_empty() || !cur_sec.is_empty() { return .None }
+                let .Some(src_pw) = src.get_cloned("m_primaryWeightList") else { return .None }
+                let .Some(.Array(s_ids)) = src_pw.get_cloned("m_boneIDs") else { return .None }
+                let .Some(.Array(s_wts)) = src_pw.get_cloned("m_weights") else { return .None }
+                if s_ids.len() != s_wts.len() { return .None }
+                let kept_ids: Vec<source2.Kv3Value> = []
+                let kept_wts: Vec<source2.Kv3Value> = []
+                for j in 0u64..s_ids.len() {
+                    if s_ids[j].as_str() is .Some(bname) {
+                        if cur_bones.contains(bname) {
+                            kept_ids.push(.String(bname))
+                            kept_wts.push(s_wts[j].clone())
+                        }
+                    }
+                }
+                let updated_pw = source2.Kv3Value.Object([
+                    source2.Kv3Pair { key: "m_boneIDs", value: .Array(kept_ids) },
+                    source2.Kv3Pair { key: "m_weights", value: .Array(kept_wts) },
+                ])
+                out.push(source2.Kv3Value.Object([
+                    source2.Kv3Pair { key: "m_ID", value: .String(id) },
+                    source2.Kv3Pair { key: "m_primaryWeightList", value: updated_pw },
+                    source2.Kv3Pair { key: "m_secondaryWeightLists", value: .Array([]) },
+                ]))
+            }
+        }
+    }
+    .Some(out)
+}

@@ -1,0 +1,243 @@
+namespace source2
+
+priv const PACK_VPK_SIGNATURE: u32 = 0x55AA1234u32
+priv const PACK_VPK_VERSION: u32 = 2u32
+priv const PACK_INLINE_ARCHIVE_INDEX: u16 = 0x7FFFu16
+priv const PACK_ENTRY_TERMINATOR: u16 = 0xFFFFu16
+
+priv struct PackedEntry {
+    pub filename: str
+    pub crc32: u32
+    pub offset: u32
+    pub length: u32
+}
+
+priv struct PackDirBucket {
+    pub path: str
+    pub entries: Vec<PackedEntry>
+}
+
+priv struct PackExtBucket {
+    pub ext: str
+    pub dirs: Vec<PackDirBucket>
+}
+
+priv fn pack_write_cstr(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out.push(0u8)
+}
+
+priv fn pack_safe_relative(rel: str) -> Option<str> {
+    if rel.is_empty() { return .None }
+    let norm: str = replace_backslashes(rel)
+    if norm.starts_with("/") { return .None }
+    let parts: Vec<str> = norm.split("/")
+    let clean: Vec<str> = []
+    for i in 0..parts.len() {
+        let p: str = parts[i]
+        if p.is_empty() || p == "." { continue }
+        if p == ".." || p.contains(":") { return .None }
+        clean.push(p.clone())
+    }
+    if clean.is_empty() { return .None }
+    .Some(std.text.join(clean, "/"))
+}
+
+priv fn pack_collect_files(root: str, dir: str, rel_prefix: str, mut files: Vec<str>) needs { std.sys.Fs } fails { VpkManagerError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail .Io("failed to list directory: $dir")
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(entries.len())
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+    for i in 0..names.len() {
+        let name: str = names[i]
+        let full: str = std.path.join(dir, name)
+        let rel: str = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        let st: std.sys.Stat = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => fail .Io("failed to stat: $full")
+        }
+        match st.kind {
+            .Dir => pack_collect_files(root, full, rel, mut files)?,
+            .File => {
+                if pack_safe_relative(rel) is .Some(safe) {
+                    files.push(safe)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn pack_split_entry_path(relative: str) -> (str, str, str) fails { VpkManagerError } {
+    let norm: str = replace_backslashes(relative)
+    let slash_pos: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == 47u8 { slash_pos = .Some(i) }
+    }
+    let (dir_part, base_name) = match slash_pos {
+        .Some(pos) => (ascii_lower(norm[0..pos].clone()), norm[pos + 1u64..norm.len()].clone()),
+        .None => (" ", norm),
+    }
+    let dot_pos: Option<u64> = .None
+    for i in 0..base_name.len() {
+        if base_name.byte(i) == 46u8 { dot_pos = .Some(i) }
+    }
+    let .Some(dot) = dot_pos else {
+        fail .Vpk("packed file has no extension: $relative")
+    }
+    if dot == 0u64 || dot + 1u64 >= base_name.len() {
+        fail .Vpk("packed file has no valid extension: $relative")
+    }
+    let stem: str = ascii_lower(base_name[0..dot].clone())
+    let ext: str = ascii_lower(base_name[dot + 1u64..base_name.len()].clone())
+    (ext, dir_part, stem)
+}
+
+priv fn pack_insert_entry(mut exts: Vec<PackExtBucket>, ext: str, dir_path: str, move entry: PackedEntry) {
+    for i in 0..exts.len() {
+        if exts[i].ext == ext {
+            for j in 0..exts[i].dirs.len() {
+                if exts[i].dirs[j].path == dir_path {
+                    exts[i].dirs[j].entries.push(move entry)
+                    return
+                }
+            }
+            let es: Vec<PackedEntry> = []
+            es.push(move entry)
+            exts[i].dirs.push(PackDirBucket { path: dir_path.clone(), entries: move es })
+            return
+        }
+    }
+    let es: Vec<PackedEntry> = []
+    es.push(move entry)
+    let ds: Vec<PackDirBucket> = []
+    ds.push(PackDirBucket { path: dir_path.clone(), entries: move es })
+    exts.push(PackExtBucket { ext: ext.clone(), dirs: move ds })
+}
+
+priv fn pack_sort_buckets(mut exts: Vec<PackExtBucket>) {
+    exts.sort_by { a, b =>
+        if a.ext < b.ext { .Less } else if a.ext > b.ext { .Greater } else { .Equal }
+    }
+    for i in 0..exts.len() {
+        exts[i].dirs.sort_by { a, b =>
+            if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+        }
+        for j in 0..exts[i].dirs.len() {
+            exts[i].dirs[j].entries.sort_by { a, b =>
+                if a.filename < b.filename { .Less } else if a.filename > b.filename { .Greater } else { .Equal }
+            }
+        }
+    }
+}
+
+priv fn pack_build_directory_tree(mut exts: Vec<PackExtBucket>) -> Vec<u8> {
+    pack_sort_buckets(mut exts)
+    let out: Vec<u8> = []
+    for i in 0..exts.len() {
+        pack_write_cstr(mut out, exts[i].ext)
+        for j in 0..exts[i].dirs.len() {
+            pack_write_cstr(mut out, exts[i].dirs[j].path)
+            for k in 0..exts[i].dirs[j].entries.len() {
+                let e: PackedEntry = exts[i].dirs[j].entries[k]
+                pack_write_cstr(mut out, e.filename)
+                push_u32_le(mut out, e.crc32)
+                push_u16_le(mut out, 0u16)
+                push_u16_le(mut out, PACK_INLINE_ARCHIVE_INDEX)
+                push_u32_le(mut out, e.offset)
+                push_u32_le(mut out, e.length)
+                push_u16_le(mut out, PACK_ENTRY_TERMINATOR)
+            }
+            out.push(0u8)
+        }
+        out.push(0u8)
+    }
+    out.push(0u8)
+    out
+}
+
+/// Pack all regular files under `source_dir` into a self-contained VPK v2 archive at `output_path`
+/// (inline archive index `0x7fff`). Returns the number of packed files.
+pub fn pack_directory(source_dir: str, output_path: str) -> u64 needs { std.sys.Fs } fails { VpkManagerError } {
+    let dir_stat: std.sys.Stat = std.sys.Fs.stat(source_dir) catch {
+        std.sys.IoError { .. } => fail .Vpk("source directory does not exist: $source_dir")
+    }
+    if !(dir_stat.kind is .Dir) {
+        fail .Vpk("source directory does not exist: $source_dir")
+    }
+    let norm_src: str = std.path.normalize(source_dir)
+    let norm_out: str = std.path.normalize(output_path)
+    if norm_out == norm_src || norm_out.starts_with("$norm_src/") {
+        fail .Vpk("output VPK cannot be written inside the packed files directory")
+    }
+
+    let files: Vec<str> = []
+    pack_collect_files(source_dir, source_dir, "", mut files)?
+    if files.is_empty() {
+        fail .Vpk("workspace has no files to pack")
+    }
+    let file_count: u64 = files.len()
+
+    let exts: Vec<PackExtBucket> = []
+    let data_section: Vec<u8> = []
+    for i in 0..files.len() {
+        let rel: str = files[i]
+        let src_path: str = std.path.join(source_dir, rel)
+        let bytes: Vec<u8> = std.sys.Fs.read(src_path) catch {
+            std.sys.IoError { .. } => fail .Io("failed to read file: $src_path")
+        }
+        if bytes.len() > 0xFFFFFFFFu64 {
+            fail .Vpk("packed file is too large for VPK: $rel")
+        }
+        let offset: u64 = data_section.len()
+        if offset > 0xFFFFFFFFu64 || bytes.len() > 0xFFFFFFFFu64 - offset {
+            fail .Vpk("VPK data section is too large")
+        }
+        let crc: u32 = std.hash.crc32(bytes.view_of())
+        let (ext, dir_path, stem) = pack_split_entry_path(rel)?
+        pack_insert_entry(mut exts, ext, dir_path, PackedEntry {
+            filename: stem,
+            crc32: crc,
+            offset: offset.to_u32(),
+            length: bytes.len().to_u32(),
+        })
+        append_bytes(mut data_section, bytes.view_of())
+    }
+
+    let tree: Vec<u8> = pack_build_directory_tree(mut exts)
+    if tree.len() > 0xFFFFFFFFu64 {
+        fail .Vpk("VPK tree is too large")
+    }
+    if data_section.len() > 0xFFFFFFFFu64 {
+        fail .Vpk("VPK data section is too large")
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(28u64 + tree.len() + data_section.len())
+    push_u32_le(mut out, PACK_VPK_SIGNATURE)
+    push_u32_le(mut out, PACK_VPK_VERSION)
+    push_u32_le(mut out, tree.len().to_u32())
+    push_u32_le(mut out, data_section.len().to_u32())
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    append_bytes(mut out, tree.view_of())
+    append_bytes(mut out, data_section.view_of())
+
+    let parent: Option<str> = (try { std.path.parent(output_path)? }).ok()
+    if parent is .Some(p) {
+        if !p.is_empty() {
+            std.sys.Fs.make_dir_all(p) catch {
+                std.sys.IoError { .. } => fail .Io("failed to create output directory: $p")
+            }
+        }
+    }
+    std.sys.Fs.write_atomic(output_path, out.view_of()) catch {
+        std.sys.IoError { .. } => fail .Io("failed to write VPK: $output_path")
+    }
+    file_count
+}

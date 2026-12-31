@@ -1,0 +1,155 @@
+/// Phase 4 permanent visual & structural screen-audit tests covering all 44 scenes,
+/// i18n resolution, column counts, defaults, sidebar/badge parity, sRGB blending, and CTA contrast.
+namespace shiv_ui
+
+priv fn is_raw_i18n_key(s: str) -> bool {
+    let prefixes: [str; 9] = [
+        "browse.", "installed.", "complock.", "crosshair.",
+        "performance.", "repair.", "profiles.", "activity.", "settings.",
+    ]
+    for i in 0u64..prefixes.len() {
+        if s.starts_with(prefixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_active_transfers(queue: [QueueItem]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..queue.len() {
+        match queue[i].status {
+            .Queued | .Running | .Extracting => n += 1u64
+            .Done | .Failed | .Cancelled => {}
+        }
+    }
+    n
+}
+
+priv fn count_shareable_mods(card: ProfileCard) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..card.mods.len() {
+        if card.mods[i].enabled && !card.mods[i].source_name.is_empty() {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "all 44 showcase scenes resolve and step at 1440x810 with zero hard layout violations" {
+    let names = all_scene_names()
+    assert names.len() == 44u64
+    let sh = ui.FakeShell {}
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let spec_opt = resolve_scene(name, .None, .None)
+        assert spec_opt is .Some(_)
+        let sc = ui.Scene.open<ShellMsg>(512u64, 1440.0, 810.0)
+        let s = state_for_scene(.Some(name.clone()), 1440.0, 810.0)
+        let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_shell)
+        let findings = ui.lint_layout(sc, ui.LayoutLintConfig {})
+        let bad: u64 = 0u64
+        for j in 0u64..findings.len() {
+            match findings[j].rule {
+                .CanvasOverflow | .TextBelow6pt | .ViewportRead => bad += 1u64
+                _ => {}
+            }
+        }
+        assert bad == 0u64
+    }
+}
+
+test "core screen labels resolve in English with zero raw i18n keys" {
+    let keys: [str; 22] = [
+        "browse.title", "installed.title",
+        "installed.edit", "installed.adopt",
+        "complock.title", "crosshair.title", "performance.comment_out",
+        "repair.title", "profiles.title", "profiles.vault_disk",
+        "activity.title", "settings.title", "common.open_repair", "common.dismiss",
+        "installed.filter.all", "installed.filter.enabled", "installed.filter.disabled",
+        "installed.reorder.button", "installed.conflicts.scan", "installed.open_addons_folder",
+        "installed.install_mod", "installed.search_placeholder",
+    ]
+    for i in 0u64..keys.len() {
+        let resolved = tr(.En, keys[i])
+        assert !resolved.is_empty()
+        assert resolved != keys[i]
+        assert !is_raw_i18n_key(resolved)
+    }
+    let plural_keys: [str; 2] = ["installed.update_all_count", "installed.repair_available_title"]
+    for i in 0u64..plural_keys.len() {
+        let r1 = tr_plural(.En, plural_keys[i], 1u64)
+        let r3 = tr_plural(.En, plural_keys[i], 3u64)
+        assert !r1.is_empty() && r1 != plural_keys[i] && !is_raw_i18n_key(r1)
+        assert !r3.is_empty() && r3 != plural_keys[i] && !is_raw_i18n_key(r3)
+    }
+}
+
+test "browse 4-column grid and installed Grid default with sample cover art" {
+    assert browse_grid_columns(1220.0) == 4u64
+    let fresh = installed_new()
+    assert fresh.view_mode is .Grid
+
+    let s = state_for_scene(.Some("installed"), 1440.0, 810.0)
+    assert s.installed.view_mode is .Grid
+    assert s.installed.entries.len() == 6u64
+    for i in 0u64..s.installed.entries.len() {
+        let u = s.installed.entries[i].thumb_url
+        assert u is .Some(_)
+    }
+}
+
+test "complock-compare opens compare drawer and profiles-share opens on Default with shareable mods" {
+    let cl = state_for_scene(.Some("complock-compare"), 1440.0, 810.0)
+    assert cl.complock.compare_mode
+
+    let ps = state_for_scene(.Some("profiles-share"), 1440.0, 810.0)
+    assert ps.profiles.modal is .ShareUnified { id, .. } && id == "default"
+    assert ps.profiles.profiles.len() >= 1u64
+    let def_card = ps.profiles.profiles[0u64]
+    assert def_card.id == "default"
+    assert def_card.mods.len() == 3u64
+    assert def_card.mod_count == 3u32
+    assert count_shareable_mods(def_card) >= 1u64
+    assert ps.profiles.vault_bytes > 0u64
+}
+
+test "active profile mod count and activity transfer badge match sample state" {
+    let s = state_for_scene(.Some("activity"), 1440.0, 810.0)
+    let active_mods: u32 = 0u32
+    let saw_active = false
+    for i in 0u64..s.profiles.profiles.len() {
+        if s.profiles.profiles[i].active {
+            active_mods = s.profiles.profiles[i].mod_count
+            saw_active = true
+        }
+    }
+    assert saw_active
+    assert active_mods == 3u32
+
+    let active_tx = count_active_transfers(s.activity.queue.view_of())
+    assert active_tx == 1u64
+}
+
+test "soft_over blends in sRGB distinctly from raw linear alpha wash-out" {
+    let dark = resolve_palette_static(.BrassNoir, true)
+    let light = resolve_palette_static(.BrassNoir, false)
+
+    let d_soft = soft_over(dark.surface, dark.accent, 0.14)
+    let d_exact = ui.Color.over_srgb(dark.surface, dark.accent, 0.14)
+    assert d_soft == d_exact
+    assert luminance(d_soft) > luminance(dark.surface)
+    assert luminance(d_soft) < luminance(dark.accent)
+
+    let l_soft = soft_over(light.surface, light.accent, 0.14)
+    let l_exact = ui.Color.over_srgb(light.surface, light.accent, 0.14)
+    assert l_soft == l_exact
+    assert luminance(l_soft) < luminance(light.surface)
+    assert luminance(l_soft) > luminance(light.accent)
+
+    // Verify parchment-white dark / charcoal light primary CTA diverges cleanly from brass Launch accent.
+    let dark_cta = ui.Color.from_rgb(0xECEAE4u32, 1.0)
+    let light_cta = ui.Color.from_rgb(0x161614u32, 1.0)
+    assert luminance(dark_cta) > luminance(dark.accent)
+    assert luminance(light_cta) < luminance(light.accent)
+}

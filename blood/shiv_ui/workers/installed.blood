@@ -1,0 +1,780 @@
+/// Installed mods, bulk actions, load-order reorder, conflicts, editing, linking, and reveal handlers.
+namespace shiv_ui
+
+priv fn installed_source_display(raw: Option<str>, managed: bool, is_complock: bool) -> str {
+    if is_complock { return "CompLock" }
+    match raw {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                if managed { "Local" } else { "Unmanaged" }
+            } else {
+                match shiv_core.ascii_lower(trimmed) {
+                    "gamebanana" => "GameBanana"
+                    "complock" => "CompLock"
+                    "registry" => "Registry"
+                    "local" => "Local"
+                    _ => trimmed.clone()
+                }
+            }
+        }
+        .None => if managed { "Local" } else { "Unmanaged" }
+    }
+}
+
+priv fn installed_shard_of_path(path: str) -> u32 {
+    let .Some(parent) = shiv_core.path_parent(path) else { return 1u32 }
+    let dir_name = shiv_core.path_basename(parent)
+    if !dir_name.starts_with("addons") || dir_name.len() <= 6u64 { return 1u32 }
+    let suffix = dir_name[6u64..dir_name.len()]
+    let parsed_opt: Option<u64> = try std.num.parse_u64(suffix)
+    match parsed_opt {
+        .Some(n) if n >= 2u64 && n <= 10u64 => n.to_u32()
+        _ => 1u32
+    }
+}
+
+priv fn strip_complock_prefix(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 8u64 && std.text.eq_ignore_ascii_case(t[0u64..8u64], "complock") {
+        t[8u64..t.len()].trim()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn wk_first_site_poster(choices: [shiv_core.Choice]) -> Option<str> {
+    for i in 0u64..choices.len() {
+        let .Some(p) = choices[i].poster else { continue }
+        if shiv_core.complock_site_url(p) is .Some(u) {
+            return .Some(u)
+        }
+    }
+    .None
+}
+
+priv fn wk_hud_thumb_url(pack: shiv_core.PackLoad) -> Option<str> {
+    let .Some(hud) = pack.data.hud else { return .None }
+    for i in 0u64..hud.shots.len() {
+        if shiv_core.complock_site_url(hud.shots[i].src) is .Some(u) {
+            return .Some(u)
+        }
+    }
+    wk_first_site_poster(hud.choices.view_of())
+}
+
+priv fn wk_find_complock_option(
+    pack: shiv_core.PackLoad,
+    mod_id: str,
+    suffix: str,
+    raw_name: str,
+    stripped: str,
+) -> Option<shiv_core.PackOption> {
+    let low_raw = shiv_core.ascii_lower(raw_name)
+    let low_stripped = shiv_core.ascii_lower(stripped)
+    for i in 0u64..pack.data.options.len() {
+        let o = pack.data.options[i]
+        let by_id = !suffix.is_empty() && o.id == suffix
+        let by_legacy = mod_id == shiv_core.COMPLOCK_LEGACY_HPBAR_ID && o.id == "hpbars"
+        let by_title = shiv_core.ascii_lower(o.title) == low_raw
+        let by_stripped = shiv_core.ascii_lower(strip_complock_prefix(o.title)) == low_stripped
+        if by_id || by_legacy || by_title || by_stripped {
+            return .Some(o.clone())
+        }
+    }
+    .None
+}
+
+priv fn wk_option_thumb_url(opt: shiv_core.PackOption) -> Option<str> {
+    if opt.after is .Some(a) {
+        if shiv_core.complock_site_url(a) is .Some(u) { return .Some(u) }
+    }
+    for i in 0u64..opt.pics.len() {
+        if shiv_core.complock_site_url(opt.pics[i].src) is .Some(u) { return .Some(u) }
+    }
+    if opt.before is .Some(b) {
+        if shiv_core.complock_site_url(b) is .Some(u) { return .Some(u) }
+    }
+    wk_first_site_poster(opt.choices.view_of())
+}
+
+/// Resolve `(thumbnail_url, is_audio)` for an installed CompLock mod from `pack`
+/// (matching Rust `installed/complock_meta.rs`).
+pub fn complock_installed_meta_for(pack: shiv_core.PackLoad, mod_id: str, raw_name: str) -> (Option<str>, bool) {
+    let stripped = strip_complock_prefix(raw_name)
+    let suffix = if mod_id.starts_with("complock-") { mod_id[9u64..mod_id.len()].clone() } else { "" }
+    let low_stripped = shiv_core.ascii_lower(stripped)
+    if suffix == "hitsound" || mod_id == shiv_core.COMPLOCK_LEGACY_HITSOUND_ID || low_stripped == "hitsound" {
+        return (.None, true)
+    }
+    if suffix == "hud" || low_stripped == "hud++" {
+        return (wk_hud_thumb_url(pack), false)
+    }
+    let .Some(opt) = wk_find_complock_option(pack, mod_id, suffix, raw_name, stripped) else {
+        return (.None, low_stripped.contains("sound"))
+    }
+    let is_audio = (opt.group == .Some("audio")) || shiv_core.ascii_lower(opt.id).contains("sound")
+    (wk_option_thumb_url(opt), is_audio)
+}
+
+priv fn load_complock_pack_for_installed() -> Option<shiv_core.PackLoad> needs { std.sys.Env, std.sys.Fs } {
+    if shiv_core.cache_dir() is .Some(cdir) {
+        if shiv_core.complock_load_cached_pack(cdir, shiv_core.COMPLOCK_UPSTREAM_PUBLIC_KEY_B64) is .Some((_, pk)) {
+            return .Some(pk)
+        }
+    }
+    let opts = (try shiv_core.complock_bundled_options()).ok() ?? ""
+    let gi = (try shiv_core.complock_bundled_gameinfo()).ok() ?? ""
+    if opts.is_empty() { return .None }
+    let .Some(parsed) = shiv_core.parse_complock_pack_data(opts) else { return .None }
+    .Some(shiv_core.PackLoad {
+        origin: .Baked
+        compat: .Adopted
+        game: "6860"
+        revision: .None
+        fetched: ""
+        source_sha256: "bundled"
+        gameinfo_text: gi
+        data: parsed
+        entries: []
+    })
+}
+
+priv fn wk_file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.len
+        .Err(_) => 0u64
+    }
+}
+
+priv fn wk_collect_vpk_stats(vpks: [shiv_core.InstalledVpk]) -> (u64, Vec<u32>, Vec<str>, u64, u64) needs { std.sys.Fs } {
+    let total_size: u64 = 0u64
+    let pak_numbers: Vec<u32> = []
+    let vpk_names: Vec<str> = []
+    let enabled_cnt: u64 = 0u64
+    let disabled_cnt: u64 = 0u64
+    for j in 0u64..vpks.len() {
+        let v = vpks[j]
+        if v.enabled { enabled_cnt += 1u64 } else { disabled_cnt += 1u64 }
+        if v.pak is .Some(pn) && !pak_numbers.contains(pn) { pak_numbers.push(pn) }
+        let en = shiv_core.vpk_enabled_basename(v.file)
+        if !vpk_names.contains(en) { vpk_names.push(en) }
+        total_size += wk_file_size_or_zero(v.file)
+        for c in v.chunks { total_size += wk_file_size_or_zero(c) }
+    }
+    pak_numbers.sort()
+    (total_size, pak_numbers, vpk_names, enabled_cnt, disabled_cnt)
+}
+
+priv fn wk_sidecar_meta(
+    imods: [shiv_core.InstalledMod],
+    sidecar: Option<shiv_core.Sidecar>,
+    first_file: str,
+    base: str,
+) -> (str, str, str, Option<str>, str, str, Option<bool>, str, u64, Option<str>, bool, bool, Option<str>) {
+    let .Some(sc) = sidecar else {
+        return (
+            "file:${shiv_core.vpk_enabled_basename(first_file)}",
+            base.clone(),
+            "local",
+            Option<str>.None,
+            "",
+            "Mods",
+            Option<bool>.None,
+            "",
+            0u64,
+            Option<str>.None,
+            false,
+            false,
+            Option<str>.None,
+        )
+    }
+    let cc: u64 = match sc.hero {
+        .Some(h) => shiv_core.sidecar_conflicts(imods, sc.mod_id, h, sc.category).len()
+        .None => 0u64
+    }
+    let ver = sc.version.clone() ?? "local"
+    let latest_opt: Option<str> = match sc.version_label {
+        .Some(vl) if !vl.trim().is_empty() && vl != ver => .Some(vl.clone())
+        _ => .None
+    }
+    (
+        sc.mod_id.clone(),
+        if sc.name.is_empty() { base.clone() } else { sc.name.clone() },
+        ver,
+        latest_opt,
+        sc.hero.clone() ?? "",
+        sc.category.clone() ?? "Mods",
+        sc.position_locked,
+        sc.notes.clone() ?? "",
+        cc,
+        sc.thumbnail_url.clone(),
+        sc.nsfw ?? false,
+        sc.unverified ?? false,
+        sc.source.clone(),
+    )
+}
+
+priv fn wk_build_installed_entry(
+    addons: str,
+    imods: [shiv_core.InstalledMod],
+    idx: u64,
+) -> Option<InstalledEntry> needs { std.sys.Fs } {
+    let im = imods[idx]
+    if im.vpks.is_empty() { return .None }
+    let first_vpk = im.vpks[0]
+    let base = shiv_core.path_basename(first_vpk.file)
+    let sdir = shiv_core.shard_dir_of(addons, im)
+    let (total_size, pak_numbers, vpk_names, enabled_cnt, disabled_cnt) = wk_collect_vpk_stats(im.vpks.view_of())
+    let pak_slot: u32 = if !pak_numbers.is_empty() { pak_numbers[0u64] } else { first_vpk.pak ?? im.load_position() }
+    let managed = im.sidecar.is_some()
+    let insp = shiv_core.complock_inspect_vpk(first_vpk.file, im.sidecar)
+    let (mod_id, name, version, latest_version, hero, category, explicit_lock, notes, conflict_count, thumb_url, nsfw, unverified, source_raw) =
+        wk_sidecar_meta(imods, im.sidecar, first_vpk.file, base)
+    let low_src = shiv_core.ascii_lower(source_raw ?? "")
+    let is_complock = shiv_core.is_legacy_complock_id(mod_id)
+        || mod_id.starts_with("complock-")
+        || low_src.contains("complock")
+        || shiv_core.ascii_lower(category) == "complock"
+        || insp.identity.is_some()
+    let backup_opt: Option<shiv_core.ResetBackup> = if managed { shiv_core.latest_backup(sdir, mod_id) } else { .None }
+    let (can_restore, backup_version) = match backup_opt {
+        .Some(b) => (true, b.sidecar.version.clone())
+        .None => (false, Option<str>.None)
+    }
+    .Some(InstalledEntry {
+        mod_id
+        name
+        version
+        latest_version
+        pak_slot: if pak_slot == std.u32.MAX { (idx + 1u64).to_u32() } else { pak_slot }
+        enabled: im.is_enabled()
+        is_complock
+        hero
+        category
+        size_bytes: total_size
+        position_locked: explicit_lock ?? is_complock
+        file_name: base
+        file_path: first_vpk.file.clone()
+        thumb_url
+        conflict_count
+        has_update: false
+        description: notes.clone()
+        pak_numbers
+        vpks: vpk_names
+        shard: installed_shard_of_path(first_vpk.file)
+        managed
+        partly_enabled: enabled_cnt > 0u64 && disabled_cnt > 0u64
+        author: if is_complock { "CompLock" } else { "" }
+        source_label: installed_source_display(source_raw, managed, is_complock)
+        notes
+        unverified
+        can_restore
+        backup_version
+        builder_pak: insp.builder_pak
+        nsfw
+    })
+}
+
+/// Collect installed mod entries grouped by sidecar across all shards (`addons` + `addons2..=10`).
+pub fn worker_collect_installed_entries(addons: str) -> Result<Vec<InstalledEntry>, str> needs { std.sys.Fs } {
+    let imods = try { shiv_core.list_mods_across_shards(addons)? } catch { e => return .Err(e.message()) }
+    let entries: Vec<InstalledEntry> = []
+    for i in 0u64..imods.len() {
+        if wk_build_installed_entry(addons, imods.view_of(), i) is .Some(entry) {
+            entries.push(entry)
+        }
+    }
+    .Ok(entries)
+}
+
+pub fn worker_emit_installed_reload(addons: str, move notice: Option<str>, emit: |move WorkerEvent| -> ()) needs { std.sys.Fs } {
+    match worker_collect_installed_entries(addons) {
+        .Ok(entries) => emit(.InstalledLoaded { entries, notice: move notice })
+        .Err(e) => emit(.ErrorToast { context: "Installed reload", detail: e })
+    }
+}
+
+/// Find ALL installed VPKs belonging to `mod_id` across shards (supporting both sidecar-managed and unmanaged `file:` IDs).
+pub fn worker_find_vpks_for_mod(addons: str, mod_id: str) -> Result<Vec<shiv_core.InstalledVpk>, str> needs { std.sys.Fs } {
+    let imods = try { shiv_core.list_mods_across_shards(addons)? } catch { e => return .Err(e.message()) }
+    for i in 0u64..imods.len() {
+        let im = imods[i]
+        if im.sidecar is .Some(sc) && sc.mod_id == mod_id {
+            return .Ok(im.vpks.clone())
+        }
+        for j in 0u64..im.vpks.len() {
+            let base = shiv_core.path_basename(im.vpks[j].file)
+            let en = shiv_core.vpk_enabled_basename(im.vpks[j].file)
+            if base == mod_id || en == mod_id || "file:$en" == mod_id || "file:$base" == mod_id {
+                return .Ok(im.vpks.clone())
+            }
+        }
+    }
+    .Err("installed mod '$mod_id' not found on disk")
+}
+
+pub fn worker_find_vpk_for_mod(addons: str, mod_id: str) -> Result<shiv_core.InstalledVpk, str> needs { std.sys.Fs } {
+    let vpks = worker_find_vpks_for_mod(addons, mod_id)?
+    if vpks.is_empty() { return .Err("installed mod '$mod_id' has no VPK files") }
+    .Ok(vpks[0].clone())
+}
+
+pub fn worker_install_local_one(
+    paths: shiv_core.GamePaths,
+    path: str,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let clean = path.trim()
+    if clean.is_empty() {
+        emit(.ErrorToast { context: "Install", detail: "local path is empty" })
+        return
+    }
+    let qid = state.next_queue_id
+    state.next_queue_id += 1u64
+    let base = shiv_core.path_basename(clean)
+    state.queue_titles.insert(qid, base.clone())
+    state.retry_targets.insert(qid, .LocalInstall { path: clean.clone() })
+    if state.cancelled_queue_ids.contains(qid) {
+        emit(.QueueProgress { id: qid, title: base, subtitle: "Cancelled", progress: 0.0, status: .Cancelled, error_detail: "" })
+        return
+    }
+    emit(.QueueProgress { id: qid, title: base.clone(), subtitle: "Acquiring install lock...", progress: 0.15, status: .Running, error_detail: "" })
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            let msg = e.message()
+            emit(.QueueProgress { id: qid, title: base, subtitle: "Lock failed", progress: 0.0, status: .Failed, error_detail: msg.clone() })
+            emit(.ErrorToast { context: "Install", detail: msg })
+            return
+        }
+    }
+    defer { guard.release() }
+    if state.cancelled_queue_ids.contains(qid) {
+        emit(.QueueProgress { id: qid, title: base, subtitle: "Cancelled", progress: 0.0, status: .Cancelled, error_detail: "" })
+        return
+    }
+    let meta = shiv_core.InstallMeta { mod_id: shiv_core.new_local_id(paths.addons), name: base.clone() }
+    match (try shiv_core.install_from_path(paths.addons, clean, meta, shiv_platform.ArchiveLimits.default(), guard.permit())) {
+        .Ok(res) => {
+            if (try shiv_core.sync_shard_mounts(paths)) is .Err(e) {
+                emit(.ActivityAdded { level: .Warn, message: "Shard mount sync failed: ${e.message()}" })
+            }
+            let _ = state.retry_targets.remove(qid)
+            emit(.QueueProgress { id: qid, title: base, subtitle: "Installed ${res.placed_files.len()} file(s)", progress: 1.0, status: .Done, error_detail: "" })
+            emit(.ActivityAdded { level: .Ok, message: "Installed ${res.sidecar.name} (${res.placed_files.len()} file(s))." })
+            worker_record_activity(ctx, .Installed, res.sidecar.name, "Installed ${res.placed_files.len()} file(s)", .Some(res.sidecar.mod_id.clone()), .Some(paths.addons.clone()))
+            worker_emit_installed_reload(paths.addons, .Some("Installed ${res.sidecar.name}."), emit)
+        }
+        .Err(e) => {
+            let msg = e.message()
+            emit(.QueueProgress { id: qid, title: base, subtitle: "Install failed", progress: 0.0, status: .Failed, error_detail: msg.clone() })
+            emit(.ErrorToast { context: "Install", detail: msg })
+        }
+    }
+}
+
+pub fn worker_exec_set_mod_enabled(mod_id: str, enabled: bool, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Toggle mod", emit) else { return }
+    let vpks = match worker_find_vpks_for_mod(paths.addons, mod_id) {
+        .Ok(v) => v
+        .Err(e) => {
+            emit(.ErrorToast { context: "Toggle mod", detail: e })
+            return
+        }
+    }
+    for i in 0u64..vpks.len() {
+        if (try shiv_core.set_enabled(vpks[i], enabled)) is .Err(e) {
+            emit(.ErrorToast { context: "Toggle mod", detail: e.message() })
+            return
+        }
+    }
+    let verb = if enabled { "Enabled" } else { "Disabled" }
+    emit(.ActivityAdded { level: .Ok, message: "$verb $mod_id." })
+    worker_emit_installed_reload(paths.addons, .Some("$verb $mod_id."), emit)
+}
+
+pub fn worker_exec_bulk_set_mod_enabled(mod_ids: [str], enabled: bool, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Bulk toggle", emit) else { return }
+    let changed: u64 = 0u64
+    for i in 0u64..mod_ids.len() {
+        if worker_find_vpks_for_mod(paths.addons, mod_ids[i]) is .Ok(vpks) {
+            let ok = true
+            for j in 0u64..vpks.len() {
+                if (try shiv_core.set_enabled(vpks[j], enabled)).is_err() { ok = false }
+            }
+            if ok { changed += 1u64 }
+        }
+    }
+    let verb = if enabled { "Enabled" } else { "Disabled" }
+    let msg = "$verb ${count_noun(changed, "mod", "mods")}."
+    emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+    worker_emit_installed_reload(paths.addons, .Some(msg), emit)
+}
+
+priv fn wk_remove_unmanaged_mod(addons: str, mid: str, emit: |move WorkerEvent| -> ()) -> bool needs { std.sys.Fs } {
+    let .Ok(vpks) = worker_find_vpks_for_mod(addons, mid) else { return false }
+    for j in 0u64..vpks.len() {
+        if (try std.sys.Fs.remove(vpks[j].file)) is .Err(e) {
+            emit(.ActivityAdded { level: .Warn, message: "Failed removing ${vpks[j].file}: ${e.kind.message()}" })
+        }
+        for c in vpks[j].chunks {
+            if (try std.sys.Fs.remove(c)) is .Err(e) {
+                emit(.ActivityAdded { level: .Warn, message: "Failed removing chunk $c: ${e.kind.message()}" })
+            }
+        }
+    }
+    true
+}
+
+pub fn worker_exec_bulk_uninstall_mods(mod_ids: [str], ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Bulk uninstall", emit) else { return }
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            emit(.ErrorToast { context: "Uninstall lock", detail: e.message() })
+            return
+        }
+    }
+    defer { guard.release() }
+    let removed: u64 = 0u64
+    for i in 0u64..mod_ids.len() {
+        let mid = mod_ids[i]
+        match (try shiv_core.uninstall_mod(paths.addons, mid, guard.permit())) {
+            .Ok(true) => removed += 1u64
+            .Ok(false) => if wk_remove_unmanaged_mod(paths.addons, mid, emit) { removed += 1u64 }
+            .Err(_) => {}
+        }
+    }
+    let msg = "Uninstalled ${count_noun(removed, "mod", "mods")}."
+    emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+    worker_emit_installed_reload(paths.addons, .Some(msg), emit)
+}
+
+pub fn worker_exec_update_one_mod(
+    mod_id: str,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+    remote_id_hint: str = "",
+    kind_tag: u8 = 0u8,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    let files = match worker_resolve_mod_downloads(mod_id, remote_id_hint, kind_tag, ctx, mut state) {
+        .Ok(fs) => fs
+        .Err(detail) => {
+            emit(.ErrorToast { context: "Update mod", detail })
+            return
+        }
+    }
+    if files.is_empty() {
+        emit(.ErrorToast { context: "Update mod", detail: "no downloadable files found for $mod_id" })
+        return
+    }
+    let chosen = files[0]
+    worker_exec_install_catalog_mod(mod_id.clone(), chosen.url, chosen.name, ctx, mut state, emit, remote_id_hint, kind_tag)
+}
+
+priv fn wk_collect_movable_and_pins(mods: [shiv_core.InstalledMod]) -> (Vec<u64>, Map<u64, Vec<u32>>) {
+    let movable_indices: Vec<u64> = []
+    let pinned_paks: Map<u64, Vec<u32>> = Map.new()
+    for i in 0u64..mods.len() {
+        if mods[i].load_position() == std.u32.MAX { continue }
+        movable_indices.push(i)
+        let is_locked = match mods[i].sidecar { .Some(sc) => sc.position_locked == .Some(true), .None => false }
+        if !is_locked { continue }
+        let pins: Vec<u32> = []
+        for j in 0u64..mods[i].vpks.len() {
+            if mods[i].vpks[j].pak is .Some(pk) { pins.push(pk) }
+        }
+        if pins.len() == mods[i].vpks.len() {
+            pins.sort()
+            pinned_paks.insert(i, pins)
+        }
+    }
+    (movable_indices, pinned_paks)
+}
+
+priv fn wk_mod_matches_id(im: shiv_core.InstalledMod, want_id: str) -> bool {
+    if im.sidecar is .Some(sc) { return sc.mod_id == want_id }
+    for vi in 0u64..im.vpks.len() {
+        let bn = shiv_core.path_basename(im.vpks[vi].file)
+        if bn == want_id || "file:$bn" == want_id { return true }
+    }
+    false
+}
+
+priv fn wk_build_desired_order(
+    mods: [shiv_core.InstalledMod],
+    movable_indices: [u64],
+    ordered_ids: [str],
+) -> Vec<u64> {
+    let desired_indices: Vec<u64> = []
+    let seen_idx: Set<u64> = Set.new()
+    for oi in 0u64..ordered_ids.len() {
+        let want_id = ordered_ids[oi]
+        for mi in 0u64..movable_indices.len() {
+            let idx = movable_indices[mi]
+            if !seen_idx.contains(idx) && wk_mod_matches_id(mods[idx], want_id) {
+                let _ = seen_idx.insert(idx)
+                desired_indices.push(idx)
+                break
+            }
+        }
+    }
+    for mi in 0u64..movable_indices.len() {
+        let idx = movable_indices[mi]
+        if seen_idx.insert(idx) { desired_indices.push(idx) }
+    }
+    desired_indices
+}
+
+pub fn worker_exec_apply_reorder(
+    ordered_ids: [str],
+    locked_changes: [(str, bool)],
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Reorder", emit) else { return }
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            emit(.ErrorToast { context: "Reorder lock", detail: e.message() })
+            return
+        }
+    }
+    defer { guard.release() }
+    for i in 0u64..locked_changes.len() {
+        let (mid, locked) = locked_changes[i]
+        if (try shiv_core.sidecar_set_position_locked(paths.addons, mid, .Some(locked))) is .Err(e) {
+            emit(.ActivityAdded { level: .Warn, message: "Lock update failed for $mid: ${e.message()}" })
+        }
+    }
+    let mods = match (try shiv_core.list_mods_across_shards(paths.addons)) {
+        .Ok(ms) => ms
+        .Err(e) => {
+            emit(.ErrorToast { context: "Reorder", detail: e.message() })
+            return
+        }
+    }
+    let (movable_indices, pinned_paks) = wk_collect_movable_and_pins(mods.view_of())
+    if movable_indices.is_empty() {
+        worker_emit_installed_reload(paths.addons, .Some("Saved load-order lock changes."), emit)
+        return
+    }
+    let desired_indices = wk_build_desired_order(mods.view_of(), movable_indices.view_of(), ordered_ids)
+    if (try shiv_core.plan_reorder_mods(paths.addons, mods.view_of(), desired_indices.view_of(), pinned_paks)) is .Err(e) {
+        emit(.ErrorToast { context: "Reorder", detail: e.message() })
+        return
+    }
+    match (try shiv_core.apply_reorder(paths.addons, mods.view_of(), desired_indices.view_of(), pinned_paks, guard.permit())) {
+        .Ok(_) => {
+            emit(.ActivityAdded { level: .Ok, message: "Reordered ${desired_indices.len()} mod(s)." })
+            worker_emit_installed_reload(paths.addons, .Some("Saved new load order."), emit)
+        }
+        .Err(e) => emit(.ErrorToast { context: "Reorder", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_prioritize_mod(loser_id: str, winner_id: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Prioritize mod", emit) else { return }
+    let entries = match worker_collect_installed_entries(paths.addons) {
+        .Ok(e) => e
+        .Err(err) => {
+            emit(.ErrorToast { context: "Prioritize mod", detail: err })
+            return
+        }
+    }
+    let ordered: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let id = entries[i].mod_id.clone()
+        if id == loser_id { continue }
+        if id == winner_id {
+            ordered.push(loser_id.clone())
+        }
+        ordered.push(id)
+    }
+    if !ordered.contains(loser_id) {
+        ordered.push(loser_id.clone())
+    }
+    worker_exec_apply_reorder(ordered.view_of(), [], ctx, emit)
+}
+
+priv fn wk_update_mod_pak_slot(
+    addons: str,
+    mod_id: str,
+    pak_num: u32,
+    emit: |move WorkerEvent| -> (),
+) -> bool needs { std.sys.Fs } {
+    let .Ok(guard) = (try shiv_core.InstallGuard.acquire(addons)) else { return true }
+    defer { guard.release() }
+    let .Ok(mods) = (try shiv_core.list_mods_across_shards(addons)) else { return true }
+    let target_idx: Option<u64> = for i in 0u64..mods.len() {
+        if mods[i].sidecar is .Some(sc) && sc.mod_id == mod_id { break .Some(i) }
+    } else { .None }
+    let .Some(idx) = target_idx else { return true }
+    if (try shiv_core.sidecar_set_mod_pak(addons, mods.view_of(), idx, pak_num, guard.permit())) is .Err(e) {
+        emit(.ErrorToast { context: "Set pak slot", detail: e.message() })
+        return false
+    }
+    true
+}
+
+pub fn worker_exec_save_mod_edit(
+    mod_id: str,
+    name: str,
+    notes: str,
+    target_pak: Option<u32>,
+    locked: bool,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Edit mod", emit) else { return }
+    if (try shiv_core.sidecar_read(paths.addons, mod_id)) is .Ok(.Some(sc)) {
+        let updated = sc
+        if !name.trim().is_empty() { updated.name = name.trim().clone() }
+        updated.notes = if notes.trim().is_empty() { .None } else { .Some(notes.trim().clone()) }
+        updated.position_locked = .Some(locked)
+        if (try shiv_core.sidecar_write(paths.addons, updated)) is .Err(e) {
+            emit(.ErrorToast { context: "Edit mod", detail: e.message() })
+            return
+        }
+    }
+    if target_pak is .Some(pak_num) {
+        if !wk_update_mod_pak_slot(paths.addons, mod_id, pak_num, emit) { return }
+    }
+    worker_emit_installed_reload(paths.addons, .Some("Updated mod details for $mod_id."), emit)
+}
+
+pub fn worker_exec_link_mod_gb(mod_id: str, url: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+    let .Some(paths) = worker_require_paths(ctx, "Link GameBanana", emit) else { return }
+    let parsed = shiv_app.classify(url.trim())
+    let (kind, rid) = match parsed {
+        .Ok(.Some(.GameBananaPage { kind, remote_id })) => (kind, remote_id)
+        _ => {
+            emit(.ErrorToast { context: "Link GameBanana", detail: "URL is not a GameBanana mod, sound, or WIP page" })
+            return
+        }
+    }
+    let target_id = if kind.is_wip() { "${shiv_api.WIP_ID_PREFIX}$rid" } else { "gb-$rid" }
+    let title = match (try shiv_api.GameBananaClient.default().mod_summary_for(rid, kind)) {
+        .Ok(dto) => dto.name
+        .Err(_) => target_id.clone()
+    }
+    let imods = match (try shiv_core.list_mods_across_shards(paths.addons)) {
+        .Ok(ms) => ms
+        .Err(e) => {
+            emit(.ErrorToast { context: "Link GameBanana", detail: e.message() })
+            return
+        }
+    }
+    let found_mod: Option<shiv_core.InstalledMod> = .None
+    for i in 0u64..imods.len() {
+        let im = imods[i]
+        if im.sidecar is .Some(sc) && sc.mod_id == mod_id {
+            found_mod = .Some(im.clone())
+            break
+        }
+        if !im.vpks.is_empty() {
+            let base = shiv_core.path_basename(im.vpks[0].file)
+            let en = shiv_core.vpk_enabled_basename(im.vpks[0].file)
+            if base == mod_id || en == mod_id || "file:$en" == mod_id {
+                found_mod = .Some(im.clone())
+                break
+            }
+        }
+    }
+    let .Some(target_mod) = found_mod else {
+        emit(.ErrorToast { context: "Link GameBanana", detail: "installed mod '$mod_id' not found" })
+        return
+    }
+    let link_target = shiv_core.LinkTarget { mod_id: target_id.clone(), name: title.clone() }
+    match (try shiv_core.sidecar_link(paths.addons, target_mod, link_target)) {
+        .Ok(_) => {
+            emit(.ActivityAdded { level: .Ok, message: "Linked $mod_id to GameBanana '$title'." })
+            worker_emit_installed_reload(paths.addons, .Some("Linked to '$title'."), emit)
+        }
+        .Err(e) => emit(.ErrorToast { context: "Link GameBanana", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_restore_mod_backup(mod_id: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Restore backup", emit) else { return }
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            emit(.ErrorToast { context: "Restore lock", detail: e.message() })
+            return
+        }
+    }
+    defer { guard.release() }
+    match (try shiv_core.restore_previous(paths, mod_id, shiv_core.running_at(paths.root), guard.permit())) {
+        .Ok(sc) => {
+            emit(.ActivityAdded { level: .Ok, message: "Restored previous version of ${sc.name}." })
+            worker_emit_installed_reload(paths.addons, .Some("Restored previous version of ${sc.name}."), emit)
+        }
+        .Err(e) => emit(.ErrorToast { context: "Restore backup", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_scan_conflicts(mod_id: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Conflicts", emit) else { return }
+    // Real VPK file-level conflict scan via shiv_core.scan_conflicts.
+    let report = shiv_core.scan_conflicts(paths.addons)
+    emit(.ConflictsReportScanned { report })
+
+    let imods = match (try shiv_core.list_mods_across_shards(paths.addons)) {
+        .Ok(m) => m
+        .Err(e) => {
+            emit(.ErrorToast { context: "Conflicts", detail: e.message() })
+            return
+        }
+    }
+    let target_name = mod_id.clone()
+    let hero = ""
+    let cat: Option<str> = .None
+    for i in 0u64..imods.len() {
+        if imods[i].sidecar is .Some(sc) && sc.mod_id == mod_id {
+            target_name = sc.name.clone()
+            hero = sc.hero ?? ""
+            cat = sc.category.clone()
+            break
+        }
+    }
+    let cstate = conflict_from_sidecars(imods.view_of(), mod_id, target_name, hero, cat)
+    emit(.ConflictsFound { mod_id: cstate.target_mod_id, target_name: cstate.target_name, items: cstate.items })
+}
+
+pub fn worker_exec_reveal_path(path: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs, std.sys.Process, shiv_platform.PlatformSys } {
+    if ctx.isolated {
+        emit(.Notice { message: "Reveal path skipped in isolated context." })
+        return
+    }
+    let target = path.trim()
+    if target.starts_with("https://") || target.starts_with("http://") {
+        match (try shiv_app.open_system_link(target)) {
+            .Ok(true) => emit(.Notice { message: "Opened link in browser." })
+            .Ok(false) => emit(.ErrorToast { context: "Open link", detail: "refused unsafe URL" })
+            .Err(e) => emit(.ErrorToast { context: "Open link", detail: "$e" })
+        }
+        return
+    }
+    // If `target` is a mod_id rather than an absolute path, resolve its actual VPK parent directory.
+    let resolved_dir = target.clone()
+    if !target.starts_with("/") {
+        if worker_resolve_paths(ctx) is .Ok(paths) {
+            if worker_find_vpk_for_mod(paths.addons, target) is .Ok(vpk) {
+                resolved_dir = shiv_core.path_parent(vpk.file) ?? paths.addons.clone()
+            } else {
+                resolved_dir = paths.addons.clone()
+            }
+        }
+    } else if shiv_core.is_file_path(target) {
+        resolved_dir = shiv_core.path_parent(target) ?? target
+    }
+    match (try shiv_core.open_folder(resolved_dir)) {
+        .Ok(()) => emit(.Notice { message: "Opened $resolved_dir." })
+        .Err(e) => emit(.ErrorToast { context: "Reveal path", detail: e.message() })
+    }
+}

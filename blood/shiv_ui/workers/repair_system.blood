@@ -1,0 +1,457 @@
+/// Repair engine, Launch health, Clipboard, Settings, Steam/RPC, Danger Zone, and Activity handlers.
+namespace shiv_ui
+
+pub fn worker_emit_repair_scan(paths: shiv_core.GamePaths, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+    let report = match (try shiv_repair.scan(rctx)) {
+        .Ok(r) => r
+        .Err(e) => {
+            emit(.ErrorToast { context: "Repair scan", detail: shiv_repair.RepairError.message(e) })
+            return
+        }
+    }
+    let overlaps = (try shiv_repair.scan_file_overlaps(rctx)).ok() ?? []
+    let raw_backups = (try shiv_repair.list_backups(rctx)).ok() ?? []
+    let overlay = match report.overlay_state {
+        "current" => shiv_repair.OverlayState.Current
+        "stale" => shiv_repair.OverlayState.Stale
+        _ => shiv_repair.OverlayState.Absent
+    }
+    emit(.RepairScanned {
+        game_build: report.game_build
+        overlay_state: overlay
+        mods: report.mods
+        overlaps
+        can_undo: shiv_repair.can_undo(rctx)
+        backup_count: raw_backups.len()
+    })
+    let backup_rows: Vec<(str, str, u64)> = []
+    for i in 0u64..raw_backups.len() {
+        let b = raw_backups[i]
+        backup_rows.push((b.name.clone(), b.created_label.clone(), b.file_count))
+    }
+    let findings = shiv_core.health_check(paths)
+    let issues: Vec<str> = []
+    for i in 0u64..findings.len() {
+        issues.push(findings[i].detail.clone())
+    }
+    emit(.RepairBackupsLoaded { backups: backup_rows, health_issues: issues })
+}
+
+pub fn worker_exec_apply_repair(opted_out: [str], ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Repair apply", emit) else { return }
+    if shiv_core.running_at(paths.root) {
+        emit(.ErrorToast { context: "Repair apply", detail: "Deadlock is running; close the game before repairing mods." })
+        return
+    }
+    let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+    let health = match (try shiv_repair.analyze(rctx)) {
+        .Ok(h) => h
+        .Err(e) => {
+            emit(.ErrorToast { context: "Repair apply", detail: shiv_repair.RepairError.message(e) })
+            return
+        }
+    }
+    let target_ids: Vec<str> = []
+    for i in 0u64..health.len() {
+        let is_opt_out = for j in 0u64..opted_out.len() {
+            if opted_out[j] == health[i].mod_id { break true }
+        } else {
+            false
+        }
+        if health[i].is_repairable() && !is_opt_out {
+            target_ids.push(health[i].mod_id.clone())
+        }
+    }
+    let rep_res = if opted_out.is_empty() { try shiv_repair.apply(rctx) } else { try shiv_repair.apply_with(rctx, target_ids.view_of()) }
+    match rep_res {
+        .Ok(rep) => {
+            if rep.status is .ReviewRequired {
+                emit(.Notice { message: "Localization conflicts need review before applying repairs." })
+                worker_emit_repair_scan(paths, emit)
+                return
+            }
+            let n = rep.fixed.len()
+            let msg = "Applied repairs for $n mod(s)."
+            emit(.RepairDone { fixed_count: n, restored: false, notice: msg.clone(), can_undo: shiv_repair.can_undo(rctx) })
+            emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+            worker_record_activity(ctx, .Repaired, "Mod Repair Overlay", msg, .Some("repair"), .Some(rctx.overlay_dir()))
+            worker_emit_repair_scan(paths, emit)
+        }
+        .Err(e) => emit(.ErrorToast { context: "Repair apply", detail: shiv_repair.RepairError.message(e) })
+    }
+}
+
+pub fn worker_exec_persist_repair_opt_out(opted_out: [str], ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Repair prefs", emit) else { return }
+    let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+    let ids: Vec<str> = []
+    for i in 0u64..opted_out.len() { ids.push(opted_out[i].clone()) }
+    match (try shiv_repair.save_prefs(rctx, shiv_repair.RepairPrefs { opted_out: ids })) {
+        .Ok(()) => emit(.Notice { message: "Saved repair opt-out preferences." })
+        .Err(e) => emit(.ErrorToast { context: "Repair prefs", detail: shiv_repair.RepairError.message(e) })
+    }
+}
+
+pub fn worker_exec_analyze_repair_combined(ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Repair review", emit) else { return }
+    let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+    match (try shiv_repair.analyze_combined(rctx)) {
+        .Ok(rev) => {
+            worker_emit_repair_scan(paths, emit)
+            let msg = "Combined review: ${rev.localization_conflicts.len()} text conflict(s), ${rev.file_overlaps.len()} overlap(s), ${rev.animation_checks.len()} animation check(s)."
+            emit(.Notice { message: msg })
+        }
+        .Err(e) => emit(.ErrorToast { context: "Repair review", detail: shiv_repair.RepairError.message(e) })
+    }
+}
+
+pub fn worker_exec_remove_repair_package(ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Remove repair package", emit) else { return }
+    let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+    match (try shiv_repair.remove_package(rctx)) {
+        .Ok(_) => {
+            let msg = "Removed repair overlay package."
+            emit(.RepairDone { fixed_count: 0u64, restored: true, notice: msg.clone(), can_undo: shiv_repair.can_undo(rctx) })
+            emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+            worker_record_activity(ctx, .Removed, "Mod Repair Overlay", msg, .Some("repair"), .None)
+            worker_emit_repair_scan(paths, emit)
+        }
+        .Err(e) => emit(.ErrorToast { context: "Remove repair package", detail: shiv_repair.RepairError.message(e) })
+    }
+}
+
+pub fn worker_exec_restore_named_backup(id: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Restore backup", emit) else { return }
+    let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+    match (try shiv_repair.restore_backup_by_name_with(rctx, id)) {
+        .Ok(rep) => {
+            let msg = "Restored backup '$id' (${rep.restored.len()} restored, ${rep.removed.len()} removed)."
+            emit(.RepairDone { fixed_count: rep.restored.len(), restored: true, notice: msg.clone(), can_undo: shiv_repair.can_undo(rctx) })
+            emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+            worker_emit_repair_scan(paths, emit)
+        }
+        .Err(e) => emit(.ErrorToast { context: "Restore backup", detail: shiv_repair.RepairError.message(e) })
+    }
+}
+
+pub fn worker_exec_delete_repair_backup(id: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Delete backup", emit) else { return }
+    let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+    match (try shiv_repair.delete_backup_with(rctx, id)) {
+        .Ok(()) => {
+            emit(.Notice { message: "Deleted repair backup '$id'." })
+            worker_emit_repair_scan(paths, emit)
+        }
+        .Err(e) => emit(.ErrorToast { context: "Delete backup", detail: shiv_repair.RepairError.message(e) })
+    }
+}
+
+pub fn worker_exec_quarantine_broken(broken_paths: [str], ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Quarantine", emit) else { return }
+    if shiv_core.running_at(paths.root) {
+        emit(.ErrorToast { context: "Quarantine", detail: "Deadlock is running; close the game before moving files to quarantine." })
+        return
+    }
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            emit(.ErrorToast { context: "Quarantine lock", detail: e.message() })
+            return
+        }
+    }
+    defer { guard.release() }
+    let qdir = std.path.join(paths.addons, shiv_core.QUARANTINE_DIR)
+    if (try std.sys.Fs.make_dir_all(qdir)) is .Err(e) {
+        emit(.ErrorToast { context: "Quarantine", detail: "could not create quarantine dir: ${e.kind.message()}" })
+        return
+    }
+    let targets: Vec<str> = []
+    if !broken_paths.is_empty() {
+        for p in broken_paths { targets.push(p.clone()) }
+    } else {
+        let findings = shiv_core.health_check(paths)
+        for f in findings {
+            if f.file is .Some(fp) && shiv_core.is_regular_file(fp) {
+                targets.push(fp.clone())
+            }
+        }
+    }
+    let moved: u64 = 0u64
+    let addons_prefix = if paths.addons.ends_with("/") { paths.addons.clone() } else { "${paths.addons}/" }
+    for i in 0u64..targets.len() {
+        let src = targets[i]
+        if !src.starts_with(addons_prefix) || src.contains("..") {
+            continue
+        }
+        let dst = std.path.join(qdir, shiv_core.path_basename(src))
+        if (try std.sys.Fs.rename(src, dst)).is_ok() {
+            moved += 1u64
+        }
+    }
+    emit(.Notice { message: "Moved ${count_noun(moved, "broken file", "broken files")} to quarantine." })
+    worker_emit_repair_scan(paths, emit)
+    worker_emit_installed_reload(paths.addons, .None, emit)
+}
+
+pub fn worker_exec_check_launch_health(ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Launch health", emit) else { return }
+    let findings = shiv_core.health_check(paths)
+    let rctx = shiv_repair.RepairContext.from_game_root(paths.root)
+    let stale = shiv_repair.overlay_state(rctx) is .Stale
+    let fixable: u64 = 0u64
+    if (try shiv_repair.analyze(rctx)) is .Ok(mods) {
+        for m in mods {
+            if m.is_repairable() { fixable += 1u64 }
+        }
+    }
+    emit(.LaunchHealthChecked { findings, repair_stale: stale, fixable_mods: fixable })
+}
+
+pub fn worker_exec_fix_mount(ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Fix mount", emit) else { return }
+    if (try shiv_core.vanilla_restore(paths)) is .Err(e) {
+        emit(.ActivityAdded { level: .Warn, message: "Vanilla restore warning: ${e.message()}" })
+    }
+    match (try shiv_core.sync_shard_mounts(paths)) {
+        .Ok(_) => {
+            emit(.Notice { message: "Fixed addons mount lines in gameinfo.gi." })
+            worker_emit_game_detected(paths, ctx, emit)
+        }
+        .Err(e) => emit(.ErrorToast { context: "Fix mount", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_launch_deadlock(
+    vanilla: bool,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { shiv_platform.PlatformSys, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Launch Deadlock", emit) else { return }
+    let settings = match worker_effective_settings_path(ctx) {
+        .Ok(sp) => shiv_core.settings_load_from(sp)
+        .Err(_) => shiv_core.AppSettings.default()
+    }
+    if vanilla {
+        if (try shiv_core.vanilla_enable(paths)) is .Err(e) {
+            emit(.ErrorToast { context: "Vanilla launch", detail: e.message() })
+            return
+        }
+        state.launched_vanilla = true
+    } else {
+        if shiv_core.vanilla_is_active(paths) {
+            if (try shiv_core.vanilla_restore(paths)) is .Err(e) {
+                emit(.ErrorToast { context: "Launch Deadlock", detail: "could not restore modded mounts: ${e.message()}" })
+                return
+            }
+        }
+        if (try shiv_core.sync_shard_mounts(paths)) is .Err(e) {
+            emit(.ActivityAdded { level: .Warn, message: "Shard mount sync failed: ${e.message()}" })
+        }
+        state.launched_vanilla = false
+    }
+    if ctx.isolated {
+        let msg = if vanilla { "Launch skipped in isolated context (vanilla)." } else { "Launch skipped in isolated context." }
+        emit(.ActivityAdded { level: .Info, message: msg.clone() })
+        emit(.Notice { message: msg })
+        return
+    }
+    // Gate -condebug on Discord RPC being enabled and not already provided by user launch options.
+    let need_condebug = !vanilla
+        && settings.discord_rpc.enabled
+        && !shiv_core.provides_condebug(settings.steam_launch_options)
+    match (try shiv_core.launch_deadlock(paths, need_condebug)) {
+        .Ok(()) => {
+            let msg = if vanilla { "Launched Deadlock (vanilla)." } else { "Launched Deadlock." }
+            emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+            emit(.Notice { message: msg })
+        }
+        .Err(e) => emit(.ErrorToast { context: "Launch Deadlock", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_poll_game_running(
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(paths) = worker_resolve_paths(ctx) else { return }
+    let now_running = shiv_core.running_at(paths.root)
+    if state.last_game_running && !now_running && state.launched_vanilla {
+        // Restore modded mounts automatically once a vanilla Deadlock session exits.
+        if (try shiv_core.vanilla_restore(paths)) is .Err(e) {
+            emit(.ActivityAdded { level: .Warn, message: "Auto-restore mounts failed: ${e.message()}" })
+        }
+        state.launched_vanilla = false
+        worker_emit_game_detected(paths, ctx, emit)
+    }
+    if now_running != state.last_game_running {
+        state.last_game_running = now_running
+        emit(.GameRunningChanged { running: now_running, vanilla: state.launched_vanilla })
+    }
+}
+
+pub fn worker_exec_read_clipboard(ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { shiv_platform.PlatformSys } {
+    if ctx.isolated {
+        emit(.Notice { message: "Clipboard read skipped in isolated context." })
+        return
+    }
+    match (try shiv_platform.clipboard_read()) {
+        .Ok(raw) => {
+            let summary = match shiv_app.classify_clipboard(raw) {
+                .Some(.GameBananaPage { remote_id, .. }) => "Clipboard: GameBanana mod #$remote_id"
+                .Some(.GameBananaCollection { id }) => "Clipboard: GameBanana collection #$id"
+                .Some(.GrimoireShareCode { .. }) => "Clipboard: mp1 profile share code"
+                .Some(.DeadlockerPage { slug }) => "Clipboard: Deadlocker mod $slug"
+                .Some(.RegistryDescriptor { url }) => "Clipboard: Registry $url"
+                .Some(.DirectDownload { url }) => "Clipboard: Download $url"
+                .Some(.LocalModFile { path }) => "Clipboard: Local file $path"
+                .Some(.WebUrl { url }) => "Clipboard: URL $url"
+                .None => "Clipboard does not contain a recognized mod link or code."
+            }
+            emit(.ClipboardResolved { raw, summary })
+        }
+        .Err(e) => emit(.ErrorToast { context: "Clipboard", detail: "$e" })
+    }
+}
+
+pub fn worker_exec_write_clipboard(text: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { shiv_platform.PlatformSys } {
+    if ctx.isolated {
+        emit(.Notice { message: "Clipboard write skipped in isolated context." })
+        return
+    }
+    match (try shiv_platform.clipboard_write(text)) {
+        .Ok(()) => emit(.Notice { message: "Copied to clipboard." })
+        .Err(e) => emit(.ErrorToast { context: "Clipboard", detail: "$e" })
+    }
+}
+
+pub fn worker_exec_sync_rpc(
+    settings: shiv_core.DiscordRpcSettings,
+    account_id: Option<u32>,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    let app_rpc = shiv_app.rpc_settings_from_core(settings)
+    let detected = worker_resolve_steam_account_id(ctx, .None)
+    let cfg = shiv_app.RpcConfig {
+        settings: app_rpc
+        account_id_override: account_id
+        detected_account_id: detected
+    }
+    state.rpc_config = cfg
+    let paths_res = worker_resolve_paths(ctx)
+    let log_opt: Option<str> = match paths_res { .Ok(p) => .Some(p.console_log()), .Err(_) => .None }
+    let running = match paths_res { .Ok(p) => shiv_core.running_at(p.root), .Err(_) => false }
+    let action = state.rpc.sync(running, log_opt, cfg)
+    match action {
+        .StayStopped { status } => {
+            state.rpc_log_path = .None
+            emit(.RpcStatusChanged { status, detail: "Discord RPC idle (0 idle threads)." })
+        }
+        .StopWorker { status } => {
+            state.rpc_log_path = .None
+            let old = std.mem.replace(mut state.rpc_runner, .None)
+            match move old {
+                .Some(r) => r.close()
+                .None => {}
+            }
+            emit(.RpcStatusChanged { status, detail: "Discord RPC stopped." })
+        }
+        .StartWorker { console_log, .. } => {
+            state.rpc_log_path = .Some(console_log.clone())
+            let epoch: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+            let runner = shiv_app.RpcRunner.new(epoch)
+            let st = runner.step(console_log, cfg)
+            let prev = std.mem.replace(mut state.rpc_runner, .Some(move runner))
+            match move prev {
+                .Some(r) => r.close()
+                .None => {}
+            }
+            emit(.RpcStatusChanged { status: st, detail: "Discord RPC active." })
+        }
+        .NotifyWorker { .. } => {
+            if log_opt is .Some(lp) {
+                state.rpc_log_path = .Some(lp.clone())
+                let cur = std.mem.replace(mut state.rpc_runner, .None)
+                match move cur {
+                    .Some(r) => {
+                        let st = r.step(lp, cfg)
+                        let put = std.mem.replace(mut state.rpc_runner, .Some(move r))
+                        match move put { .Some(x) => x.close(), .None => {} }
+                        emit(.RpcStatusChanged { status: st, detail: "Discord RPC updated." })
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+pub fn worker_exec_reset_all_configs(account_id: Option<u32>, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Reset configs", emit) else { return }
+    let restored_gi = (try shiv_core.perf_restore_original(paths)).ok() ?? false
+    // Remove autoexec.cfg if present.
+    let autoexec_path = std.path.join(std.path.join(paths.citadel_dir(), "cfg"), "autoexec.cfg")
+    let removed_autoexec = if shiv_core.is_regular_file(autoexec_path) {
+        (try std.sys.Fs.remove(autoexec_path)).is_ok()
+    } else {
+        false
+    }
+    // Clear Steam localconfig.vdf LaunchOptions if located.
+    let cleared_steam = false
+    if worker_steam_localconfig_path(ctx, account_id) is .Some(cfg_path) {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
+        if raw_opt is .Some(raw) {
+            if (try shiv_core.patch_launch_options_vdf(raw, "")) is .Ok(patched) {
+                if (try shiv_core.write_atomic(cfg_path, std.bytes.of_str(patched).view_of())).is_ok() {
+                    cleared_steam = true
+                }
+            }
+        }
+    }
+    if worker_effective_settings_path(ctx) is .Ok(sp) {
+        let settings = shiv_core.settings_load_from(sp)
+        settings.steam_launch_options = ""
+        settings.steam_launch_options_managed = false
+        if (try shiv_core.settings_save_to(sp, settings)) is .Err(e) {
+            emit(.ActivityAdded { level: .Warn, message: "Settings save failed: ${e.message()}" })
+        }
+    }
+    let parts: Vec<str> = []
+    if restored_gi { parts.push("gameinfo.gi restored") }
+    if removed_autoexec { parts.push("autoexec.cfg deleted") }
+    if cleared_steam { parts.push("Steam LaunchOptions cleared") }
+    let msg = if parts.is_empty() {
+        "Configs already at stock defaults."
+    } else {
+        "Reset configs: ${std.text.join(parts, ", ")}."
+    }
+    emit(.ActivityAdded { level: .Ok, message: msg.clone() })
+    worker_record_activity(ctx, .Reset, "Reset Configs", msg, .Some("gameinfo.gi"), .None)
+    worker_emit_config_loaded(paths, ctx, emit)
+    emit(.Notice { message: msg })
+}
+
+pub fn worker_exec_restart_updated_app(ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if ctx.isolated {
+        emit(.Notice { message: "Restart skipped in isolated context." })
+        return
+    }
+    let target_exe = match shiv_app.detect_update_target() {
+        .Swap(path) => path
+        _ => match (try std.sys.Process.self_path()) {
+            .Ok(p) => p
+            .Err(_) => {
+                emit(.ErrorToast { context: "Restart", detail: "could not determine updated executable path" })
+                return
+            }
+        }
+    }
+    match (try shiv_app.launch_updated_exe(target_exe)) {
+        .Ok(()) => emit(.Notice { message: "Launched updated Shiv." })
+        .Err(e) => emit(.ErrorToast { context: "Restart", detail: "failed to relaunch Shiv: ${e.kind.message()}" })
+    }
+}

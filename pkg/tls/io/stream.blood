@@ -1,0 +1,604 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Non-blocking TLS handshakes and record streams over an owned socket, driven through the
+/// `tls.Tls` service. Each drive steps and flushes until establishment or socket backpressure,
+/// including records just received.
+namespace tls.io;
+
+pub struct Handshake {
+    priv conn: tls.Conn,
+    priv is_server: bool,
+    priv wire: Wire,
+    priv deadline_ms: Option<u64>,
+}
+
+pub struct Stream {
+    priv wire: Wire,
+    priv conn: Option<tls.Conn>,
+    priv alive: bool,
+    priv peer_closed: bool,
+    /// Negotiated protocol for the lifetime of this stream; absent if ALPN was omitted.
+    priv alpn: Option<str> = .None,
+}
+
+@derive(Eq, Show, Copy)
+pub enum HandshakeError { Timeout, Io, Protocol }
+
+pub enum Drive {
+    Waiting { hs: Handshake }
+    Open { stream: Stream }
+}
+
+priv fn deadline_at(now_ms: u64, timeout_ms: u64) -> u64 {
+    if timeout_ms > std.u64.MAX - now_ms { return std.u64.MAX }
+    now_ms + timeout_ms
+}
+
+priv fn wrap_opened_handshake(
+    move res: Result<tls.Conn, tls.Error>,
+    is_server: bool,
+    move fd: std.os.Fd,
+) -> Handshake needs { std.sys.Net } fails { tls.Error } {
+    match move res {
+        .Ok(conn) => Handshake { conn, is_server, wire: Wire.new(move fd), deadline_ms: .None }
+        .Err(err) => {
+            std.sys.Net.close(move fd) ?? ()
+            fail err
+        }
+    }
+}
+
+/// For callers enforcing their own deadline with Handshake.advance. Closes `fd` on failure.
+pub fn Handshake.server_manual(
+    server: tls.Server,
+    move fd: std.os.Fd,
+    seed: [u8; 32],
+) -> Handshake needs { std.sys.Net, tls.Tls } fails { tls.Error } {
+    let res: Result<tls.Conn, tls.Error> = try tls.Tls.accept(server, seed)
+    wrap_opened_handshake(move res, true, move fd)?
+}
+
+/// One-shot constructor consuming `config`. Use `from_client_manual` to reuse a `tls.Client`.
+/// The timestamp is for certificate validation, independent of the caller's deadline. Closes `fd`
+/// on failure.
+pub fn Handshake.client_manual(
+    move config: tls.ClientConfig,
+    move fd: std.os.Fd,
+    seed: [u8; 32],
+    now: std.time.Timestamp,
+) -> Handshake needs { std.sys.Net, tls.Tls } fails { tls.Error } {
+    let client = tls.Client.from_config(move config)
+    defer client.close()
+    Handshake.from_client_manual(client, move fd, seed, now)?
+}
+
+/// Borrows a reusable client configuration, sharing its trust store with the new handshake.
+/// The caller keeps the client and can start more handshakes before or after closing this one.
+/// Closes `fd` on failure.
+pub fn Handshake.from_client_manual(
+    client: tls.Client,
+    move fd: std.os.Fd,
+    seed: [u8; 32],
+    now: std.time.Timestamp,
+) -> Handshake needs { std.sys.Net, tls.Tls } fails { tls.Error } {
+    let res: Result<tls.Conn, tls.Error> = try client.open(seed, now)
+    wrap_opened_handshake(move res, false, move fd)?
+}
+
+/// Deadline-enforcing server handshake constructor. Closes `fd` on failure.
+pub fn Handshake.server(
+    server: tls.Server,
+    move fd: std.os.Fd,
+    seed: [u8; 32],
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Handshake needs { std.sys.Net, tls.Tls } fails { tls.Error } {
+    let hs = Handshake.server_manual(server, move fd, seed)?
+    hs.deadline_ms = .Some(deadline_at(now_ms, timeout_ms))
+    hs
+}
+
+/// One-shot constructor consuming `config`. Use `from_client` to reuse a `tls.Client`.
+/// Closes `fd` on failure.
+pub fn Handshake.client(
+    move config: tls.ClientConfig,
+    move fd: std.os.Fd,
+    seed: [u8; 32],
+    now: std.time.Timestamp,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Handshake needs { std.sys.Net, tls.Tls } fails { tls.Error } {
+    let hs = Handshake.client_manual(move config, move fd, seed, now)?
+    hs.deadline_ms = .Some(deadline_at(now_ms, timeout_ms))
+    hs
+}
+
+/// Deadline-enforcing counterpart to `from_client_manual`; borrows rather than consumes `client`.
+/// Closes `fd` on failure.
+pub fn Handshake.from_client(
+    client: tls.Client,
+    move fd: std.os.Fd,
+    seed: [u8; 32],
+    now: std.time.Timestamp,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Handshake needs { std.sys.Net, tls.Tls } fails { tls.Error } {
+    let hs = Handshake.from_client_manual(client, move fd, seed, now)?
+    hs.deadline_ms = .Some(deadline_at(now_ms, timeout_ms))
+    hs
+}
+
+pub fn Handshake.borrow_fd(h: Handshake) -> std.os.BorrowedFd from { h } { h.wire.borrow() }
+pub fn Stream.borrow_fd(s: Stream) -> std.os.BorrowedFd from { s } { s.wire.borrow() }
+
+/// Whether the handshake still has ciphertext to flush before it can read: a caller watching the
+/// socket asks for writable readiness exactly while this is true, and for readable readiness after.
+pub fn Handshake.wants_write(h: Handshake) -> bool from { h } { h.wire.wants_write() }
+
+/// Number of unsent ciphertext bytes buffered for this handshake.
+pub fn Handshake.pending_write(h: Handshake) -> u64 { h.wire.pending_write() }
+
+/// Number of unread ciphertext bytes buffered for this handshake.
+pub fn Handshake.buffered_read(h: Handshake) -> u64 { h.wire.buffered_read() }
+
+/// Wraps an already-established TLS connection and its buffered socket. The stream inherits
+/// `is_alive()` and `peer_closed()` from `conn`; when `peer_closed` is already true, any trailing
+/// buffered receive bytes are discarded (RFC 8446 §6.1).
+pub fn Stream.from_conn(
+    move wire: Wire,
+    move conn: tls.Conn,
+    alpn: Option<str>,
+) -> Stream needs { tls.Tls } {
+    let alive = tls.Tls.is_alive(conn)
+    let peer_closed = tls.Tls.peer_closed(conn)
+    if peer_closed { wire.clear_read() }
+    Stream { wire, conn: .Some(move conn), alive, peer_closed, alpn: alpn.clone() }
+}
+
+/// Negotiated ALPN protocol for the lifetime of this stream, or `None` if omitted.
+pub fn Stream.alpn(s: Stream) -> Option<str> { s.alpn.clone() }
+
+/// True while the underlying TLS connection has not failed closed.
+pub fn Stream.is_alive(s: Stream) -> bool { s.alive }
+
+/// True once the peer's `close_notify` alert has been received.
+pub fn Stream.peer_closed(s: Stream) -> bool { s.peer_closed }
+
+/// True while ciphertext remains to flush, even after a write accepted all plaintext.
+pub fn Stream.wants_write(s: Stream) -> bool from { s } { s.wire.wants_write() }
+
+/// Number of unsent ciphertext bytes buffered for this stream.
+pub fn Stream.pending_write(s: Stream) -> u64 { s.wire.pending_write() }
+
+/// Cumulative ciphertext bytes written since the last full drain (matches [[Wire.sent_bytes]];
+/// may exceed the underlying transmit buffer length after compaction).
+pub fn Stream.sent_bytes(s: Stream) -> u64 { s.wire.sent_bytes() }
+
+/// Number of unread ciphertext bytes buffered for this stream.
+pub fn Stream.buffered_read(s: Stream) -> u64 { s.wire.buffered_read() }
+
+/// True when no complete TLS record (or invalid header) is already buffered in the receive buffer.
+pub fn Stream.needs_recv(s: Stream) -> bool { s.wire.needs_recv() }
+
+/// Reports bytes immediately readable from the underlying socket.
+pub fn Stream.readable(s: Stream) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    s.wire.readable()?
+}
+
+/// Aborts an incomplete handshake and closes its socket. Safe for either role and for a peer that
+/// never sent anything.
+pub fn Handshake.close(move hs: Handshake) needs { std.sys.Net, tls.Tls } {
+    let Handshake { conn, wire, .. } = move hs
+    tls.Tls.close(move conn)
+    wire.close()
+}
+
+/// A missing (manual) or expired deadline closes the socket and fails with Timeout.
+/// EAGAIN returns the waiting state; EOF before establishment is an I/O failure.
+/// A TLS refusal is Protocol. Flush any alert best-effort before closing.
+pub fn Handshake.drive(
+    move state: Handshake,
+    now_ms: u64,
+) -> Drive needs { std.sys.Net, tls.Tls } fails { HandshakeError } {
+    match state.deadline_ms {
+        .Some(deadline) if now_ms < deadline => (),
+        _ => {
+            state.close()
+            fail HandshakeError.Timeout
+        }
+    }
+    try { state.advance()? } catch {
+        tls.Error.Io { .. } | tls.Error.Truncated { .. } => fail HandshakeError.Io,
+        _ => fail HandshakeError.Protocol,
+    }
+}
+
+/// Drive under an external deadline, retaining the exact TLS failure and peer ALPN.
+pub fn Handshake.advance(move state: Handshake) -> Drive needs { std.sys.Net, tls.Tls } fails { tls.Error } {
+    loop (current: Handshake = state) {
+        let Handshake { conn, is_server, wire, deadline_ms } = move current
+        let step_res: Result<tls.Step, tls.Error> = try wire.step_handshake(conn)
+        let step: tls.Step = match move step_res {
+            .Ok(s) => s
+            .Err(err) => {
+                tls.Tls.close(move conn)
+                let _ = wire.flush()
+                wire.close()
+                fail err
+            }
+        }
+        match move step {
+            .NeedMore => {
+                let next: Handshake = Handshake { conn, is_server, wire, deadline_ms }
+                if next.wire.drain() is .Err(error) {
+                    next.close()
+                    fail error
+                }
+                if next.wire.needs_recv() {
+                    match next.wire.receive() {
+                        .Moved { .. } => continue(next),
+                        .Blocked => (),
+                        .Ended => {
+                            let at: tls.Phase = if next.is_server { .ClientHello } else { .ServerHello }
+                            next.close()
+                            fail tls.Error.Truncated { at }
+                        }
+                        .Failed(error) => {
+                            next.close()
+                            fail error
+                        }
+                    }
+                }
+                break Drive.Waiting { hs: next }
+            }
+            .Established { peer } => {
+                let stream: Stream = Stream.from_conn(move wire, move conn, peer.alpn)
+                if stream.flush() is Flush.Failed { error } {
+                    stream.close()
+                    fail error
+                }
+                break Drive.Open { stream }
+            }
+            .ServerEstablished { peer } => {
+                let stream: Stream = Stream.from_conn(move wire, move conn, peer.alpn)
+                if stream.flush() is Flush.Failed { error } {
+                    stream.close()
+                    fail error
+                }
+                break Drive.Open { stream }
+            }
+        }
+    }
+}
+
+/// Drops both directions and any partial send of one wire. A dead session keeps no ciphertext.
+priv fn clear_wire(mut w: Wire) {
+    w.rx.clear()
+    w.tx.clear()
+    w.sent = 0
+    w.tx_at = 0
+}
+
+priv fn close_opt_conn(mut slot: Option<tls.Conn>) needs { tls.Tls } {
+    let taken = std.mem.replace<Option<tls.Conn>>(mut slot, .None)
+    if move taken is .Some(conn) {
+        tls.Tls.close(move conn)
+    }
+}
+
+priv fn fail_stream(mut s: Stream) needs { tls.Tls } {
+    s.alive = false
+    close_opt_conn(mut s.conn)
+    clear_wire(mut s.wire)
+}
+
+/// Discards any bytes received after a closure alert (RFC 8446 §6.1) and drains queued outbound
+/// ciphertext so a send failure fails the stream closed instead of hiding behind `Flow.Ended`.
+priv fn Stream.finish_peer_closed(move s: Stream) -> (Stream, Flow) needs { std.sys.Net, tls.Tls } {
+    s.peer_closed = true
+    s.wire.clear_read()
+    if s.wire.drain() is .Err(error) {
+        fail_stream(mut s)
+        return (s, .Failed(error))
+    }
+    (s, .Ended)
+}
+
+priv fn stream_open_record(
+    conn: tls.Conn,
+    mut w: Wire,
+    mut plain: std.bytes.Bytes,
+) -> Result<tls.Opened, tls.Error> needs { tls.Tls } {
+    let rx_vec = std.mem.replace<std.bytes.Bytes>(mut w.rx, std.bytes.Bytes.new()).into_vec()
+    let tx_vec = std.mem.replace<std.bytes.Bytes>(mut w.tx, std.bytes.Bytes.new()).into_vec()
+    let res: Result<tls.Opened, tls.Error> = plain.with_vec { mut plain_vec =>
+        try tls.Tls.open_record(conn, mut rx_vec, mut plain_vec, mut tx_vec)
+    }
+    w.rx = std.bytes.Bytes.from_vec(move rx_vec)
+    w.tx = std.bytes.Bytes.from_vec(move tx_vec)
+    res
+}
+
+priv fn stream_seal_pair(
+    conn: tls.Conn,
+    head: [u8],
+    body: [u8],
+    mut w: Wire,
+) -> Result<(), tls.Error> needs { tls.Tls } {
+    w.tx.with_vec { mut tx_vec =>
+        try tls.Tls.seal_pair(conn, head, body, mut tx_vec)
+    }
+}
+
+/// Opens records until one yields application data, the peer closes, or the socket has nothing
+/// more to give. At most one non-empty application-data record is delivered per call: records
+/// already buffered behind it stay in `rx` for the next call. Partial records read on until the
+/// socket finishes them, and records that carry no data (a ticket, a KeyUpdate, an empty record)
+/// are absorbed and reading continues, so a quiet peer costs no extra call.
+///
+/// Ciphertext this session queued for the socket drains first, but backpressure on it never hides
+/// a record that can still be opened: a reciprocal KeyUpdate waiting for a writable socket does
+/// not hold back the data behind it. Only a drain failure ends the read.
+///
+/// TCP EOF without a prior close_notify is truncation and therefore Failed, never Ended, and it
+/// ends the session: it wipes both directions' keys and throws away buffered ciphertext, so every
+/// later read, write and shutdown_write fails closed rather than writing into a dead connection.
+///
+/// Blocked means the socket has nothing more to give. A caller waiting for readiness asks for
+/// writable readiness for as long as `Stream.wants_write()` is true and readable readiness
+/// always: a session with a queued KeyUpdate needs a writable socket before its peer hears it,
+/// but reads must keep arriving.
+pub fn Stream.read(move s: Stream, mut plain: std.bytes.Bytes) -> (Stream, Flow) needs { std.sys.Net, tls.Tls } {
+    stream_read(move s, mut plain, true)
+}
+
+/// Opens only records already buffered in `wire.rx`, never reading the socket. Returns
+/// `Flow.Moved` when a buffered record delivered plaintext, `Flow.Blocked` when a complete record
+/// must still arrive, and `Flow.Failed` after a failed drain or a rejected record. A drain error
+/// fails the session closed, so a retry cannot reuse a dead session's keys. A caller uses this to
+/// decode coalesced traffic while earlier ciphertext is still flushing.
+pub fn Stream.read_buffered(move s: Stream, mut plain: std.bytes.Bytes) -> (Stream, Flow) needs { std.sys.Net, tls.Tls } {
+    stream_read(move s, mut plain, false)
+}
+
+/// Shared core of both reads. `allow_recv` false opens only what `wire.rx` already holds, so it
+/// never touches the socket's read side; with nothing complete buffered it reports `Blocked`
+/// exactly where [[Stream.read]] instead reports what the socket said.
+priv fn stream_read(
+    move s: Stream,
+    mut plain: std.bytes.Bytes,
+    allow_recv: bool,
+) -> (Stream, Flow) needs { std.sys.Net, tls.Tls } {
+    let mark: u64 = plain.len()
+    if !s.alive {
+        return (s, Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } })
+    }
+    loop (cur: Stream = s) {
+        if cur.peer_closed { return cur.finish_peer_closed() }
+        if cur.wire.drain() is .Err(error) {
+            fail_stream(mut cur)
+            return (cur, Flow.Failed(error))
+        }
+        if cur.wire.needs_recv() {
+            if !allow_recv {
+                // A complete record still has to arrive from the socket, which this call may not
+                // read. Any plaintext already opened is the whole answer.
+                if plain.len() > mark { return (cur, Flow.Moved { n: plain.len() - mark }) }
+                return (cur, Flow.Blocked)
+            }
+            match cur.wire.receive() {
+                .Moved { .. } => (),
+                .Blocked => return (cur, Flow.Blocked)
+                .Ended => {
+                    fail_stream(mut cur)
+                    return (cur, Flow.Failed { error: tls.Error.Truncated { at: tls.Phase.Connected } })
+                }
+                .Failed(error) => {
+                    fail_stream(mut cur)
+                    return (cur, Flow.Failed(error))
+                }
+            }
+        }
+        let open_res: Result<tls.Opened, tls.Error> = match cur.conn {
+            .Some(conn) => stream_open_record(conn, mut cur.wire, mut plain)
+            .None => .Err(tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected })
+        }
+        let opened: tls.Opened = match move open_res {
+            .Ok(what) => what
+            .Err(err) => {
+                // Flush the queued fatal alert once, best effort, then drop both directions: the
+                // rejected record may not stay in `rx`, and a dead session keeps no ciphertext.
+                let _ = cur.wire.flush()
+                fail_stream(mut cur)
+                return (cur, Flow.Failed { error: err })
+            }
+        }
+        match opened {
+            tls.Opened.Data => {
+                if plain.len() > mark { return (cur, Flow.Moved { n: plain.len() - mark }) }
+            }
+            .PeerClosed => return cur.finish_peer_closed(),
+            // Nothing to hand back: an absorbed record or a record still arriving. Read on; the
+            // next pass drains queued ciphertext, flushes, or blocks on the socket.
+            tls.Opened.Handled | tls.Opened.NeedMore => (),
+        }
+        continue(cur)
+    }
+}
+
+/// Accepts plaintext only when earlier ciphertext has drained. Receiving the peer's close_notify
+/// closes only its write side (RFC 8446 §6.1), so the local side keeps writing until it sends its
+/// own close_notify. Once close_notify is queued, no further application record can be written.
+pub fn Stream.write(move s: Stream, plain: [u8]) -> (Stream, Flow) needs { std.sys.Net, tls.Tls } {
+    s.write_pair(plain, "")
+}
+
+/// Coalesces `head` and `body` into consecutive TLS records and flushes them in a single
+/// `wire.drain()` `send`, preserving backpressure and error semantics.
+pub fn Stream.write_pair(move s: Stream, head: [u8], body: [u8]) -> (Stream, Flow) needs { std.sys.Net, tls.Tls } {
+    stream_write_pair(move s, head, body)
+}
+
+priv fn stream_write_pair(move s: Stream, head: [u8], body: [u8]) -> (Stream, Flow) needs { std.sys.Net, tls.Tls } {
+    if !s.alive {
+        return (s, Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } })
+    }
+    if s.wants_write() {
+        let drained = s.wire.drain()
+        if drained is .Ok(false) { return (s, Flow.Blocked) }
+        if drained is .Err(error) {
+            fail_stream(mut s)
+            return (s, Flow.Failed(error))
+        }
+    }
+    let total: u64 = head.len + body.len
+    let sealed: Result<(), tls.Error> = match s.conn {
+        .Some(conn) => stream_seal_pair(conn, head, body, mut s.wire)
+        .None => .Err(tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected })
+    }
+    if sealed is Result.Err(error) {
+        fail_stream(mut s)
+        return (s, Flow.Failed { error })
+    }
+    if s.wire.drain() is .Err(error) {
+        fail_stream(mut s)
+        return (s, Flow.Failed(error))
+    }
+    (s, Flow.Moved { n: total })
+}
+
+/// Drains ciphertext this stream queued without reading the socket. A send failure fails the
+/// session closed and drops buffered ciphertext, so its plaintext can never be sealed twice.
+pub fn Stream.flush(mut s: Stream) -> Flush needs { std.sys.Net, tls.Tls } {
+    let flushed = s.wire.flush()
+    if flushed is Flush.Failed { .. } { fail_stream(mut s) }
+    flushed
+}
+
+/// Linear owner of a socket whose TLS session is already wiped and `close_notify` queued,
+/// kept open on backpressure so the caller can poll for writability and call [[Closing.finish]].
+pub struct Closing {
+    priv wire: Wire,
+}
+
+/// Outcome of initiating or driving a graceful TLS write shutdown. Linear via `Pending { closing }`
+/// so a pending descriptor cannot be dropped silently; call [[Shutdown.close]] for best-effort close.
+pub enum Shutdown {
+    Done,
+    Pending { closing: Closing },
+    Failed { error: tls.Error },
+}
+
+/// Borrows the socket for a poller while draining the queued `close_notify`.
+pub fn Closing.borrow(c: Closing) -> std.os.BorrowedFd from { c } { c.wire.borrow() }
+
+/// True while the transmit buffer still holds unsent `close_notify` bytes.
+pub fn Closing.wants_write(c: Closing) -> bool { c.wire.wants_write() }
+
+/// Discards any remaining queued ciphertext and closes the socket without retrying.
+pub fn Closing.close(move c: Closing) needs { std.sys.Net } {
+    let Closing { wire } = move c
+    clear_wire(mut wire)
+    wire.close()
+}
+
+priv fn closing_new(move wire: Wire) -> Closing { Closing { wire } }
+
+/// Drains queued `close_notify` bytes. Returns `Done` after shutting down the write side and
+/// closing the socket, `Pending` on backpressure with the socket still open, or `Failed` after
+/// dropping queued ciphertext and closing the socket.
+pub fn Closing.finish(move c: Closing) -> Shutdown needs { std.sys.Net } {
+    let Closing { wire } = move c
+    let done: bool = try {
+        wire_drain(mut wire)?
+    } catch {
+        error => {
+            clear_wire(mut wire)
+            wire.close()
+            return Shutdown.Failed { error }
+        }
+    }
+    if !done { return Shutdown.Pending { closing: Closing { wire } } }
+    defer wire.close()
+    try {
+        wire.half_close()?
+        Shutdown.Done
+    } catch {
+        fault => Shutdown.Failed { error: tls.Error.Io { fault } },
+    }
+}
+
+/// Closes any pending [[Closing]] handle and flattens the outcome into a [[Flush]].
+pub fn Shutdown.close(move s: Shutdown) -> Flush needs { std.sys.Net } {
+    match move s {
+        Shutdown.Done => Flush.Done,
+        Shutdown.Pending { closing } => {
+            closing.close()
+            Flush.Pending
+        }
+        Shutdown.Failed { error } => Flush.Failed { error },
+    }
+}
+
+/// Queues `close_notify` when alive and releases the underlying `tls.Conn`, clearing unread
+/// receive bytes (and queued transmit bytes if the connection was not alive). Returns whether
+/// `close_notify` was queued.
+priv fn stream_take_close_notify(move conn_opt: Option<tls.Conn>, was_alive: bool, mut wire: Wire) -> bool needs { tls.Tls } {
+    let queued = match move conn_opt {
+        .Some(conn) => {
+            if was_alive {
+                let tx_vec = std.mem.replace<std.bytes.Bytes>(mut wire.tx, std.bytes.Bytes.new()).into_vec()
+                let ok = tls.Tls.close_notify(move conn, mut tx_vec)
+                wire.tx = std.bytes.Bytes.from_vec(move tx_vec)
+                ok
+            } else {
+                tls.Tls.close(move conn)
+                false
+            }
+        }
+        .None => false
+    }
+    wire.rx.clear()
+    if !queued { clear_wire(mut wire) }
+    queued
+}
+
+/// Queues `close_notify` when the connection is alive, wipes and releases it, clears unread
+/// receive bytes, and returns the underlying [[Wire]] without shutting down or closing the socket.
+/// Use this when a caller must flush `close_notify` while keeping the socket open to read raw peer
+/// bytes; otherwise call [[Stream.shutdown_write]].
+pub fn Stream.close_notify(move s: Stream) -> Wire needs { tls.Tls } {
+    let Stream { wire, conn, alive, .. } = move s
+    let _ = stream_take_close_notify(move conn, alive, mut wire)
+    move wire
+}
+
+/// Queues `close_notify`, wipes the connection immediately, and drains the transmit buffer.
+/// `Done` means `close_notify` was fully sent, the write side was shut down, and the socket was
+/// closed. Backpressure returns `Pending { closing }` with the socket kept open for retry via
+/// [[Closing.finish]]. A dead connection or socket error closes the socket and returns `Failed`.
+pub fn Stream.shutdown_write(move s: Stream) -> Shutdown needs { std.sys.Net, tls.Tls } {
+    let Stream { wire, conn, alive, .. } = move s
+    let queued = stream_take_close_notify(move conn, alive, mut wire)
+    if !queued {
+        wire.close()
+        return Shutdown.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } }
+    }
+    closing_new(move wire).finish()
+}
+
+/// Releases the connection, wipes buffered bytes, and returns the underlying socket without closing it.
+pub fn Stream.into_fd(move s: Stream) -> std.os.Fd needs { tls.Tls } {
+    let Stream { wire, conn, .. } = move s
+    if move conn is .Some(c) { tls.Tls.close(move c) }
+    wire.into_fd()
+}
+
+/// Releases the connection and closes the descriptor. It deliberately does not synthesize
+/// close_notify; callers that need a clean TLS close call shutdown_write first.
+pub fn Stream.close(move s: Stream) needs { std.sys.Net, tls.Tls } {
+    let Stream { wire, conn, .. } = move s
+    if move conn is .Some(c) { tls.Tls.close(move c) }
+    wire.close()
+}

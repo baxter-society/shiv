@@ -1,0 +1,219 @@
+/// Linux Wayland compositor window-raising helpers (Hyprland, Sway, Niri).
+namespace shiv_app
+
+priv const COMPOSITOR_IO_TIMEOUT_MS: u32 = 250u32
+priv const MAX_SWAY_RESPONSE_BYTES: u64 = 64u64 * 1024u64
+priv const MAX_NIRI_RESPONSE_BYTES: u64 = 256u64 * 1024u64
+
+/// Validate a Hyprland instance signature and return candidate socket paths.
+pub fn hyprland_socket_paths(runtime_dir: Option<str>, sig: str) -> Vec<str> {
+    if sig.is_empty() || sig == "." || sig == ".." {
+        return []
+    }
+    let sb: Vec<u8> = std.bytes.of_str(sig)
+    for i in 0u64..sb.len() {
+        let b: u8 = sb[i]
+        if b == 47u8 || b == 92u8 || b < 32u8 || b == 127u8 {
+            return []
+        }
+    }
+    let paths: Vec<str> = []
+    if runtime_dir is .Some(dir) {
+        if dir.starts_with("/") {
+            paths.push("$dir/hypr/$sig/.socket.sock")
+        }
+    }
+    paths.push("/tmp/hypr/$sig/.socket.sock")
+    paths
+}
+
+/// Build an i3-IPC focus frame targeting `pid`.
+pub fn build_sway_ipc_frame(pid: u32) -> Vec<u8> {
+    let cmd: str = "[pid=$pid] focus"
+    let cmd_bytes: Vec<u8> = std.bytes.of_str(cmd)
+    let frame: Vec<u8> = Vec.with_capacity<u8>(14u64 + cmd_bytes.len())
+    // "i3-ipc"
+    frame.push(105u8)
+    frame.push(51u8)
+    frame.push(45u8)
+    frame.push(105u8)
+    frame.push(112u8)
+    frame.push(99u8)
+    push_u32_le_bytes(mut frame, cmd_bytes.len().to_u32())
+    push_u32_le_bytes(mut frame, 0u32)
+    for i in 0u64..cmd_bytes.len() {
+        frame.push(cmd_bytes[i])
+    }
+    frame
+}
+
+/// Parse Sway's i3-IPC focus JSON array reply; returns `true` only if non-empty
+/// and every entry carries `"success": true`.
+pub fn parse_sway_focus_reply(payload: [u8]) -> bool {
+    let text: str = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => return false }
+    let trimmed: str = text.trim()
+    if !trimmed.starts_with("[") || !trimmed.ends_with("]") {
+        return false
+    }
+    if trimmed == "[]" { return false }
+    // Every command entry must report `"success":true` with no `"success":false`.
+    let compact: str = trimmed.replace(" ", "").replace("\t", "").replace("\n", "")
+    compact.contains("\"success\":true") && !compact.contains("\"success\":false")
+}
+
+/// Build a Niri newline-delimited JSON `FocusWindow` request.
+pub fn build_niri_focus_request(window_id: u64) -> str {
+    "{\"Action\":{\"FocusWindow\":{\"id\":$window_id}}}\n"
+}
+
+/// Extract the first window `id` matching `pid` from Niri's `"Windows"` reply.
+pub fn parse_niri_window_id(resp: str, target_pid: u32) -> Option<u64> {
+    let rb: Vec<u8> = std.bytes.of_str(resp)
+    let ok: std.json.Cursor = std.json.Cursor.new(rb.view_of()).field("Ok") catch { std.json.Bad { .. } => return .None }
+    let wins: std.json.Cursor = ok.field("Windows") catch { std.json.Bad { .. } => return .None }
+    let want: u64 = target_pid.to_u64()
+    loop {
+        let opt_elem: Option<std.json.Cursor> = wins.next_elem() catch { std.json.Bad { .. } => return .None }
+        let .Some(elem) = opt_elem else { break }
+        let pid_cur: std.json.Cursor = elem.field("pid") catch { std.json.Bad { .. } => continue }
+        let p: u64 = pid_cur.as_u64() catch { std.json.Bad { .. } => continue }
+        if p == want {
+            let id_cur: std.json.Cursor = elem.field("id") catch { std.json.Bad { .. } => continue }
+            let id: u64 = id_cur.as_u64() catch { std.json.Bad { .. } => continue }
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// True when a Niri JSON reply contains top-level `"Ok"`.
+pub fn parse_niri_ok(resp: str) -> bool {
+    let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(resp).view_of())
+    let _ok: std.json.Cursor = cur.field("Ok") catch { std.json.Bad { .. } => return false }
+    true
+}
+
+/// Ask Hyprland over its Unix socket to focus the window owned by `pid`.
+pub fn focus_hyprland_at(socket_path: str, pid: u32) -> bool needs { shiv_platform.PlatformSys } {
+    let stream_res: Result<shiv_platform.UnixStream, shiv_platform.Error> = try {
+        shiv_platform.UnixStream.connect(socket_path, COMPOSITOR_IO_TIMEOUT_MS)?
+    }
+    let .Ok(stream) = stream_res else { return false }
+    let cmd: str = "dispatch focuswindow pid:$pid"
+    let sent: Result<(), shiv_platform.Error> = try {
+        stream.send_all(std.bytes.of_str(cmd).view_of(), COMPOSITOR_IO_TIMEOUT_MS)?
+    }
+    if sent.is_err() {
+        shiv_platform.UnixStream.close(move stream)
+        return false
+    }
+    let resp_res: Result<Vec<u8>, shiv_platform.Error> = try {
+        stream.recv(64u64, COMPOSITOR_IO_TIMEOUT_MS)?
+    }
+    shiv_platform.UnixStream.close(move stream)
+    let .Ok(resp) = resp_res else { return false }
+    resp.len() >= 2u64 && resp[0u64] == 111u8 && resp[1u64] == 107u8
+}
+
+/// Ask Sway over its i3-IPC Unix socket to focus the window owned by `pid`.
+pub fn focus_sway_at(socket_path: str, pid: u32) -> bool needs { shiv_platform.PlatformSys } {
+    let stream_res: Result<shiv_platform.UnixStream, shiv_platform.Error> = try {
+        shiv_platform.UnixStream.connect(socket_path, COMPOSITOR_IO_TIMEOUT_MS)?
+    }
+    let .Ok(stream) = stream_res else { return false }
+    let frame: Vec<u8> = build_sway_ipc_frame(pid)
+    let sent: Result<(), shiv_platform.Error> = try {
+        stream.send_all(frame.view_of(), COMPOSITOR_IO_TIMEOUT_MS)?
+    }
+    if sent.is_err() {
+        shiv_platform.UnixStream.close(move stream)
+        return false
+    }
+    let hdr_res: Result<Vec<u8>, shiv_platform.Error> = try {
+        stream.recv_exact(14u64, COMPOSITOR_IO_TIMEOUT_MS)?
+    }
+    let .Ok(hdr) = hdr_res else {
+        shiv_platform.UnixStream.close(move stream)
+        return false
+    }
+    let valid_magic: bool = hdr.len() == 14u64
+        && hdr[0u64] == 105u8 && hdr[1u64] == 51u8 && hdr[2u64] == 45u8
+        && hdr[3u64] == 105u8 && hdr[4u64] == 112u8 && hdr[5u64] == 99u8
+    if !valid_magic {
+        shiv_platform.UnixStream.close(move stream)
+        return false
+    }
+    let resp_len: u64 = read_u32_le(hdr.view_of(), 6u64).to_u64()
+    if resp_len == 0u64 || resp_len > MAX_SWAY_RESPONSE_BYTES {
+        shiv_platform.UnixStream.close(move stream)
+        return false
+    }
+    let body_res: Result<Vec<u8>, shiv_platform.Error> = try {
+        stream.recv_exact(resp_len, COMPOSITOR_IO_TIMEOUT_MS)?
+    }
+    shiv_platform.UnixStream.close(move stream)
+    let .Ok(body) = body_res else { return false }
+    parse_sway_focus_reply(body.view_of())
+}
+
+priv fn niri_request(socket_path: str, line: str) -> Option<str> needs { shiv_platform.PlatformSys } {
+    let stream_res: Result<shiv_platform.UnixStream, shiv_platform.Error> = try {
+        shiv_platform.UnixStream.connect(socket_path, COMPOSITOR_IO_TIMEOUT_MS)?
+    }
+    let .Ok(stream) = stream_res else { return .None }
+    let sent: Result<(), shiv_platform.Error> = try {
+        stream.send_all(std.bytes.of_str(line).view_of(), COMPOSITOR_IO_TIMEOUT_MS)?
+    }
+    if sent.is_err() {
+        shiv_platform.UnixStream.close(move stream)
+        return .None
+    }
+    let resp_res: Result<Vec<u8>, shiv_platform.Error> = try {
+        stream.recv(MAX_NIRI_RESPONSE_BYTES + 1u64, COMPOSITOR_IO_TIMEOUT_MS)?
+    }
+    shiv_platform.UnixStream.close(move stream)
+    let .Ok(resp) = resp_res else { return .None }
+    if resp.is_empty() || resp.len() > MAX_NIRI_RESPONSE_BYTES {
+        return .None
+    }
+    let text: str = std.text.from_utf8(resp) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// Ask Niri over `$NIRI_SOCKET` to focus the window owned by `pid`.
+pub fn focus_niri_at(socket_path: str, pid: u32) -> bool needs { shiv_platform.PlatformSys } {
+    let .Some(windows) = niri_request(socket_path, "\"Windows\"\n") else { return false }
+    let .Some(win_id) = parse_niri_window_id(windows, pid) else { return false }
+    let req: str = build_niri_focus_request(win_id)
+    let .Some(reply) = niri_request(socket_path, req) else { return false }
+    parse_niri_ok(reply)
+}
+
+/// Ask a supported Linux Wayland compositor (Hyprland, Sway, Niri) to focus `pid`.
+pub fn try_raise_compositor_window(pid: u32) -> bool needs { shiv_platform.PlatformSys, std.sys.Env } {
+    if pid == 0u32 || std.sys.Env.var("FLATPAK_ID").is_some() {
+        return false
+    }
+    if std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") is .Some(sig) {
+        if !sig.is_empty() {
+            let rt: Option<str> = std.sys.Env.var("XDG_RUNTIME_DIR")
+            let paths: Vec<str> = hyprland_socket_paths(rt, sig)
+            for i in 0u64..paths.len() {
+                if focus_hyprland_at(paths[i], pid) {
+                    return true
+                }
+            }
+        }
+    }
+    if std.sys.Env.var("SWAYSOCK") is .Some(sway) {
+        if sway.starts_with("/") && focus_sway_at(sway, pid) {
+            return true
+        }
+    }
+    if std.sys.Env.var("NIRI_SOCKET") is .Some(niri) {
+        if niri.starts_with("/") && focus_niri_at(niri, pid) {
+            return true
+        }
+    }
+    false
+}

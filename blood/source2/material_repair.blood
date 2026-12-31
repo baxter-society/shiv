@@ -1,0 +1,55 @@
+namespace source2
+
+/// A single entry in a Source 2 `RERL` external resource reference block.
+@derive(Eq, Show)
+pub struct RerlRef {
+    pub id: u64
+    pub path: str
+}
+
+priv fn mr_dec_err(e: DecodeError) -> RepairError {
+    RepairError { msg: e.message() }
+}
+
+/// Decode a compiled resource's `DATA` block with preserved wire encodings and format GUID.
+pub fn mr_decode(bytes: [u8]) -> (Kv3Value, Kv3Encoding, Kv3Format) fails { RepairError } {
+    let res: Resource = resource_parse(bytes) catch { e => fail mr_dec_err(e) }
+    let data: [u8] = res.data_block() catch { e => fail mr_dec_err(e) }
+    let (val, enc) = kv3_decode_preserving(data) catch { e => fail mr_dec_err(e) }
+    let fmt: Kv3Format = Kv3Format.from_payload(data) catch { e => fail mr_dec_err(e) }
+    (move val, move enc, fmt)
+}
+
+/// Parse all `(id, path)` entries from a resource's `RERL` block.
+pub fn mr_references(bytes: [u8]) -> Vec<RerlRef> fails { RepairError } {
+    let res: Resource = resource_parse(bytes) catch { e => fail mr_dec_err(e) }
+    let .Some(data) = res.find_block(BLOCK_TYPE_RERL) else {
+        fail RepairError { msg: "missing RERL" }
+    }
+    if data.len() < 8u64 { fail RepairError { msg: "truncated RERL" } }
+    let start: u64 = read_u32_le(data, 0u64).to_u64()
+    let count: u64 = read_u32_le(data, 4u64).to_u64()
+    if start < 8u64 || start > data.len() || count > (data.len() - start) / 16u64 {
+        fail RepairError { msg: "RERL table out of bounds" }
+    }
+    let out: Vec<RerlRef> = Vec.with_capacity<RerlRef>(count)
+    for i in 0..count {
+        let off: u64 = start + i * 16u64
+        let id: u64 = read_u64_le(data, off)
+        let rel: i64 = read_i64_le(data, off + 8u64)
+        let base_i64: i64 = (off + 8u64).to_i64()
+        let abs_i64: i64 = if rel > 0 && base_i64 > std.i64.MAX - rel {
+            fail RepairError { msg: "RERL name offset overflow" }
+        } else if rel < 0 && base_i64 < std.i64.MIN - rel {
+            fail RepairError { msg: "RERL name offset overflow" }
+        } else {
+            base_i64 + rel
+        }
+        if abs_i64 < 0 { fail RepairError { msg: "RERL name offset overflow" } }
+        let abs: u64 = abs_i64.to_u64()
+        if abs >= data.len() { fail RepairError { msg: "RERL name out of bounds" } }
+        let (path, _next) = read_cstr_at(data, abs) catch { _ => fail RepairError { msg: "unterminated RERL name" } }
+        out.push(RerlRef { id: id, path: path })
+    }
+    out
+}

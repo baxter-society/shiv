@@ -1,0 +1,771 @@
+/// CompLock pack JSON parsing, VPK inspection (addoninfo + builder signatures), and watch checks.
+namespace shiv_core
+
+/// Parsed CompLock pack data with resolved paks and groups.
+@derive(Show)
+pub struct PackData {
+    pub est_scale: Option<EstScale> = .None
+    pub hud: Option<Hud> = .None
+    pub gameinfo: Option<GameinfoCard> = .None
+    pub groups: Vec<ComplockGroup> = []
+    pub options: Vec<PackOption> = []
+}
+
+/// Where a `PackLoad` came from.
+@derive(Copy, Eq, Show)
+pub enum PackOrigin {
+    Live
+    Cache
+    Baked
+}
+
+/// Compatibility gate status for a loaded CompLock artifact.
+@derive(Eq, Show)
+pub enum PackCompat {
+    Adopted
+    Waiting { requires_shiv: Option<str> }
+    AppMinExceeded
+}
+
+/// Validated `meta.json` wrapper for live and cached CompLock artifacts.
+@derive(Eq, Show, std.Json)
+pub struct ArtifactMeta {
+    pub schema: u64
+    pub model: u64 = 1u64
+    @std.Json(omit_empty)
+    pub requires_shiv: Option<str> = .None
+    pub game: str
+    @std.Json(omit_empty)
+    pub revision: Option<u64> = .None
+    pub fetched: str
+    pub source: str = ""
+    pub source_sha256: str
+    @std.Json(omit_empty)
+    pub release_tag: Option<str> = .None
+}
+
+/// One resolved CompLock pack snapshot.
+@derive(Show)
+pub struct PackLoad {
+    pub origin: PackOrigin
+    pub compat: PackCompat
+    pub game: str
+    pub revision: Option<u64> = .None
+    pub fetched: str
+    pub source_sha256: str
+    pub release_tag: Option<str> = .None
+    pub gameinfo_text: str
+    pub data: PackData
+    pub entries: Vec<ConfigEntry>
+    pub enhanced_hud: Option<EnhancedHud> = .None
+}
+
+pub fn PackLoad.requires_shiv(p: PackLoad) -> Option<str> {
+    match p.compat {
+        .Waiting { requires_shiv } => requires_shiv.clone()
+        _ => .None
+    }
+}
+
+pub fn PackLoad.updated_date(p: PackLoad, mod_id: str) -> Option<str> {
+    complock_updated_date_in(p.data.hud, p.data.options.view_of(), p.fetched, mod_id)
+}
+
+pub fn PackLoad.published(p: PackLoad, mod_id: str) -> Published {
+    complock_published_in(p.data.hud, p.enhanced_hud, p.data.options.view_of(), mod_id)
+}
+
+pub fn PackLoad.all_mod_paks(p: PackLoad) -> Vec<(str, Pak)> {
+    let out: Vec<(str, Pak)> = []
+    let hud_id = "${COMPLOCK_MOD_PREFIX}$COMPLOCK_HUD_ID"
+    if (p.data.hud) is .Some(h) {
+        if (h.default_pak) is .Some(pk) {
+            out.push((hud_id.clone(), pk.clone()))
+        }
+        h.variants.for_each { _k, pk =>
+            out.push((hud_id.clone(), pk.clone()))
+        }
+        for i in 0u64..h.choices.len() {
+            if (h.choices[i].pak) is .Some(pk) {
+                out.push((hud_id.clone(), pk.clone()))
+            }
+        }
+    }
+    if (p.enhanced_hud) is .Some(enh) {
+        let epaks = enh.all_paks()
+        for i in 0u64..epaks.len() {
+            out.push((hud_id.clone(), epaks[i].clone()))
+        }
+    }
+    for i in 0u64..p.data.options.len() {
+        let opt = p.data.options[i]
+        let mid = "${COMPLOCK_MOD_PREFIX}${opt.id}"
+        if (opt.pak) is .Some(pk) {
+            out.push((mid.clone(), pk.clone()))
+        }
+        for j in 0u64..opt.choices.len() {
+            if (opt.choices[j].pak) is .Some(pk) {
+                out.push((mid.clone(), pk.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// Helper to read an optional string field from a JSON object view.
+priv fn json_opt_str(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(item) => item.as_str()
+        .None => .None
+    }
+}
+
+priv fn json_str_or(v: view std.json.Value, key: str, fallback: str) -> str {
+    json_opt_str(v, key) ?? fallback
+}
+
+priv fn json_convar_entries(v: view std.json.Value, key: str) -> Vec<ConfigEntry> {
+    let out: Vec<ConfigEntry> = []
+    let .Some(obj) = v.get_view(key) else { return out }
+    if !obj.is_object() { return out }
+    let cur = std.json.Cursor.new(std.bytes.of_str(obj.encode()).view_of())
+    loop () {
+        let f_opt = cur.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let name = f.key_str() catch { std.json.Bad { .. } => break }
+        let val = f.value.as_str() catch { std.json.Bad { .. } => continue() }
+        out.push(ConfigEntry { path: ["ConVars", name], value: .Some(val) })
+        continue()
+    }
+    out
+}
+
+priv fn parse_raw_part(item: view std.json.Value) -> Part {
+    let pname = json_str_or(item, "name", "")
+    let size = match item.get_view("size") { .Some(x) => x.as_u64() ?? 0u64, .None => 0u64 }
+    let crc = match item.get_view("crc") { .Some(x) => (x.as_u64() ?? 0u64).to_u32(), .None => 0u32 }
+    let csize = match item.get_view("csize") { .Some(x) => x.as_u64() ?? 0u64, .None => 0u64 }
+    let sha: Option<str> = match json_opt_str(item, "sha256") {
+        .Some(s) => {
+            let low = ascii_lower(s.trim())
+            if low.is_empty() { .None } else { .Some(low) }
+        }
+        .None => .None
+    }
+    let urls: Vec<str> = match item.get_view("url") {
+        .Some(uv) => parse_url_list(uv) ?? []
+        .None => []
+    }
+    Part { name: pname, size, crc, csize, sha256: sha, urls }
+}
+
+priv fn parse_raw_parts(pv: view std.json.Value) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let .Some(arr) = pv.get_view("parts") else { return parts }
+    if !arr.is_array() { return parts }
+    for i in 0u64..arr.len() {
+        if (arr.at_view(i)) is .Some(item) {
+            parts.push(parse_raw_part(item))
+        }
+    }
+    parts
+}
+
+priv fn parse_raw_files(root: view std.json.Value) -> std.OrderedMap<str, Pak> {
+    let map: std.OrderedMap<str, Pak> = std.OrderedMap.new()
+    let .Some(files_val) = root.get_view("files") else { return map }
+    if !files_val.is_object() { return map }
+    let cur = std.json.Cursor.new(std.bytes.of_str(files_val.encode()).view_of())
+    loop () {
+        let f_opt = cur.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let pak_key = f.key_str() catch { std.json.Bad { .. } => break }
+        let raw = f.value.raw() catch { std.json.Bad { .. } => break }
+        let pv = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => continue() }
+        map.insert(pak_key, Pak { title: json_str_or(pv, "title", ""), parts: parse_raw_parts(pv) })
+        continue()
+    }
+    map
+}
+
+priv fn lookup_pak(
+    files: std.OrderedMap<str, Pak>,
+    single: Option<str>,
+    extra: [str],
+) -> Option<Pak> {
+    let names: Vec<str> = []
+    if single is .Some(n) { names.push(n.clone()) }
+    for i in 0u64..extra.len() {
+        if !names.contains(extra[i]) { names.push(extra[i].clone()) }
+    }
+    let title: Option<str> = .None
+    let parts: Vec<Part> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..names.len() {
+        if (files.get_cloned(names[i])) is .Some(pk) {
+            if title.is_none() { title = .Some(pk.title.clone()) }
+            for j in 0u64..pk.parts.len() {
+                let pt = pk.parts[j]
+                if seen.insert(pt.name.clone()) {
+                    parts.push(pt.clone())
+                }
+            }
+        }
+    }
+    match title {
+        .Some(t) => .Some(Pak { title: t, parts })
+        .None => .None
+    }
+}
+
+priv fn json_str_array(v: view std.json.Value, key: str) -> Vec<str> {
+    json_get_str_vec(v, key)
+}
+
+priv fn parse_updated_date(v: view std.json.Value) -> Option<str> {
+    let .Some(u) = v.get_view("updated") else { return .None }
+    if u.is_object() {
+        return json_opt_str(u, "date")
+    }
+    .None
+}
+
+priv fn parse_choices(v: view std.json.Value, files: std.OrderedMap<str, Pak>) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let .Some(arr) = v.get_view("choice") else { return out }
+    if !arr.is_array() { return out }
+    for i in 0u64..arr.len() {
+        let .Some(c) = arr.at_view(i) else { continue }
+        let id = json_str_or(c, "id", "")
+        if id.is_empty() { continue }
+        let is_default = match c.get_view("default") { .Some(d) => d.as_bool() ?? false, .None => false }
+        let poster: Option<str> = .None
+        let webm: Option<str> = .None
+        let mp4: Option<str> = .None
+        if (c.get_view("clip")) is .Some(clip) {
+            if clip.is_object() {
+                poster = json_opt_str(clip, "poster")
+                webm = json_opt_str(clip, "webm")
+                mp4 = json_opt_str(clip, "mp4")
+            }
+        }
+        let pak_single = json_opt_str(c, "pak")
+        let pak_extra = json_str_array(c, "paks")
+        out.push(Choice {
+            id
+            title: json_str_or(c, "title", "")
+            text: json_opt_str(c, "text")
+            warn: json_opt_str(c, "warn")
+            avg: json_opt_str(c, "avg")
+            low: json_opt_str(c, "low")
+            est_avg: json_opt_str(c, "est_avg")
+            est_low: json_opt_str(c, "est_low")
+            poster
+            clip_webm: webm
+            clip_mp4: mp4
+            flag: json_opt_str(c, "flag")
+            is_default
+            pak: lookup_pak(files, pak_single, pak_extra.view_of())
+            convars: json_convar_entries(c, "gameinfo")
+            off_convars: json_convar_entries(c, "gameinfo_off")
+        })
+    }
+    out
+}
+
+priv fn parse_card_header(b: view std.json.Value) -> CardMeta {
+    CardMeta {
+        id: json_str_or(b, "id", "")
+        title: json_str_or(b, "title", "")
+        by: json_opt_str(b, "by")
+        link: json_opt_str(b, "link")
+        link_text: json_opt_str(b, "link_text")
+        text: json_opt_str(b, "text")
+        avg: json_opt_str(b, "avg")
+        low: json_opt_str(b, "low")
+        updated: parse_updated_date(b)
+    }
+}
+
+priv fn json_f64_or(v: view std.json.Value, key: str, fallback: f64) -> f64 {
+    match v.get_view(key) { .Some(x) => x.as_f64() ?? fallback, .None => fallback }
+}
+
+priv fn parse_est_scale(root: view std.json.Value) -> Option<EstScale> {
+    let .Some(es) = root.get_view("est_scale") else { return .None }
+    if !es.is_object() { return .None }
+    .Some(EstScale {
+        n: json_f64_or(es, "n", 0.0)
+        avg: json_f64_or(es, "avg", 0.0)
+        low: json_f64_or(es, "low", 0.0)
+    })
+}
+
+priv fn parse_complock_groups(root: view std.json.Value) -> Vec<ComplockGroup> {
+    let groups: Vec<ComplockGroup> = []
+    let .Some(garr) = root.get_view("group") else { return groups }
+    if !garr.is_array() { return groups }
+    for i in 0u64..garr.len() {
+        let .Some(g) = garr.at_view(i) else { continue }
+        let gid = json_str_or(g, "id", "")
+        if gid.is_empty() { continue }
+        groups.push(ComplockGroup { id: gid, title: json_str_or(g, "title", ""), text: json_str_or(g, "text", "") })
+    }
+    groups
+}
+
+priv fn parse_hud_variants(b: view std.json.Value, files: std.OrderedMap<str, Pak>) -> std.OrderedMap<str, Pak> {
+    let vars: std.OrderedMap<str, Pak> = std.OrderedMap.new()
+    let .Some(vv) = b.get_view("variants") else { return vars }
+    if !vv.is_object() { return vars }
+    let cur = std.json.Cursor.new(std.bytes.of_str(vv.encode()).view_of())
+    loop () {
+        let fo = cur.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = fo else { break }
+        let fk = f.key_str() catch { std.json.Bad { .. } => break }
+        let pname = f.value.as_str() catch { std.json.Bad { .. } => continue() }
+        if (lookup_pak(files, .Some(pname), [])) is .Some(pk) { vars.insert(fk, pk) }
+        continue()
+    }
+    vars
+}
+
+priv fn parse_shot_src(s: view std.json.Value) -> Option<str> {
+    if (json_opt_str(s, "src")) is .Some(x) { return .Some(x) }
+    let .Some(cl) = s.get_view("clip") else { return .None }
+    if cl.is_object() { json_opt_str(cl, "poster") } else { .None }
+}
+
+priv fn parse_preview_shots(b: view std.json.Value) -> Vec<PreviewShot> {
+    let shots: Vec<PreviewShot> = []
+    let .Some(sarr) = b.get_view("shot") else { return shots }
+    if !sarr.is_array() { return shots }
+    for j in 0u64..sarr.len() {
+        let .Some(s) = sarr.at_view(j) else { continue }
+        let .Some(src) = parse_shot_src(s) else { continue }
+        shots.push(PreviewShot {
+            area: json_str_or(s, "area", "")
+            src
+            title: json_str_or(s, "title", "")
+            caption: json_str_or(s, "caption", "")
+            alt: json_str_or(s, "alt", "")
+        })
+    }
+    shots
+}
+
+priv fn parse_gameinfo_card(b: view std.json.Value) -> Option<GameinfoCard> {
+    let .Some(fv) = b.get_view("fov") else { return .None }
+    if !fv.is_object() { return .None }
+    let cvar = json_str_or(fv, "cvar", "")
+    if cvar.is_empty() { return .None }
+    let fov = Fov {
+        cvar
+        default_val: json_str_or(fv, "default", "")
+        from: json_f64_or(fv, "from", 0.0)
+        to: json_f64_or(fv, "to", 0.0)
+        by: json_f64_or(fv, "by", 0.0)
+        src: json_opt_str(fv, "src")
+        src_at: match fv.get_view("src_at") { .Some(x) => x.as_f64(), .None => .None }
+        alt: json_opt_str(fv, "alt")
+    }
+    .Some(GameinfoCard { meta: parse_card_header(b), convars: json_convar_entries(b, "gameinfo"), fov: .Some(fov) })
+}
+
+priv fn parse_base_cards(root: view std.json.Value, files: std.OrderedMap<str, Pak>) -> (Option<Hud>, Option<GameinfoCard>) {
+    let hud_opt: Option<Hud> = .None
+    let gi_opt: Option<GameinfoCard> = .None
+    let .Some(barr) = root.get_view("base") else { return (hud_opt, gi_opt) }
+    if !barr.is_array() { return (hud_opt, gi_opt) }
+    for i in 0u64..barr.len() {
+        let .Some(b) = barr.at_view(i) else { continue }
+        let choices = parse_choices(b, files)
+        if hud_opt.is_none() && !choices.is_empty() {
+            hud_opt = .Some(Hud {
+                meta: parse_card_header(b)
+                choice_label: json_opt_str(b, "choice_label")
+                default_pak: lookup_pak(files, json_opt_str(b, "pak"), json_str_array(b, "paks").view_of())
+                variants: parse_hud_variants(b, files)
+                choices
+                shots: parse_preview_shots(b)
+            })
+        }
+        if gi_opt.is_none() {
+            gi_opt = parse_gameinfo_card(b)
+        }
+    }
+    (hud_opt, gi_opt)
+}
+
+priv fn parse_option_pics(o: view std.json.Value) -> Vec<PreviewPic> {
+    let pics: Vec<PreviewPic> = []
+    let .Some(parr) = o.get_view("pic") else { return pics }
+    if !parr.is_array() { return pics }
+    for j in 0u64..parr.len() {
+        let .Some(pv) = parr.at_view(j) else { continue }
+        pics.push(PreviewPic {
+            src: json_str_or(pv, "src", "")
+            caption: json_str_or(pv, "caption", "")
+            alt: json_str_or(pv, "alt", "")
+        })
+    }
+    pics
+}
+
+priv fn parse_pack_option(o: view std.json.Value, files: std.OrderedMap<str, Pak>) -> Option<PackOption> {
+    let oid = json_str_or(o, "id", "")
+    if oid.is_empty() { return .None }
+    let default_on = match o.get_view("on") { .Some(x) => x.as_bool() ?? false, .None => false }
+    let split: Option<u8> = match o.get_view("split") {
+        .Some(x) => match x.as_u64() { .Some(n) => .Some(n.to_u8()), .None => .None }
+        .None => .None
+    }
+    .Some(PackOption {
+        id: oid
+        group: json_opt_str(o, "group")
+        title: json_str_or(o, "title", "")
+        by: json_opt_str(o, "by")
+        link: json_opt_str(o, "link")
+        link_text: json_opt_str(o, "link_text")
+        avg: json_opt_str(o, "avg")
+        low: json_opt_str(o, "low")
+        est_avg: json_opt_str(o, "est_avg")
+        est_low: json_opt_str(o, "est_low")
+        default_on
+        text: json_opt_str(o, "text")
+        how: json_opt_str(o, "how")
+        warn: json_opt_str(o, "warn")
+        before: json_opt_str(o, "before")
+        after: json_opt_str(o, "after")
+        before_label: json_opt_str(o, "before_label")
+        after_label: json_opt_str(o, "after_label")
+        split
+        pics: parse_option_pics(o)
+        updated: parse_updated_date(o)
+        flag: json_opt_str(o, "flag")
+        included: json_opt_str(o, "included")
+        pak: lookup_pak(files, json_opt_str(o, "pak"), json_str_array(o, "paks").view_of())
+        convars: json_convar_entries(o, "gameinfo")
+        off_convars: json_convar_entries(o, "gameinfo_else")
+        off_comment_convars: json_convar_entries(o, "gameinfo_off")
+        choices: parse_choices(o, files)
+    })
+}
+
+priv fn parse_pack_options(root: view std.json.Value, files: std.OrderedMap<str, Pak>) -> Vec<PackOption> {
+    let options: Vec<PackOption> = []
+    let .Some(oarr) = root.get_view("option") else { return options }
+    if !oarr.is_array() { return options }
+    for i in 0u64..oarr.len() {
+        let .Some(o) = oarr.at_view(i) else { continue }
+        if (parse_pack_option(o, files)) is .Some(opt) { options.push(opt) }
+    }
+    options
+}
+
+/// Parse a CompLock `pack-data.json` body into `PackData`.
+pub fn parse_complock_pack_data(text: str) -> Option<PackData> {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !root.is_object() { return .None }
+    let files = parse_raw_files(root)
+    let est_scale = parse_est_scale(root)
+    let groups = parse_complock_groups(root)
+    let (hud_opt, gi_opt) = parse_base_cards(root, files)
+    let options = parse_pack_options(root, files)
+    .Some(PackData { est_scale, hud: hud_opt, gameinfo: gi_opt, groups, options })
+}
+
+// --- Inspection helpers (port of complock/inspect.rs) ---
+
+priv fn collect_hud_paks(hud: Option<Hud>, enhanced: Option<EnhancedHud>) -> Vec<Pak> {
+    let out: Vec<Pak> = []
+    if hud is .Some(h) {
+        if (h.default_pak) is .Some(p) { out.push(p.clone()) }
+        h.variants.for_each { _k, p => out.push(p.clone()) }
+        for i in 0u64..h.choices.len() {
+            if (h.choices[i].pak) is .Some(p) { out.push(p.clone()) }
+        }
+    }
+    if enhanced is .Some(enh) {
+        let ep = enh.all_paks()
+        for i in 0u64..ep.len() { out.push(ep[i].clone()) }
+    }
+    out
+}
+
+priv fn releases_in(
+    hud: Option<Hud>,
+    enhanced: Option<EnhancedHud>,
+    options: [PackOption],
+    mod_id: str,
+) -> Vec<Pak> {
+    if !mod_id.starts_with(COMPLOCK_MOD_PREFIX) { return [] }
+    let id = mod_id[COMPLOCK_MOD_PREFIX.len()..mod_id.len()]
+    if id == COMPLOCK_HUD_ID { return collect_hud_paks(hud, enhanced) }
+    let out: Vec<Pak> = []
+    for i in 0u64..options.len() {
+        if options[i].id != id { continue }
+        if (options[i].pak) is .Some(p) { out.push(p.clone()) }
+        for j in 0u64..options[i].choices.len() {
+            if (options[i].choices[j].pak) is .Some(p) { out.push(p.clone()) }
+        }
+        break
+    }
+    out
+}
+
+pub fn complock_published_in(
+    hud: Option<Hud>,
+    enhanced: Option<EnhancedHud>,
+    options: [PackOption],
+    mod_id: str,
+) -> Published {
+    if is_legacy_complock_id(mod_id) || !mod_id.starts_with(COMPLOCK_MOD_PREFIX) {
+        return .Unknown
+    }
+    let paks = releases_in(hud, enhanced, options, mod_id)
+    if paks.is_empty() { return .Gone }
+    let revs: Vec<str> = []
+    for i in 0u64..paks.len() {
+        revs.push(complock_revision(paks[i]))
+    }
+    published_current(revs.view_of())
+}
+
+pub fn complock_updated_date_in(
+    hud: Option<Hud>,
+    options: [PackOption],
+    fetched: str,
+    mod_id: str,
+) -> Option<str> {
+    if !mod_id.starts_with(COMPLOCK_MOD_PREFIX) { return .None }
+    let id = mod_id[COMPLOCK_MOD_PREFIX.len()..mod_id.len()]
+    let card_date: Option<str> = if id == COMPLOCK_HUD_ID {
+        match hud { .Some(h) => h.meta.updated.clone(), .None => .None }
+    } else {
+        let found: Option<str> = .None
+        for i in 0u64..options.len() {
+            if options[i].id == id {
+                found = options[i].updated.clone()
+                break
+            }
+        }
+        found
+    }
+    if card_date is .Some(d) {
+        if !d.is_empty() { return .Some(d) }
+    }
+    if !fetched.is_empty() && fetched != "live" && fetched != "cached" {
+        return .Some(fetched.clone())
+    }
+    .None
+}
+
+/// CompLock identity extracted from a VPK's `addoninfo.txt`.
+@derive(Eq, Show)
+pub struct ComplockIdentity {
+    pub title: str
+    pub authors: str
+    pub build_date: Option<str>
+}
+
+/// Parse CompLock identity from `addoninfo.txt` text.
+pub fn parse_complock_identity(text: str) -> Option<ComplockIdentity> {
+    let doc = kv_parser.SourceDocument.parse(text, complock_kv_options()) catch { err => { let _ = err; return .None } }
+    let authors = find_kv_scalar(doc, "addonauthor")?
+    if !authors.contains("HoppCX") && !authors.contains("jcStani") {
+        return .None
+    }
+    let full = find_kv_scalar(doc, "addontitle")?
+    let title = rsplit_once_str(full, " - ").0.trim()
+    .Some(ComplockIdentity {
+        title
+        authors
+        build_date: find_kv_scalar(doc, "buildDate")
+    })
+}
+
+priv fn find_kv_scalar(doc: kv_parser.SourceDocument, key: str) -> Option<str> {
+    for i in 0u64..doc.sites.len() {
+        let s = doc.sites[i]
+        match s.kind {
+            .Scalar { value, .. } => {
+                if !s.path.is_empty() && eq_ascii_ci(s.path[s.path.len() - 1u64], key) {
+                    return .Some(value.clone())
+                }
+            }
+            .Object { .. } => ()
+        }
+    }
+    .None
+}
+
+priv fn rsplit_once_str(s: str, sep: str) -> (str, str) {
+    if sep.is_empty() || s.len() < sep.len() { return (s.clone(), "") }
+    let last: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i + sep.len() <= s.len() {
+        if s[i..(i + sep.len())] == sep {
+            last = i
+            found = true
+        }
+        i += 1u64
+    }
+    if found {
+        (s[0u64..last].clone(), s[(last + sep.len())..s.len()].clone())
+    } else {
+        (s.clone(), "")
+    }
+}
+
+/// Web-builder pak category detected inside a VPK.
+@derive(Copy, Eq, Show)
+pub enum BuilderPak {
+    HpBars { custom: bool }
+    Hitsound
+}
+
+pub fn BuilderPak.display_name(b: BuilderPak) -> str {
+    match b {
+        .HpBars { custom } => if custom { "CompLock Custom HP Bars" } else { "CompLock HP Bars" }
+        .Hitsound => "CompLock Hitsound"
+    }
+}
+
+/// Combined metadata from a single VPK directory inspection.
+@derive(Eq, Show)
+pub struct VpkInspection {
+    pub identity: Option<ComplockIdentity>
+    pub builder_pak: Option<BuilderPak>
+}
+
+priv fn legacy_builder_from_sidecar(sidecar: Option<Sidecar>) -> Option<BuilderPak> {
+    let .Some(sc) = sidecar else { return .None }
+    if sc.mod_id == COMPLOCK_LEGACY_HITSOUND_ID { return .Some(.Hitsound) }
+    if sc.mod_id == COMPLOCK_LEGACY_HPBAR_ID { return .Some(.HpBars { custom: true }) }
+    .None
+}
+
+priv fn bytes_contains_ascii(haystack: [u8], needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 || haystack.len() < nlen { return false }
+    let limit = haystack.len() - nlen
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = true
+        for j in 0u64..nlen {
+            if haystack[i + j] != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn read_identity_from_entry(
+    fd: std.os.Fd,
+    header: vpk_parser.VpkHeader,
+    entry: vpk_parser.VpkEntry,
+    poff: u64,
+) -> Option<ComplockIdentity> needs { std.sys.Fs } {
+    let max_info: Option<u32> = .Some(65_536u32)
+    let .Ok(.Some(raw)) = (try vpk_parser.VpkParser.read_entry_from_open_file(fd, header, entry, poff, max_info)) else { return .None }
+    let .Ok(txt) = (try std.text.from_utf8(raw)) else { return .None }
+    parse_complock_identity(txt)
+}
+
+priv fn classify_hpbars_css(
+    fd: std.os.Fd,
+    header: vpk_parser.VpkHeader,
+    entry: vpk_parser.VpkEntry,
+    poff: u64,
+    sidecar: Option<Sidecar>,
+    identity: Option<ComplockIdentity>,
+) -> Option<BuilderPak> needs { std.sys.Fs } {
+    let max_css: Option<u32> = .Some(4_194_304u32)
+    if ((try vpk_parser.VpkParser.read_entry_from_open_file(fd, header, entry, poff, max_css))) is .Ok(.Some(css_bytes)) {
+        if bytes_contains_ascii(css_bytes.view_of(), "/* ---- HP Bar Builder style ---- */") {
+            return .Some(.HpBars { custom: true })
+        }
+    }
+    let sc_match = match sidecar { .Some(s) => s.mod_id == "complock-hpbars", .None => false }
+    let id_match = match identity { .Some(id) => ascii_lower(id.title).contains("hp bars"), .None => false }
+    if sc_match || id_match { .Some(.HpBars { custom: false }) } else { .None }
+}
+
+/// Inspect a dir VPK once for CompLock identity and HP Bars / Hitsound builder signatures.
+pub fn complock_inspect_vpk(
+    vpk: str,
+    sidecar: Option<Sidecar>,
+) -> VpkInspection needs { std.sys.Fs } {
+    let legacy = legacy_builder_from_sidecar(sidecar)
+    let .Ok(fd) = (try std.sys.Fs.open(vpk, .Read)) else {
+        return VpkInspection { identity: .None, builder_pak: legacy }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let .Ok((header, entries)) = (try vpk_parser.VpkParser.parse_header_and_preload_offsets_from_open_file(fd)) else {
+        return VpkInspection { identity: .None, builder_pak: legacy }
+    }
+    let identity: Option<ComplockIdentity> = .None
+    let has_events = false
+    let has_default_hit = false
+    let css_idx: Option<u64> = .None
+    for i in 0u64..entries.len() {
+        let (entry, poff) = entries[i]
+        if eq_ascii_ci(entry.filename, "addoninfo") && entry.ext == "txt" {
+            identity = read_identity_from_entry(fd, header, entry, poff)
+        } else if eq_ascii_ci(entry.full_path, "panorama/styles/unit_status_v2.vcss_c") {
+            css_idx = .Some(i)
+        } else if eq_ascii_ci(entry.full_path, "soundevents/damage.vsndevts_c") {
+            has_events = true
+        } else if eq_ascii_ci(entry.full_path, "sounds/hit_indicators/damage_send_default_01.vsnd_c") {
+            has_default_hit = true
+        }
+    }
+    let builder: Option<BuilderPak> = legacy
+    if builder.is_none() {
+        if css_idx is .Some(idx) {
+            let (entry, poff) = entries[idx]
+            builder = classify_hpbars_css(fd, header, entry, poff, sidecar, identity)
+        }
+    }
+    if builder.is_none() && has_events && has_default_hit {
+        builder = .Some(.Hitsound)
+    }
+    VpkInspection { identity, builder_pak: builder }
+}
+
+priv fn push_card_pak_refs(card: view std.json.Value, label: str, include_paks_array: bool, mut out: Vec<(str, str)>) {
+    if (json_opt_str(card, "pak")) is .Some(p) { out.push((label.clone(), p)) }
+    if !include_paks_array { return () }
+    let extra = json_str_array(card, "paks")
+    for k in 0u64..extra.len() { out.push((label.clone(), extra[k].clone())) }
+}
+
+priv fn collect_section_paks(doc: view std.json.Value, section: str, include_choice_paks: bool, mut out: Vec<(str, str)>) {
+    let .Some(arr) = doc.get_view(section) else { return () }
+    if !arr.is_array() { return () }
+    for i in 0u64..arr.len() {
+        let .Some(card) = arr.at_view(i) else { continue }
+        let card_id = json_str_or(card, "id", "")
+        push_card_pak_refs(card, card_id, true, mut out)
+        let .Some(carr) = card.get_view("choice") else { continue }
+        if !carr.is_array() { continue }
+        for j in 0u64..carr.len() {
+            let .Some(c) = carr.at_view(j) else { continue }
+            push_card_pak_refs(c, "$card_id/${json_str_or(c, "id", "")}", include_choice_paks, mut out)
+        }
+    }
+}
+
+/// Collect every `(card, pak_name)` referenced by `option` and `base` in raw pack JSON.
+pub fn collect_named_paks(doc: view std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    collect_section_paks(doc, "option", true, mut out)
+    collect_section_paks(doc, "base", false, mut out)
+    out
+}

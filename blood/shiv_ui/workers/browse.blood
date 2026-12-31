@@ -1,0 +1,870 @@
+/// Boot, Browse catalog, Detail tabs, Thumbnails, Hero icons, and Custom Registries worker handlers.
+namespace shiv_ui
+
+priv fn is_html_page_url(url: str) -> bool {
+    let low = shiv_core.ascii_lower(url.trim())
+    (low.contains("gamebanana.com/mods/")
+        || low.contains("gamebanana.com/sounds/")
+        || low.contains("gamebanana.com/wips/")
+        || low.contains("deadlocker.net/"))
+        && !low.contains("/dl/")
+        && !low.ends_with(".vpk")
+        && !low.ends_with(".zip")
+        && !low.ends_with(".7z")
+        && !low.ends_with(".rar")
+}
+
+/// Map a `ModDto` to a compact `SubmissionKind` tag (`0 = Mod`, `1 = Sound`, `2 = Wip`).
+pub fn worker_kind_tag(dto: shiv_api.ModDto) -> u8 {
+    if dto.is_wip { 2u8 } else if dto.is_audio { 1u8 } else { 0u8 }
+}
+
+/// Decode a `SubmissionKind` tag (`0 = Mod`, `1 = Sound`, `2 = Wip`).
+pub fn worker_submission_kind(tag: u8) -> shiv_api.SubmissionKind {
+    match tag {
+        1u8 => .Sound
+        2u8 => .Wip
+        _ => .Mod
+    }
+}
+
+priv fn lookup_entry_from_dto(m: shiv_api.ModDto) -> CatalogLookupEntry {
+    CatalogLookupEntry {
+        name: m.name.clone()
+        remote_id: m.remote_id.clone()
+        kind_tag: worker_kind_tag(m)
+        version: match m.files_updated_at { .Some(v) => .Some(v.clone()), .None => m.remote_updated_at.clone() }
+        thumb_url: shiv_app.thumb_url(m)
+        hero: m.hero.clone()
+        category: m.category.clone()
+        is_nsfw: m.is_nsfw
+    }
+}
+
+/// Index compact `(id -> row_idx, remote_id, kind_tag)` references without duplicating SHVC strings.
+/// Non-SHVC catalogs (search fallback, tests) store compact entries in `catalog_fallback`.
+pub fn worker_index_catalog(mut state: WorkerState, mods: [shiv_api.ModDto]) {
+    let idx: Map<str, CatalogIndexRef> = Map.new()
+    let fb: Vec<CatalogLookupEntry> = Vec.with_capacity<CatalogLookupEntry>(mods.len())
+    for i in 0u64..mods.len() {
+        let m = mods[i]
+        if !m.id.is_empty() {
+            idx.insert(m.id.clone(), CatalogIndexRef {
+                row_idx: fb.len().to_u32()
+                remote_id: m.remote_id.clone()
+                kind_tag: worker_kind_tag(m)
+                is_nsfw: m.is_nsfw
+            })
+            fb.push(lookup_entry_from_dto(m))
+        }
+    }
+    state.catalog_by_id = idx
+    state.catalog_shvc_dir = .None
+    state.catalog_shvc_count = 0u64
+    state.catalog_fallback = fb
+}
+
+/// Index a catalog backed by `catalog-cache.shvc` in `cdir`: base `0..shvc_count` rows retain only
+/// `(row_idx, remote_id, kind_tag)` with zero cloned names/versions/thumbs/heroes/categories.
+pub fn worker_index_catalog_shvc(
+    mut state: WorkerState,
+    cdir: str,
+    mods: [shiv_api.ModDto],
+    shvc_count: u64,
+) {
+    let idx: Map<str, CatalogIndexRef> = Map.new()
+    let extra_cap: u64 = if mods.len() > shvc_count { mods.len() - shvc_count } else { 0u64 }
+    let fb: Vec<CatalogLookupEntry> = Vec.with_capacity<CatalogLookupEntry>(extra_cap)
+    for i in 0u64..mods.len() {
+        let m = mods[i]
+        if !m.id.is_empty() {
+            let row_u64: u64 = if i < shvc_count { i } else {
+                let fpos = shvc_count + fb.len()
+                fb.push(lookup_entry_from_dto(m))
+                fpos
+            }
+            idx.insert(m.id.clone(), CatalogIndexRef {
+                row_idx: row_u64.to_u32()
+                remote_id: m.remote_id.clone()
+                kind_tag: worker_kind_tag(m)
+                is_nsfw: m.is_nsfw
+            })
+        }
+    }
+    state.catalog_by_id = idx
+    state.catalog_shvc_dir = .Some(cdir.clone())
+    state.catalog_shvc_count = shvc_count
+    state.catalog_fallback = fb
+}
+
+/// Load a single `CatalogLookupEntry` on demand from SHVC (or non-SHVC fallback list).
+pub fn worker_lookup_catalog_entry(state: WorkerState, mod_id: str) -> Option<CatalogLookupEntry> needs { std.sys.Fs } {
+    let .Some(r) = state.catalog_by_id.lookup(mod_id) else { return .None }
+    let ridx: u64 = r.row_idx.to_u64()
+    if ridx < state.catalog_shvc_count {
+        if state.catalog_shvc_dir is .Some(cdir) {
+            if shiv_app.catalog_cache_load_mod_detail_at(cdir, ridx) is .Some(dto) {
+                return .Some(lookup_entry_from_dto(dto))
+            }
+        }
+        return .None
+    }
+    let fidx: u64 = ridx - state.catalog_shvc_count
+    if fidx < state.catalog_fallback.len() {
+        return .Some(state.catalog_fallback[fidx].clone())
+    }
+    .None
+}
+
+/// Resolve `(SubmissionKind, remote_id)` preferring explicit hints and indexed catalog entries over ULID `mod_id`.
+pub fn worker_resolve_target(
+    mod_id: str,
+    remote_id_hint: str,
+    kind_tag: u8,
+    state: WorkerState,
+) -> (shiv_api.SubmissionKind, str) {
+    let (fb_kind, fb_rid) = worker_parse_gb_id(mod_id)
+    let dto_opt = state.catalog_by_id.lookup(mod_id)
+    let rid = if !remote_id_hint.trim().is_empty() {
+        remote_id_hint.trim().clone()
+    } else {
+        match dto_opt {
+            .Some(entry) if !entry.remote_id.trim().is_empty() => entry.remote_id.trim().clone()
+            _ => fb_rid
+        }
+    }
+    let kind = if kind_tag == 1u8 || kind_tag == 2u8 {
+        worker_submission_kind(kind_tag)
+    } else {
+        match dto_opt {
+            .Some(entry) => worker_submission_kind(entry.kind_tag)
+            .None => fb_kind
+        }
+    }
+    (kind, rid)
+}
+
+/// Resolve downloadable archive files from native registries, Deadlock Mods API, or GameBanana.
+pub fn worker_resolve_mod_downloads(
+    mod_id: str,
+    remote_id_hint: str,
+    kind_tag: u8,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+) -> Result<Vec<shiv_api.DownloadFile>, str> needs { std.sys.Clock, http.Client } {
+    if state.native_downloads.lookup(mod_id) is .Some(dls) && !dls.is_empty() {
+        return .Ok(dls.clone())
+    }
+    let (kind, rid) = worker_resolve_target(mod_id, remote_id_hint, kind_tag, state)
+    let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+    let api_files = (try client.downloads(rid)).ok() ?? []
+    if !api_files.is_empty() {
+        return .Ok(api_files)
+    }
+    if !ctx.allow_http {
+        let gb_files = (try shiv_api.GameBananaClient.default().downloads(kind, rid)).ok() ?? []
+        if !gb_files.is_empty() {
+            return .Ok(gb_files)
+        }
+    }
+    .Err("no downloadable archive found for '$mod_id'")
+}
+
+/// Resolve downloads for a Browse install click: installs immediately for 1 file or opens the picker for multiple.
+pub fn worker_exec_resolve_mod_downloads(
+    move mod_id: str,
+    remote_id_hint: str,
+    kind_tag: u8,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    let files = match worker_resolve_mod_downloads(mod_id, remote_id_hint, kind_tag, ctx, mut state) {
+        .Ok(fs) => fs
+        .Err(detail) => {
+            emit(.ErrorToast { context: "Install", detail })
+            return
+        }
+    }
+    if files.len() == 1u64 {
+        let f = files[0]
+        worker_exec_install_catalog_mod(move mod_id, f.url.clone(), f.name.clone(), ctx, mut state, emit, remote_id_hint, kind_tag)
+        return
+    }
+    let mod_name = match worker_lookup_catalog_entry(state, mod_id) {
+        .Some(dto) if !dto.name.trim().is_empty() => dto.name.clone()
+        _ => mod_id.clone()
+    }
+    emit(.DownloadPickerReady { mod_id, mod_name, files })
+}
+
+priv fn wk_boot_load_cached_catalog(
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) -> u64 needs { shiv_platform.PlatformSys, std.sys.Env, std.sys.Fs } {
+    let .Some(cdir) = worker_effective_cache_dir(ctx) else { return 0u64 }
+    let .Some(cached) = shiv_app.catalog_cache_load_slim_from(cdir) else { return 0u64 }
+    let cat_count = cached.mods.len()
+    state.catalog_etag = cached.etag.clone()
+    if cached.from_binary {
+        worker_index_catalog_shvc(mut state, cdir, cached.mods.view_of(), cat_count)
+    } else {
+        worker_index_catalog(mut state, cached.mods.view_of())
+    }
+    emit(.CatalogLoaded { mods: cached.mods, etag: cached.etag, from_cache: true, notice: .Some("Loaded $cat_count cached mod(s).") })
+    cat_count
+}
+
+priv fn wk_boot_hydrate_complock_thumbs(mut entries: Vec<InstalledEntry>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(pk) = load_complock_pack_for_installed() else { return }
+    for i in 0u64..entries.len() {
+        if !entries[i].is_complock || entries[i].thumb_url.is_some() { continue }
+        let (topt, _) = complock_installed_meta_for(pk, entries[i].mod_id, entries[i].name)
+        if topt is .Some(tu) { entries[i].thumb_url = .Some(tu) }
+    }
+}
+
+priv fn wk_boot_load_crosshair(
+    paths: shiv_core.GamePaths,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Env, std.sys.Fs } {
+    let xh_dir_opt = worker_steam_deadlock_user_dir(ctx, .None)
+    let .Ok(udir) = worker_effective_user_dir(ctx) else { return }
+    let presets = shiv_core.crosshair_load_presets_from(std.path.join(udir, "crosshair-presets.json"))
+    let xh_dir = xh_dir_opt ?? udir
+    let (cfg, origin): (shiv_core.CrosshairConfig, CrosshairOrigin) = match (try shiv_core.crosshair_load_state(paths, xh_dir)) {
+        .Ok(loaded) => match loaded.config {
+            .Some(c) => (c, .LoadedGame)
+            .None => (shiv_core.crosshair_default_config(), .NotLoaded)
+        }
+        .Err(_) => (shiv_core.crosshair_default_config(), .LoadFailed)
+    }
+    emit(.CrosshairLoaded { cfg, presets, origin })
+}
+
+priv fn wk_boot_load_game_state(
+    paths: shiv_core.GamePaths,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) -> (u64, u64) needs { shiv_platform.PlatformSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    worker_emit_game_detected(paths, ctx, emit)
+    let inst_count = 0u64
+    if worker_collect_installed_entries(paths.addons) is .Ok(entries) {
+        wk_boot_hydrate_complock_thumbs(mut entries)
+        inst_count = entries.len()
+        emit(.InstalledLoaded { entries, notice: .None })
+    }
+    let prof_count = 0u64
+    if worker_collect_profile_cards(paths) is .Ok((cards, active_id)) {
+        prof_count = cards.len()
+        emit(.ProfilesLoaded { profiles: cards, active_id, notice: .None })
+    }
+    worker_emit_config_loaded(paths, ctx, emit)
+    worker_exec_load_registries(ctx, emit)
+    worker_exec_reload_launch_options(ctx, emit)
+    wk_boot_load_crosshair(paths, ctx, emit)
+    (inst_count, prof_count)
+}
+
+/// Boot handler: loads `settings.json`, Omarchy theme, cached catalog, game/installed/profiles/config/crosshair,
+/// sweeps stale update artifacts, and kicks off initial network/catalog/CompLock/registry/perf/update tasks.
+pub fn worker_exec_boot_load(
+    api_url: str,
+    mut ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, shiv_platform.PlatformSys } {
+    if !api_url.trim().is_empty() { ctx.api_url = api_url.trim().clone() }
+    if !ctx.isolated {
+        if (try std.sys.Process.self_path()) is .Ok(self_exe) {
+            shiv_app.sweep_stale_artifacts(self_exe)
+        }
+    }
+    let settings = shiv_core.AppSettings.default()
+    if worker_effective_settings_path(ctx) is .Ok(sp) {
+        settings = shiv_core.settings_load_from(sp)
+        if settings.game_path_override is .Some(ovr) && !ovr.trim().is_empty() && ctx.game_root.is_none() {
+            ctx.game_root = .Some(ovr.trim().clone())
+        }
+        emit(.AppSettingsLoaded { settings: settings.clone() })
+    }
+    emit_omarchy_theme_state(emit)
+    let cat_count = wk_boot_load_cached_catalog(ctx, mut state, emit)
+    let inst_count = 0u64
+    let prof_count = 0u64
+    let found_root: Option<str> = .None
+    match worker_resolve_paths(ctx) {
+        .Ok(paths) => {
+            found_root = .Some(paths.root.clone())
+            let (ic, pc) = wk_boot_load_game_state(paths, ctx, emit)
+            inst_count = ic
+            prof_count = pc
+        }
+        .Err(_) => worker_exec_reload_launch_options(ctx, emit)
+    }
+    if !ctx.allow_http {
+        state.boot_followups.push(.RefreshCatalog { force: false })
+        state.boot_followups.push(.FetchCompLockFeed)
+        state.boot_followups.push(.FetchHeroIcons)
+        if settings.auto_check_updates { state.boot_followups.push(.CheckSelfUpdate) }
+    }
+    let _ = shiv_app.release_freed_memory()
+    emit(.BootCompleted { game_root: found_root, catalog_count: cat_count, installed_count: inst_count, profile_count: prof_count })
+}
+
+priv fn wk_save_catalog_cache(
+    cache_dir_opt: Option<str>,
+    resp: shiv_api.CatalogResponse,
+    emit: |move WorkerEvent| -> (),
+) -> bool needs { std.sys.Fs, shiv_platform.PlatformSys } {
+    let .Some(cdir) = cache_dir_opt else { return false }
+    let ok = true
+    shiv_app.catalog_cache_save_to(cdir, resp.etag, resp.mods.view_of()) catch {
+        std.sys.IoError { kind, .. } => {
+            ok = false
+            emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: ${kind.message()}" })
+        }
+        shiv_app.CacheError.TooShort | shiv_app.CacheError.BadMagic | shiv_app.CacheError.BadVersion
+        | shiv_app.CacheError.BadHeaderChecksum | shiv_app.CacheError.BadPayloadChecksum | shiv_app.CacheError.Truncated
+        | shiv_app.CacheError.InvalidUtf8 | shiv_app.CacheError.OutOfBounds | shiv_app.CacheError.TooLarge => {
+            ok = false
+            emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: invalid cache format" })
+        }
+        shiv_platform.Error.InvalidArg | shiv_platform.Error.Io | shiv_platform.Error.Archive
+        | shiv_platform.Error.PathTraversal | shiv_platform.Error.ForbiddenType | shiv_platform.Error.TooManyEntries
+        | shiv_platform.Error.TooLarge | shiv_platform.Error.NotFound | shiv_platform.Error.Unsupported
+        | shiv_platform.Error.InvalidUrl | shiv_platform.Error.Failed | shiv_platform.Error.Timeout
+        | shiv_platform.Error.MalformedUtf8 => {
+            ok = false
+            emit(.ActivityAdded { level: .Warn, message: "Catalog cache save failed: platform I/O error" })
+        }
+    }
+    ok
+}
+
+priv fn wk_has_enabled_registry(ctx: WorkerContext) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(paths) = worker_resolve_paths(ctx) else { return false }
+    let .Ok(reg) = (try shiv_core.Registry.load(paths)) else { return false }
+    for i in 0u64..reg.sources.len() {
+        if reg.sources[i].enabled { return true }
+    }
+    false
+}
+
+priv fn wk_handle_catalog_modified(
+    resp: shiv_api.CatalogResponse,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    state.catalog_etag = resp.etag.clone()
+    let cache_dir_opt = worker_effective_cache_dir(ctx)
+    let saved_shvc = wk_save_catalog_cache(cache_dir_opt, resp, emit)
+    let base_count = resp.mods.len()
+    let all_mods: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(base_count)
+    for i in 0u64..base_count { all_mods.push(shiv_app.slim_mod_dto(resp.mods[i])) }
+    let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
+    if saved_shvc && cache_dir_opt is .Some(cdir) {
+        worker_index_catalog_shvc(mut state, cdir, all_mods.view_of(), base_count)
+    } else {
+        worker_index_catalog(mut state, all_mods.view_of())
+    }
+    let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
+    emit(.CatalogLoaded { mods: all_mods, etag: resp.etag.clone(), from_cache: false, notice: .Some("Synced ${count_noun(all_mods.len(), "catalog mod", "catalog mods")}$suffix.") })
+    let _ = shiv_app.release_freed_memory()
+}
+
+priv fn wk_handle_catalog_not_modified(
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    let merged_any = false
+    if wk_has_enabled_registry(ctx) {
+        if reload_cached_catalog_with_registries(ctx, mut state, emit) is .Some((all_mods, etag, extra)) && extra > 0u64 {
+            merged_any = true
+            let count = all_mods.len()
+            emit(.CatalogLoaded { mods: all_mods, etag, from_cache: true, notice: .Some("Catalog up to date (${count_noun(count, "mod", "mods")}, incl. $extra from custom registries).") })
+        }
+    }
+    if !merged_any { emit(.Notice { message: "Catalog is already up to date." }) }
+    let _ = shiv_app.release_freed_memory()
+}
+
+priv fn wk_handle_catalog_error(
+    err: shiv_api.ApiError,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    if reload_cached_catalog_with_registries(ctx, mut state, emit) is .Some((all_mods, etag, extra)) {
+        let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
+        emit(.CatalogLoaded { mods: all_mods, etag, from_cache: true, notice: .Some("Offline: showing cached catalog$suffix.") })
+        let _ = shiv_app.release_freed_memory()
+        return
+    }
+    if !ctx.allow_http {
+        if (try shiv_api.GameBananaClient.default().list_deadlock_mods(2u32)) is .Ok(gb_mods) && !gb_mods.is_empty() {
+            let slim_gb: Vec<shiv_api.ModDto> = Vec.with_capacity<shiv_api.ModDto>(gb_mods.len())
+            for i in 0u64..gb_mods.len() { slim_gb.push(shiv_app.slim_mod_dto(gb_mods[i])) }
+            worker_index_catalog(mut state, slim_gb.view_of())
+            emit(.CatalogLoaded { mods: slim_gb, etag: .None, from_cache: false, notice: .Some("Primary API unreachable; showing GameBanana feed.") })
+            return
+        }
+    }
+    let detail = worker_format_api_error(err)
+    emit(.CatalogError { detail: detail.clone() })
+    emit(.ErrorToast { context: "Catalog refresh", detail })
+}
+
+pub fn worker_exec_refresh_catalog(
+    force: bool,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    let etag: Option<str> = if force { .None } else { state.catalog_etag.clone() }
+    let client = shiv_api.Client.new(ctx.api_url, ctx.allow_http)
+    match (try client.list_mods_conditional(etag)) {
+        .Ok(.Some(resp)) => wk_handle_catalog_modified(resp, ctx, mut state, emit)
+        .Ok(.None) => wk_handle_catalog_not_modified(ctx, mut state, emit)
+        .Err(err) => wk_handle_catalog_error(err, ctx, mut state, emit)
+    }
+}
+
+pub fn worker_exec_install_catalog_mod(
+    move mod_id: str,
+    url: str,
+    file_name: str,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+    remote_id_hint: str = "",
+    kind_tag: u8 = 0u8,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    let .Some(paths) = worker_require_paths(ctx, "Install", emit) else { return }
+    let dl_url = url.trim()
+    let dl_name = file_name.trim()
+
+    // Never download an HTML web page as a VPK: resolve real archive download URLs via native/API/GameBanana.
+    if dl_url.is_empty() || is_html_page_url(dl_url) {
+        let resolved_files = match worker_resolve_mod_downloads(mod_id, remote_id_hint, kind_tag, ctx, mut state) {
+            .Ok(fs) => fs
+            .Err(detail) => {
+                emit(.ErrorToast { context: "Install", detail })
+                return
+            }
+        }
+        dl_url = resolved_files[0].url.clone()
+        dl_name = resolved_files[0].name.clone()
+    }
+
+    if !worker_is_safe_http_url(dl_url, ctx.allow_http) {
+        emit(.ErrorToast { context: "Download", detail: "refused non-HTTPS download URL" })
+        return
+    }
+    let qid = state.next_queue_id
+    state.next_queue_id += 1u64
+    let safe_name = shiv_core.path_basename(if dl_name.is_empty() { shiv_core.path_basename(dl_url) } else { dl_name })
+    state.queue_titles.insert(qid, mod_id.clone())
+    state.retry_targets.insert(qid, .CatalogInstall { mod_id: mod_id.clone(), url: dl_url.clone(), file_name: safe_name.clone() })
+    if state.cancelled_queue_ids.contains(qid) {
+        emit(.QueueProgress { id: qid, title: mod_id, subtitle: "Cancelled", progress: 0.0, status: .Cancelled, error_detail: "" })
+        return
+    }
+    emit(.QueueProgress { id: qid, title: mod_id.clone(), subtitle: "Downloading $safe_name...", progress: 0.2, status: .Running, error_detail: "" })
+
+    let tmp_dir = worker_effective_cache_dir(ctx) ?? paths.addons
+    let tmp_path = std.path.join(tmp_dir, "dl-$qid-$safe_name")
+    let ua = "shiv/${ctx.app_version}"
+    let dl_res = worker_download_stream_to_file(dl_url, tmp_path, ua, 512u64 * 1024u64 * 1024u64, ctx.allow_http)
+    if dl_res is .Err(msg) {
+        emit(.QueueProgress { id: qid, title: mod_id, subtitle: "Download failed", progress: 0.0, status: .Failed, error_detail: msg.clone() })
+        emit(.ErrorToast { context: "Download", detail: msg })
+        return
+    }
+    defer {
+        std.sys.Fs.remove(tmp_path) catch { e => { let _ = e.kind.message() } }
+    }
+    if state.cancelled_queue_ids.contains(qid) {
+        emit(.QueueProgress { id: qid, title: mod_id, subtitle: "Cancelled", progress: 0.0, status: .Cancelled, error_detail: "" })
+        return
+    }
+
+    emit(.QueueProgress { id: qid, title: mod_id.clone(), subtitle: "Installing $safe_name...", progress: 0.75, status: .Running, error_detail: "" })
+    let guard = match (try shiv_core.InstallGuard.acquire(paths.addons)) {
+        .Ok(g) => move g
+        .Err(e) => {
+            emit(.ErrorToast { context: "Install lock", detail: e.message() })
+            return
+        }
+    }
+    defer { guard.release() }
+    let meta = match worker_lookup_catalog_entry(state, mod_id) {
+        .Some(entry) => shiv_core.InstallMeta {
+            mod_id: mod_id.clone()
+            name: if !entry.name.trim().is_empty() { entry.name.clone() } else { safe_name.clone() }
+            catalog: shiv_core.ModCatalogMeta {
+                version: entry.version.clone()
+                thumbnail_url: entry.thumb_url.clone()
+                nsfw: .Some(entry.is_nsfw)
+                hero: entry.hero.clone()
+                category: entry.category.clone()
+            }
+            install: shiv_core.ModInstallMeta {
+                source: .Some("gamebanana")
+            }
+        }
+        .None => shiv_core.InstallMeta { mod_id: mod_id.clone(), name: safe_name.clone() }
+    }
+    emit(.QueueProgress { id: qid, title: mod_id.clone(), subtitle: "Extracting $safe_name...", progress: 0.75, status: .Extracting, error_detail: "" })
+    match (try shiv_core.install_from_path(paths.addons, tmp_path, meta, shiv_platform.ArchiveLimits.default(), guard.permit())) {
+        .Ok(res) => {
+            if (try shiv_core.sync_shard_mounts(paths)) is .Err(e) {
+                emit(.ActivityAdded { level: .Warn, message: "Shard mount sync failed: ${e.message()}" })
+            }
+            let _ = state.retry_targets.remove(qid)
+            emit(.QueueProgress { id: qid, title: mod_id.clone(), subtitle: "Installed ${res.placed_files.len()} file(s)", progress: 1.0, status: .Done, error_detail: "" })
+            emit(.ActivityAdded { level: .Ok, message: "Installed ${res.sidecar.name}." })
+            worker_record_activity(ctx, .Installed, res.sidecar.name, "Installed ${res.placed_files.len()} file(s)", .Some(mod_id.clone()), .Some(paths.addons.clone()))
+            worker_emit_installed_reload(paths.addons, .Some("Installed ${res.sidecar.name}."), emit)
+        }
+        .Err(e) => {
+            let msg = e.message()
+            emit(.QueueProgress { id: qid, title: mod_id, subtitle: "Install failed", progress: 0.0, status: .Failed, error_detail: msg.clone() })
+            emit(.ErrorToast { context: "Install", detail: msg })
+        }
+    }
+}
+
+pub fn worker_exec_install_selected_files(
+    mod_id: str,
+    files: [(str, str)],
+    replace_existing: bool,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    if files.is_empty() {
+        emit(.ErrorToast { context: "Install", detail: "no files selected" })
+        return
+    }
+    if replace_existing {
+        if worker_resolve_paths(ctx) is .Ok(paths) {
+            if (try shiv_core.InstallGuard.acquire(paths.addons)) is .Ok(g) {
+                defer { g.release() }
+                if (try shiv_core.uninstall_mod(paths.addons, mod_id, g.permit())) is .Err(e) {
+                    emit(.ErrorToast { context: "Replace existing", detail: e.message() })
+                    return
+                }
+            }
+        }
+    }
+    for i in 0u64..files.len() {
+        let (url, fname) = files[i]
+        if url.starts_with("http://") || url.starts_with("https://") {
+            worker_exec_install_catalog_mod(mod_id.clone(), url, fname, ctx, mut state, emit)
+        } else {
+            let .Some(paths) = worker_require_paths(ctx, "Install", emit) else { return }
+            worker_install_local_one(paths, url, ctx, mut state, emit)
+        }
+    }
+}
+
+pub fn worker_exec_fetch_detail_files(
+    mod_id: str,
+    remote_id_hint: str,
+    kind_tag: u8,
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+    match worker_resolve_mod_downloads(mod_id, remote_id_hint, kind_tag, ctx, mut state) {
+        .Ok(files) => emit(.DetailFilesLoaded { mod_id: mod_id.clone(), files })
+        .Err(detail) => emit(.ErrorToast { context: "Mod files", detail })
+    }
+}
+
+pub fn worker_exec_fetch_detail_changelog(
+    mod_id: str,
+    page: u32,
+    remote_id_hint: str,
+    kind_tag: u8,
+    state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, http.Client } {
+    let (kind, rid) = worker_resolve_target(mod_id, remote_id_hint, kind_tag, state)
+    let p = if page == 0u32 { 1u64 } else { page.to_u64() }
+    match (try shiv_api.GameBananaClient.default().changelog(kind, rid, p)) {
+        .Ok(pg) => {
+            let entries: Vec<(str, str, str)> = []
+            for i in 0u64..pg.items.len() {
+                let it = pg.items[i]
+                let ver = it.version.clone() ?? ""
+                let body = if !it.text.is_empty() {
+                    it.text.clone()
+                } else {
+                    let lines: Vec<str> = []
+                    for c in it.changes {
+                        lines.push("[${c.category}] ${c.text}")
+                    }
+                    std.text.join(lines, "\n")
+                }
+                entries.push((it.title.clone(), ver, body))
+            }
+            emit(.DetailChangelogLoaded { mod_id: mod_id.clone(), entries })
+        }
+        .Err(err) => emit(.ErrorToast { context: "Changelog", detail: worker_format_api_error(err) })
+    }
+}
+
+pub fn worker_exec_fetch_detail_comments(
+    mod_id: str,
+    page: u32,
+    remote_id_hint: str,
+    kind_tag: u8,
+    state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, http.Client } {
+    let (kind, rid) = worker_resolve_target(mod_id, remote_id_hint, kind_tag, state)
+    let p = if page == 0u32 { 1u64 } else { page.to_u64() }
+    match (try shiv_api.GameBananaClient.default().comments(kind, rid, p)) {
+        .Ok(.Hidden) => emit(.DetailCommentsLoaded { mod_id: mod_id.clone(), comments: [] })
+        .Ok(.Page { page: pg }) => {
+            let out: Vec<(str, str, str)> = []
+            for i in 0u64..pg.items.len() {
+                let c = pg.items[i]
+                let ts = match c.added {
+                    .Some(t) if t > 0i64 => shiv_core.display_utc(t.to_u64())
+                    _ => ""
+                }
+                out.push((c.author.clone(), ts, c.text.clone()))
+            }
+            emit(.DetailCommentsLoaded { mod_id: mod_id.clone(), comments: out })
+        }
+        .Err(err) => emit(.ErrorToast { context: "Comments", detail: worker_format_api_error(err) })
+    }
+}
+
+pub fn worker_exec_inspect_mod_paks(
+    mod_id: str,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = worker_require_paths(ctx, "Inspect paks", emit) else { return }
+    let vpks = match worker_find_vpks_for_mod(paths.addons, mod_id) {
+        .Ok(v) => v
+        .Err(e) => {
+            emit(.ErrorToast { context: "Inspect paks", detail: e })
+            return
+        }
+    }
+    let files: Vec<str> = []
+    for i in 0u64..vpks.len() {
+        let info = shiv_core.inspect_vpk(vpks[i].file, vpks[i].enabled)
+        for j in 0u64..info.entries.len() {
+            files.push(info.entries[j].full_path.clone())
+        }
+    }
+    emit(.ModPaksInspected { mod_id: mod_id.clone(), files })
+}
+
+pub fn worker_exec_fetch_hero_icons(emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, http.Client } {
+    match (try shiv_api.fetch_hero_icons()) {
+        .Ok(icons) => {
+            let urls: Map<str, str> = Map.new()
+            for i in 0u64..icons.len() {
+                let it = icons[i]
+                if !it.icon_url.is_empty() {
+                    urls.insert(it.name.clone(), it.icon_url.clone())
+                    urls.insert(it.class_name.clone(), it.icon_url.clone())
+                }
+            }
+            emit(.HeroIconsLoaded { urls })
+        }
+        .Err(_) => {}
+    }
+}
+
+pub fn worker_source_filter_path(ctx: WorkerContext) -> Option<str> needs { std.sys.Env } {
+    match worker_effective_user_dir(ctx) {
+        .Ok(d) => .Some(std.path.join(d, "source-filter.txt"))
+        .Err(_) => .None
+    }
+}
+
+pub fn worker_gamebanana_enabled_path(ctx: WorkerContext) -> Option<str> needs { std.sys.Env } {
+    match worker_effective_user_dir(ctx) {
+        .Ok(d) => .Some(std.path.join(d, "gamebanana-enabled.txt"))
+        .Err(_) => .None
+    }
+}
+
+priv fn worker_load_browse_source_prefs(ctx: WorkerContext) -> (bool, shiv_app.SourceKey) needs { std.sys.Env, std.sys.Fs } {
+    let gb_enabled = match worker_gamebanana_enabled_path(ctx) {
+        .Some(p) => shiv_app.gamebanana_enabled_load_from(p)
+        .None => true
+    }
+    let src_filter: shiv_app.SourceKey = match worker_source_filter_path(ctx) {
+        .Some(p) => shiv_app.source_filter_load_from(p)
+        .None => shiv_app.SourceKey.All
+    }
+    (gb_enabled, src_filter)
+}
+
+pub fn worker_exec_load_registries(ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(paths) = worker_resolve_paths(ctx) else { return }
+    let (gb_enabled, src_filter) = worker_load_browse_source_prefs(ctx)
+    if (try shiv_core.Registry.load(paths)) is .Ok(reg) {
+        emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: gb_enabled, source_filter: src_filter })
+    }
+}
+
+pub fn worker_exec_review_registry(url: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, http.Client } {
+    let clean = url.trim()
+    if !worker_is_safe_http_url(clean, ctx.allow_http) {
+        emit(.RegistryReviewed { url: clean, name: "", origins: [], error: .Some("Registry URL must use https://") })
+        return
+    }
+    match (try shiv_api.NativeSourceClient.new(ctx.allow_http).fetch_descriptor(clean)) {
+        .Ok(desc) => {
+            if (try desc.verify_origins()) is .Err(e) {
+                emit(.RegistryReviewed { url: clean, name: desc.name, origins: [], error: .Some(e.describe()) })
+                return
+            }
+            let origins: Vec<str> = []
+            for o in desc.api_origins { origins.push("API: $o") }
+            for o in desc.download_origins { origins.push("Downloads: $o") }
+            for o in desc.media_origins { origins.push("Media: $o") }
+            emit(.RegistryReviewed { url: clean, name: desc.name, origins, error: .None })
+        }
+        .Err(e) => emit(.RegistryReviewed { url: clean, name: "", origins: [], error: .Some(worker_format_api_error(e)) })
+    }
+}
+
+priv fn reload_cached_catalog_with_registries(
+    ctx: WorkerContext,
+    mut state: WorkerState,
+    emit: |move WorkerEvent| -> (),
+) -> Option<(Vec<shiv_api.ModDto>, Option<str>, u64)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    let .Some(cdir) = worker_effective_cache_dir(ctx) else { return .None }
+    let .Some(cached) = shiv_app.catalog_cache_load_slim_from(cdir) else { return .None }
+    let base_count = cached.mods.len()
+    let all_mods = cached.mods
+    let extra = merge_custom_registries(ctx, mut all_mods, mut state.native_downloads, emit)
+    if cached.from_binary {
+        worker_index_catalog_shvc(mut state, cdir, all_mods.view_of(), base_count)
+    } else {
+        worker_index_catalog(mut state, all_mods.view_of())
+    }
+    .Some((all_mods, cached.etag, extra))
+}
+
+priv fn load_registry_or_emit(paths: shiv_core.GamePaths, emit: |move WorkerEvent| -> ()) -> Option<shiv_core.Registry> needs { std.sys.Fs } {
+    match (try shiv_core.Registry.load(paths)) {
+        .Ok(r) => .Some(r)
+        .Err(e) => {
+            emit(.ErrorToast { context: "Registry load", detail: e.message() })
+            .None
+        }
+    }
+}
+
+priv fn save_registry_and_reload(
+    move reg: shiv_core.Registry,
+    notice: str,
+    with_catalog_notice: bool,
+    ctx: WorkerContext,
+    emit: |move WorkerEvent| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    match (try reg.save()) {
+        .Ok(()) => {
+            let (gb_enabled, src_filter) = worker_load_browse_source_prefs(ctx)
+            emit(.RegistriesLoaded { registries: reg.sources, gamebanana_enabled: gb_enabled, source_filter: src_filter })
+            emit(.Notice { message: notice.clone() })
+            if worker_effective_cache_dir(ctx) is .Some(cdir) {
+                if shiv_app.catalog_cache_load_slim_from(cdir) is .Some(cached) {
+                    let all_mods = cached.mods
+                    let dummy_dl: Map<str, Vec<shiv_api.DownloadFile>> = Map.new()
+                    let extra = merge_custom_registries(ctx, mut all_mods, mut dummy_dl, emit)
+                    let cat_notice: Option<str> = if with_catalog_notice {
+                        let suffix = if extra > 0u64 { " (incl. $extra from custom registries)" } else { "" }
+                        .Some("Updated catalog$suffix.")
+                    } else {
+                        .None
+                    }
+                    emit(.CatalogLoaded { mods: all_mods, etag: cached.etag, from_cache: true, notice: cat_notice })
+                }
+            }
+        }
+        .Err(e) => emit(.ErrorToast { context: "Registry save", detail: e.message() })
+    }
+}
+
+pub fn worker_exec_add_registry(url: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    let clean = url.trim()
+    if !worker_is_safe_http_url(clean, ctx.allow_http) {
+        emit(.ErrorToast { context: "Registry", detail: "registry descriptor URL must use https://" })
+        return
+    }
+    let .Some(paths) = worker_require_paths(ctx, "Registry", emit) else { return }
+    let desc = match (try shiv_api.NativeSourceClient.new(ctx.allow_http).fetch_descriptor(clean)) {
+        .Ok(d) => d
+        .Err(e) => {
+            emit(.ErrorToast { context: "Registry fetch", detail: worker_format_api_error(e) })
+            return
+        }
+    }
+    if (try desc.verify_origins()) is .Err(e) {
+        emit(.ErrorToast { context: "Registry trust", detail: e.describe() })
+        return
+    }
+    let .Some(reg) = load_registry_or_emit(paths, emit) else { return }
+    let src_origin = shiv_api.origin_of(clean) ?? clean.clone()
+    let src = shiv_core.AddedSource {
+        descriptor_url: clean.clone(), origin: src_origin, source_id: desc.source_id.clone()
+        name: desc.name.clone(), api_origins: desc.api_origins.clone(), download_origins: desc.download_origins.clone(), enabled: true
+    }
+    if (try reg.add(src)) is .Err(e) {
+        emit(.ErrorToast { context: "Registry add", detail: e.message() })
+        return
+    }
+    save_registry_and_reload(move reg, "Added registry '${desc.name}'.", true, ctx, emit)
+}
+
+pub fn worker_exec_toggle_registry(id: str, enabled: bool, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    let .Some(paths) = worker_require_paths(ctx, "Registry", emit) else { return }
+    let .Some(reg) = load_registry_or_emit(paths, emit) else { return }
+    let updated = false
+    for i in 0u64..reg.sources.len() {
+        if reg.sources[i].source_id == id || reg.sources[i].descriptor_url == id {
+            updated = reg.set_enabled(reg.sources[i].origin.clone(), reg.sources[i].source_id.clone(), enabled)
+            break
+        }
+    }
+    if !updated {
+        emit(.ErrorToast { context: "Registry toggle", detail: "registry '$id' not found" })
+        return
+    }
+    let msg = if enabled { "Enabled registry '$id'." } else { "Disabled registry '$id'." }
+    save_registry_and_reload(move reg, msg, false, ctx, emit)
+}
+
+pub fn worker_exec_remove_registry(id: str, ctx: WorkerContext, emit: |move WorkerEvent| -> ()) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, shiv_platform.PlatformSys, http.Client } {
+    let .Some(paths) = worker_require_paths(ctx, "Registry", emit) else { return }
+    let .Some(reg) = load_registry_or_emit(paths, emit) else { return }
+    let removed = false
+    for i in 0u64..reg.sources.len() {
+        if reg.sources[i].source_id == id || reg.sources[i].descriptor_url == id {
+            removed = reg.remove(reg.sources[i].origin.clone(), reg.sources[i].source_id.clone())
+            break
+        }
+    }
+    if !removed {
+        emit(.ErrorToast { context: "Registry remove", detail: "registry '$id' not found" })
+        return
+    }
+    save_registry_and_reload(move reg, "Removed registry '$id'.", false, ctx, emit)
+}

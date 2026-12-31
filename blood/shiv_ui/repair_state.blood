@@ -1,0 +1,380 @@
+/// Post-patch Repair screen state backed by `shiv_repair` (`ModHealth`, `FileOverlap`,
+/// `OverlayState`, Conflicts & Review, Folder Health & Backups, confirm modals).
+namespace shiv_ui
+
+/// Explicit state machine for post-patch mod repair.
+@derive(Eq, Show)
+pub enum RepairPhase {
+    Idle
+    Scanning
+    Ready
+    Previewing
+    Applying
+    Restoring
+    Error { detail: str }
+}
+
+/// Top-level tabs on the Repair screen.
+@derive(Copy, Eq, Show)
+pub enum RepairTab {
+    Compat
+    Conflicts
+    Health
+}
+
+/// Status filter pills on the Compatibility tab.
+@derive(Copy, Eq, Show)
+pub enum RepairFilter {
+    All
+    Attention
+    Fixable
+    Repaired
+    NeedsUpdate
+    Works
+}
+
+/// Explicit confirmation dialog targets for destructive or risky repair actions.
+@derive(Eq, Show)
+pub enum RepairConfirmModal {
+    BuildOverlay
+    CrashRisk
+    UndoLast
+    RemovePackage
+    RestoreBackup { id: str }
+    DeleteBackup { id: str }
+    QuarantineBroken
+}
+
+/// Typed messages for the Repair screen.
+pub enum RepairMsg {
+    RunScan
+    SelectMod { mod_id: str }
+    ToggleExpandMod { mod_id: str }
+    ToggleCheckMod { mod_id: str }
+    SelectAllVisible
+    ClearSelection
+    SetTab { tab: RepairTab }
+    SetFilter { filter: RepairFilter }
+    SetSearch { query: str }
+    SetConflictSearch { query: str }
+    ToggleOptOut { mod_id: str }
+    ToggleAutoFix
+    OpenPreviewDiff
+    ClosePreviewDiff
+    RequestApplyFixes
+    ApplyFixes
+    RequestRestoreLast
+    RestoreLastBackup
+    RequestRemovePackage
+    RemovePackage
+    RequestRestoreNamedBackup { id: str }
+    ConfirmRestoreNamedBackup { id: str }
+    RequestDeleteBackup { id: str }
+    ConfirmDeleteBackup { id: str }
+    RequestQuarantineBroken
+    ConfirmQuarantineBroken
+    CloseConfirm
+    AnalyzeConflicts
+    CopyDiagnostics
+    CopyModDiagnostics { mod_id: str }
+    DisableSelectedMods
+    OptOutSelectedMods
+}
+
+/// Complete state of the Repair screen (strictly zero-initialized for live boot).
+pub struct RepairState {
+    pub phase: RepairPhase = .Idle
+    pub tab: RepairTab = .Compat
+    pub filter: RepairFilter = .All
+    pub search: str = ""
+    pub conflict_search: str = ""
+    pub game_build: Option<u32> = .None
+    pub overlay_state: shiv_repair.OverlayState = .Absent
+    pub mods: Vec<shiv_repair.ModHealth> = []
+    pub overlaps: Vec<shiv_repair.FileOverlap> = []
+    pub opted_out: Set<str> = Set.new()
+    pub selected_mod_id: Option<str> = .None
+    pub expanded_mods: Set<str> = Set.new()
+    pub checked_mods: Set<str> = Set.new()
+    pub preview_diff: Vec<str> = []
+    pub can_undo: bool = false
+    pub backup_count: u64 = 0u64
+    pub backups: Vec<(str, str, u64)> = []
+    pub health_issues: Vec<str> = []
+    pub confirm: Option<RepairConfirmModal> = .None
+    pub auto_fix_before_launch: bool = false
+    pub game_running: bool = false
+    pub analyzing_conflicts: bool = false
+    pub combined_review_ran: bool = false
+    pub notice: Option<str> = .None
+    pub is_sample: bool = false
+}
+
+/// Create an empty, zero-initialized `RepairState` for live mode.
+pub fn repair_new() -> RepairState {
+    RepairState {}
+}
+
+/// Count repairable mods (`fixable` or `partlyFixable`) that are not opted out.
+pub fn repair_fixable_count(s: RepairState) -> u64 {
+    let n: u64 = 0u64
+    for m in s.mods {
+        if m.is_repairable() && !s.opted_out.contains(m.mod_id) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// True when any selected repairable mod reports a `crashRisk` symptom.
+pub fn repair_has_crash_risk(s: RepairState) -> bool {
+    for m in s.mods {
+        if m.is_repairable() && !s.opted_out.contains(m.mod_id) && m.has_crash_risk() {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `m` passes the current status filter and search query.
+pub fn repair_mod_matches(m: shiv_repair.ModHealth, filter: RepairFilter, query: str) -> bool {
+    let f_ok: bool = match filter {
+        .All => true
+        .Attention => m.is_repairable() || m.status == "needsUpdate" || m.status == "notChecked"
+        .Fixable => m.is_repairable()
+        .Repaired => m.status == "fixed"
+        .NeedsUpdate => m.status == "needsUpdate"
+        .Works => m.status == "works"
+    }
+    if !f_ok { return false }
+    let q = shiv_core.ascii_lower(query.trim())
+    if q.is_empty() { return true }
+    shiv_core.ascii_lower(m.name).contains(q)
+        || shiv_core.ascii_lower(m.mod_id).contains(q)
+        || shiv_core.ascii_lower(m.status).contains(q)
+        || shiv_core.ascii_lower(m.summary).contains(q)
+}
+
+/// Count mods matching a given `RepairFilter` (ignoring search text).
+pub fn repair_filter_count(s: RepairState, filter: RepairFilter) -> u64 {
+    let n: u64 = 0u64
+    for m in s.mods {
+        if repair_mod_matches(m, filter, "") {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Return the opted-out mod IDs as a sorted vector (for persisting `repair-prefs.json`).
+pub fn repair_opted_out_vec(s: RepairState) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in s.opted_out.items_view() {
+        out.push(id.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Build the preview diff lines for all currently selected repairable mods.
+pub fn repair_build_diff(s: RepairState) -> Vec<str> {
+    let lines: Vec<str> = []
+    for m in s.mods {
+        if m.is_repairable() && !s.opted_out.contains(m.mod_id) {
+            lines.push("=== ${m.name} (${m.mod_id}) ===")
+            for c in m.changes {
+                lines.push("+ $c")
+            }
+            for r in m.remaining {
+                lines.push("! $r")
+            }
+        }
+    }
+    lines
+}
+
+/// Format current scan state as JSON diagnostics suitable for clipboard copy.
+pub fn repair_diagnostics_json(s: RepairState) -> str {
+    let rep = shiv_repair.ScanReport {
+        game_build: s.game_build,
+        mods: s.mods.clone(),
+        overlay_state: s.overlay_state.as_str(),
+    }
+    shiv_repair.format_diagnostics_json(rep)
+}
+
+/// Format a single mod's health entry as JSON diagnostics.
+pub fn repair_mod_diagnostics_json(s: RepairState, mod_id: str) -> str {
+    for m in s.mods {
+        if m.mod_id == mod_id {
+            return std.json.encode(m)
+        }
+    }
+    "{}"
+}
+
+/// Seed realistic post-patch health scan findings and file overlaps for showcase scenes ONLY.
+pub fn seed_repair_sample(mut s: RepairState) {
+    s.is_sample = true
+    s.phase = .Ready
+    s.tab = .Compat
+    s.game_build = .Some(5412u32)
+    s.overlay_state = .Stale
+    s.mods = sample_repair_mods()
+    s.overlaps = sample_repair_overlaps()
+    s.opted_out = Set.new()
+    s.selected_mod_id = .Some("seven-storm-fx")
+    s.expanded_mods = Set.new()
+    s.checked_mods = Set.new()
+    s.preview_diff = repair_build_diff(s)
+    s.can_undo = true
+    s.backup_count = 2u64
+    s.backups = [
+        ("20260412T182011Z", "2026-04-12 18:20 UTC", 3u64),
+        ("20260410T091402Z", "2026-04-10 09:14 UTC", 2u64),
+    ]
+    s.health_issues = []
+    s.confirm = .None
+    s.notice = .None
+}
+
+priv fn rs_toggle_id(mut set: Set<str>, mod_id: str) {
+    if set.contains(mod_id) {
+        let _ = set.remove(mod_id)
+    } else {
+        let _ = set.insert(mod_id.clone())
+    }
+}
+
+priv fn rs_select_all_visible(mut s: RepairState) {
+    for m in s.mods {
+        if repair_mod_matches(m, s.filter, s.search) {
+            let _ = s.checked_mods.insert(m.mod_id.clone())
+        }
+    }
+}
+
+priv fn rs_apply_fixes(mut s: RepairState) {
+    s.confirm = .None
+    if s.game_running { return }
+    if !s.is_sample {
+        s.phase = .Applying
+        return
+    }
+    for i in 0u64..s.mods.len() {
+        if s.mods[i].is_repairable() && !s.opted_out.contains(s.mods[i].mod_id) {
+            s.mods[i].status = "fixed"
+            s.mods[i].summary = "${count_noun(s.mods[i].changes.len(), "repair", "repairs")} applied"
+        }
+    }
+    s.overlay_state = .Current
+    s.can_undo = true
+    s.backup_count += 1u64
+    s.phase = .Ready
+    s.preview_diff = []
+}
+
+priv fn rs_restore_last_backup(mut s: RepairState) {
+    s.confirm = .None
+    if s.game_running || !s.can_undo { return }
+    if !s.is_sample {
+        s.phase = .Restoring
+        return
+    }
+    for i in 0u64..s.mods.len() {
+        if s.mods[i].status == "fixed" {
+            s.mods[i].status = if s.mods[i].remaining.is_empty() { "fixable" } else { "partlyFixable" }
+            s.mods[i].summary = "${count_noun(s.mods[i].changes.len(), "repair", "repairs")} available"
+        }
+    }
+    s.overlay_state = .Stale
+    if s.backup_count > 0u64 { s.backup_count -= 1u64 }
+    s.can_undo = s.backup_count > 0u64
+    s.preview_diff = repair_build_diff(s)
+}
+
+priv fn rs_request_confirm(mut s: RepairState, kind: RepairConfirmModal) {
+    if !s.game_running {
+        s.confirm = .Some(kind.clone())
+    }
+}
+
+priv fn rs_set_phase_if_live(mut s: RepairState, phase: RepairPhase) {
+    s.confirm = .None
+    if !s.game_running && !s.is_sample {
+        s.phase = phase.clone()
+    }
+}
+
+priv fn rs_opt_out_selected(mut s: RepairState) {
+    for id in s.checked_mods.items_view() {
+        s.opted_out.insert(id.clone())
+    }
+    s.checked_mods.clear()
+    s.preview_diff = repair_build_diff(s)
+}
+
+/// Handle a `RepairMsg`. In live mode (`!s.is_sample`), never fabricates sample mods
+/// or applies fake local status mutations — all disk/repair effects run in the worker.
+pub fn update_repair(
+    mut s: RepairState,
+    move msg: RepairMsg,
+    mut cmds: ui.Cmds<RepairMsg>,
+) {
+    let _ = cmds.len()
+    match msg {
+        .RunScan => {
+            s.notice = .None
+            if s.is_sample {
+                s.phase = .Ready
+                s.preview_diff = repair_build_diff(s)
+            } else {
+                s.phase = .Scanning
+            }
+        }
+        .SelectMod { mod_id } => { s.selected_mod_id = .Some(mod_id) }
+        .ToggleExpandMod { mod_id } => { rs_toggle_id(mut s.expanded_mods, mod_id) }
+        .ToggleCheckMod { mod_id } => { rs_toggle_id(mut s.checked_mods, mod_id) }
+        .SelectAllVisible => { rs_select_all_visible(mut s) }
+        .ClearSelection => { s.checked_mods.clear() }
+        .SetTab { tab } => { s.tab = tab }
+        .SetFilter { filter } => { s.filter = filter }
+        .SetSearch { query } => { s.search = query }
+        .SetConflictSearch { query } => { s.conflict_search = query }
+        .ToggleOptOut { mod_id } => {
+            rs_toggle_id(mut s.opted_out, mod_id)
+            s.preview_diff = repair_build_diff(s)
+        }
+        .ToggleAutoFix => { s.auto_fix_before_launch = !s.auto_fix_before_launch }
+        .OpenPreviewDiff => {
+            s.preview_diff = repair_build_diff(s)
+            s.phase = .Previewing
+        }
+        .ClosePreviewDiff => { s.phase = .Ready }
+        .RequestApplyFixes => {
+            let kind: RepairConfirmModal = if repair_has_crash_risk(s) { .CrashRisk } else { .BuildOverlay }
+            rs_request_confirm(mut s, kind)
+        }
+        .ApplyFixes => { rs_apply_fixes(mut s) }
+        .RequestRestoreLast => {
+            if s.can_undo { rs_request_confirm(mut s, .UndoLast) }
+        }
+        .RestoreLastBackup => { rs_restore_last_backup(mut s) }
+        .RequestRemovePackage => { rs_request_confirm(mut s, .RemovePackage) }
+        .RemovePackage => { rs_set_phase_if_live(mut s, .Applying) }
+        .RequestRestoreNamedBackup { id } => { rs_request_confirm(mut s, .RestoreBackup { id }) }
+        .ConfirmRestoreNamedBackup { .. } => { rs_set_phase_if_live(mut s, .Restoring) }
+        .RequestDeleteBackup { id } => { rs_request_confirm(mut s, .DeleteBackup { id }) }
+        .ConfirmDeleteBackup { .. } => { s.confirm = .None }
+        .RequestQuarantineBroken => { rs_request_confirm(mut s, .QuarantineBroken) }
+        .ConfirmQuarantineBroken => { s.confirm = .None }
+        .CloseConfirm => { s.confirm = .None }
+        .AnalyzeConflicts => {
+            if !s.is_sample { s.analyzing_conflicts = true }
+            s.combined_review_ran = true
+        }
+        .CopyDiagnostics | .CopyModDiagnostics { .. } => {}
+        .DisableSelectedMods => { s.checked_mods.clear() }
+        .OptOutSelectedMods => { rs_opt_out_selected(mut s) }
+    }
+}

@@ -1,0 +1,532 @@
+/// Permanent anti-regression suite covering all 12 parity invariants from `parity-audit.md`:
+/// Browse `browse_thumb_key`, Crosshair non-destructive delete/clear & `.Z100`, CompLock
+/// `r_aspectratio` & URL & FPS/stage tokens, Config `CommentOutConvar`, Profiles
+/// `worker_collect_profile_cards` + `vault_bytes` + `share_selected_mods` + `ConfirmImportShare`
+/// toggles, Installed `ConfirmReplaceExisting` vs `ConfirmInstallAsNew` + `managed`, Shell
+/// `EscapePressed` Z-order closing `s.installed.modal`, `UiPrefs` full round-trip, and Activity
+/// `FilesDropped` queue ID isolation.
+namespace shiv_ui
+
+priv fn inv_sample_gameinfo() -> str {
+    "\"GameInfo\"\n{\n\tgame\t\"Citadel\"\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame\tcitadel/addons\n\t\t\tGame\tcitadel\n\t\t}\n\t}\n\tConVars\n\t{\n\t\t\"r_ssao\"\t\t\"1\"\n\t\t\"r_shadows\"\t\t\"1\"\n\t\t\"fps_max\"\t\t\"144\"\n\t\t\"r_aspectratio\"\t\t\"1.78\"\n\t}\n}\n"
+}
+
+priv fn inv_make_game_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let citadel = std.path.join(root, "game/citadel")
+    let addons = std.path.join(citadel, "addons")
+    let cfg = std.path.join(citadel, "cfg")
+    std.sys.Fs.make_dir_all(addons)?
+    std.sys.Fs.make_dir_all(cfg)?
+    std.sys.Fs.write(std.path.join(citadel, "gameinfo.gi"), std.bytes.of_str(inv_sample_gameinfo()))?
+}
+
+priv fn inv_minimal_vpk() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x55AA1234u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(48u32)
+    b.push_u32_le(0u32)
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn inv_exec_collect(
+    move cmd: WorkerCmd,
+    mut ctx: WorkerContext,
+    mut state: WorkerState,
+) -> Vec<WorkerEvent> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, http.Client, std.sys.Process, shiv_platform.PlatformSys } {
+    let out: Vec<WorkerEvent> = []
+    let _ = execute_worker_cmd(move cmd, mut ctx, mut state) { move ev => out.push(move ev) }
+    out
+}
+
+// Invariant 1: Browse thumbnail lookup key matches worker fetch key (`shiv_app.thumb_url`).
+test "invariant 1: browse_thumb_key matches shiv_app.thumb_url for gallery and resized urls" {
+    let dto_gallery = shiv_api.ModDto {
+        id: "gb-101"
+        name: "Gallery Fallback"
+        thumbnail_url: .None
+        images: ["https://images.gamebanana.com/img/ss/mods/shot1.jpg"]
+    }
+    assert browse_thumb_key(dto_gallery) == (shiv_app.thumb_url(dto_gallery) ?? "")
+    assert browse_thumb_key(dto_gallery).contains("530-90_shot1.jpg")
+
+    let dto_thumb = shiv_api.ModDto {
+        id: "gb-102"
+        name: "Resized"
+        thumbnail_url: .Some("https://images.gamebanana.com/img/ss/mods/cover.png")
+    }
+    assert browse_thumb_key(dto_thumb) == (shiv_app.thumb_url(dto_thumb) ?? "")
+    assert !browse_thumb_key(dto_thumb).is_empty()
+
+    let dto_empty = shiv_api.ModDto { id: "gb-103", name: "No Art", thumbnail_url: .None, images: [] }
+    assert browse_thumb_key(dto_empty) == ""
+}
+
+// Invariant 2: Crosshair preset delete/clear never reset active cfg to default.
+test "invariant 2: crosshair DeleteCrosshairPreset and ClearActiveCrosshairPreset preserve config" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        http.Client.Stub(.empty()),
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-inv-xh-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let user_dir = tmp.path()
+        let preset_path = std.path.join(user_dir, "crosshair-presets.json")
+        let custom = shiv_core.crosshair_default_config()
+        custom.gap = 9.0
+        custom.width = 4.0
+        custom.color = shiv_core.Rgb { r: 220u8, g: 40u8, b: 90u8 }
+
+        let store = shiv_core.CrosshairPresetStore {
+            presets: [shiv_core.CrosshairPreset { id: "p1", name: "Custom", config: custom }]
+            active_preset_id: .Some("p1")
+        }
+        shiv_core.crosshair_save_presets_to(preset_path, store)?
+
+        let ctx = WorkerContext { user_dir: .Some(user_dir.clone()), isolated: true }
+        let state = WorkerState.new()
+        defer { state.close() }
+
+        let e_clr = inv_exec_collect(.ClearActiveCrosshairPreset, mut ctx, mut state)
+        assert !e_clr.is_empty()
+        for i in 0u64..e_clr.len() {
+            if e_clr[i] is .CrosshairLoaded { cfg, .. } {
+                assert cfg.gap == custom.gap && cfg.width == custom.width && cfg.color == custom.color
+            }
+        }
+        assert shiv_core.crosshair_load_presets_from(preset_path).active_preset_id is .None
+
+        let e_del = inv_exec_collect(.DeleteCrosshairPreset { id: "p1" }, mut ctx, mut state)
+        assert !e_del.is_empty()
+        for i in 0u64..e_del.len() {
+            if e_del[i] is .CrosshairLoaded { cfg, .. } {
+                assert cfg.gap == custom.gap && cfg.width == custom.width && cfg.color == custom.color
+            }
+        }
+        assert shiv_core.crosshair_load_presets_from(preset_path).presets.is_empty()
+    }
+}
+
+// Invariant 3: Crosshair defaults to `.Z100` (1.0x) in both fresh and sample states.
+test "invariant 3: crosshair default zoom is Z100 in fresh and sample states" {
+    let fresh = crosshair_new()
+    assert fresh.zoom_step is .Z100
+    assert fresh.zoom == 1.0
+
+    let sample = crosshair_new()
+    seed_crosshair_sample(mut sample)
+    assert sample.zoom_step is .Z100
+    assert sample.zoom == 1.0
+}
+
+// Invariant 4: CompLock uses `r_aspectratio` (never `fov_scale`), resolves real URLs & stage tokens.
+test "invariant 4: complock emits r_aspectratio, real part URLs, and FPS estimate" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
+        let opts_json = shiv_core.complock_bundled_options()?
+        let gi_text = shiv_core.complock_bundled_gameinfo()?
+        let .Some(parsed) = shiv_core.parse_complock_pack_data(opts_json) else { assert false; return }
+        let entries = shiv_core.complock_entries_of(gi_text)
+        let pack = shiv_core.PackLoad {
+            origin: .Baked
+            compat: .Adopted
+            game: "6860"
+            revision: .Some(1u64)
+            fetched: "2026-12-22"
+            source_sha256: "bundled"
+            gameinfo_text: gi_text
+            data: parsed
+            entries
+        }
+        let cs = complock_new()
+        complock_apply_pack_load(mut cs, pack, Map.new(), .None, .None)
+
+        let sh = ShellState {}
+        sh.complock = cs
+        let cmds: Vec<WorkerCmd> = []
+        emit_effects_studios(sh, .CompLock { msg: .StageChanges }, mut cmds)
+        assert cmds.len() == 1u64
+        let (fov, tokens): (str, Vec<str>) = match cmds[0] {
+            .StageCompLock { fov, options } => (fov.clone(), options.clone())
+            _ => ("", [])
+        }
+        let (cfg_entries, _) = worker_build_complock_entries(fov, tokens.view_of())
+        let has_aspect = false
+        for i in 0u64..cfg_entries.len() {
+            let e = cfg_entries[i]
+            if e.path.len() >= 2u64 {
+                assert e.path[1u64] != "fov_scale"
+                if e.path[1u64] == "r_aspectratio" { has_aspect = true }
+            }
+        }
+        assert has_aspect
+        if complock_hud_pak_url(sh.complock) is .Some((_, u)) {
+            assert shiv_core.complock_part_url(u) is .Some(_)
+        } else {
+            assert false
+        }
+        let (avg_fps, low_fps) = complock_estimated_fps(sh.complock)
+        assert avg_fps > 0.0 && low_fps > 0.0 && avg_fps >= low_fps
+    }
+}
+
+// Invariant 5: Config `CommentOutConvar` round-trips through `emit_effects_studios` and worker.
+test "invariant 5: config CommentOutConvar emits sentinel and comments out ConVar on disk" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        http.Client.Stub(.empty()),
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-inv-cfg-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        inv_make_game_fixture(root)?
+
+        let s = ShellState {}
+        s.config.convars = [
+            ConvarRow {
+                key: "r_ssao"
+                label: "SSAO"
+                category: "Rendering"
+                value: "1"
+                default_value: "1"
+                pending_value: "1"
+                kind: .Bool
+                description: "Screen-space ambient occlusion"
+                status: .Active
+                pending_commented: true
+            },
+        ]
+        let out: Vec<WorkerCmd> = []
+        emit_effects_studios(s, .Config { msg: .ApplyGameInfo }, mut out)
+        assert out.len() == 1u64
+        match out[0] {
+            .ApplyGameInfo { edits } => {
+                assert edits.len() == 1u64
+                assert edits[0].0 == "r_ssao"
+                assert edits[0].1 == CONVAR_COMMENT_OUT_SENTINEL
+            }
+            _ => assert false
+        }
+
+        let ctx = WorkerContext {
+            game_root: .Some(root.clone())
+            settings_path: .Some(std.path.join(root, "settings.json"))
+            user_dir: .Some(root.clone())
+            isolated: true
+        }
+        let state = WorkerState.new()
+        defer { state.close() }
+        let _ = inv_exec_collect(out[0].clone(), mut ctx, mut state)
+        let gi = std.sys.Fs.read_text(std.path.join(root, "game/citadel/gameinfo.gi"))?
+        assert gi.contains("//") && gi.contains("r_ssao")
+    }
+}
+
+// Invariant 6 & 7: `worker_collect_profile_cards` hydrates mods/sizes/vault_bytes + `share_selected_mods`.
+test "invariants 6 and 7: profile cards hydrate mods and vault_bytes, share respects selection" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        http.Client.Stub(.empty()),
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-inv-prof-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let root = tmp.path()
+        inv_make_game_fixture(root)?
+        let paths = shiv_core.GamePaths.from_root(root)
+        let vpk_a = std.path.join(root, "a.vpk")
+        let vpk_b = std.path.join(root, "b.vpk")
+        std.sys.Fs.write(vpk_a, inv_minimal_vpk())?
+        std.sys.Fs.write(vpk_b, inv_minimal_vpk())?
+
+        {
+            let guard = shiv_core.InstallGuard.acquire(paths.addons)?
+            defer { guard.release() }
+            let _ = shiv_core.install_from_path(paths.addons, vpk_a, shiv_core.InstallMeta { mod_id: "gb-111", name: "Mod A" }, shiv_platform.ArchiveLimits.default(), guard.permit())?
+            let _ = shiv_core.install_from_path(paths.addons, vpk_b, shiv_core.InstallMeta { mod_id: "gb-222", name: "Mod B" }, shiv_platform.ArchiveLimits.default(), guard.permit())?
+        }
+
+        let .Ok((cards, active_id)) = worker_collect_profile_cards(paths) else {
+            assert false
+            return
+        }
+        assert !cards.is_empty()
+        assert cards[0].mods.len() == 2u64
+        assert cards[0].total_bytes > 0u64
+
+        // Hydrate vault_bytes through apply_worker_event(.ProfilesLoaded).
+        let sh = ShellState {}
+        let active_cards = cards.clone()
+        active_cards[0].vault_disk_label = "12.4 MB"
+        apply_worker_event(mut sh, .ProfilesLoaded { profiles: active_cards, active_id, notice: .None })
+        assert sh.profiles.vault_bytes == 12_400_000u64
+
+        // Share checklist filters selected_mods; ConfirmImportShare honors preview toggles.
+        sh.profiles.modal = .ShareUnified { id: "default", name: "Default", include_gameinfo: true, include_crosshair: false, code: "" }
+        let _ = sh.profiles.share_selected_mods.insert("gb-111")
+        let pout: Vec<WorkerCmd> = []
+        emit_effects_profiles(sh, .ToggleIncludeGameinfo, mut pout)
+        assert pout.len() == 1u64
+        match pout[0] {
+            .ExportProfileCode { selected_mods, include_gameinfo, .. } => {
+                assert !include_gameinfo
+                assert selected_mods is .Some(list) && list.len() == 1u64 && list[0] == "gb-111"
+            }
+            _ => assert false
+        }
+
+        sh.profiles.modal = .ImportUnified { input: "mp1:dummy", target_name: "Imported", bundle_path: "" }
+        sh.profiles.import_preview = .Some(ImportPreviewState { apply_gameinfo: false, apply_crosshair: true })
+        let iout: Vec<WorkerCmd> = []
+        emit_effects_profiles(sh, .ConfirmImportShare, mut iout)
+        assert iout.len() == 1u64
+        match iout[0] {
+            .CommitProfileShareImport { apply_gameinfo, apply_crosshair, .. } => {
+                assert !apply_gameinfo
+                assert apply_crosshair
+            }
+            _ => assert false
+        }
+    }
+}
+
+// Invariant 8 & 9: `ConfirmReplaceExisting` vs `ConfirmInstallAsNew`, and `managed` flag.
+test "invariants 8 and 9: UpdateFile commands differ and managed reflects sidecar presence" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.SystemFs } {
+        let sh = ShellState {}
+        sh.installed.modal = .UpdateFile { path: "/tmp/mod.vpk", target_mod_id: "gb-9", target_name: "Mod 9", reason: "Update" }
+        let out: Vec<WorkerCmd> = []
+        emit_effects_installed(sh, .ConfirmReplaceExisting, mut out)
+        emit_effects_installed(sh, .ConfirmInstallAsNew, mut out)
+        assert out.len() == 2u64
+        match out[0] {
+            .InstallSelectedFiles { replace_existing, .. } => assert replace_existing
+            _ => assert false
+        }
+        match out[1] {
+            .InstallSelectedFiles { replace_existing, .. } => assert !replace_existing
+            _ => assert false
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("shiv-inv-managed-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let addons = std.path.join(tmp.path(), "addons")
+        std.sys.Fs.make_dir_all(addons)?
+        std.sys.Fs.write(std.path.join(addons, "pak01_dir.vpk"), inv_minimal_vpk())?
+        std.sys.Fs.write(std.path.join(addons, "pak02_dir.vpk"), inv_minimal_vpk())?
+        let sc = shiv_core.Sidecar { mod_id: "gb-42", name: "Managed Mod", version: .Some("1.0"), vpks: ["pak02_dir.vpk"] }
+        shiv_core.sidecar_write(addons, sc)?
+
+        let .Ok(entries) = worker_collect_installed_entries(addons) else { assert false; return }
+        assert entries.len() == 2u64
+        let saw_unmanaged = false
+        let saw_managed = false
+        for i in 0u64..entries.len() {
+            if entries[i].file_name == "pak01_dir.vpk" {
+                assert !entries[i].managed
+                saw_unmanaged = true
+            } else if entries[i].file_name == "pak02_dir.vpk" {
+                assert entries[i].managed
+                saw_managed = true
+            }
+        }
+        assert saw_unmanaged && saw_managed
+    }
+}
+
+// Invariant 10: Shell `EscapePressed` Z-order closes `s.installed.modal`.
+test "invariant 10: EscapePressed closes s.installed.modal variants at shell layer" {
+    let sh = ShellState {}
+    sh.installed.modal = .Reorder { state: ReorderModalState {} }
+    update_shell(mut sh, .EscapePressed)
+    assert sh.installed.modal is .None
+
+    sh.installed.modal = .Edit { mod_id: "m1", unmanaged: false, name: "M1", pak_input: "1", notes: "", position_locked: false }
+    update_shell(mut sh, .EscapePressed)
+    assert sh.installed.modal is .None
+
+    sh.installed.modal = .DeleteConfirm { targets: [("m1", "M1")] }
+    update_shell(mut sh, .EscapePressed)
+    assert sh.installed.modal is .None
+
+    sh.installed.modal = .LinkGb { mod_id: "m1", mod_name: "M1", url_input: "" }
+    update_shell(mut sh, .EscapePressed)
+    assert sh.installed.modal is .None
+}
+
+// Invariant 11 & 12: `UiPrefs` full round-trip and `FilesDropped` queue ID isolation.
+test "invariants 11 and 12: UiPrefs round-trips completely and FilesDropped IDs cannot collide" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        std.sys.Random.Live,
+        http.Client.Stub(.empty()),
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-inv-prefs-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let sp = std.path.join(tmp.path(), "settings.json")
+        let prefs = UiPrefs {
+            theme: .Community { idx: 7u8 }
+            mode: .Light
+            font: .JetBrainsMono
+            lang: .Fixed { code: "fr" }
+            sidebar_collapsed: true
+            browse_list_view: true
+            installed_list_view: true
+        }
+        let ctx = WorkerContext { settings_path: .Some(sp.clone()), isolated: true }
+        let state = WorkerState.new()
+        defer { state.close() }
+        let _ = inv_exec_collect(.SavePrefs { prefs: prefs.clone_prefs() }, mut ctx, mut state)
+        let .Some(loaded) = load_ui_prefs_from(sp) else { assert false; return }
+        assert loaded.theme is .Community { idx } && idx == 7u8
+        assert loaded.mode is .Light
+        assert loaded.font is .JetBrainsMono
+        assert loaded.lang is .Fixed { code } && code == "fr"
+        assert loaded.sidebar_collapsed
+        assert loaded.browse_list_view
+        assert loaded.installed_list_view
+
+        // Activity FilesDropped queue IDs must stay isolated above WorkerState.next_queue_id range.
+        let sh = ShellState {}
+        update_shell(mut sh, .FilesDropped { paths: ["/tmp/drop1.vpk", "/tmp/drop2.vpk"] })
+        assert sh.activity.queue.len() == 2u64
+        assert sh.activity.queue[0].id >= 1_000_000u64
+        assert sh.activity.queue[1].id >= 1_000_000u64
+        assert sh.activity.queue[0].id != sh.activity.queue[1].id
+        assert sh.activity.queue[0].id != state.next_queue_id
+    }
+}
+
+priv fn inv_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn inv_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn inv_make_stored_zip(name: str, payload: [u8], ext_attrs: u32) -> Vec<u8> {
+    let nb = std.bytes.of_str(name)
+    let crc = std.hash.crc32(payload)
+    let nlen: u16 = nb.len().to_u16()
+    let plen: u32 = payload.len().to_u32()
+    let out: Vec<u8> = []
+    inv_push_u32_le(mut out, 0x0403_4B50u32)
+    inv_push_u16_le(mut out, 20u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u32_le(mut out, crc)
+    inv_push_u32_le(mut out, plen)
+    inv_push_u32_le(mut out, plen)
+    inv_push_u16_le(mut out, nlen)
+    inv_push_u16_le(mut out, 0u16)
+    for i in 0u64..nb.len() { out.push(nb[i]) }
+    for i in 0u64..payload.len() { out.push(payload[i]) }
+    let cd_off: u32 = out.len().to_u32()
+    inv_push_u32_le(mut out, 0x0201_4B50u32)
+    inv_push_u16_le(mut out, 0x031Eu16)
+    inv_push_u16_le(mut out, 20u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u32_le(mut out, crc)
+    inv_push_u32_le(mut out, plen)
+    inv_push_u32_le(mut out, plen)
+    inv_push_u16_le(mut out, nlen)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u32_le(mut out, ext_attrs)
+    inv_push_u32_le(mut out, 0u32)
+    for i in 0u64..nb.len() { out.push(nb[i]) }
+    let cd_size: u32 = out.len().to_u32() - cd_off
+    inv_push_u32_le(mut out, 0x0605_4B50u32)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 0u16)
+    inv_push_u16_le(mut out, 1u16)
+    inv_push_u16_le(mut out, 1u16)
+    inv_push_u32_le(mut out, cd_size)
+    inv_push_u32_le(mut out, cd_off)
+    inv_push_u16_le(mut out, 0u16)
+    out
+}
+
+// Invariant 13: Archive extraction rejects symlink and special Unix zip entry modes.
+test "invariant 13: archive extraction rejects symlink and special Unix zip modes" {
+    provide {
+        std.sys.SystemFs,
+        std.sim.SimEnvStore,
+        std.sim.SimSysEnv,
+        shiv_platform.PlatformSys
+    } {
+        std.sim.EnvCtrl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("shiv-inv-zip-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let limits = shiv_platform.ArchiveLimits.default()
+        let payload = std.bytes.of_str("target")
+        // libarchive 3.8 maps S_IFIFO (0x1000) to AE_IFREG; pure-Blood fallback rejects it too.
+        let bad_modes: [u32; 4] = [
+            0xA1FF_0000u32,
+            0x2180_0000u32,
+            0x6180_0000u32,
+            0xC1ED_0000u32,
+        ]
+        for i in 0u64..bad_modes.len() {
+            let zpath = std.path.join(tmp.path(), "bad_$i.zip")
+            let dst = std.path.join(tmp.path(), "out_bad_$i")
+            let wire = inv_make_stored_zip("pak01_dir.vpk", payload.view_of(), bad_modes[i])
+            std.sys.Fs.write(zpath, wire)?
+            assert (try shiv_core.extract_archive_vpks(zpath, dst, limits)).is_err()
+        }
+        let ok_modes: [u32; 2] = [0x81A4_0000u32, 0u32]
+        for i in 0u64..ok_modes.len() {
+            let zpath = std.path.join(tmp.path(), "ok_$i.zip")
+            let dst = std.path.join(tmp.path(), "out_ok_$i")
+            let wire = inv_make_stored_zip("pak01_dir.vpk", payload.view_of(), ok_modes[i])
+            std.sys.Fs.write(zpath, wire)?
+            let extracted = shiv_core.extract_archive_vpks(zpath, dst, limits)?
+            assert extracted.len() == 1u64
+        }
+    }
+}

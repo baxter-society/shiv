@@ -1,0 +1,224 @@
+/// Spring presets and frame-by-frame value updates.
+namespace motion
+
+priv fn at_rest(m: Value, at: f32) needs { std.test.Asserts } {
+    assert m.x == at
+    assert m.to == at
+    assert m.v == 0.0
+    assert !moving(m)
+}
+
+test "settle lands within 15 to 26 frames without overshoot" {
+    let m = rest(0.0)
+    retarget(mut m, 100.0)
+    let landed: u64 = 0
+    for frame in 1..41 {
+        let active = advance(mut m, SETTLE.enter, 0.016, 0.5)
+        assert active == moving(m)
+        assert m.x <= 100.0
+        if !active && landed == 0 { landed = frame }
+        if landed != 0 { at_rest(m, 100.0) }
+    }
+    assert landed >= 15
+    assert landed <= 26
+}
+
+test "a midflight reversal keeps position and forward velocity" {
+    let s = Spring { duration: 0.32, bounce: 0.0 }
+    let m = rest(0.0)
+    retarget(mut m, 100.0)
+    assert advance(mut m, s, 0.08, 0.5)
+    let before = m
+    assert before.x > 10.0
+    assert before.x < 90.0
+    retarget(mut m, 0.0)
+    assert m == Value { to: 0.0, ..before }
+    assert advance(mut m, s, 0.016, 0.5)
+    assert m.x > before.x
+    assert m.v > 0.0
+}
+
+test "presets match authored springs and flat clears bounce" {
+    assert SNAP.enter == Spring { duration: 0.25, bounce: 0.0 }
+    assert MORPH.enter == Spring { duration: 0.3, bounce: 0.16 }
+    assert SETTLE.enter == Spring { duration: 0.3, bounce: 0.0 }
+    let s = flat(MORPH.enter)
+    assert s.duration == MORPH.enter.duration
+    assert s.bounce == 0.0
+    assert zeta(s) == 1.0
+}
+
+priv fn play_morph(fps: u64) -> Value needs { std.test.Asserts } {
+    let m = rest(0.0)
+    retarget(mut m, 100.0)
+    for _ in 0..(fps * 2 / 5) {
+        assert advance(mut m, MORPH.enter, 1.0 / fps.to_f32(), 0.0)
+    }
+    m
+}
+
+test "morph agrees at 400 ms across 30, 60 and 120 fps" {
+    let a = play_morph(30)
+    let b = play_morph(60)
+    let c = play_morph(120)
+    for (p, q) in [(a, b), (b, c), (a, c)] {
+        assert (p.x - q.x).abs() < 0.001
+        assert (p.v - q.v).abs() < 0.01
+    }
+    let direct = sample(MORPH.enter, 0.0, 0.0, 100.0, 0.4)
+    assert (a.x - direct.x).abs() < 0.001
+    assert (a.v - direct.v).abs() < 0.01
+}
+
+test "morph overshoots by about one percent" {
+    let m = rest(0.0)
+    retarget(mut m, 100.0)
+    let peak = m.x
+    for _ in 0..60 {
+        assert advance(mut m, MORPH.enter, 1.0 / 120.0, 0.0)
+        if m.x > peak { peak = m.x }
+    }
+    assert peak > 100.5
+    assert peak < 101.5
+}
+
+test "rest sanitizes nonfinite positions and retarget ignores nonfinite goals" {
+    let m = rest(10.0)
+    for bad in [std.f32.INFINITY, std.f32.NAN, std.f32.NEG_INFINITY] {
+        at_rest(rest(bad), 0.0)
+        retarget(mut m, bad)
+        at_rest(m, 10.0)
+    }
+}
+
+test "infinite forward time settles immediately" {
+    let m = rest(0.0)
+    retarget(mut m, 100.0)
+    assert !advance(mut m, POP.enter, std.f32.INFINITY, 0.5)
+    at_rest(m, 100.0)
+}
+
+test "NaN and negative infinity hold a moving pose" {
+    let m = rest(0.0)
+    retarget(mut m, 50.0)
+    assert advance(mut m, POP.enter, 0.05, 0.1)
+    let before = m
+    assert before.v > 0.0
+    for dt in [std.f32.NAN, std.f32.NEG_INFINITY] {
+        assert advance(mut m, POP.enter, dt, 0.1)
+        assert m == before
+    }
+}
+
+test "advance repairs nonfinite positions, velocities and targets" {
+    let m = Value { x: std.f32.NAN, v: std.f32.INFINITY, to: 25.0 }
+    assert !advance(mut m, SNAP.enter, 0.016, 0.5)
+    at_rest(m, 25.0)
+    for bad in [std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NAN] {
+        let still = Value { x: 12.0, v: 0.0, to: bad }
+        assert !advance(mut still, SNAP.enter, 0.016, 0.5)
+        at_rest(still, 12.0)
+        let lost = Value { x: bad, v: 0.0, to: bad }
+        assert !advance(mut lost, SNAP.enter, 0.016, 0.5)
+        at_rest(lost, 0.0)
+        let invalid = Value { x: 12.0, v: std.f32.NAN, to: bad }
+        assert !advance(mut invalid, SNAP.enter, 0.016, 0.5)
+        at_rest(invalid, 12.0)
+        let thrown = Value { x: 12.0, v: 50.0, to: bad }
+        assert advance(mut thrown, SNAP.enter, 0.016, 0.5)
+        assert thrown.to == 12.0
+        assert thrown.x.is_finite()
+        assert thrown.v.is_finite()
+        assert thrown.x > 12.0
+    }
+}
+
+test "settled fields retain their bits even with invalid clocks and springs" {
+    let inf = std.f32.INFINITY
+    let bad = Spring { duration: std.f32.NAN, bounce: inf }
+    let zero = Value { x: -0.0, v: -0.0, to: 0.0 }
+    for initial in [rest(42.25), zero] {
+        for s in [SETTLE.enter, bad] {
+            for dt in [-inf, -1.0, 0.0, 0.016, 10.0, inf, std.f32.NAN] {
+                for eps in [0.5f32, 0.0] {
+                    let m = initial
+                    assert !advance(mut m, s, dt, eps)
+                    assert m.x.to_bits() == initial.x.to_bits()
+                    assert m.v.to_bits() == initial.v.to_bits()
+                    assert m.to.to_bits() == initial.to.to_bits()
+                }
+            }
+        }
+    }
+}
+
+test "snapping requires both errors strictly below threshold" {
+    let s = Spring { duration: TAU, bounce: 0.0 }
+    assert omega(s) == 1.0
+    let near = Value { x: 0.25, v: -0.25, to: 0.0 }
+    let m = near
+    assert !advance(mut m, s, 0.0, 0.5)
+    at_rest(m, 0.0)
+    for edge in [Value { x: -0.5, ..near }, Value { v: -0.5, ..near }] {
+        let active = edge
+        assert advance(mut active, s, 0.0, 0.5)
+        assert active == edge
+    }
+    let fast = Value { v: 0.75, ..near }
+    assert !advance(mut fast, SNAP.enter, 0.0, 0.5)
+    at_rest(fast, 0.0)
+}
+
+test "duration and bounce clamp at both ends" {
+    assert MAX_DURATION == 1e6
+    assert TAU == 6.2831855
+    for d in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -1.0, 0.009, 0.01] {
+        assert omega(Spring { duration: d, bounce: 0.0 }) == TAU / 0.01
+    }
+    for d in [1e6f32, 2e6, std.f32.MAX] {
+        assert omega(Spring { duration: d, bounce: 0.0 }) == TAU / 1e6
+    }
+    let floor: f32 = 1.0 - 0.999
+    let inf = std.f32.INFINITY
+    for b in [std.f32.NAN, -inf, -2.0, -1.0, 1.0, 2.0, inf] {
+        let s = Spring { duration: 0.3, bounce: b }
+        let expected = if b < 0.0 { 1.0 / floor } else if b > 0.0 { floor } else { 1.0 }
+        assert zeta(s) == expected
+        let p = sample(s, 0.0, 0.0, 1.0, 0.1)
+        assert p.x.is_finite()
+        assert p.v.is_finite()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_value() needs { std.test.Asserts } {
+    let s = flat(MORPH.enter)
+    assert omega(s) == TAU / 0.3
+    assert zeta(s) == 1.0
+    let m = rest(std.f32.NAN)
+    retarget(mut m, std.f32.INFINITY)
+    assert !moving(m)
+    assert !advance(mut m, s, 0.016, 0.5)
+    retarget(mut m, 1.0)
+    assert advance(mut m, s, 0.05, 0.0)
+    let seg = segment(s, 0.0, 0.0, 1.0)
+    assert pose(seg, 0.05).x == m.x
+    assert sample(s, 0.0, 0.0, 1.0, 0.05).v == m.v
+    let (x, v) = raw_envelopes(seg, 0.05)
+    assert x >= (m.x - m.to).abs()
+    assert v >= m.v.abs()
+    assert settle_within(seg, 0.001, 0.001 * 10.0) == settling(s, 0.001)
+    let bad = Spring { duration: std.f32.NAN, bounce: std.f32.INFINITY }
+    assert omega(bad) == TAU / 0.01
+    assert zeta(bad) > 0.0
+    assert !advance(mut m, bad, 0.01, 0.0)
+    at_rest(m, 1.0)
+    assert settle_after(segment(bad, 2.0, 3.0, 4.0), 0.1) == 0.0
+    let lost = Value { x: std.f32.NAN, v: 0.0, to: std.f32.INFINITY }
+    assert !advance(mut lost, s, 0.016, 0.5)
+    at_rest(lost, 0.0)
+}
+
+test "value updates and settling queries need no allocation" {
+    exercise_value()
+}
