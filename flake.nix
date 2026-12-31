@@ -2,7 +2,7 @@
   description = "Shiv — native Deadlock mod manager written in Blood";
 
   inputs = {
-    blood-nix.url = "github:grisetio/blood-nix/39f16cf1e8253857508411dc90cf9fdd732ca3b1";
+    blood-nix.url = "github:grisetio/blood-nix/06963999ff090ad0bbe278b5c8b381f9b06e3e0e";
     nixpkgs.follows = "blood-nix/nixpkgs";
   };
 

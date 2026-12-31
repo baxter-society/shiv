@@ -102,7 +102,7 @@ static bool load_gles_api(void) {
 #define INITIAL_CLIPS       2048u
 #define INITIAL_IMAGE_INSTS 256u
 #define MAX_CLIPS_CAP       UI_CLIP_CAP
-#define MAX_IMAGES          256u
+#define MAX_IMAGES          UI_MAX_IMAGES
 #define CLIP_TEX_W          512u  // 256 ClipRects per row, 2 RGBA32F texels each
 #define MAX_IMAGE_SAVE_BYTES (16uLL * 1024uLL * 1024uLL)
 
