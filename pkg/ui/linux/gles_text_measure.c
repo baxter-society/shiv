@@ -167,6 +167,7 @@ typedef struct {
     uint32_t   px_q4;
     FT_Face    ft;
     hb_font_t *hb;
+    float      bitmap_scale;
     uint64_t   last_use;
     bool       used;
 } MeasureSizedFont;
@@ -181,9 +182,12 @@ typedef struct {
     bool              fc_inited;
     bool              sys_tried[UI_FACE_USER];
     bool              base_fb_tried;
+    bool              emoji_tried;
     FT_Library        ft;
     hb_buffer_t      *buf;
+    hb_buffer_t      *emoji_buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
+    MeasureFaceFile   emoji;
     MeasureFaceFile   fallbacks[MEASURE_FALLBACK_CAP];
     uint32_t          fallback_count;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
@@ -313,13 +317,28 @@ static bool ui_measure_ensure_init_locked(const UiText *t) {
     if (g_measure.inited) return !g_measure.failed;
     g_measure.inited = true;
     g_measure.buf = hb_buffer_create();
-    if (!hb_buffer_allocation_successful(g_measure.buf) || FT_Init_FreeType(&g_measure.ft) != 0) {
+    g_measure.emoji_buf = hb_buffer_create();
+    if (!hb_buffer_allocation_successful(g_measure.buf) ||
+        !hb_buffer_allocation_successful(g_measure.emoji_buf) ||
+        FT_Init_FreeType(&g_measure.ft) != 0) {
         if (g_measure.buf) { hb_buffer_destroy(g_measure.buf); g_measure.buf = NULL; }
+        if (g_measure.emoji_buf) { hb_buffer_destroy(g_measure.emoji_buf); g_measure.emoji_buf = NULL; }
         if (g_measure.ft) { FT_Done_FreeType(g_measure.ft); g_measure.ft = NULL; }
         g_measure.failed = true;
         return false;
     }
     return true;
+}
+
+static void ui_measure_ensure_emoji_locked(void) {
+    if (g_measure.emoji_tried) return;
+    g_measure.emoji_tried = true;
+    if (!ui_measure_ensure_fc()) return;
+    size_t n = 0u;
+    if (ui_fc_find_emoji(g_measure.emoji.path, sizeof(g_measure.emoji.path), &g_measure.emoji.face_ix, &n)) {
+        g_measure.emoji.path_hash = ui_measure_fnv1a((const uint8_t *)g_measure.emoji.path, n);
+        g_measure.emoji.set = true;
+    }
 }
 
 static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, uint32_t px_q4) {
@@ -347,34 +366,24 @@ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, 
     }
     FT_Face ft_face = NULL;
     if (FT_New_Face(g_measure.ft, ff->path, ff->face_ix, &ft_face) != 0) return NULL;
-    if (FT_Set_Char_Size(ft_face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
-        bool selected = false;
-        if (ft_face->num_fixed_sizes > 0 && ft_face->available_sizes) {
-            int best = 0;
-            double want_px = (double)px_q4 * 0.25;
-            double best_diff = fabs((double)ft_face->available_sizes[0].height - want_px);
-            for (int si = 1; si < ft_face->num_fixed_sizes; si++) {
-                double d = fabs((double)ft_face->available_sizes[si].height - want_px);
-                if (d < best_diff) { best_diff = d; best = si; }
-            }
-            selected = FT_Select_Size(ft_face, best) == 0;
-        }
-        if (!selected) {
-            FT_Done_Face(ft_face);
-            return NULL;
-        }
+    float bitmap_scale = 1.0f;
+    if (!ui_ft_set_size(ft_face, px_q4, &bitmap_scale)) {
+        FT_Done_Face(ft_face);
+        return NULL;
     }
     hb_font_t *hb = hb_ft_font_create_referenced(ft_face);
     if (!hb) {
         FT_Done_Face(ft_face);
         return NULL;
     }
+    if (FT_HAS_COLOR(ft_face)) hb_ft_font_set_load_flags(hb, FT_LOAD_COLOR | FT_LOAD_DEFAULT);
     memcpy(slot->path, ff->path, sizeof(slot->path));
     slot->path_hash = ff->path_hash;
     slot->face_ix = ff->face_ix;
     slot->px_q4 = px_q4;
     slot->ft = ft_face;
     slot->hb = hb;
+    slot->bitmap_scale = bitmap_scale;
     slot->last_use = ++g_measure.clock;
     slot->used = true;
     return slot;
@@ -491,7 +500,7 @@ static bool ui_measure_resolve_fallback_adv_locked(UiText *t, uint32_t codepoint
     if (!fb || !fb->used) return false;
     FT_UInt fg = FT_Get_Char_Index(fb->ft, codepoint);
     if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-        *out_adv_px = (double)fb->ft->glyph->advance.x / 64.0;
+        *out_adv_px = ((double)fb->ft->glyph->advance.x / 64.0) * (double)fb->bitmap_scale;
         return true;
     }
     return false;
@@ -569,15 +578,28 @@ float ui_text_measure(
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
+    uint32_t tlen = (uint32_t)text_len;
+    MeasureSizedFont *ef = NULL;
+    bool ef_tried = false;
+    bool has_emoji = false;
+    for (uint32_t bi = 0u; bi < tlen; bi++) {
+        if (text[bi] >= 0x80u) {
+            ui_measure_ensure_emoji_locked();
+            has_emoji = g_measure.emoji.set && g_measure.emoji_buf != NULL;
+            break;
+        }
+    }
+    uint32_t failed_emoji_start = 0u;
+    uint32_t failed_emoji_end = 0u;
     double w_px = 0.0;
-    for (unsigned int i = 0; i < count; i++) {
+    for (unsigned int i = 0; i < count; ) {
         uint32_t cl = info[i].cluster;
-        uint8_t ch = cl < text_len ? text[cl] : 0u;
+        uint8_t ch = cl < tlen ? text[cl] : 0u;
         if (ch == '\t' || ch == '\r' || ch == '\n') {
             if (ch == '\t') {
                 hb_codepoint_t sg = 0;
                 if (hb_font_get_nominal_glyph(f->hb, ' ', &sg) && sg != 0) {
-                    w_px += (double)hb_font_get_glyph_h_advance(f->hb, sg) / 64.0;
+                    w_px += ((double)hb_font_get_glyph_h_advance(f->hb, sg) / 64.0) * (double)f->bitmap_scale;
                 } else {
                     double sp_adv = 0.0;
                     if (ui_measure_resolve_fallback_adv_locked(t, ' ', px_q4, &sp_adv)) {
@@ -585,18 +607,56 @@ float ui_text_measure(
                     }
                 }
             }
+            i++;
             continue;
         }
+        if (has_emoji && !(cl >= failed_emoji_start && cl < failed_emoji_end)) {
+            uint32_t b1 = ui_emoji_span_end(text, tlen, cl, info[i].codepoint == 0u);
+            uint32_t next_off = ui_utf8_next_off(text, tlen, cl);
+            bool ltr_ok = i == 0u || info[i - 1u].cluster <= cl;
+            if (b1 > cl && (b1 == next_off || ltr_ok)) {
+                if (!ef_tried) {
+                    ef_tried = true;
+                    f->last_use = ++g_measure.clock;
+                    ef = ui_measure_get_sized_locked(&g_measure.emoji, px_q4);
+                    if (ef && !FT_HAS_COLOR(ef->ft)) ef = NULL;
+                }
+                if (ef) {
+                    ui_hb_shape_utf8(ef->hb, ef->ft, g_measure.emoji_buf, text + cl, b1 - cl);
+                    unsigned int en = 0;
+                    const hb_glyph_info_t *ei = hb_buffer_get_glyph_infos(g_measure.emoji_buf, &en);
+                    const hb_glyph_position_t *ep = hb_buffer_get_glyph_positions(g_measure.emoji_buf, &en);
+                    uint32_t fail_end = ui_emoji_shape_fail_end(ei, en, text + cl, b1 - cl);
+                    if (fail_end == 0u) {
+                        for (unsigned int k = 0; k < en; k++) {
+                            if (ei[k].codepoint != 0u) {
+                                w_px += ((double)ep[k].x_advance / 64.0) * (double)ef->bitmap_scale;
+                            }
+                        }
+                        i++;
+                        while (i < count && info[i].cluster >= cl && info[i].cluster < b1) i++;
+                        continue;
+                    }
+                    failed_emoji_start = cl;
+                    failed_emoji_end = cl + fail_end;
+                }
+            }
+        }
         if (info[i].codepoint == 0u) {
+            uint32_t cp = ui_utf8_scalar_at(text, tlen, cl);
+            if (ui_is_emoji_ignorable(cp)) {
+                i++;
+                continue;
+            }
             double fb_adv = 0.0;
-            if (ui_measure_resolve_fallback_adv_locked(
-                t, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster), px_q4, &fb_adv
-            )) {
+            if (ui_measure_resolve_fallback_adv_locked(t, cp, px_q4, &fb_adv)) {
                 w_px += fb_adv;
+                i++;
                 continue;
             }
         }
-        w_px += (double)pos[i].x_advance / 64.0;
+        w_px += ((double)pos[i].x_advance / 64.0) * (double)f->bitmap_scale;
+        i++;
     }
     float out_pt = w_px > 0.0 ? (float)(w_px / (double)sc) : 0.0f;
     if (cacheable && fb_count_before == g_measure.fallback_count) {

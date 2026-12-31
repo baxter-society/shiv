@@ -156,16 +156,18 @@ struct UiGpu {
     EGLSurface  egl_surf;
     void       *wl_egl_win;
 
-    GlesProg    quad_p, vib_p, glyph_p, stroke_p, image_p, tri_p;
+    GlesProg    quad_p, vib_p, glyph_p, color_glyph_p, stroke_p, image_p, tri_p;
     GLuint      blit_prog;
     GLint       blit_u_src;
 
     GLuint      vao_quad, vao_glyph, vao_stroke, vao_image, vao_tri, vao_blit;
     GLuint      vbo_quad, vbo_glyph, vbo_stroke, vbo_image, vbo_tri;
     GLuint      atlas_tex;
+    GLuint      color_atlas_tex;
     GLuint      clip_tex;
     uint32_t    clip_tex_rows;
     bool        atlas_dirty_full;
+    bool        color_atlas_dirty_full;
 
     GLuint      fbo, fbo_rbo, fbo_tex, save_fbo; // RBO for sRGB blit saves 22 MiB on NVIDIA.
     uint32_t    fbo_w, fbo_h;
@@ -175,6 +177,7 @@ struct UiGpu {
 
     uint32_t    max_dim;
     uint32_t    width_pt, height_pt;
+    uint32_t    target_px_w, target_px_h; // 0 = derive roundf(pt * scale)
     uint32_t    px_w, px_h;
     float       scale;
     uint32_t    frame_ix;
@@ -231,12 +234,34 @@ static uint32_t image_index(uint32_t id) {
     return id && id <= MAX_IMAGES ? id - 1u : UINT32_MAX;
 }
 
+#ifndef GL_TEXTURE_SWIZZLE_R
+#define GL_TEXTURE_SWIZZLE_R 0x8E42
+#define GL_TEXTURE_SWIZZLE_B 0x8E44
+#endif
+#ifndef GL_RED
+#define GL_RED 0x1903
+#endif
+#ifndef GL_BLUE
+#define GL_BLUE 0x1905
+#endif
+
+static uint32_t resolve_target_px(uint32_t pt, float scale, uint32_t explicit_px, uint32_t max_dim) {
+    if (explicit_px > 0u) return explicit_px > max_dim ? max_dim : explicit_px;
+    float f = roundf((float)pt * scale);
+    return !(f >= 1.0f) ? 1u : (f > (float)max_dim ? max_dim : (uint32_t)f);
+}
+
+static float resolve_viewport_pt(uint32_t pt, float scale, uint32_t explicit_px, float actual_px) {
+    if (explicit_px > 0u && isfinite(scale) && scale > 0.0f && actual_px > 0.0f) {
+        return actual_px / scale;
+    }
+    return (float)pt;
+}
+
 static void compute_px_dims(const UiGpu *g, uint32_t *out_w, uint32_t *out_h) {
-    float fw = roundf((float)g->width_pt * g->scale);
-    float fh = roundf((float)g->height_pt * g->scale);
     uint32_t lim = g->max_dim ? g->max_dim : UI_MAX_IMAGE_DIM;
-    *out_w = !(fw >= 1.0f) ? 1u : (fw > (float)lim ? lim : (uint32_t)fw);
-    *out_h = !(fh >= 1.0f) ? 1u : (fh > (float)lim ? lim : (uint32_t)fh);
+    *out_w = resolve_target_px(g->width_pt, g->scale, g->target_px_w, lim);
+    *out_h = resolve_target_px(g->height_pt, g->scale, g->target_px_h, lim);
 }
 
 static GLuint compile_shader(GLenum type, const char *a, const char *b) {
@@ -615,6 +640,7 @@ static bool init_egl_and_gl(UiGpu *g) {
     bool progs_ok = init_prog(&g->quad_p, &pcache, UI_GLES_QUAD_VS, UI_GLES_QUAD_FS_BODY, NULL) &&
         init_prog(&g->vib_p, &pcache, UI_GLES_QUAD_VS, UI_GLES_VIBRANCY_FS_BODY, NULL) &&
         init_prog(&g->glyph_p, &pcache, UI_GLES_GLYPH_VS, UI_GLES_GLYPH_FS_BODY, "u_atlas") &&
+        init_prog(&g->color_glyph_p, &pcache, UI_GLES_GLYPH_VS, UI_GLES_COLOR_GLYPH_FS_BODY, "u_atlas") &&
         init_prog(&g->stroke_p, &pcache, UI_GLES_STROKE_VS, UI_GLES_STROKE_FS_BODY, NULL) &&
         init_prog(&g->image_p, &pcache, UI_GLES_IMAGE_VS, UI_GLES_IMAGE_FS_BODY, "u_image") &&
         init_prog(&g->tri_p, &pcache, UI_GLES_TRI_VS, UI_GLES_TRI_FS_BODY, NULL);
@@ -638,6 +664,7 @@ static bool init_egl_and_gl(UiGpu *g) {
     g_api.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     g_api.glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, UI_ATLAS_DIM, UI_ATLAS_DIM, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
     g->atlas_dirty_full = true;
+    g->color_atlas_dirty_full = true;
 
     ensure_clip_tex(g, g->clip_cap);
 
@@ -696,17 +723,19 @@ static void teardown_egl_and_gl(UiGpu *g, bool save_images) {
     if (g->fbo) { g_api.glDeleteFramebuffers(1, &g->fbo); g->fbo = 0u; }
     g->fbo_w = g->fbo_h = 0u;
     if (g->clip_tex) { g_api.glDeleteTextures(1, &g->clip_tex); g->clip_tex = 0u; g->clip_tex_rows = 0u; }
+    if (g->color_atlas_tex) { g_api.glDeleteTextures(1, &g->color_atlas_tex); g->color_atlas_tex = 0u; }
     if (g->atlas_tex) { g_api.glDeleteTextures(1, &g->atlas_tex); g->atlas_tex = 0u; }
     GLuint bufs[5] = { g->vbo_quad, g->vbo_glyph, g->vbo_stroke, g->vbo_image, g->vbo_tri };
     g_api.glDeleteBuffers(5, bufs); g->vbo_quad = g->vbo_glyph = g->vbo_stroke = g->vbo_image = g->vbo_tri = 0u;
     GLuint vaos[6] = { g->vao_quad, g->vao_glyph, g->vao_stroke, g->vao_image, g->vao_tri, g->vao_blit };
     g_api.glDeleteVertexArrays(6, vaos); g->vao_quad = g->vao_glyph = g->vao_stroke = g->vao_image = g->vao_tri = g->vao_blit = 0u;
     if (g->quad_p.prog) g_api.glDeleteProgram(g->quad_p.prog); if (g->vib_p.prog) g_api.glDeleteProgram(g->vib_p.prog);
-    if (g->glyph_p.prog) g_api.glDeleteProgram(g->glyph_p.prog); if (g->stroke_p.prog) g_api.glDeleteProgram(g->stroke_p.prog);
+    if (g->glyph_p.prog) g_api.glDeleteProgram(g->glyph_p.prog); if (g->color_glyph_p.prog) g_api.glDeleteProgram(g->color_glyph_p.prog);
+    if (g->stroke_p.prog) g_api.glDeleteProgram(g->stroke_p.prog);
     if (g->image_p.prog) g_api.glDeleteProgram(g->image_p.prog); if (g->tri_p.prog) g_api.glDeleteProgram(g->tri_p.prog);
     if (g->blit_prog) g_api.glDeleteProgram(g->blit_prog);
     memset(&g->quad_p, 0, sizeof(GlesProg)); memset(&g->vib_p, 0, sizeof(GlesProg)); memset(&g->glyph_p, 0, sizeof(GlesProg));
-    memset(&g->stroke_p, 0, sizeof(GlesProg)); memset(&g->image_p, 0, sizeof(GlesProg)); memset(&g->tri_p, 0, sizeof(GlesProg));
+    memset(&g->color_glyph_p, 0, sizeof(GlesProg)); memset(&g->stroke_p, 0, sizeof(GlesProg)); memset(&g->image_p, 0, sizeof(GlesProg)); memset(&g->tri_p, 0, sizeof(GlesProg));
     g->blit_prog = 0u;
     if (g->dpy != EGL_NO_DISPLAY) {
         g_api.makeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -896,14 +925,20 @@ void ui_gpu_set_theme(UiGpu *g, bool light) {
     if (g) g->theme_light = light;
 }
 
-void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
+void ui_gpu_resize_px(
+    UiGpu *g, uint32_t width_pt, uint32_t height_pt, uint32_t px_w, uint32_t px_h, float scale
+) {
     if (!g) return;
     uint32_t nw = width_pt > 0u ? width_pt : g->width_pt;
     uint32_t nh = height_pt > 0u ? height_pt : g->height_pt;
+    uint32_t npw = px_w > g->max_dim ? g->max_dim : px_w;
+    uint32_t nph = px_h > g->max_dim ? g->max_dim : px_h;
     float ns = (isfinite(scale) && scale >= 0.25f) ? scale : g->scale;
-    if (nw == g->width_pt && nh == g->height_pt && ns == g->scale) return;
+    if (nw == g->width_pt && nh == g->height_pt && npw == g->target_px_w && nph == g->target_px_h && ns == g->scale) return;
     g->width_pt = nw;
     g->height_pt = nh;
+    g->target_px_w = npw;
+    g->target_px_h = nph;
     if (ns != g->scale) {
         g->scale = ns;
         if (g->text) ui_text_set_scale(g->text, ns);
@@ -913,6 +948,10 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
         if (g->wl_egl_win) g_api.wl_egl_window_resize(g->wl_egl_win, (int)g->px_w, (int)g->px_h, 0, 0);
         if (g->headless || g->use_srgb_fbo || g->use_lin_fbo) ensure_fbo(g, g->px_w, g->px_h);
     }
+}
+
+void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
+    ui_gpu_resize_px(g, width_pt, height_pt, 0u, 0u, scale);
 }
 
 void ui_gpu_retire_swapchain(UiGpu *g) { (void)g; }
@@ -993,7 +1032,13 @@ static void grow_cpu(void **ptr, uint32_t *cap, uint32_t need, uint32_t hard_max
 
 static void use_prog(const UiGpu *g, const GlesProg *p, uint32_t clip_count) {
     g_api.glUseProgram(p->prog);
-    if (p->u_vp >= 0) g_api.glUniform2f(p->u_vp, (float)g->width_pt, (float)g->height_pt);
+    if (p->u_vp >= 0) {
+        g_api.glUniform2f(
+            p->u_vp,
+            resolve_viewport_pt(g->width_pt, g->scale, g->target_px_w, (float)g->px_w),
+            resolve_viewport_pt(g->height_pt, g->scale, g->target_px_h, (float)g->px_h)
+        );
+    }
     if (p->u_target_px >= 0) g_api.glUniform2f(p->u_target_px, (float)g->px_w, (float)g->px_h);
     if (p->u_scale >= 0) g_api.glUniform1f(p->u_scale, g->scale);
     if (p->u_clip_count >= 0) g_api.glUniform1ui(p->u_clip_count, clip_count);
@@ -1120,8 +1165,27 @@ static void draw_strokes(const UiGpu *g, uint32_t first, uint32_t count, uint32_
 static void draw_glyphs(const UiGpu *g, uint32_t first, uint32_t count, uint32_t clip_cn) {
     if (!count) return;
     g_api.glBindVertexArray(g->vao_glyph); g_api.glBindBuffer(GL_ARRAY_BUFFER, g->vbo_glyph);
-    use_prog(g, &g->glyph_p, clip_cn); g_api.glActiveTexture(GL_TEXTURE1); g_api.glBindTexture(GL_TEXTURE_2D, g->atlas_tex);
-    bind_glyph_attribs(first); g_api.glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)count);
+    g_api.glActiveTexture(GL_TEXTURE1);
+    uint32_t i = first, end = first + count;
+    while (i < end) {
+        bool is_color = (float)g->glyphs[i].color[3] < 0.0f;
+        uint32_t j = i + 1u;
+        while (j < end && ((float)g->glyphs[j].color[3] < 0.0f) == is_color) j++;
+        if (is_color) {
+            if (g->color_atlas_tex && g->color_glyph_p.prog) {
+                use_prog(g, &g->color_glyph_p, clip_cn);
+                g_api.glBindTexture(GL_TEXTURE_2D, g->color_atlas_tex);
+                bind_glyph_attribs(i);
+                g_api.glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)(j - i));
+            }
+        } else {
+            use_prog(g, &g->glyph_p, clip_cn);
+            g_api.glBindTexture(GL_TEXTURE_2D, g->atlas_tex);
+            bind_glyph_attribs(i);
+            g_api.glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)(j - i));
+        }
+        i = j;
+    }
 }
 
 static void draw_layer(
@@ -1234,7 +1298,8 @@ uint64_t ui_gpu_render_scene(
     if (sidebar && g->quad_cap > 0u) {
         QuadInst bg;
         memset(&bg, 0, sizeof(bg));
-        bg.rect = (blood_f32x4){ 0.0f, 0.0f, sidebar_w_pt, (float)g->height_pt };
+        float side_h = resolve_viewport_pt(g->height_pt, g->scale, g->target_px_h, (float)g->px_h);
+        bg.rect = (blood_f32x4){ 0.0f, 0.0f, sidebar_w_pt, side_h };
         bg.fill = (blood_f16x4){ (_Float16)srgb_to_lin(24), (_Float16)srgb_to_lin(24), (_Float16)srgb_to_lin(26), (_Float16)1.0f };
         g->quads[qn++] = bg;
         ui_band_mask_set(base_mask, 0u);
@@ -1374,6 +1439,36 @@ uint64_t ui_gpu_render_scene(
         g_api.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         g_api.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)dy0, UI_ATLAS_DIM, (GLsizei)(dy1 - dy0),
             GL_RED, GL_UNSIGNED_BYTE, ui_text_atlas(g->text) + (size_t)dy0 * UI_ATLAS_DIM);
+    }
+    const uint8_t *color_px = ui_text_color_atlas(g->text);
+    uint32_t cy0 = 0u, cy1 = 0u;
+    bool ctake = color_px && ui_text_take_color_dirty(g->text, &cy0, &cy1);
+    if (color_px && (!g->color_atlas_tex || g->color_atlas_dirty_full)) {
+        cy0 = 0u; cy1 = UI_COLOR_ATLAS_DIM;
+        ctake = true;
+        g->color_atlas_dirty_full = false;
+    }
+    if (ctake && cy1 > cy0) {
+        g_api.glActiveTexture(GL_TEXTURE1);
+        if (!g->color_atlas_tex) {
+            g_api.glGenTextures(1, &g->color_atlas_tex);
+            g_api.glBindTexture(GL_TEXTURE_2D, g->color_atlas_tex);
+            g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+            g_api.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+            g_api.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            g_api.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            g_api.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, UI_COLOR_ATLAS_DIM, UI_COLOR_ATLAS_DIM, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        } else {
+            g_api.glBindTexture(GL_TEXTURE_2D, g->color_atlas_tex);
+            g_api.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            g_api.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        }
+        g_api.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)cy0, UI_COLOR_ATLAS_DIM, (GLsizei)(cy1 - cy0),
+            GL_RGBA, GL_UNSIGNED_BYTE, color_px + (size_t)cy0 * UI_COLOR_ATLAS_DIM * 4u);
     }
 
     // Upload clips to RGBA32F texture (2 texels per ClipRect, 256 ClipRects per row).
@@ -1572,6 +1667,7 @@ bool ui_gpu_is_active(const UiGpu *g) { (void)g; return false; }
 uint32_t ui_gpu_max_dim(const UiGpu *g) { (void)g; return UI_MAX_IMAGE_DIM; }
 void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
 void ui_gpu_set_theme(UiGpu *g, bool light) { (void)g; (void)light; }
+void ui_gpu_resize_px(UiGpu *g, uint32_t w, uint32_t h, uint32_t pw, uint32_t ph, float sc) { (void)g;(void)w;(void)h;(void)pw;(void)ph;(void)sc; }
 void ui_gpu_resize(UiGpu *g, uint32_t w, uint32_t h, float sc) { (void)g;(void)w;(void)h;(void)sc; }
 void ui_gpu_retire_swapchain(UiGpu *g) { (void)g; }
 uint64_t ui_gpu_render_scene(UiGpu *g, const TriInst *t, uint32_t tc, const QuadInst *q, uint32_t qc, const TextRun *r, uint32_t rc, const uint8_t *tb, uint64_t tl, const StrokeInst *st, uint32_t sc, const ImageInst *im, uint32_t ic, const ClipRect *cl, uint32_t cc, float sw) {
